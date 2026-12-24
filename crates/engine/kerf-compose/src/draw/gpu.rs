@@ -123,6 +123,8 @@ struct Depth<'c> {
     depths: Option<kerf_gpu::depth::Depths>,
     /// Optional multi-pass cache shared across simultaneous AOV passes in one `GpuFrame`.
     multi: Option<&'c mut MultiPassCache>,
+    /// Depth-bearing `SimEnv` foreground layer for `by_depth`.
+    env: Option<three_d::physics::env_cache::GpuSimEnvLayer>,
 }
 
 impl Depth<'_> {
@@ -1358,25 +1360,25 @@ impl Drawing {
                     .then_some(self.step),
                 binned: HashMap::new(),
             });
-        let mut canvas =
-            if let Some(env_img) = self.draw_sim_env_frame(plan, at, (w, h), Some(frame.gpu())) {
-                frame.image(&env_img)
-            } else {
-                frame.clear(w as u32, h as u32)
-            };
         let tracks = self.in_order(plan, at, scale, angle);
-        let in_depth = tracks.iter().any(|track| {
-            track
-                .shown
-                .iter()
-                .any(|shown| shown.shows(at) && shown.plan.three_d)
-        });
-        let mut depth = if in_depth {
+        let has_depth_run = tracks.iter().any(|track| track.lone_in_depth(at).is_some());
+        let env_rendered =
+            self.draw_sim_env_rendered(plan, at, (w, h), Some(frame.gpu()), has_depth_run);
+        let mut depth = if tracks.iter().any(|track| track.in_depth(at)) {
             let cache_ref = multi.as_deref_mut().or(local_multi.as_mut());
             Some(self.gpu_depth(frame, plan, &tracks, at, scale, (w, h), cache_ref)?)
         } else {
             None
         };
+        let (mut canvas, env_layer) = three_d::physics::env_cache::GpuSimEnvLayer::upload(
+            frame,
+            env_rendered,
+            has_depth_run && depth.is_some(),
+            (w as u32, h as u32),
+        );
+        if let Some(d) = depth.as_mut() {
+            d.env = env_layer;
+        }
         canvas = self.gpu_lay_tracks(
             frame,
             canvas,
@@ -1387,6 +1389,9 @@ impl Drawing {
             (at, scale),
             (w, h),
         )?;
+        if let Some(env_layer) = depth.as_mut().and_then(|d| d.env.take()) {
+            env_layer.release(frame);
+        }
         if let Some(camera) = active_cam {
             drop(depth);
             let depth_aov = if cam_mask.contains(kerf_kernel::program::InputMask::DEPTH) {
@@ -1920,6 +1925,7 @@ impl Drawing {
             distances,
             depths: None,
             multi,
+            env: None,
         })
     }
 
@@ -2424,7 +2430,13 @@ impl Drawing {
                 clears: false,
                 radiance: false,
             };
-            self.steps(plan, tracks, from, &moment)
+            self.steps(
+                plan,
+                tracks,
+                from,
+                &moment,
+                depth.as_deref().is_some_and(|d| d.env.is_some()),
+            )
         };
         // Whether a step after `after` wants the canvas as it was before step `kept`.
         let wanted = |kept: usize, after: usize| {
@@ -2452,7 +2464,7 @@ impl Drawing {
                 )?;
                 continue;
             };
-            let without = match step.hidden.is_empty() {
+            let without = match step.hidden.is_empty() && !step.env_hides {
                 true => None,
                 false => {
                     let (under, from) = match step.kept_from {
@@ -2466,7 +2478,8 @@ impl Drawing {
                         }
                         None => (frame.clear(canvas.w, canvas.h), 0),
                     };
-                    Some(self.gpu_lay_tracks(
+                    let saved_env = depth.env.take();
+                    let rendered = self.gpu_lay_tracks(
                         frame,
                         under,
                         plan,
@@ -2475,7 +2488,9 @@ impl Drawing {
                         Some(&mut *depth),
                         (at, scale),
                         size,
-                    )?)
+                    );
+                    depth.env = saved_env;
+                    Some(rendered?)
                 }
             };
             canvas = self.gpu_crossing(
@@ -2613,7 +2628,7 @@ impl Drawing {
             let mesh_layers = usize::from(!gpu_raster_specs.is_empty()) + mesh_bins.len();
             // With nothing to hide them and nothing to cross, the meshes drawn together are
             // the picture.
-            if others.is_empty() && mesh_layers <= 1 && hides.is_empty() {
+            if others.is_empty() && mesh_layers <= 1 && hides.is_empty() && depth.env.is_none() {
                 if !gpu_raster_specs.is_empty() {
                     if let Some(drawn) = self.gpu_raster_meshes(
                         frame,
@@ -2670,20 +2685,29 @@ impl Drawing {
         };
 
         let has_gpu_raster = !gpu_raster_specs.is_empty();
-        let total_layers =
-            hides.len() + active_run.len() + usize::from(has_gpu_raster) + mesh_bins.len();
-        if total_layers == hides.len() {
+        let has_env = depth.env.is_some();
+        let env_hides = depth.env.as_ref().is_some_and(|e| e.is_hiding());
+        let total_layers = hides.len()
+            + active_run.len()
+            + usize::from(has_gpu_raster)
+            + mesh_bins.len()
+            + usize::from(has_env);
+        if total_layers == hides.len() + usize::from(env_hides) {
             return Some(canvas);
         }
         // What is merged a batch at a time is one picture to the next batch, which those that
         // hide would then hide a second time.
-        if total_layers > max_batch && !hides.is_empty() {
+        if total_layers > max_batch && (!hides.is_empty() || env_hides) {
             return None;
         }
+        let env_blend = self.blend(Blend::Normal);
         if total_layers <= max_batch {
             let mut layers = frame.depth_layers(size, total_layers as u32);
             // Those that hide first, so that a clip of the run at the depth of one is over it,
             // as its track is.
+            if let Some(env) = depth.env.as_mut() {
+                env.lay(frame, &mut layers, size.0, env_blend, true);
+            }
             self.gpu_crossing_lay(
                 frame,
                 sequence,
@@ -2694,6 +2718,9 @@ impl Drawing {
                 size,
             )?;
             layers.hide();
+            if let Some(env) = depth.env.as_mut() {
+                env.lay(frame, &mut layers, size.0, env_blend, false);
+            }
             self.gpu_crossing_lay(
                 frame,
                 sequence,
@@ -2736,13 +2763,17 @@ impl Drawing {
             return frame.by_depth(canvas, layers, self.is_hard(), without);
         }
 
-        // Chunked bounded-VRAM depth compositing across `active_run`, GPU-rasterized meshes, and `mesh_bins`.
+        // Chunked bounded-VRAM depth compositing across `SimEnv`, `active_run`, GPU-rasterized meshes, and `mesh_bins`.
         enum Entry<'a> {
+            SimEnv,
             Clip(&'a Shown),
             GpuRaster,
             Bin(&'a three_d::mesh::BatchedGbuffer),
         }
         let mut entries: Vec<Entry<'_>> = Vec::with_capacity(total_layers);
+        if has_env {
+            entries.push(Entry::SimEnv);
+        }
         for &shown in active_run {
             entries.push(Entry::Clip(shown));
         }
@@ -2771,6 +2802,11 @@ impl Drawing {
             }
             for entry in batch {
                 match entry {
+                    Entry::SimEnv => {
+                        if let Some(env) = depth.env.as_mut() {
+                            env.lay(frame, &mut layers, size.0, env_blend, false);
+                        }
+                    }
                     Entry::Clip(shown) => {
                         self.gpu_crossing_lay(
                             frame,

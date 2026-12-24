@@ -1,12 +1,17 @@
-"""An authored 4D world: 3D models, 3D titles, lights and a camera in one Kerf world frame.
+"""An authored 4D world: 3D models, 3D titles, lights, physics, and a camera in one Kerf world frame.
 
-Python `Scene3D` models (or `.glb` files), world-anchored titles, lights and a camera keyed
-over time share one metric frame (`+X` right, `+Y` down, `+Z` away, in frame heights), and the
-camera's projection is Kerf's own (`kerf-geom::place::Camera::of`).
+`World` defaults to Kerf's canonical Right-Handed Y-Up SI meter frame (`frame="metric_y_up"`,
+`+X` right, `+Y` up, `-Z` forward, in meters), matching glTF 2.0 directly with an identity basis
+(no Y/Z flip) and metric scaling. Legacy 2.5D NLE documents (`frame="legacy_y_down"`, `+X` right,
+`+Y` down, `+Z` away, in frame heights) remain fully supported with `kerf.glb.gltf_to_world` /
+`world_to_gltf` axis conversion and Kerf's projection (`kerf-geom::place::Camera::of`).
 
 - Every object takes the same edits (`offset_se3`, `set_pose`, `set_material_mode`,
-  `set_collider`, `set_scale`, `parent_to`, `retime`, `hide`), each an edit on top of where the
-  object was placed, which `reset_edits()` takes off again.
+  `set_collider`, `set_cloth`, `set_scale`, `parent_to`, `retime`, `hide`), each an edit on top
+  of where the object was placed, which `reset_edits()` takes off again.
+- `WorldObject.set_collider` and `WorldObject.set_cloth` mirror directly into the bound world's
+  declarative Layer-1 `PhysicsSystem` (`world._physics_domains`) so visual objects and `to_env()`
+  simulation share one unified declaration with zero duplicate bodies.
 - A world is saved as a `project.kerf` the engine renders, beside content-addressed `.glb` files
   (`save`, `load`, `sync_from_project`), or staged as a reviewable proposal (`stage_proposal`).
 - `world.matrix_sheet()` says the camera, lights and objects in compact JSON, as
@@ -15,18 +20,18 @@ camera's projection is Kerf's own (`kerf-geom::place::Camera::of`).
 A camera solved from footage comes in with `WorldCamera.from_track_camera` (`kerf world
 track`), and a video's motion layers are measured by `segment_video` (`kerf world segment`).
 
-Every place, move and length this module's public API takes or gives is in world units: frame
-heights the same each way, `+X` right, `+Y` down, `+Z` away from the viewer. Two other ways of
-saying a place meet it at its edges, each turned into world units in one place:
+Every place, move and length this module's public API takes or gives is in the world's spatial
+frame (SI meters Y-up for `metric_y_up`, or frame heights Y-down for `legacy_y_down`). Two edges
+convert between frames in one place:
 
 - A document's clips write `x` in frame widths (`diag(aspect, 1, 1)` from world units, `aspect`
   the frame's width over its height): `place_in_world` and `place_in_document`, which the SDK
   applies where it writes or reads a clip and nowhere else. A camera's numbers are a lens's
   own as its clip writes them (`CameraKey`: `x` in widths, `z` from where the camera rests);
   its eye in world units is `CameraKey.eye`.
-- A `Scene3D` or `.glb` file has glTF's axes (`+Y` up, `+Z` toward the viewer) and its own
-  units: `kerf.glb.gltf_to_world` turns its axes, and `WorldObject.to_world` and
-  `WorldObject.from_world` place its points in the world as the engine fits the file.
+- A `Scene3D` or `.glb` file has glTF's Right-Handed Y-Up axes (`+X` right, `+Y` up, `+Z` toward
+  the viewer): `WorldObject.to_world` and `WorldObject.from_world` use identity axes + metric scale
+  in `metric_y_up`, and `kerf.glb.gltf_to_world` / `world_to_gltf` in `legacy_y_down`.
 """
 
 from __future__ import annotations
@@ -91,20 +96,27 @@ except ImportError:  # pragma: no cover
 from . import contract as _contract
 from .glb import Scene3D, gltf_to_world, read_glb, world_to_gltf
 from .project import (
-    Project,
     DocumentError,
-    _find_kerf_bin,
-    _kerf_ran,
-    _light_rigs,
-    _spoken_for,
     KerfError,
+    Project,
+    _clean_f32_num,
+    _coerce_fluid_advection_spec,
+    _coerce_fluid_turbulence_spec,
+    _coerce_mpm_integrator_spec,
+    _coerce_role,
+    _extract_world_extras_from_lines,
+    _find_kerf_bin,
     _fmt_num,
     _is_document,
+    _kerf_ran,
     _KeyedText,
+    _light_rigs,
+    _normalize_frame_name,
+    _normalize_physics_dict,
     _read_document_lenient,
-    _scan_kerf_ids,
-    _coerce_role,
     _role_unsaid,
+    _scan_kerf_ids,
+    _spoken_for,
     _world_num,
     world_lines,
 )
@@ -232,8 +244,32 @@ def _frame_of(t: float, fps: float) -> int:
 
 # `(path, size, modification time) -> hash12`: an asset file is read once, not on every save.
 _FILE_HASHES: dict[tuple[str, int, int], str] = {}
-# `(path, size, modification time) -> (middle, tall)` of the box the engine fits a file into.
-_FITS: dict[tuple[str, int, int], tuple[Vec3, float]] = {}
+# `(key) -> (middle, size, tall)` of the rest box a `.glb` fits into.
+_FITS: dict[tuple[Any, ...], tuple[Vec3, Vec3, float]] = {}
+
+
+def _glb_rest_fit(glb_bytes: bytes | None, glb_path: Path | None) -> tuple[Vec3, Vec3, float]:
+    """Return `(middle, size, tall)` for a `.glb` buffer or file path, cached by content/stat."""
+    if glb_bytes is not None:
+        key: tuple[Any, ...] = ("bytes", hashlib.sha256(glb_bytes).hexdigest(), len(glb_bytes))
+        source: Path | bytes = glb_bytes
+    elif glb_path is not None and glb_path.is_file():
+        info = glb_path.stat()
+        key = (str(glb_path), info.st_size, info.st_mtime_ns)
+        source = glb_path
+    else:
+        raise ValueError("no `.glb` file or bytes available to inspect bounds")
+    known = _FITS.get(key)
+    if known is None:
+        least, most = read_glb(source).rest_bounds()
+        size: Vec3 = (most[0] - least[0], most[1] - least[1], most[2] - least[2])
+        tall = size[1] if size[1] > 1e-12 else max(size[0], size[2], 1e-12)
+        middle: Vec3 = ((least[0] + most[0]) * 0.5, (least[1] + most[1]) * 0.5, (least[2] + most[2]) * 0.5)
+        known = (middle, size, tall)
+        if len(_FITS) >= 4096:
+            _FITS.clear()
+        _FITS[key] = known
+    return known
 
 
 def _file_hash12(path: Path) -> str:
@@ -1112,7 +1148,12 @@ class WorldLight:
 @dataclass
 class WorldObject:
     """One object of a world: a `Scene3D` model or `.glb` file (`python_3d`), or a 3D title
-    (`title_3d`)."""
+    (`title_3d`).
+
+    In Kerf's canonical `frame="metric_y_up"` world, poses and extents are in Right-Handed Y-Up
+    SI meters (identity basis with glTF 2.0). In legacy `frame="legacy_y_down"` worlds, poses and
+    heights are in Y-down frame heights with `gltf_to_world` / `world_to_gltf` axis conversion.
+    """
 
     id: str
     kind: str  # "python_3d" | "title_3d"
@@ -1172,6 +1213,9 @@ class WorldObject:
     _said_between_held: tuple[dict[int, tuple[float, ...]], tuple[Any, ...]] | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _world: weakref.ReferenceType[World] | None = field(default=None, init=False, repr=False, compare=False)
+    _collider_spec: str | None = field(default=None, init=False, repr=False, compare=False)
+    _cloth_graph_spec: dict[str, Any] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _validate_object_id(self.id)
@@ -1184,6 +1228,167 @@ class WorldObject:
             self.base_track = [(0.0, SE3.from_translation(*self.mid_world))]
         if not self.delta_track:
             self.delta_track = [(0.0, SE3.identity())]
+
+    def _bound_world(self) -> World | None:
+        world = self._world() if self._world is not None else None
+        if world is not None and world._objects.get(self.id) is self:
+            return world
+        return None
+
+    def _world_frame(self) -> str:
+        world = self._bound_world()
+        return world.frame if world is not None else "metric_y_up"
+
+    def _infer_half_extents(self) -> Vec3:
+        if self.kind == "python_3d":
+            try:
+                _middle, size, tall = self._fit_bounds()
+                s = self.tall_world * self.scale / tall
+                return (
+                    max(1e-3, _clean_f32_num(size[0] * 0.5 * s)),
+                    max(1e-3, _clean_f32_num(size[1] * 0.5 * s)),
+                    max(1e-3, _clean_f32_num(size[2] * 0.5 * s)),
+                )
+            except (ValueError, OSError):
+                pass
+        return (
+            max(1e-3, abs(self.bbox_max[0] - self.bbox_min[0]) * 0.5 * self.scale),
+            max(1e-3, abs(self.bbox_max[1] - self.bbox_min[1]) * 0.5 * self.scale),
+            max(1e-3, abs(self.bbox_max[2] - self.bbox_min[2]) * 0.5 * self.scale),
+        )
+
+    def _infer_collider(self) -> Collider:
+        return Collider.box(self._infer_half_extents())
+
+    @staticmethod
+    def _cloth_pin_indices(pin: str, rows: int, cols: int) -> list[int]:
+        stride = cols + 1
+        if pin == "top":
+            return list(range(stride))
+        if pin == "corners":
+            return [0, cols]
+        if pin == "left":
+            return [iz * stride for iz in range(rows + 1)]
+        if pin == "right":
+            return [iz * stride + cols for iz in range(rows + 1)]
+        return []
+
+    def _sync_physics_domain(self, *, collider: Collider | str | None = None) -> None:
+        world = self._bound_world()
+        if world is None:
+            return
+        if self.physics == "none":
+            self._collider_spec = None
+            self._cloth_graph_spec = None
+            world._remove_physics_domain(self.id)
+            return
+        if self.physics == "cloth":
+            self._sync_cloth_domain()
+            return
+        existing = next(
+            (d for d in world._physics_domains if d.get("id") == self.id and d.get("kind") == "body"),
+            None,
+        )
+        vel = tuple(existing["vel"]) if existing is not None and "vel" in existing else (0.0, 0.0, 0.0)
+        omega = tuple(existing["omega"]) if existing is not None and "omega" in existing else (0.0, 0.0, 0.0)
+        color = tuple(existing["color"]) if existing is not None and "color" in existing else (0.75, 0.35, 0.22)
+        inferred = False
+        if collider is not None:
+            shape_spec = Collider.coerce(collider).format_spec()
+            self._collider_spec = shape_spec
+        elif self._collider_spec is not None:
+            shape_spec = self._collider_spec
+        elif existing is not None and self.id not in world._mirrored_physics_ids and existing.get("shape"):
+            shape_spec = str(existing["shape"])
+        else:
+            shape_spec = self._infer_collider().format_spec()
+            inferred = True
+        pose = self.effective_pose_at(0.0)
+        world.add_rigid(
+            self.id,
+            pose=pose,
+            vel=vel,
+            omega=omega,
+            mass=self.mass,
+            restitution=self.restitution,
+            friction=self.friction,
+            collider=shape_spec,
+            color=color,
+            is_static=(self.physics == "static"),
+        )
+        if inferred:
+            world._mirrored_physics_ids.add(self.id)
+
+    def _sync_cloth_domain(
+        self,
+        *,
+        damping: float = 0.02,
+        use_ipc: bool = False,
+        graph: Any = None,
+        pinned_vertices: Sequence[int] | None = None,
+        area_density: float | None = None,
+        contact_margin: float | None = None,
+        self_collision: bool = False,
+    ) -> None:
+        world = self._bound_world()
+        if world is None:
+            return
+        existing = next(
+            (d for d in world._physics_domains if d.get("id") == self.id and d.get("kind") == "cloth"),
+            None,
+        )
+        synthesized = False
+        if graph is not None:
+            graph_spec = _graph_to_spec_dict(graph)
+            self._cloth_graph_spec = graph_spec
+        elif self._cloth_graph_spec is not None:
+            graph_spec = self._cloth_graph_spec
+        elif existing is not None and existing.get("graph") and self.id not in world._mirrored_physics_ids:
+            graph_spec = existing["graph"]
+        else:
+            from .geo import Geo
+
+            hx, hy, hz = self._infer_half_extents()
+            width = max(0.05, 2.0 * hx)
+            depth = max(0.05, 2.0 * max(hy, hz))
+            pose = self.effective_pose_at(0.0)
+            rx, ry, rz = pose.to_kerf_euler_deg()
+            graph_spec = (
+                Geo.grid(width, depth, 4, 4)
+                .transform(translate=pose.t, rotate_deg=(rx, ry, rz))
+                .to_graph_spec()
+            )
+            synthesized = True
+        if pinned_vertices is not None:
+            pins = [int(v) for v in pinned_vertices]
+        elif existing is not None and self.id not in world._mirrored_physics_ids and "pins" in existing:
+            pins = [int(v) for v in existing["pins"]]
+        else:
+            pins = self._cloth_pin_indices(self.cloth_pin, 4, 4)
+        world.add_cloth(
+            self.id,
+            graph_spec,
+            stretch=self.stretch,
+            bend=self.bending,
+            damping=damping,
+            use_ipc=use_ipc,
+            pinned_vertices=pins,
+            area_density=area_density,
+            contact_margin=contact_margin,
+            self_collision=self_collision,
+        )
+        if synthesized:
+            world._mirrored_physics_ids.add(self.id)
+
+    def _resync_mirrored_physics(self) -> None:
+        world = self._bound_world()
+        if world is None:
+            return
+        if self.physics in ("static", "dynamic"):
+            if any(d.get("id") == self.id and d.get("kind") == "body" for d in world._physics_domains):
+                self._sync_physics_domain()
+        elif self.physics == "cloth" and self.id in world._mirrored_physics_ids and self._cloth_graph_spec is None:
+            self._sync_cloth_domain()
 
     def offset_se3(
         self,
@@ -1213,6 +1418,7 @@ class WorldObject:
                 cur = self._eval_track(self.delta_track, tf)
                 self.delta_track.append((tf, _compose_direct(delta, cur)))
                 self.delta_track.sort(key=lambda item: item[0])
+        self._resync_mirrored_physics()
         return self
 
     def set_pose(
@@ -1250,6 +1456,7 @@ class WorldObject:
             self.delta_track = [(t, d) for (t, d) in self.delta_track if abs(t - t_world) >= 1e-6]
             self.delta_track.append((t_world, delta))
             self.delta_track.sort(key=lambda item: item[0])
+        self._resync_mirrored_physics()
         return self
 
     def set_material_mode(
@@ -1279,18 +1486,27 @@ class WorldObject:
 
     def set_collider(
         self,
-        mode: str = "static",
+        mode: str | None = "static",
         *,
         mass: float = 1.0,
         restitution: float = 0.4,
         friction: float = 0.35,
+        collider: Collider | str | None = None,
     ) -> WorldObject:
-        if mode not in ("none", "static", "dynamic", "cloth"):
+        """Set rigid/cloth physics mode on this object and mirror into the bound `World`'s `PhysicsSystem`.
+
+        Upserts by `id=self.id` in `world._physics_domains` (inferring an AABB `Collider.box` when
+        `collider` is omitted, setting `is_static=(mode == "static")`, and removing the domain when
+        `mode` is `"none"` or `None`) without creating duplicate physics bodies.
+        """
+        eff_mode = "none" if mode is None else str(mode)
+        if eff_mode not in ("none", "static", "dynamic", "cloth"):
             raise ValueError(f"physics collider mode must be none|static|dynamic|cloth, got `{mode}`")
-        self.physics = mode
+        self.physics = eff_mode
         self.mass = max(0.01, float(mass))
         self.restitution = max(0.0, min(1.0, float(restitution)))
         self.friction = max(0.0, min(2.0, float(friction)))
+        self._sync_physics_domain(collider=collider)
         return self
 
     def set_cloth(
@@ -1302,8 +1518,16 @@ class WorldObject:
         mass: float = 1.0,
         wind_x: float = 0.0,
         wind_z: float = 0.0,
+        damping: float = 0.02,
+        use_ipc: bool = False,
+        graph: Any = None,
+        pinned_vertices: Sequence[int] | None = None,
+        area_density: float | None = None,
+        contact_margin: float | None = None,
+        self_collision: bool = False,
     ) -> WorldObject:
-        """Enable DEC variational cloth/soft-surface simulation (`physics=cloth`) on this mesh."""
+        """Enable DEC variational cloth/soft-surface simulation (`physics=cloth`) on this mesh and
+        mirror the cloth domain into the bound `World`'s `PhysicsSystem` (upserting by `id=self.id`)."""
         pin = str(cloth_pin).strip().lower()
         if pin not in ("top", "corners", "left", "right", "none"):
             raise ValueError(f"cloth_pin must be top|corners|left|right|none, got `{cloth_pin}`")
@@ -1313,6 +1537,7 @@ class WorldObject:
             ("mass", mass),
             ("wind_x", wind_x),
             ("wind_z", wind_z),
+            ("damping", damping),
         ):
             if not math.isfinite(float(val)):
                 raise ValueError(f"cloth `{label}` must be finite, got {val!r}")
@@ -1323,10 +1548,20 @@ class WorldObject:
         self.cloth_pin = pin
         self.wind_x = float(wind_x)
         self.wind_z = float(wind_z)
+        self._sync_cloth_domain(
+            damping=float(damping),
+            use_ipc=bool(use_ipc),
+            graph=graph,
+            pinned_vertices=pinned_vertices,
+            area_density=area_density,
+            contact_margin=contact_margin,
+            self_collision=bool(self_collision),
+        )
         return self
 
     def set_scale(self, scale: float) -> WorldObject:
         self.scale = max(1e-4, float(scale))
+        self._resync_mirrored_physics()
         return self
 
     def retime(self, speed: float = 1.0, offset: float = 0.0) -> WorldObject:
@@ -1355,6 +1590,7 @@ class WorldObject:
         self._forget_said_between()
         self.delta_track = [(0.0, SE3.identity())]
         self._handles = None
+        self._resync_mirrored_physics()
         return self
 
     @staticmethod
@@ -1404,68 +1640,61 @@ class WorldObject:
 
     # -- the model's own points in the world -----------------------------------------------------
 
+    def _fit_bounds(self) -> tuple[Vec3, Vec3, float]:
+        """`(middle, size, tall)` of this object's `.glb` rest box in glTF axes and file units."""
+        if self.kind != "python_3d":
+            raise ValueError(f"object `{self.id}` has no `.glb` file whose points could be placed")
+        try:
+            return _glb_rest_fit(self._glb_bytes, self.glb_path)
+        except ValueError:
+            raise ValueError(f"object `{self.id}` has no `.glb` file whose points could be placed") from None
+
     def _fit(self) -> tuple[Vec3, float]:
         """`(middle, tall)` of the box the engine fits this object's file into, in the file's
         units and glTF's axes: the middle of its rest box, and the box's height along `Y` (or,
         for a flat file, its widest side), as `gltf::Read::fit_bounds` has them."""
-        if self.kind != "python_3d":
-            raise ValueError(f"object `{self.id}` has no `.glb` file whose points could be placed")
-        if self._glb_bytes is not None:
-            raw = self._glb_bytes
-            key: tuple[Any, ...] = ("bytes", hashlib.sha256(raw).hexdigest(), len(raw))
-            source: Path | bytes = raw
-        elif self.glb_path is not None and self.glb_path.is_file():
-            path = self.glb_path
-            info = path.stat()
-            key = (str(path), info.st_size, info.st_mtime_ns)
-            source = path
-        else:
-            raise ValueError(f"object `{self.id}` has no `.glb` file whose points could be placed")
-        known = _FITS.get(key)
-        if known is None:
-            least, most = read_glb(source).rest_bounds()
-            size = [most[a] - least[a] for a in range(3)]
-            tall = size[1] if size[1] > 1e-12 else max(size[0], size[2], 1e-12)
-            middle = tuple((least[a] + most[a]) * 0.5 for a in range(3))
-            known = (middle, tall)
-            if len(_FITS) >= 4096:
-                _FITS.clear()
-            _FITS[key] = known
-        return known  # type: ignore[return-value]
+        middle, _size, tall = self._fit_bounds()
+        return (middle, tall)
 
     def _drawn_pose(self, t: float) -> SE3:
         """Where the engine has this object at `t` seconds: what its world writes of it, read as
         the engine reads it (`World._pose_at`)."""
-        world = self._world() if getattr(self, "_world", None) is not None else None
-        if world is None or world._objects.get(self.id) is not self:
+        world = self._bound_world()
+        if world is None:
             raise ValueError(f"object `{self.id}` is in no world, whose clip would say where it is drawn")
         return world._pose_at(self, t)
 
     def to_world(self, point: Sequence[float], *, t: float = 0.0) -> Vec3:
-        """Where a point of this object's own model is in the world at `t` seconds, in world
-        units. `point` is said as its `Scene3D` or `.glb` file says it at rest: glTF's axes
-        (`+Y` up, `+Z` toward the viewer) in the file's units, after the file's own nodes.
+        """Where a point of this object's own model is in the world at `t` seconds, in the bound
+        world's frame. `point` is said as its `Scene3D` or `.glb` file says it at rest: glTF's
+        Right-Handed Y-Up axes (`+X` right, `+Y` up, `+Z` toward the viewer) in the file's units,
+        after the file's own nodes.
 
-        The engine stands the middle of the file's rest box (`GlbDocument.rest_bounds`) at the
-        object's place, scales the file so the box is `tall_world * scale` frame heights tall,
-        turns glTF's axes into the world's (`kerf.glb.gltf_to_world`) and then turns and moves
-        it by the object's pose: `pose(t) · (s · C · (point − middle))`. The pose is the one the
-        engine draws: the clip this object's world writes, its keys on whole frames, followed
-        between them on the path the engine takes (a geodesic, or a cubic through three keys
-        or more, eased as each key says), and on a parent, carried through each parent in turn
-        as the engine carries it. The object must be in a world (`ValueError` otherwise)."""
+        - In `frame="metric_y_up"` (default): glTF is already Right-Handed Y-Up, so no axis flip is
+          applied — only centering, metric scaling (`s = tall_world * scale / tall`, `1.0` at native
+          metric height), and the object's drawn SE(3) pose: `pose(t) · (s · (point − middle))`.
+        - In `frame="legacy_y_down"`: converts glTF axes to Y-down via `kerf.glb.gltf_to_world`
+          (`C = diag(1, -1, -1)`): `pose(t) · (s · C · (point − middle))`.
+
+        The object must be in a world (`ValueError` otherwise)."""
         middle, tall = self._fit()
         s = self.tall_world * self.scale / tall
-        local = gltf_to_world([(float(point[a]) - middle[a]) * s for a in range(3)])
-        return self._drawn_pose(t).transform_point(local)
+        scaled: Vec3 = (
+            (float(point[0]) - middle[0]) * s,
+            (float(point[1]) - middle[1]) * s,
+            (float(point[2]) - middle[2]) * s,
+        )
+        pose = self._drawn_pose(t)
+        local = scaled if self._world_frame() == "metric_y_up" else gltf_to_world(scaled)
+        return pose.transform_point(local)
 
     def from_world(self, point: Sequence[float], *, t: float = 0.0) -> Vec3:
-        """The point of this object's own model (glTF's axes, the file's units) that is at
-        `point` of the world (world units) at `t` seconds: the inverse of [`to_world`]."""
+        """The point of this object's own model (glTF's Right-Handed Y-Up axes, the file's units)
+        that is at `point` of the world at `t` seconds: the exact inverse of [`to_world`]."""
         middle, tall = self._fit()
         s = self.tall_world * self.scale / tall
         local = self._drawn_pose(t).inverse().transform_point(point)
-        model = world_to_gltf(local)
+        model = local if self._world_frame() == "metric_y_up" else world_to_gltf(local)
         return (model[0] / s + middle[0], model[1] / s + middle[1], model[2] / s + middle[2])
 
     # -- the object's `.glb` ---------------------------------------------------------------------
@@ -1562,12 +1791,7 @@ _EMITTER_KIND_ALIASES: dict[str, str] = {
 
 
 def _normalize_frame(frame: str) -> str:
-    key = str(frame).strip()
-    if key not in _FRAME_ALIASES:
-        raise ValueError(
-            f"unknown spatial frame `{frame!r}` (expected 'metric_y_up', 'legacy_y_down', or 'legacy_frame_heights_y_down')"
-        )
-    return _FRAME_ALIASES[key]
+    return _normalize_frame_name(frame)
 
 
 def _normalize_port_kind(kind: str) -> str:
@@ -1860,30 +2084,9 @@ class FluidAdvection:
 
     @classmethod
     def coerce(cls, value: FluidAdvection | str | None) -> str:
-        if value is None:
-            return "maccormack"
-        if isinstance(value, cls):
-            raw = value.format_spec().strip()
-        elif isinstance(value, str):
-            raw = value.strip()
-        else:
+        if value is not None and not isinstance(value, (cls, str)):
             raise TypeError(f"expected FluidAdvection or advection spec string, got {type(value).__name__}")
-        low = raw.lower()
-        if low == "maccormack":
-            return "maccormack"
-        if low == "covector_flow_map":
-            return cls.covector_flow_map(4).format_spec()
-        if ":" in raw:
-            kind, rest = raw.split(":", 1)
-            if kind.strip().lower() == "covector_flow_map":
-                try:
-                    n = int(rest.strip())
-                except ValueError as exc:
-                    raise ValueError(f"invalid covector_flow_map reinit_interval `{rest}`") from exc
-                if n < 1:
-                    raise ValueError(f"invalid covector_flow_map reinit_interval `{rest}`")
-                return f"covector_flow_map:{n}"
-        raise ValueError(f"invalid fluid advection `{raw}`")
+        return _coerce_fluid_advection_spec(value)
 
 
 @dataclass(frozen=True)
@@ -1934,54 +2137,9 @@ class FluidTurbulence:
 
     @classmethod
     def coerce(cls, value: FluidTurbulence | str | None) -> str:
-        if value is None:
-            return "legacy_vorticity"
-        if isinstance(value, cls):
-            raw = value.format_spec().strip()
-        elif isinstance(value, str):
-            raw = value.strip()
-        else:
+        if value is not None and not isinstance(value, (cls, str)):
             raise TypeError(f"expected FluidTurbulence or turbulence spec string, got {type(value).__name__}")
-        low = raw.lower()
-        if low == "legacy_vorticity":
-            return "legacy_vorticity"
-        if low == "none":
-            return "none"
-        if low == "wave_packet_sgs":
-            return cls.wave_packet_sgs().format_spec()
-        if low == "symplectic_reservoir_sgs":
-            return cls.symplectic_reservoir_sgs().format_spec()
-        if ":" in raw:
-            kind, rest = raw.split(":", 1)
-            klow = kind.strip().lower()
-            if klow == "wave_packet_sgs":
-                parts = [p.strip() for p in rest.split(",")]
-                if len(parts) != 3:
-                    raise ValueError(f"invalid wave_packet_sgs `{raw}`")
-                vals = [_parse_finite_float(p, raw) for p in parts]
-                return cls.wave_packet_sgs(vals[0], vals[1], vals[2]).format_spec()
-            if klow == "symplectic_reservoir_sgs":
-                parts = [p.strip() for p in rest.split(",")]
-                if len(parts) != 6:
-                    raise ValueError(f"symplectic_reservoir_sgs expects 6 params, got `{raw}`")
-                vals = [_parse_finite_float(p, raw) for p in parts[:4]]
-                vm_tok = parts[4].lower()
-                if vm_tok in ("0", "false"):
-                    vorticity_mode = False
-                elif vm_tok in ("1", "true"):
-                    vorticity_mode = True
-                else:
-                    raise ValueError(f"invalid vorticity_mode `{parts[4]}`")
-                try:
-                    seed_i = int(parts[5])
-                except ValueError as exc:
-                    raise ValueError(f"invalid seed `{parts[5]}`") from exc
-                if seed_i < 0:
-                    raise ValueError(f"invalid seed `{parts[5]}`")
-                return cls.symplectic_reservoir_sgs(
-                    vals[0], vals[1], vals[2], vals[3], vorticity_mode, seed_i
-                ).format_spec()
-        raise ValueError(f"invalid fluid turbulence `{raw}`")
+        return _coerce_fluid_turbulence_spec(value)
 
 
 @dataclass(frozen=True)
@@ -2008,32 +2166,9 @@ class MpmIntegrator:
 
     @classmethod
     def coerce(cls, value: MpmIntegrator | str | None) -> str:
-        if value is None:
-            return "explicit_apic"
-        if isinstance(value, cls):
-            raw = value.format_spec().strip()
-        elif isinstance(value, str):
-            raw = value.strip()
-        else:
+        if value is not None and not isinstance(value, (cls, str)):
             raise TypeError(f"expected MpmIntegrator or integrator spec string, got {type(value).__name__}")
-        low = raw.lower()
-        if low == "explicit_apic":
-            return "explicit_apic"
-        if low == "implicit_cg":
-            return cls.implicit_cg().format_spec()
-        if ":" in raw:
-            kind, rest = raw.split(":", 1)
-            if kind.strip().lower() == "implicit_cg":
-                if "," not in rest:
-                    raise ValueError(f"implicit_cg expects `iters,tol`, got `{raw}`")
-                iters_s, tol_s = rest.split(",", 1)
-                try:
-                    iters = int(iters_s.strip())
-                except ValueError as exc:
-                    raise ValueError(f"invalid max_cg_iters `{iters_s}`") from exc
-                tol_f = _parse_finite_float(tol_s.strip(), raw)
-                return cls.implicit_cg(iters, tol_f).format_spec()
-        raise ValueError(f"invalid MPM integrator `{raw}`")
+        return _coerce_mpm_integrator_spec(value)
 
 
 @dataclass(frozen=True)
@@ -2169,9 +2304,10 @@ class World:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.frame: str = _normalize_frame(frame)
         self.clock_strata: ClockStrata | None = ClockStrata.coerce(clock_strata)
-        self._has_physics: bool = (
+        self._explicit_physics: bool = (
             gravity is not None or substeps is not None or ground_y != 0.0
         )
+        self._has_physics: bool = self._explicit_physics
         self.gravity: Vec3 = (
             (float(gravity[0]), float(gravity[1]), float(gravity[2]))
             if gravity is not None
@@ -2183,6 +2319,7 @@ class World:
         self._physics_ports: list[dict[str, Any]] = []
         self._physics_sensors: list[dict[str, Any]] = []
         self._physics_emitters: list[dict[str, Any]] = []
+        self._mirrored_physics_ids: set[str] = set()
 
         self.camera: WorldCamera = camera if camera is not None else WorldCamera(aspect=self.aspect)
         self._objects: dict[str, WorldObject] = {}
@@ -2239,11 +2376,61 @@ class World:
     def _replace_or_append_entry(self, entries: list[dict[str, Any]], entry: dict[str, Any]) -> None:
         self._has_physics = True
         eid = entry["id"]
+        if entries is self._physics_domains:
+            self._mirrored_physics_ids.discard(eid)
         for i, existing in enumerate(entries):
             if existing.get("id") == eid:
                 entries[i] = entry
                 return
         entries.append(entry)
+
+    def _remove_physics_domain(self, domain_id: str) -> None:
+        self._physics_domains = [d for d in self._physics_domains if d.get("id") != domain_id]
+        self._mirrored_physics_ids.discard(domain_id)
+        if (
+            not self._explicit_physics
+            and not self._physics_domains
+            and not self._physics_ports
+            and not self._physics_sensors
+            and not self._physics_emitters
+        ):
+            self._has_physics = False
+
+    def _apply_physics_dict(self, phys: dict[str, Any] | None) -> None:
+        """Replace this world's declarative `PhysicsSystem` state from a parsed/normalized dict (or clear it)."""
+        self._mirrored_physics_ids.clear()
+        if not isinstance(phys, dict):
+            self._explicit_physics = False
+            self._has_physics = False
+            self.gravity = (0.0, -9.81, 0.0)
+            self.ground_y = 0.0
+            self.substeps = 4
+            self._physics_domains = []
+            self._physics_ports = []
+            self._physics_sensors = []
+            self._physics_emitters = []
+            return
+        norm = _normalize_physics_dict(phys)
+        g = norm["gravity"]
+        self.gravity = (float(g[0]), float(g[1]), float(g[2]))
+        self.ground_y = norm["ground_y"]
+        self.substeps = max(1, int(norm["substeps"]))
+        self._physics_domains = norm["domains"]
+        self._physics_ports = norm["ports"]
+        self._physics_sensors = norm["sensors"]
+        self._physics_emitters = norm["emitters"]
+        self._explicit_physics = (
+            self.gravity != (0.0, -9.81, 0.0)
+            or self.substeps != 4
+            or self.ground_y != 0.0
+            or (
+                not self._physics_domains
+                and not self._physics_ports
+                and not self._physics_sensors
+                and not self._physics_emitters
+            )
+        )
+        self._has_physics = True
 
     def add_rigid(
         self,
@@ -2884,7 +3071,7 @@ class World:
         *,
         pos: Vec3 = (0.0, 0.0, 0.0),
         rot: Vec3 = (0.0, 0.0, 0.0),
-        height: float = 0.35,
+        height: float | None = None,
         roughness: float | None = None,
         metallic: float | None = None,
         emissive: float = 0.0,
@@ -2894,12 +3081,21 @@ class World:
     ) -> WorldObject:
         """Add a Python `Scene3D` (written to `<out_dir>/assets` now when `write=True`, or kept in
         memory for atomic `World.submit()` CAS staging when `write=False`) or a `.glb` file (copied
-        there when the world is saved) to the world, `height` frame heights tall at `pos`, turned by `rot`.
+        there when the world is saved) to the world at `pos`, turned by `rot`.
 
-        Leaves `roughness=None` and `metallic=None` by default so per-part glTF PBR materials
-        authored on `Scene3D` are preserved intact unless explicitly overridden.
+        - In `frame="metric_y_up"` (default): `pos` and `height` are in Right-Handed Y-Up SI meters
+          (identity basis with glTF 2.0). When `height=None`, uses the model's native glTF metric
+          height (1:1 scale) and proportional metric AABB.
+        - In `frame="legacy_y_down"`: `pos` and `height` (default `0.35`) are in Y-down frame
+          heights, with glTF axes converted via `gltf_to_world`.
+
+        Passing `physics="static"|"dynamic"|"cloth"` also mirrors the collider/cloth into this
+        world's Layer-1 `PhysicsSystem` (`_physics_domains`). Leaves `roughness=None` and
+        `metallic=None` by default so per-part glTF PBR materials are preserved intact.
         """
         _validate_object_id(id)
+        if physics not in ("none", "static", "dynamic", "cloth"):
+            raise ValueError(f"physics mode must be none|static|dynamic|cloth, got `{physics}`")
         glb_path: Path | None = None
         glb_raw: bytes | None = None
         if isinstance(scene, Scene3D):
@@ -2915,15 +3111,35 @@ class World:
                 glb_raw = raw_glb
         else:
             glb_path = Path(scene).resolve()
-        h = max(1e-4, float(height))
-        half = h * 0.5
+        pos_f = (float(pos[0]), float(pos[1]), float(pos[2]))
+        if self.frame == "metric_y_up":
+            fit_bounds: tuple[Vec3, Vec3, float] | None = None
+            try:
+                fit_bounds = _glb_rest_fit(glb_raw, glb_path)
+            except (ValueError, OSError):
+                fit_bounds = None
+            if height is None:
+                h = max(1e-4, float(fit_bounds[2]) if fit_bounds is not None else 1.0)
+            else:
+                h = max(1e-4, float(height))
+            if fit_bounds is not None:
+                _mid, raw_size, raw_tall = fit_bounds
+                scale_fit = h / raw_tall
+                hx = max(1e-4, raw_size[0] * 0.5 * scale_fit)
+                hy = max(1e-4, raw_size[1] * 0.5 * scale_fit)
+                hz = max(1e-4, raw_size[2] * 0.5 * scale_fit)
+            else:
+                hx = hy = hz = h * 0.5
+        else:
+            h = max(1e-4, float(0.35 if height is None else height))
+            hx = hy = hz = h * 0.5
         obj = WorldObject(
             id=id,
             kind="python_3d",
-            mid_world=(float(pos[0]), float(pos[1]), float(pos[2])),
+            mid_world=pos_f,
             tall_world=h,
-            bbox_min=(pos[0] - half, pos[1] - half, pos[2] - half),
-            bbox_max=(pos[0] + half, pos[1] + half, pos[2] + half),
+            bbox_min=(pos_f[0] - hx, pos_f[1] - hy, pos_f[2] - hz),
+            bbox_max=(pos_f[0] + hx, pos_f[1] + hy, pos_f[2] + hz),
             glb_path=glb_path,
             _glb_bytes=glb_raw,
             material_mode="relightable_pbr",
@@ -2932,9 +3148,12 @@ class World:
             emissive=emissive,
             physics=physics,
             parent_id=parent.id if isinstance(parent, WorldObject) else parent,
-            base_track=[(0.0, SE3.from_kerf_euler_deg(rot[0], rot[1], rot[2], pos))],
+            base_track=[(0.0, SE3.from_kerf_euler_deg(rot[0], rot[1], rot[2], pos_f))],
         )
-        return self._register_obj(obj)
+        self._register_obj(obj)
+        if physics != "none":
+            obj._sync_physics_domain()
+        return obj
 
     def add_title(
         self,
@@ -4656,15 +4875,11 @@ class World:
             frame=frame,
             clock_strata=meta.get("clock_strata"),
             gravity=tuple(phys["gravity"]) if isinstance(phys, dict) and "gravity" in phys else None,
-            ground_y=phys.get("ground_y", 0.0) if isinstance(phys, dict) else 0.0,
+            ground_y=phys.get("ground_y") if isinstance(phys, dict) else 0.0,
             substeps=phys.get("substeps") if isinstance(phys, dict) else None,
         )
         if isinstance(phys, dict):
-            world._has_physics = True
-            world._physics_domains = [dict(d) for d in (phys.get("domains") or ())]
-            world._physics_ports = [dict(p) for p in (phys.get("ports") or ())]
-            world._physics_sensors = [dict(s) for s in (phys.get("sensors") or ())]
-            world._physics_emitters = [dict(e) for e in (phys.get("emitters") or ())]
+            world._apply_physics_dict(phys)
         base_keys = meta.get("camera_base_keys")
         if base_keys:
             world.camera = WorldCamera([CameraKey.from_dict(k) for k in base_keys], aspect=world.aspect)
@@ -4683,8 +4898,10 @@ class World:
         its `clip ... gen=camera|mesh|light|title` blocks or `set <id> ...` lines say updates
         camera keys, lights, object poses (handling parent-local inverse conversion), visibility
         (`enabled=false`), material mode (`unlit`), PBR scalars (`roughness`/`metallic`/
-        `emissive`), a mesh clip's `role` and `handles`, none of which writes a `.glb`. What
-        only the sequence's `world` holds (base keys, retimes, ...) stays as this world has it.
+        `emissive`), a mesh clip's `role` and `handles`, none of which writes a `.glb`. On a
+        full-document sync (or an edit script containing `world set`), the sequence's `world`
+        spatial `frame`, `clock_strata`, and `physics` system are synced too; when a document
+        has no `world` block, this world's `frame`, `clock_strata`, and `physics` stay intact.
         """
         p = Path(project_path).resolve()
         if p.is_dir():
@@ -4692,13 +4909,18 @@ class World:
         if not p.is_file():
             raise FileNotFoundError(f"project file not found: {p}")
         text = p.read_text(encoding="utf-8")
-        if _is_document(text):
+        full_doc = _is_document(text)
+        if full_doc:
             parsed = _parse_kerf_doc(
                 text, default_fps=self.fps, target_sequence=sequence, folder=p.parent, frames_fps=self.fps
             )
+            sync_world = True
         else:
             parsed = self._sets_of_script(text, sequence)
-        self._sync_parsed(parsed, base_dir=p.parent, fresh=False)
+            sync_world = any(
+                ln.lstrip().startswith(("world set", "world remove")) for ln in text.splitlines()
+            )
+        self._sync_parsed(parsed, base_dir=p.parent, fresh=False, sync_world=sync_world)
         return self
 
     def _sets_of_script(self, script_text: str, sequence: str | None) -> dict[str, Any]:
@@ -4733,6 +4955,7 @@ class World:
         base_dir: Path,
         fresh: bool,
         meta: dict[str, Any] | None = None,
+        sync_world: bool = False,
     ) -> None:
         """Apply a parsed `.kerf` document or edit script to this world.
 
@@ -4740,6 +4963,11 @@ class World:
         whole truth, and `meta` (the sequence's world) supplies what the clips cannot say.
         """
         meta = meta or {}
+        if not fresh and sync_world and parsed.get("world") is not None:
+            world_meta = _meta_of_world(parsed.get("world"))
+            self.frame = world_meta.get("frame") or "legacy_y_down"
+            self.clock_strata = ClockStrata.coerce(world_meta.get("clock_strata"))
+            self._apply_physics_dict(world_meta.get("physics"))
         meta_objs: dict[str, Any] = (meta.get("objects") or {}) if fresh else {}
         fps = self.fps
         doc_size = parsed["size"]
@@ -6046,9 +6274,11 @@ def _meta_of_world(world: dict[str, Any] | None) -> dict[str, Any]:
     if world.get("frame") is not None:
         meta["frame"] = _normalize_frame(str(world["frame"]))
     if world.get("clock_strata") is not None:
-        meta["clock_strata"] = dict(world["clock_strata"])
+        cs = ClockStrata.coerce(world["clock_strata"])
+        if cs is not None:
+            meta["clock_strata"] = cs.to_dict()
     if world.get("physics") is not None:
-        meta["physics"] = dict(world["physics"])
+        meta["physics"] = _normalize_physics_dict(world["physics"])
     if world.get("fps") is not None:
         meta["fps"] = float(world["fps"])
     if world.get("seconds") is not None:
@@ -6392,298 +6622,6 @@ def _clips_of_view(
         "world": world_dict or None,
         "legacy_anchor": chosen.get("legacyAnchor"),
     }
-
-
-def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[str, Any]:
-    """Parse `frame=`, `strata=`, and `physics` block lines for `seq_id` from `kerf check --view`'s lexed lines."""
-    extras: dict[str, Any] = {}
-    in_seq = False
-    in_world = False
-    in_physics = False
-    phys: dict[str, Any] | None = None
-
-    def _fcsv(text: str) -> list[float]:
-        return [float(p) for p in text.split(",") if p.strip()]
-
-    def _icsv(text: str) -> list[int]:
-        return [int(p) for p in text.split(",") if p.strip()]
-
-    for words in view.get("lines") or []:
-        if not words:
-            continue
-        bare = [said for key, said in words if key is None]
-        kv = {key: said for key, said in words if key is not None}
-        head = bare[0] if bare else None
-        if head == "sequence":
-            in_seq = len(bare) >= 2 and bare[1] == seq_id
-            in_world = False
-            in_physics = False
-            continue
-        if not in_seq:
-            continue
-        if head in ("track", "bus", "tempo", "warp", "marker", "link", "attach", "media", "step", "project"):
-            in_world = False
-            in_physics = False
-            continue
-        if head == "world":
-            in_world = True
-            in_physics = False
-            if "frame" in kv:
-                extras["frame"] = _normalize_frame(kv["frame"])
-            if "strata" in kv:
-                parts = _icsv(kv["strata"])
-                if len(parts) in (3, 4):
-                    cs: dict[str, Any] = {
-                        "optical_hz": parts[0],
-                        "macro_hz": parts[1],
-                        "acoustic_hz": parts[2],
-                    }
-                    if len(parts) == 4:
-                        cs["micro_hz"] = parts[3]
-                    extras["clock_strata"] = cs
-            continue
-        if not in_world:
-            continue
-        if head in ("camera", "light", "object", "key", "has", "said"):
-            in_physics = False
-            continue
-        if head == "physics":
-            in_physics = True
-            phys = {
-                "gravity": _fcsv(kv["gravity"]) if "gravity" in kv else [0.0, -9.81, 0.0],
-                "ground_y": float(kv["ground"]) if "ground" in kv else None,
-                "substeps": max(1, int(kv.get("substeps", 4))),
-                "domains": [],
-                "ports": [],
-                "sensors": [],
-                "emitters": [],
-            }
-            extras["physics"] = phys
-            continue
-        if not in_physics or phys is None or len(bare) < 2:
-            continue
-        eid = bare[1]
-        if head == "body":
-            phys["domains"].append(
-                {
-                    "kind": "body",
-                    "id": eid,
-                    "pos": _fcsv(kv.get("pos", "0,0,0")),
-                    "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
-                    "vel": _fcsv(kv.get("vel", "0,0,0")),
-                    "omega": _fcsv(kv.get("omega", "0,0,0")),
-                    "mass": float(kv.get("mass", 1.0)),
-                    "restitution": float(kv.get("restitution", 0.2)),
-                    "friction": float(kv.get("friction", 0.5)),
-                    "shape": kv.get("shape", "box:0.1,0.1,0.1"),
-                    "color": _fcsv(kv.get("color", "0.75,0.35,0.22")),
-                    "is_static": kv.get("static", "false") == "true",
-                }
-            )
-        elif head == "fracture":
-            phys["domains"].append(
-                {
-                    "kind": "fracture",
-                    "id": eid,
-                    "density": float(kv.get("density", 2400.0)),
-                    "glue": float(kv.get("glue", 50.0)),
-                    "restitution": float(kv.get("restitution", 0.2)),
-                    "friction": float(kv.get("friction", 0.5)),
-                    "graph": json.loads(kv["graph"]) if "graph" in kv else {},
-                }
-            )
-        elif head == "cloth":
-            entry: dict[str, Any] = {
-                "kind": "cloth",
-                "id": eid,
-                "stretch": float(kv.get("stretch", 10.0)),
-                "bend": float(kv.get("bend", 0.1)),
-                "damping": float(kv.get("damping", 0.02)),
-                "ipc": kv.get("ipc", "false") == "true",
-                "pins": _icsv(kv["pins"]) if kv.get("pins") else [],
-                "graph": json.loads(kv["graph"]) if "graph" in kv else {},
-            }
-            if "area_density" in kv:
-                entry["area_density"] = float(kv["area_density"])
-            if "margin" in kv:
-                entry["contact_margin"] = float(kv["margin"])
-            if kv.get("self_collision") == "true":
-                entry["self_collision"] = True
-            phys["domains"].append(entry)
-        elif head == "tet_fem":
-            entry = {
-                "kind": "tet_fem",
-                "id": eid,
-                "youngs": float(kv.get("youngs", 5000.0)),
-                "poisson": float(kv.get("poisson", 0.3)),
-                "density": float(kv.get("density", 1000.0)),
-                "graph": json.loads(kv["graph"]) if "graph" in kv else {},
-            }
-            if "damping" in kv:
-                entry["damping"] = float(kv["damping"])
-            if kv.get("pins"):
-                entry["pins"] = _icsv(kv["pins"])
-            phys["domains"].append(entry)
-        elif head == "mpm":
-            entry = {
-                "kind": "mpm",
-                "id": eid,
-                "material": kv.get("material", "liquid:300,3,0.04"),
-                "dims": _icsv(kv.get("dims", "16,16,16")),
-                "voxel": float(kv.get("voxel", 0.1)),
-                "origin": _fcsv(kv.get("origin", "0,0,0")),
-                "density": float(kv.get("density", 1000.0)),
-                "graph": json.loads(kv["graph"]) if "graph" in kv else {},
-            }
-            if "spacing" in kv:
-                entry["particle_spacing"] = float(kv["spacing"])
-            if "vel" in kv:
-                v0 = _fcsv(kv["vel"])
-                if any(c != 0.0 for c in v0):
-                    entry["initial_velocity"] = v0
-            if "integrator" in kv:
-                integ = MpmIntegrator.coerce(kv["integrator"])
-                if integ != "explicit_apic":
-                    entry["integrator"] = integ
-            if "flip" in kv:
-                fl = float(kv["flip"])
-                if fl != 0.0:
-                    entry["flip_ratio"] = fl
-            if "friction" in kv:
-                entry["boundary_friction"] = float(kv["friction"])
-            if "cfl" in kv:
-                entry["cfl"] = float(kv["cfl"])
-            if "wrangle" in kv:
-                entry["wrangle"] = kv["wrangle"]
-            phys["domains"].append(entry)
-        elif head == "fluid":
-            entry = {
-                "kind": "fluid",
-                "id": eid,
-                "dims": _icsv(kv.get("dims", "16,16,16")),
-                "voxel": float(kv.get("voxel", 0.1)),
-                "origin": _fcsv(kv.get("origin", "0,0,0")),
-                "buoyancy": float(kv.get("buoyancy", 1.5)),
-                "vorticity": float(kv.get("vorticity", 0.2)),
-            }
-            if "advection" in kv:
-                adv = FluidAdvection.coerce(kv["advection"])
-                if adv != "maccormack":
-                    entry["advection"] = adv
-            if "turbulence" in kv:
-                turb = FluidTurbulence.coerce(kv["turbulence"])
-                if turb != "legacy_vorticity":
-                    entry["turbulence"] = turb
-            if kv.get("open_top") == "false":
-                entry["open_top"] = False
-            if kv.get("mgpcg") == "false":
-                entry["use_mgpcg"] = False
-            if "dissipation" in kv:
-                entry["density_dissipation"] = float(kv["dissipation"])
-            if "cooling" in kv:
-                entry["temperature_cooling"] = float(kv["cooling"])
-            if "wrangle" in kv:
-                entry["wrangle"] = kv["wrangle"]
-            phys["domains"].append(entry)
-        elif head == "articulation":
-            entry = {
-                "kind": "articulation",
-                "id": eid,
-                "pos": _fcsv(kv.get("pos", "0,0,0")),
-                "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
-                "q0": _fcsv(kv["q0"]) if kv.get("q0") else [],
-            }
-            if kv.get("hydroelastic") == "true":
-                entry["use_hydroelastic"] = True
-            if kv.get("self_collision") == "true":
-                entry["enable_self_collision"] = True
-            if "hydro_modulus" in kv:
-                entry["hydroelastic_modulus"] = float(kv["hydro_modulus"])
-            if "urdf" in kv:
-                entry["urdf"] = kv["urdf"]
-            phys["domains"].append(entry)
-        elif head == "rod":
-            pts_raw = kv.get("points", "")
-            pts = [_fcsv(p) for p in pts_raw.split(";") if p.strip()]
-            entry = {
-                "kind": "rod",
-                "id": eid,
-                "points": pts,
-                "radius": float(kv.get("radius", 0.01)),
-                "density": float(kv.get("density", 1200.0)),
-                "stretch": float(kv.get("stretch", 1e-4)),
-                "bend": float(kv.get("bend", 1e-3)),
-                "twist": float(kv.get("twist", 1e-3)),
-            }
-            if kv.get("pins"):
-                entry["pins"] = _icsv(kv["pins"])
-            phys["domains"].append(entry)
-        elif head == "cavity":
-            phys["domains"].append(
-                {
-                    "kind": "cavity",
-                    "id": eid,
-                    "dims": _icsv(kv.get("dims", "8,8,8")),
-                    "voxel": float(kv.get("voxel", 0.25)),
-                    "origin": _fcsv(kv.get("origin", "0,0,0")),
-                    "c": float(kv.get("c", 343.0)),
-                    "rho": float(kv.get("rho", 1.225)),
-                }
-            )
-        elif head == "chip":
-            phys["domains"].append(
-                {
-                    "kind": "chip",
-                    "id": eid,
-                    "mask": int(kv.get("mask", 0)),
-                    "dims": _icsv(kv.get("dims", "8,8,8")),
-                    "voxel": float(kv.get("voxel", 1e-4)),
-                    "origin": _fcsv(kv.get("origin", "0,0,0")),
-                }
-            )
-        elif head == "port":
-            entry = {
-                "id": eid,
-                "a": kv.get("a", ""),
-                "b": kv.get("b", ""),
-                "kind": kv.get("kind", "mechanical"),
-                "z0": float(kv.get("z0", 1.0)),
-            }
-            if "substeps" in kv:
-                entry["substeps"] = int(kv["substeps"])
-            phys["ports"].append(entry)
-        elif head == "sensor":
-            entry = {
-                "id": eid,
-                "kind": kv.get("kind", "camera"),
-                "pos": _fcsv(kv.get("pos", "0,0,0")),
-                "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
-            }
-            if "mount" in kv:
-                entry["mount"] = kv["mount"]
-            if "size" in kv:
-                wh = _icsv(kv["size"])
-                if len(wh) == 2:
-                    entry["width"], entry["height"] = wh[0], wh[1]
-            if "fov" in kv:
-                entry["fov"] = float(kv["fov"])
-            phys["sensors"].append(entry)
-        elif head == "emitter":
-            entry = {
-                "id": eid,
-                "kind": kv.get("kind", "acoustic_source"),
-                "pos": _fcsv(kv.get("pos", "0,0,0")),
-                "vel": _fcsv(kv.get("vel", "0,0,0")),
-                "intensity": float(kv.get("intensity", 1.0)),
-            }
-            if "radius" in kv:
-                entry["radius"] = float(kv["radius"])
-            if "freq" in kv:
-                entry["freq"] = float(kv["freq"])
-            phys["emitters"].append(entry)
-    return extras
-
-
 
 
 # ---------------------------------------------------------------------------

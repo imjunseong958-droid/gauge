@@ -377,3 +377,361 @@ fn single_metric_world_renders_visuals_aovs_arena_and_48khz_audio_matching_simen
         "expected audible 48 kHz foley audio from unified SimEnv worldsheet, got peak={peak}"
     );
 }
+
+#[test]
+fn sheaf_single_runtime_ptr_eq_and_step_physics_env_visibility() {
+    let (project, _) = build_unified_metric_project();
+    let ws = CompiledWorldsheet::compile(&project, Catalog::builtin(), Some("main"))
+        .expect("compile worldsheet");
+    let opts = ComposeOptions {
+        sequence: Some("main".to_owned()),
+        ..ComposeOptions::default()
+    };
+    let comp = Compositor::from_worldsheet(&ws, &opts).expect("compositor");
+    let rt = ws.world_runtime().expect("world runtime");
+
+    // Pointer identity across CompiledWorldsheet, WorldRuntime, and Compositor.
+    let ws_ptr = ws.env_cache_ptr().expect("ws env_cache_ptr");
+    assert_eq!(rt.env_cache_ptr(), Some(ws_ptr));
+    assert_eq!(comp.env_cache_ptr(), Some(ws_ptr));
+
+    // Mutate via step_physics_env (applying non-zero joint action on the URDF arm) and verify
+    // the exact stepped SimEnv state is immediately visible to Compositor::frame and physics_arena_at.
+    let action = EnvAction { values: vec![1.2] };
+    for _ in 0..6 {
+        let res = ws
+            .step_physics_env(&action)
+            .expect("step shared SimEnv via CompiledWorldsheet");
+        assert!(res.obs.time_sec > 0.0);
+    }
+    let (tick, t_stepped) = rt.physics_tick_and_time().expect("stepped tick");
+    assert_eq!(tick, 6);
+    let stepped_ball_y = rt
+        .with_physics_env(|env| env.props[0].pose.trans[1])
+        .expect("ball y from shared SimEnv");
+    let stepped_arm_q = rt
+        .with_physics_env(|env| env.articulation.q[0])
+        .expect("arm q from shared SimEnv");
+    let arena = ws
+        .physics_arena_at(t_stepped)
+        .expect("WorldArena at stepped tick");
+    assert!(
+        arena
+            .bodies
+            .pos_inv_mass
+            .iter()
+            .any(|p| (f64::from(p[1]) - stepped_ball_y).abs() < 1e-4),
+        "WorldArena must see the exact stepped body y={stepped_ball_y}"
+    );
+    let frame_stepped = comp.frame(t_stepped, 1.0);
+    // Scrub back to t=0 and forward again to t_stepped: recorded action history must reproduce
+    // the exact same arm angle and pixels!
+    let _frame0 = comp.frame(Time::ZERO, 1.0);
+    let frame_replayed = comp.frame(t_stepped, 1.0);
+    let replayed_arm_q = rt
+        .with_physics_env(|env| env.articulation.q[0])
+        .expect("replayed arm q");
+    assert!(
+        (replayed_arm_q - stepped_arm_q).abs() < 1e-9,
+        "scrub replay must preserve recorded action trajectory: {replayed_arm_q} vs {stepped_arm_q}"
+    );
+    assert_eq!(
+        frame_stepped.rgba, frame_replayed.rgba,
+        "scrubbing back and forth must be bit-identical under recorded actions"
+    );
+
+    // Direct mutable modification through WorldRuntime must be immediately visible to Compositor
+    // AND survive both `ws.sound()` (`foley_events_up_to`) and scrubbing forward then back!
+    rt.with_physics_env_mut(|env| {
+        env.props[0].pose.trans = [0.0, 20.0, 0.0];
+    });
+    let frame_mutated = comp.frame(t_stepped, 1.0);
+    assert_ne!(
+        frame_stepped.rgba, frame_mutated.rgba,
+        "mutating shared SimEnv must immediately change Compositor::frame output"
+    );
+    let _sound = ws.sound().expect("compile sound after mutation");
+    assert_eq!(
+        rt.physics_tick_and_time().map(|(t, _)| t),
+        Some(tick),
+        "ws.sound() foley lookahead must preserve active tick"
+    );
+    let y_after_sound = rt
+        .with_physics_env(|env| env.props[0].pose.trans[1])
+        .expect("y after sound");
+    assert!(
+        (y_after_sound - 20.0).abs() < 1e-9,
+        "ws.sound() must not wipe with_physics_env_mut mutation (got y={y_after_sound})"
+    );
+    // Scrub forward to tick 14 and back to t_stepped: mutation at checkpoints[t_stepped] must persist!
+    let _frame_later = comp.frame(Time::from_seconds(0.6).unwrap(), 1.0);
+    let frame_scrubbed_back = comp.frame(t_stepped, 1.0);
+    let y_after_scrub = rt
+        .with_physics_env(|env| env.props[0].pose.trans[1])
+        .expect("y after scrub");
+    assert!(
+        (y_after_scrub - 20.0).abs() < 1e-9,
+        "scrubbing forward and back must preserve with_physics_env_mut mutation (got y={y_after_scrub})"
+    );
+    assert_eq!(
+        frame_mutated.rgba, frame_scrubbed_back.rgba,
+        "mutated frame must remain bit-identical after forward/backward scrub"
+    );
+}
+
+fn build_zbuf_project(
+    mesh_z_legacy: f64,
+    sim_z_metric: f64,
+    sim_x_metric: f64,
+    mesh_x_legacy: f64,
+) -> Project {
+    let doc_src = format!(
+        r#"kerf 1
+
+project name="UnifiedZBuf"
+
+sequence main rate=24 size=160x90 audio=48000
+  track v1 video
+    clip blue_box gen=mesh@1 at=0f dur=24f
+      set kind=box width=0.55 height=0.55 length=0.1 color=#1030ff x={mesh_x_legacy} y=0 z={mesh_z_legacy}
+"#
+    );
+    let mut project = kerf_lang::parse_document(&doc_src, Catalog::builtin())
+        .expect("parse zbuf project")
+        .project;
+    let mut world = World::metric_y_up();
+    world.fps = Some(24.0);
+    world.seconds = Some(1.0);
+    world.physics = Some(Box::new(PhysicsSystem {
+        gravity: [0.0, 0.0, 0.0],
+        ground_y: Some(-50.0),
+        substeps: 1,
+        domains: vec![PhysicsDomainSpec::RigidBody {
+            id: "red_slab".to_owned(),
+            pose: Se3::from_translation([sim_x_metric, 0.0, sim_z_metric]),
+            linear_vel: [0.0; 3],
+            angular_vel: [0.0; 3],
+            mass: 0.0,
+            restitution: 0.2,
+            friction: 0.5,
+            collider: ColliderDecl::Box {
+                half_extents: [0.28, 0.28, 0.05],
+            },
+            color: [0.95, 0.1, 0.08],
+            is_static: true,
+        }],
+        ports: Vec::new(),
+        sensors: Vec::new(),
+        emitters: Vec::new(),
+    }));
+    project.sequences[0].world = Some(world);
+    project
+}
+
+fn pixel_rgb(frame: &kerf_compose::Frame, x: u32, y: u32) -> [u8; 3] {
+    let i = ((y * frame.width + x) * 4) as usize;
+    [frame.rgba[i], frame.rgba[i + 1], frame.rgba[i + 2]]
+}
+
+#[test]
+fn unified_metric_zbuffer_bidirectional_occlusion_and_continuous_depth_cpu_and_gpu() {
+    use kerf_compose::Accel;
+
+    // Resting camera (mpfh=1.0) sits at legacy z = -1/(2 tan 20 deg) ≈ -1.3737 (metric z ≈ +1.3737).
+    // Closer to camera = MORE NEGATIVE legacy z = MORE POSITIVE metric z!
+    //
+    // Case A: Blue 3D track mesh in FRONT (legacy z = -0.35 -> metric z = +0.35),
+    //         Red SimEnv slab BEHIND (metric z = -0.35 -> legacy z = +0.35).
+    let proj_mesh_front = build_zbuf_project(-0.35, -0.35, 0.0, 0.0);
+    // Case B: Red SimEnv slab in FRONT (metric z = +0.35 -> legacy z = -0.35),
+    //         Blue 3D track mesh BEHIND (legacy z = +0.35 -> metric z = -0.35).
+    let proj_sim_front = build_zbuf_project(0.35, 0.35, 0.0, 0.0);
+    // Case C: Side-by-side at the EXACT same depth plane (z = 0 in both frames) for Pass::Depth!
+    // `SimEnv` x=-0.38 m projects to px=46; clip `x=0.22` (fraction of width 160) projects to px=115.
+    let proj_side_by_side = build_zbuf_project(0.0, 0.0, -0.38, 0.22);
+
+    for accel in [Accel::Never, Accel::Always] {
+        let opts = ComposeOptions {
+            sequence: Some("main".to_owned()),
+            accel,
+            ..ComposeOptions::default()
+        };
+
+        // Case A: Blue 3D mesh must occlude Red SimEnv slab at screen center (80, 45).
+        let ws_a = CompiledWorldsheet::compile(&proj_mesh_front, Catalog::builtin(), Some("main"))
+            .expect("compile case A");
+        let comp_a = Compositor::from_worldsheet(&ws_a, &opts).expect("comp A");
+        let f_a = comp_a.frame(Time::ZERO, 1.0);
+        let c_a = pixel_rgb(&f_a, 80, 45);
+        assert!(
+            c_a[2] > c_a[0].saturating_add(40),
+            "{accel:?} Case A (3D mesh in front): expected BLUE center pixel, got {c_a:?}"
+        );
+
+        // Case B: Red SimEnv slab must occlude Blue 3D mesh at screen center (80, 45).
+        let ws_b = CompiledWorldsheet::compile(&proj_sim_front, Catalog::builtin(), Some("main"))
+            .expect("compile case B");
+        let comp_b = Compositor::from_worldsheet(&ws_b, &opts).expect("comp B");
+        let f_b = comp_b.frame(Time::ZERO, 1.0);
+        let c_b = pixel_rgb(&f_b, 80, 45);
+        assert!(
+            c_b[0] > c_b[2].saturating_add(40),
+            "{accel:?} Case B (SimEnv in front): expected RED center pixel, got {c_b:?}"
+        );
+
+        // Case C: Continuous Pass::Depth — SimEnv left slab and 3D mesh right slab at the same Z
+        // plane must produce matching depth pass luminance!
+        let ws_c =
+            CompiledWorldsheet::compile(&proj_side_by_side, Catalog::builtin(), Some("main"))
+                .expect("compile case C");
+        let depth_comp = Compositor::from_worldsheet(
+            &ws_c,
+            &ComposeOptions {
+                pass: Pass::Depth,
+                ..opts.clone()
+            },
+        )
+        .expect("depth comp C");
+        let f_d = depth_comp.frame(Time::ZERO, 1.0);
+        let left_sim_d = pixel_rgb(&f_d, 46, 45)[0];
+        let right_mesh_d = pixel_rgb(&f_d, 115, 45)[0];
+        assert!(
+            left_sim_d > 80 && right_mesh_d > 80,
+            "{accel:?} Case C: both slabs must write non-zero depth: sim={left_sim_d}, mesh={right_mesh_d}"
+        );
+        assert!(
+            left_sim_d.abs_diff(right_mesh_d) <= 6,
+            "{accel:?} Case C: Pass::Depth must match continuously across SimEnv ({left_sim_d}) and 3D mesh ({right_mesh_d})"
+        );
+    }
+}
+
+#[test]
+fn mesh_aovs_metric_yup_unit_and_basis_consistency() {
+    // Use non-unit metres_per_frame_height = 2.0 to expose any raw meters vs frame-heights bug!
+    // Resting camera sits at legacy z = -1.3737 fh => metric z = +2.7475 m.
+    // Place blue 3D track mesh at legacy y = -0.25 fh (above center => metric y = +0.50 m),
+    // legacy z = +0.20 fh (depth_fh = 1.5737 - 0.05 = 1.5237 fh => depth_m = 3.0475 m).
+    // Place red SimEnv slab at metric (0.35, 0.50, 0.20) => depth_m = 2.7475 - 0.20 - 0.05 = 2.4975 m!
+    // Notice: raw env_d (2.4975 m) > raw cur_d (1.5237 fh) — the old raw compare picked the
+    // FARTHER mesh! With mpfh=2.0 scaling, 2.4975 m < 3.0475 m so SimEnv MUST win!
+    let doc_src = r#"kerf 1
+
+project name="MetricAovConsistency"
+
+sequence main rate=24 size=160x90 audio=48000
+  track v1 video
+    clip mesh_bg gen=mesh@1 at=0f dur=24f
+      set kind=box width=0.5 height=0.5 length=0.1 color=#1030ff x=-0.15 y=-0.25 z=0.20
+"#;
+    let mut project = kerf_lang::parse_document(doc_src, Catalog::builtin())
+        .expect("parse metric aov doc")
+        .project;
+    project.sequences[0].metres = Some(2.0);
+    let mut world = World::metric_y_up();
+    world.fps = Some(24.0);
+    world.seconds = Some(1.0);
+    world.physics = Some(Box::new(PhysicsSystem {
+        gravity: [0.0; 3],
+        ground_y: Some(-50.0),
+        substeps: 1,
+        domains: vec![PhysicsDomainSpec::RigidBody {
+            id: "near_slab".to_owned(),
+            pose: Se3::from_translation([0.35, 0.50, 0.20]),
+            linear_vel: [0.0; 3],
+            angular_vel: [0.0; 3],
+            mass: 0.0,
+            restitution: 0.2,
+            friction: 0.5,
+            collider: ColliderDecl::Box {
+                half_extents: [0.45, 0.45, 0.05],
+            },
+            color: [0.9, 0.1, 0.1],
+            is_static: true,
+        }],
+        ports: Vec::new(),
+        sensors: Vec::new(),
+        emitters: Vec::new(),
+    }));
+    project.sequences[0].world = Some(world);
+
+    let ws = CompiledWorldsheet::compile(&project, Catalog::builtin(), Some("main"))
+        .expect("compile metric aov ws");
+    let comp = Compositor::from_worldsheet(
+        &ws,
+        &ComposeOptions {
+            sequence: Some("main".to_owned()),
+            ..ComposeOptions::default()
+        },
+    )
+    .expect("comp");
+    let aovs = comp.mesh_aovs(Time::ZERO, 1.0);
+
+    // Overlap region around x=80, y=22 (upper half, both boxes project here): SimEnv (2.50 m) must
+    // win over gen=mesh (3.05 m) despite 2.50 > 1.52 fh!
+    let overlap_px = aovs.pixels.at(80, 22);
+    assert!(overlap_px.entity.is_some(), "overlap pixel must be covered");
+    assert!(
+        overlap_px.depth > 2.2 && overlap_px.depth < 2.7,
+        "SimEnv near slab (~2.50 m) must beat mesh (~3.05 m) in MetricYUp SI meters, got depth={}",
+        overlap_px.depth
+    );
+    assert!(
+        overlap_px.world[1] > 0.1,
+        "SimEnv pixel in upper half must have +Y up in MetricYUp, got world={:?}",
+        overlap_px.world
+    );
+
+    // Mesh-only region on the far left (x=54, y=22): gen=mesh must also be normalized into
+    // MetricYUp SI meters (~3.05 m depth, +Y up world_y > 0.1)!
+    let mesh_only_px = aovs.pixels.at(54, 22);
+    assert!(
+        mesh_only_px.entity.is_some(),
+        "mesh-only pixel must be covered"
+    );
+    assert!(
+        mesh_only_px.depth > 2.8 && mesh_only_px.depth < 3.3,
+        "gen=mesh pixel must be converted to MetricYUp SI meters (~3.05 m), got depth={}",
+        mesh_only_px.depth
+    );
+    assert!(
+        mesh_only_px.world[1] > 0.1,
+        "gen=mesh pixel in upper half must have +Y up in MetricYUp, got world={:?}",
+        mesh_only_px.world
+    );
+
+    // Also verify LegacyFrameHeightsYDown normalizes SimEnv pixels into legacy frame heights (-Y up).
+    // In LegacyFrameHeightsYDown, World::physics coordinates are legacy Y-down frame heights, so
+    // the exact same physical slab sits at [0.35 / 2.0, -0.50 / 2.0, -0.20 / 2.0] fh!
+    let leg_world = project.sequences[0].world.as_mut().unwrap();
+    leg_world.frame = SpatialFrame::LegacyFrameHeightsYDown;
+    if let Some(PhysicsDomainSpec::RigidBody { pose, .. }) = leg_world
+        .physics
+        .as_deref_mut()
+        .and_then(|p| p.domains.first_mut())
+    {
+        *pose = Se3::from_translation([0.175, -0.25, -0.10]);
+    }
+    let ws_leg = CompiledWorldsheet::compile(&project, Catalog::builtin(), Some("main"))
+        .expect("compile legacy aov ws");
+    let comp_leg = Compositor::from_worldsheet(
+        &ws_leg,
+        &ComposeOptions {
+            sequence: Some("main".to_owned()),
+            ..ComposeOptions::default()
+        },
+    )
+    .expect("comp leg");
+    let aovs_leg = comp_leg.mesh_aovs(Time::ZERO, 1.0);
+    let leg_overlap = aovs_leg.pixels.at(80, 22);
+    assert!(
+        leg_overlap.depth > 1.1 && leg_overlap.depth < 1.35,
+        "Legacy frame-heights mode must convert SimEnv depth (~2.50 m / 2.0 = ~1.25 fh), got {}",
+        leg_overlap.depth
+    );
+    assert!(
+        leg_overlap.world[1] < -0.05,
+        "Legacy Y-down mode must have negative world_y in upper half, got {:?}",
+        leg_overlap.world
+    );
+}

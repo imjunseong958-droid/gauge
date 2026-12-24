@@ -569,6 +569,12 @@ impl Compositor {
         self.drawing.physics_twists_at(at)
     }
 
+    /// Pointer identity of the sequence's shared `Arc<Mutex<SimEnvTimelineCache>>`, if Layer-1
+    /// `World::physics` is active (matches [`CompiledWorldsheet::env_cache_ptr`]).
+    pub fn env_cache_ptr(&self) -> Option<usize> {
+        self.drawing.env_cache_ptr()
+    }
+
     /// The lossless AOVs of the program's mesh clips at sequence time `at`, drawn at `scale`:
     /// for each pixel, the depth, normal, motion to the frame before (none at the first),
     /// place in the world and on its mesh at rest of the surface it sees, and which clip and

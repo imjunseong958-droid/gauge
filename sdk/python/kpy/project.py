@@ -18,6 +18,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import threading
@@ -753,6 +754,768 @@ def _world_said(value: Any) -> str:
     return _quote(str(value))
 
 
+_FRAME_NAME_ALIASES: dict[str, str] = {
+    "metric_y_up": "metric_y_up",
+    "legacy_y_down": "legacy_y_down",
+    "legacy_frame_heights_y_down": "legacy_y_down",
+}
+
+
+def _normalize_frame_name(frame: str) -> str:
+    key = str(frame).strip()
+    if key not in _FRAME_NAME_ALIASES:
+        raise ValueError(
+            f"unknown spatial frame `{frame!r}` (expected 'metric_y_up', 'legacy_y_down', or 'legacy_frame_heights_y_down')"
+        )
+    return _FRAME_NAME_ALIASES[key]
+
+
+def _clean_f32_num(v: Any) -> float:
+    """Undo exact `f32 -> f64` widening noise (e.g. `0.35f32 as f64`) while preserving exact `f64` values."""
+    fv = float(v)
+    if not math.isfinite(fv):
+        return fv
+    r = round(fv, 6)
+    if r != fv and struct.unpack("<f", struct.pack("<f", r))[0] == fv:
+        return r
+    return fv
+
+
+def _canon_graph_json(value: Any) -> Any:
+    """Recursively sort object keys and omit `None` fields so Python `Geo` dicts and Rust `GeoGraphSpec` JSON match."""
+    if isinstance(value, dict):
+        return {k: _canon_graph_json(v) for k, v in sorted(value.items()) if v is not None}
+    if isinstance(value, (list, tuple)):
+        return [_canon_graph_json(v) for v in value]
+    return value
+
+
+def _parse_finite_spec_float(text: str, context: str) -> float:
+    try:
+        v = float(text)
+    except ValueError as exc:
+        raise ValueError(f"`{text}` is not a finite number in `{context}`") from exc
+    if not math.isfinite(v):
+        raise ValueError(f"`{text}` is not a finite number in `{context}`")
+    return v
+
+
+def _coerce_fluid_advection_spec(value: Any) -> str:
+    if value is None:
+        return "maccormack"
+    if hasattr(value, "format_spec") and not isinstance(value, str):
+        raw = str(value.format_spec()).strip()
+    elif isinstance(value, str):
+        raw = value.strip()
+    else:
+        raise TypeError(f"expected FluidAdvection or advection spec string, got {type(value).__name__}")
+    low = raw.lower()
+    if low == "maccormack":
+        return "maccormack"
+    if low == "covector_flow_map":
+        return "covector_flow_map:4"
+    if ":" in raw:
+        kind, rest = raw.split(":", 1)
+        if kind.strip().lower() == "covector_flow_map":
+            try:
+                n = int(rest.strip())
+            except ValueError as exc:
+                raise ValueError(f"invalid covector_flow_map reinit_interval `{rest}`") from exc
+            if n < 1:
+                raise ValueError(f"invalid covector_flow_map reinit_interval `{rest}`")
+            return f"covector_flow_map:{n}"
+    raise ValueError(f"invalid fluid advection `{raw}`")
+
+
+def _coerce_fluid_turbulence_spec(value: Any) -> str:
+    if value is None:
+        return "legacy_vorticity"
+    if hasattr(value, "format_spec") and not isinstance(value, str):
+        raw = str(value.format_spec()).strip()
+    elif isinstance(value, str):
+        raw = value.strip()
+    else:
+        raise TypeError(f"expected FluidTurbulence or turbulence spec string, got {type(value).__name__}")
+    low = raw.lower()
+    if low == "legacy_vorticity":
+        return "legacy_vorticity"
+    if low == "none":
+        return "none"
+    if low == "wave_packet_sgs":
+        return f"wave_packet_sgs:{_world_num(0.18)},{_world_num(2e-4)},{_world_num(0.0)}"
+    if low == "symplectic_reservoir_sgs":
+        return (
+            f"symplectic_reservoir_sgs:{_world_num(0.25)},{_world_num(0.15)},"
+            f"{_world_num(0.02)},{_world_num(0.25)},0,0"
+        )
+    if ":" in raw:
+        kind, rest = raw.split(":", 1)
+        klow = kind.strip().lower()
+        if klow == "wave_packet_sgs":
+            parts = [p.strip() for p in rest.split(",")]
+            if len(parts) != 3:
+                raise ValueError(f"invalid wave_packet_sgs `{raw}`")
+            vals = [_parse_finite_spec_float(p, raw) for p in parts]
+            return f"wave_packet_sgs:{_world_num(vals[0])},{_world_num(vals[1])},{_world_num(vals[2])}"
+        if klow == "symplectic_reservoir_sgs":
+            parts = [p.strip() for p in rest.split(",")]
+            if len(parts) != 6:
+                raise ValueError(f"symplectic_reservoir_sgs expects 6 params, got `{raw}`")
+            vals = [_parse_finite_spec_float(p, raw) for p in parts[:4]]
+            vm_tok = parts[4].lower()
+            if vm_tok in ("0", "false"):
+                vm = 0
+            elif vm_tok in ("1", "true"):
+                vm = 1
+            else:
+                raise ValueError(f"invalid vorticity_mode `{parts[4]}`")
+            try:
+                seed_i = int(parts[5])
+            except ValueError as exc:
+                raise ValueError(f"invalid seed `{parts[5]}`") from exc
+            if seed_i < 0:
+                raise ValueError(f"invalid seed `{parts[5]}`")
+            return (
+                f"symplectic_reservoir_sgs:{_world_num(vals[0])},{_world_num(vals[1])},"
+                f"{_world_num(vals[2])},{_world_num(vals[3])},{vm},{seed_i}"
+            )
+    raise ValueError(f"invalid fluid turbulence `{raw}`")
+
+
+def _coerce_mpm_integrator_spec(value: Any) -> str:
+    if value is None:
+        return "explicit_apic"
+    if hasattr(value, "format_spec") and not isinstance(value, str):
+        raw = str(value.format_spec()).strip()
+    elif isinstance(value, str):
+        raw = value.strip()
+    else:
+        raise TypeError(f"expected MpmIntegrator or integrator spec string, got {type(value).__name__}")
+    low = raw.lower()
+    if low == "explicit_apic":
+        return "explicit_apic"
+    if low == "implicit_cg":
+        return f"implicit_cg:32,{_world_num(1e-4)}"
+    if ":" in raw:
+        kind, rest = raw.split(":", 1)
+        if kind.strip().lower() == "implicit_cg":
+            if "," not in rest:
+                raise ValueError(f"implicit_cg expects `iters,tol`, got `{raw}`")
+            iters_s, tol_s = rest.split(",", 1)
+            try:
+                iters = int(iters_s.strip())
+            except ValueError as exc:
+                raise ValueError(f"invalid max_cg_iters `{iters_s}`") from exc
+            if iters < 1:
+                raise ValueError(f"implicit_cg requires max_cg_iters >= 1, got {iters!r}")
+            tol_f = _parse_finite_spec_float(tol_s.strip(), raw)
+            if tol_f <= 0.0:
+                raise ValueError(f"implicit_cg requires finite tol > 0, got {tol_f!r}")
+            return f"implicit_cg:{iters},{_world_num(tol_f)}"
+    raise ValueError(f"invalid MPM integrator `{raw}`")
+
+
+def _first_present(d: dict[str, Any], *keys: str, default: Any = None) -> Any:
+    for key in keys:
+        if key in d and d[key] is not None:
+            return d[key]
+    return default
+
+
+def _normalize_graph_value(graph: Any) -> dict[str, Any]:
+    if hasattr(graph, "to_graph_spec"):
+        graph = graph.to_graph_spec()
+    elif isinstance(graph, str):
+        graph = json.loads(graph)
+    if isinstance(graph, dict):
+        return _canon_graph_json(graph)
+    return {}
+
+
+def _normalize_physics_dict(phys: dict[str, Any]) -> dict[str, Any]:
+    """Deep-copy and normalize a `PhysicsSystem` dict from `legacy.rs::world_json()` or `.kerf` lines."""
+    gravity = [float(c) for c in (phys.get("gravity") or (0.0, -9.81, 0.0))]
+    ground_raw = phys.get("ground_y")
+    ground_y = None if ground_raw is None else float(ground_raw)
+    substeps = max(1, int(phys.get("substeps", 4)))
+
+    domains: list[dict[str, Any]] = []
+    for raw in phys.get("domains") or ():
+        if not isinstance(raw, dict) or "kind" not in raw or "id" not in raw:
+            continue
+        kind = str(raw["kind"])
+        did = str(raw["id"])
+        if kind == "body":
+            pos = _first_present(raw, "pos", "trans", default=(0.0, 0.0, 0.0))
+            q = _first_present(raw, "q_wxyz", "quat_wxyz", "q", default=(1.0, 0.0, 0.0, 0.0))
+            vel = _first_present(raw, "vel", "linear_vel", default=(0.0, 0.0, 0.0))
+            omega = _first_present(raw, "omega", "angular_vel", default=(0.0, 0.0, 0.0))
+            shape = _first_present(raw, "shape", "collider", default="box:0.1,0.1,0.1")
+            color = _first_present(raw, "color", default=(0.75, 0.35, 0.22))
+            is_static = bool(_first_present(raw, "is_static", "static", default=False))
+            domains.append(
+                {
+                    "kind": "body",
+                    "id": did,
+                    "pos": [float(c) for c in pos],
+                    "q_wxyz": [float(c) for c in q],
+                    "vel": [float(c) for c in vel],
+                    "omega": [float(c) for c in omega],
+                    "mass": float(raw.get("mass", 1.0)),
+                    "restitution": float(raw.get("restitution", 0.2)),
+                    "friction": float(raw.get("friction", 0.5)),
+                    "shape": str(shape),
+                    "color": [_clean_f32_num(c) for c in color],
+                    "is_static": is_static,
+                }
+            )
+        elif kind == "fracture":
+            domains.append(
+                {
+                    "kind": "fracture",
+                    "id": did,
+                    "density": float(raw.get("density", 2400.0)),
+                    "glue": float(_first_present(raw, "glue", "glue_strength", default=50.0)),
+                    "restitution": float(raw.get("restitution", 0.2)),
+                    "friction": float(raw.get("friction", 0.5)),
+                    "graph": _normalize_graph_value(raw.get("graph") or {}),
+                }
+            )
+        elif kind == "cloth":
+            pins_raw = _first_present(raw, "pins", "pinned_vertices", default=())
+            entry: dict[str, Any] = {
+                "kind": "cloth",
+                "id": did,
+                "stretch": float(_first_present(raw, "stretch", "stretch_stiffness", default=10.0)),
+                "bend": float(_first_present(raw, "bend", "bending_stiffness", default=0.1)),
+                "damping": float(raw.get("damping", 0.02)),
+                "ipc": bool(_first_present(raw, "ipc", "use_ipc", default=False)),
+                "pins": [int(v) for v in pins_raw],
+                "graph": _normalize_graph_value(raw.get("graph") or {}),
+            }
+            area_density = raw.get("area_density")
+            if area_density is not None:
+                entry["area_density"] = float(area_density)
+            cm = _first_present(raw, "contact_margin", "margin")
+            if cm is not None:
+                entry["contact_margin"] = float(cm)
+            if raw.get("self_collision"):
+                entry["self_collision"] = True
+            domains.append(entry)
+        elif kind == "tet_fem":
+            entry = {
+                "kind": "tet_fem",
+                "id": did,
+                "youngs": float(_first_present(raw, "youngs", "youngs_modulus", default=5000.0)),
+                "poisson": float(_first_present(raw, "poisson", "poisson_ratio", default=0.3)),
+                "density": float(raw.get("density", 1000.0)),
+                "graph": _normalize_graph_value(raw.get("graph") or {}),
+            }
+            damping = raw.get("damping")
+            if damping is not None:
+                entry["damping"] = float(damping)
+            pins_raw = _first_present(raw, "pins", "pinned_vertices")
+            if pins_raw:
+                entry["pins"] = [int(v) for v in pins_raw]
+            domains.append(entry)
+        elif kind == "mpm":
+            dims = raw.get("dims") or (16, 16, 16)
+            entry = {
+                "kind": "mpm",
+                "id": did,
+                "material": str(raw.get("material", "liquid:300,3,0.04")),
+                "dims": [int(dims[0]), int(dims[1]), int(dims[2])],
+                "voxel": float(_first_present(raw, "voxel", "voxel_size", default=0.1)),
+                "origin": [float(c) for c in (raw.get("origin") or (0.0, 0.0, 0.0))],
+                "density": float(raw.get("density", 1000.0)),
+                "graph": _normalize_graph_value(raw.get("graph") or {}),
+            }
+            sp = _first_present(raw, "particle_spacing", "spacing")
+            if sp is not None:
+                entry["particle_spacing"] = float(sp)
+            v0 = _first_present(raw, "initial_velocity", "vel")
+            if v0 is not None:
+                v0_f = [float(c) for c in v0]
+                if any(c != 0.0 for c in v0_f):
+                    entry["initial_velocity"] = v0_f
+            integ_raw = raw.get("integrator")
+            if integ_raw is not None:
+                integ = _coerce_mpm_integrator_spec(integ_raw)
+                if integ != "explicit_apic":
+                    entry["integrator"] = integ
+            flip = _first_present(raw, "flip_ratio", "flip")
+            if flip is not None and float(flip) != 0.0:
+                entry["flip_ratio"] = float(flip)
+            mu = _first_present(raw, "boundary_friction", "friction")
+            if mu is not None:
+                entry["boundary_friction"] = float(mu)
+            if raw.get("cfl") is not None:
+                entry["cfl"] = float(raw["cfl"])
+            wrangle = _first_present(raw, "wrangle", "field_wrangle")
+            if wrangle:
+                entry["wrangle"] = str(wrangle)
+            domains.append(entry)
+        elif kind == "fluid":
+            dims = raw.get("dims") or (16, 16, 16)
+            entry = {
+                "kind": "fluid",
+                "id": did,
+                "dims": [int(dims[0]), int(dims[1]), int(dims[2])],
+                "voxel": float(_first_present(raw, "voxel", "voxel_size", default=0.1)),
+                "origin": [float(c) for c in (raw.get("origin") or (0.0, 0.0, 0.0))],
+                "buoyancy": float(_first_present(raw, "buoyancy", "buoyancy_beta", default=1.5)),
+                "vorticity": float(_first_present(raw, "vorticity", "vorticity_confinement", default=0.2)),
+            }
+            adv_raw = raw.get("advection")
+            if adv_raw is not None:
+                adv = _coerce_fluid_advection_spec(adv_raw)
+                if adv != "maccormack":
+                    entry["advection"] = adv
+            turb_raw = raw.get("turbulence")
+            if turb_raw is not None:
+                turb = _coerce_fluid_turbulence_spec(turb_raw)
+                if turb != "legacy_vorticity":
+                    entry["turbulence"] = turb
+            if "open_top" in raw and not bool(raw["open_top"]):
+                entry["open_top"] = False
+            mgpcg = _first_present(raw, "use_mgpcg", "mgpcg", default=True)
+            if not bool(mgpcg):
+                entry["use_mgpcg"] = False
+            diss = _first_present(raw, "density_dissipation", "dissipation")
+            if diss is not None:
+                entry["density_dissipation"] = float(diss)
+            cool = _first_present(raw, "temperature_cooling", "cooling")
+            if cool is not None:
+                entry["temperature_cooling"] = float(cool)
+            wrangle = _first_present(raw, "wrangle", "field_wrangle")
+            if wrangle:
+                entry["wrangle"] = str(wrangle)
+            domains.append(entry)
+        elif kind == "articulation":
+            pos = _first_present(raw, "pos", "trans", default=(0.0, 0.0, 0.0))
+            q = _first_present(raw, "q_wxyz", "quat_wxyz", "q", default=(1.0, 0.0, 0.0, 0.0))
+            q0 = _first_present(raw, "q0", "initial_q", default=())
+            entry = {
+                "kind": "articulation",
+                "id": did,
+                "pos": [float(c) for c in pos],
+                "q_wxyz": [float(c) for c in q],
+                "q0": [float(v) for v in q0],
+            }
+            if _first_present(raw, "use_hydroelastic", "hydroelastic", default=False):
+                entry["use_hydroelastic"] = True
+            if _first_present(raw, "enable_self_collision", "self_collision", default=False):
+                entry["enable_self_collision"] = True
+            hm = _first_present(raw, "hydroelastic_modulus", "hydro_modulus")
+            if hm is not None:
+                entry["hydroelastic_modulus"] = float(hm)
+            urdf = _first_present(raw, "urdf", "urdf_xml")
+            if urdf is not None:
+                entry["urdf"] = str(urdf)
+            domains.append(entry)
+        elif kind == "rod":
+            entry = {
+                "kind": "rod",
+                "id": did,
+                "points": [[float(c) for c in pt] for pt in (raw.get("points") or ())],
+                "radius": float(raw.get("radius", 0.01)),
+                "density": float(raw.get("density", 1200.0)),
+                "stretch": float(_first_present(raw, "stretch", "stretch_compliance", default=1e-4)),
+                "bend": float(_first_present(raw, "bend", "bend_compliance", default=1e-3)),
+                "twist": float(_first_present(raw, "twist", "twist_compliance", default=1e-3)),
+            }
+            pins_raw = _first_present(raw, "pins", "pinned_nodes")
+            if pins_raw:
+                entry["pins"] = [int(v) for v in pins_raw]
+            domains.append(entry)
+        elif kind == "cavity":
+            dims = raw.get("dims") or (8, 8, 8)
+            domains.append(
+                {
+                    "kind": "cavity",
+                    "id": did,
+                    "dims": [int(dims[0]), int(dims[1]), int(dims[2])],
+                    "voxel": float(_first_present(raw, "voxel", "voxel_size", default=0.25)),
+                    "origin": [float(c) for c in (raw.get("origin") or (0.0, 0.0, 0.0))],
+                    "c": float(_first_present(raw, "c", "speed_of_sound", default=343.0)),
+                    "rho": float(_first_present(raw, "rho", "air_density", default=1.225)),
+                }
+            )
+        elif kind == "chip":
+            dims = raw.get("dims") or (8, 8, 8)
+            domains.append(
+                {
+                    "kind": "chip",
+                    "id": did,
+                    "mask": int(_first_present(raw, "mask", "axiom_mask", default=0)),
+                    "dims": [int(dims[0]), int(dims[1]), int(dims[2])],
+                    "voxel": float(_first_present(raw, "voxel", "voxel_size", default=1e-4)),
+                    "origin": [float(c) for c in (raw.get("origin") or (0.0, 0.0, 0.0))],
+                }
+            )
+        else:
+            domains.append(copy.deepcopy(raw))
+
+    ports: list[dict[str, Any]] = []
+    for p in phys.get("ports") or ():
+        if not isinstance(p, dict):
+            continue
+        pentry: dict[str, Any] = {
+            "id": str(p["id"]),
+            "a": str(_first_present(p, "a", "endpoint_a", default="")),
+            "b": str(_first_present(p, "b", "endpoint_b", default="")),
+            "kind": str(p.get("kind", "mechanical")),
+            "z0": float(_first_present(p, "z0", "z0_impedance", default=1.0)),
+        }
+        sub = _first_present(p, "substeps", "multirate_substeps")
+        if sub is not None:
+            pentry["substeps"] = int(sub)
+        ports.append(pentry)
+
+    sensors: list[dict[str, Any]] = []
+    for s in phys.get("sensors") or ():
+        if not isinstance(s, dict):
+            continue
+        pos = _first_present(s, "pos", "trans", default=(0.0, 0.0, 0.0))
+        q = _first_present(s, "q_wxyz", "quat_wxyz", "q", default=(1.0, 0.0, 0.0, 0.0))
+        sentry: dict[str, Any] = {
+            "id": str(s["id"]),
+            "kind": str(s.get("kind", "camera")),
+            "pos": [float(c) for c in pos],
+            "q_wxyz": [float(c) for c in q],
+        }
+        mount = _first_present(s, "mount", "mount_domain")
+        if mount is not None:
+            sentry["mount"] = str(mount)
+        if s.get("width") is not None and s.get("height") is not None:
+            sentry["width"] = int(s["width"])
+            sentry["height"] = int(s["height"])
+        fov = _first_present(s, "fov", "fov_y_deg")
+        if fov is not None:
+            sentry["fov"] = float(fov)
+        sensors.append(sentry)
+
+    emitters: list[dict[str, Any]] = []
+    for e in phys.get("emitters") or ():
+        if not isinstance(e, dict):
+            continue
+        pos = _first_present(e, "pos", "position", default=(0.0, 0.0, 0.0))
+        vel = _first_present(e, "vel", "velocity", default=(0.0, 0.0, 0.0))
+        eentry: dict[str, Any] = {
+            "id": str(e["id"]),
+            "kind": str(e.get("kind", "acoustic_source")),
+            "pos": [float(c) for c in pos],
+            "vel": [float(c) for c in vel],
+            "intensity": float(e.get("intensity", 1.0)),
+        }
+        if e.get("radius") is not None:
+            eentry["radius"] = float(e["radius"])
+        freq = _first_present(e, "freq", "freq_hz")
+        if freq is not None:
+            eentry["freq"] = float(freq)
+        emitters.append(eentry)
+
+    return {
+        "gravity": gravity,
+        "ground_y": ground_y,
+        "substeps": substeps,
+        "domains": domains,
+        "ports": ports,
+        "sensors": sensors,
+        "emitters": emitters,
+    }
+
+
+def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[str, Any]:
+    """Parse `frame=`, `strata=`, and `physics` block lines for `seq_id` from `kerf check --view`'s lexed lines."""
+    extras: dict[str, Any] = {}
+    in_seq = False
+    in_world = False
+    in_physics = False
+    phys: dict[str, Any] | None = None
+
+    def _fcsv(text: str) -> list[float]:
+        return [float(p) for p in text.split(",") if p.strip()]
+
+    def _icsv(text: str) -> list[int]:
+        return [int(p) for p in text.split(",") if p.strip()]
+
+    for words in view.get("lines") or []:
+        if not words:
+            continue
+        bare = [said for key, said in words if key is None]
+        kv = {key: said for key, said in words if key is not None}
+        head = bare[0] if bare else None
+        if head == "sequence":
+            in_seq = len(bare) >= 2 and bare[1] == seq_id
+            in_world = False
+            in_physics = False
+            continue
+        if not in_seq:
+            continue
+        if head in ("track", "bus", "tempo", "warp", "marker", "link", "attach", "media", "step", "project"):
+            in_world = False
+            in_physics = False
+            continue
+        if head == "world":
+            in_world = True
+            in_physics = False
+            if "frame" in kv:
+                extras["frame"] = _normalize_frame_name(kv["frame"])
+            if "strata" in kv:
+                parts = _icsv(kv["strata"])
+                if len(parts) in (3, 4):
+                    cs: dict[str, Any] = {
+                        "optical_hz": parts[0],
+                        "macro_hz": parts[1],
+                        "acoustic_hz": parts[2],
+                    }
+                    if len(parts) == 4:
+                        cs["micro_hz"] = parts[3]
+                    extras["clock_strata"] = cs
+            continue
+        if not in_world:
+            continue
+        if head in ("camera", "light", "object", "key", "has", "said"):
+            in_physics = False
+            continue
+        if head == "physics":
+            in_physics = True
+            phys = {
+                "gravity": _fcsv(kv["gravity"]) if "gravity" in kv else [0.0, -9.81, 0.0],
+                "ground_y": float(kv["ground"]) if "ground" in kv else None,
+                "substeps": max(1, int(kv.get("substeps", 4))),
+                "domains": [],
+                "ports": [],
+                "sensors": [],
+                "emitters": [],
+            }
+            extras["physics"] = phys
+            continue
+        if not in_physics or phys is None or len(bare) < 2:
+            continue
+        eid = bare[1]
+        if head == "body":
+            phys["domains"].append(
+                {
+                    "kind": "body",
+                    "id": eid,
+                    "pos": _fcsv(kv.get("pos", "0,0,0")),
+                    "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
+                    "vel": _fcsv(kv.get("vel", "0,0,0")),
+                    "omega": _fcsv(kv.get("omega", "0,0,0")),
+                    "mass": float(kv.get("mass", 1.0)),
+                    "restitution": float(kv.get("restitution", 0.2)),
+                    "friction": float(kv.get("friction", 0.5)),
+                    "shape": kv.get("shape", "box:0.1,0.1,0.1"),
+                    "color": [_clean_f32_num(c) for c in _fcsv(kv.get("color", "0.75,0.35,0.22"))],
+                    "is_static": kv.get("static", "false") == "true",
+                }
+            )
+        elif head == "fracture":
+            phys["domains"].append(
+                {
+                    "kind": "fracture",
+                    "id": eid,
+                    "density": float(kv.get("density", 2400.0)),
+                    "glue": float(kv.get("glue", 50.0)),
+                    "restitution": float(kv.get("restitution", 0.2)),
+                    "friction": float(kv.get("friction", 0.5)),
+                    "graph": _normalize_graph_value(kv["graph"]) if "graph" in kv else {},
+                }
+            )
+        elif head == "cloth":
+            entry: dict[str, Any] = {
+                "kind": "cloth",
+                "id": eid,
+                "stretch": float(kv.get("stretch", 10.0)),
+                "bend": float(kv.get("bend", 0.1)),
+                "damping": float(kv.get("damping", 0.02)),
+                "ipc": kv.get("ipc", "false") == "true",
+                "pins": _icsv(kv["pins"]) if kv.get("pins") else [],
+                "graph": _normalize_graph_value(kv["graph"]) if "graph" in kv else {},
+            }
+            if "area_density" in kv:
+                entry["area_density"] = float(kv["area_density"])
+            if "margin" in kv:
+                entry["contact_margin"] = float(kv["margin"])
+            if kv.get("self_collision") == "true":
+                entry["self_collision"] = True
+            phys["domains"].append(entry)
+        elif head == "tet_fem":
+            entry = {
+                "kind": "tet_fem",
+                "id": eid,
+                "youngs": float(kv.get("youngs", 5000.0)),
+                "poisson": float(kv.get("poisson", 0.3)),
+                "density": float(kv.get("density", 1000.0)),
+                "graph": _normalize_graph_value(kv["graph"]) if "graph" in kv else {},
+            }
+            if "damping" in kv:
+                entry["damping"] = float(kv["damping"])
+            if kv.get("pins"):
+                entry["pins"] = _icsv(kv["pins"])
+            phys["domains"].append(entry)
+        elif head == "mpm":
+            entry = {
+                "kind": "mpm",
+                "id": eid,
+                "material": kv.get("material", "liquid:300,3,0.04"),
+                "dims": _icsv(kv.get("dims", "16,16,16")),
+                "voxel": float(kv.get("voxel", 0.1)),
+                "origin": _fcsv(kv.get("origin", "0,0,0")),
+                "density": float(kv.get("density", 1000.0)),
+                "graph": _normalize_graph_value(kv["graph"]) if "graph" in kv else {},
+            }
+            if "spacing" in kv:
+                entry["particle_spacing"] = float(kv["spacing"])
+            if "vel" in kv:
+                v0 = _fcsv(kv["vel"])
+                if any(c != 0.0 for c in v0):
+                    entry["initial_velocity"] = v0
+            if "integrator" in kv:
+                integ = _coerce_mpm_integrator_spec(kv["integrator"])
+                if integ != "explicit_apic":
+                    entry["integrator"] = integ
+            if "flip" in kv:
+                fl = float(kv["flip"])
+                if fl != 0.0:
+                    entry["flip_ratio"] = fl
+            if "friction" in kv:
+                entry["boundary_friction"] = float(kv["friction"])
+            if "cfl" in kv:
+                entry["cfl"] = float(kv["cfl"])
+            if "wrangle" in kv:
+                entry["wrangle"] = kv["wrangle"]
+            phys["domains"].append(entry)
+        elif head == "fluid":
+            entry = {
+                "kind": "fluid",
+                "id": eid,
+                "dims": _icsv(kv.get("dims", "16,16,16")),
+                "voxel": float(kv.get("voxel", 0.1)),
+                "origin": _fcsv(kv.get("origin", "0,0,0")),
+                "buoyancy": float(kv.get("buoyancy", 1.5)),
+                "vorticity": float(kv.get("vorticity", 0.2)),
+            }
+            if "advection" in kv:
+                adv = _coerce_fluid_advection_spec(kv["advection"])
+                if adv != "maccormack":
+                    entry["advection"] = adv
+            if "turbulence" in kv:
+                turb = _coerce_fluid_turbulence_spec(kv["turbulence"])
+                if turb != "legacy_vorticity":
+                    entry["turbulence"] = turb
+            if kv.get("open_top") == "false":
+                entry["open_top"] = False
+            if kv.get("mgpcg") == "false":
+                entry["use_mgpcg"] = False
+            if "dissipation" in kv:
+                entry["density_dissipation"] = float(kv["dissipation"])
+            if "cooling" in kv:
+                entry["temperature_cooling"] = float(kv["cooling"])
+            if "wrangle" in kv:
+                entry["wrangle"] = kv["wrangle"]
+            phys["domains"].append(entry)
+        elif head == "articulation":
+            entry = {
+                "kind": "articulation",
+                "id": eid,
+                "pos": _fcsv(kv.get("pos", "0,0,0")),
+                "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
+                "q0": _fcsv(kv["q0"]) if kv.get("q0") else [],
+            }
+            if kv.get("hydroelastic") == "true":
+                entry["use_hydroelastic"] = True
+            if kv.get("self_collision") == "true":
+                entry["enable_self_collision"] = True
+            if "hydro_modulus" in kv:
+                entry["hydroelastic_modulus"] = float(kv["hydro_modulus"])
+            if "urdf" in kv:
+                entry["urdf"] = kv["urdf"]
+            phys["domains"].append(entry)
+        elif head == "rod":
+            pts_raw = kv.get("points", "")
+            pts = [_fcsv(p) for p in pts_raw.split(";") if p.strip()]
+            entry = {
+                "kind": "rod",
+                "id": eid,
+                "points": pts,
+                "radius": float(kv.get("radius", 0.01)),
+                "density": float(kv.get("density", 1200.0)),
+                "stretch": float(kv.get("stretch", 1e-4)),
+                "bend": float(kv.get("bend", 1e-3)),
+                "twist": float(kv.get("twist", 1e-3)),
+            }
+            if kv.get("pins"):
+                entry["pins"] = _icsv(kv["pins"])
+            phys["domains"].append(entry)
+        elif head == "cavity":
+            phys["domains"].append(
+                {
+                    "kind": "cavity",
+                    "id": eid,
+                    "dims": _icsv(kv.get("dims", "8,8,8")),
+                    "voxel": float(kv.get("voxel", 0.25)),
+                    "origin": _fcsv(kv.get("origin", "0,0,0")),
+                    "c": float(kv.get("c", 343.0)),
+                    "rho": float(kv.get("rho", 1.225)),
+                }
+            )
+        elif head == "chip":
+            phys["domains"].append(
+                {
+                    "kind": "chip",
+                    "id": eid,
+                    "mask": int(kv.get("mask", 0)),
+                    "dims": _icsv(kv.get("dims", "8,8,8")),
+                    "voxel": float(kv.get("voxel", 1e-4)),
+                    "origin": _fcsv(kv.get("origin", "0,0,0")),
+                }
+            )
+        elif head == "port":
+            entry = {
+                "id": eid,
+                "a": kv.get("a", ""),
+                "b": kv.get("b", ""),
+                "kind": kv.get("kind", "mechanical"),
+                "z0": float(kv.get("z0", 1.0)),
+            }
+            if "substeps" in kv:
+                entry["substeps"] = int(kv["substeps"])
+            phys["ports"].append(entry)
+        elif head == "sensor":
+            entry = {
+                "id": eid,
+                "kind": kv.get("kind", "camera"),
+                "pos": _fcsv(kv.get("pos", "0,0,0")),
+                "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
+            }
+            if "mount" in kv:
+                entry["mount"] = kv["mount"]
+            if "size" in kv:
+                wh = _icsv(kv["size"])
+                if len(wh) == 2:
+                    entry["width"], entry["height"] = wh[0], wh[1]
+            if "fov" in kv:
+                entry["fov"] = float(kv["fov"])
+            phys["sensors"].append(entry)
+        elif head == "emitter":
+            entry = {
+                "id": eid,
+                "kind": kv.get("kind", "acoustic_source"),
+                "pos": _fcsv(kv.get("pos", "0,0,0")),
+                "vel": _fcsv(kv.get("vel", "0,0,0")),
+                "intensity": float(kv.get("intensity", 1.0)),
+            }
+            if "radius" in kv:
+                entry["radius"] = float(kv["radius"])
+            if "freq" in kv:
+                entry["freq"] = float(kv["freq"])
+            phys["emitters"].append(entry)
+    return extras
+
+
 def _physics_pose_fields(pose: Any) -> str:
     """Format a `physics` entry SE(3) pose with `pos=x,y,z q=w,x,y,z` (matches `kerf-lang/src/world/physics.rs`)."""
     if isinstance(pose, dict):
@@ -777,44 +1540,54 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
     lines = [head]
 
     def _gj(graph: Any) -> str:
-        if isinstance(graph, str):
-            return _quote(graph)
         if hasattr(graph, "to_graph_spec"):
             graph = graph.to_graph_spec()
-        return _quote(json.dumps(graph, separators=(",", ":"), allow_nan=False))
+        elif isinstance(graph, str):
+            try:
+                graph = json.loads(graph)
+            except ValueError:
+                return _quote(graph)
+        return _quote(json.dumps(_canon_graph_json(graph), separators=(",", ":"), sort_keys=True, allow_nan=False))
 
     for d in phys.get("domains") or []:
         kind = str(d["kind"])
         did = _world_name(str(d["id"]))
         if kind == "body":
-            static_str = "true" if d.get("is_static") else "false"
+            static_str = "true" if _first_present(d, "is_static", "static", default=False) else "false"
+            vel = _first_present(d, "vel", "linear_vel", default=(0.0, 0.0, 0.0))
+            omega = _first_present(d, "omega", "angular_vel", default=(0.0, 0.0, 0.0))
+            shape = _first_present(d, "shape", "collider", default="box:0.1,0.1,0.1")
+            color = [_clean_f32_num(c) for c in (d.get("color") or (0.75, 0.35, 0.22))]
             lines.append(
-                f"{p2}body {did} {_physics_pose_fields(d)} vel={_world_nums(d.get('vel', (0.0, 0.0, 0.0)))}"
-                f" omega={_world_nums(d.get('omega', (0.0, 0.0, 0.0)))} mass={_world_num(d.get('mass', 1.0))}"
+                f"{p2}body {did} {_physics_pose_fields(d)} vel={_world_nums(vel)}"
+                f" omega={_world_nums(omega)} mass={_world_num(d.get('mass', 1.0))}"
                 f" restitution={_world_num(d.get('restitution', 0.2))} friction={_world_num(d.get('friction', 0.5))}"
-                f" shape={_quote(str(d['shape']))} color={_world_nums(d.get('color', (0.75, 0.35, 0.22)))}"
+                f" shape={_quote(str(shape))} color={_world_nums(color)}"
                 f" static={static_str}"
             )
         elif kind == "fracture":
+            glue = _first_present(d, "glue", "glue_strength", default=50.0)
             lines.append(
                 f"{p2}fracture {did} density={_world_num(d.get('density', 2400.0))}"
-                f" glue={_world_num(d.get('glue', 50.0))} restitution={_world_num(d.get('restitution', 0.2))}"
+                f" glue={_world_num(glue)} restitution={_world_num(d.get('restitution', 0.2))}"
                 f" friction={_world_num(d.get('friction', 0.5))} graph={_gj(d['graph'])}"
             )
         elif kind == "cloth":
-            ipc_str = "true" if d.get("ipc") else "false"
+            ipc_str = "true" if _first_present(d, "ipc", "use_ipc", default=False) else "false"
+            stretch = _first_present(d, "stretch", "stretch_stiffness", default=10.0)
+            bend = _first_present(d, "bend", "bending_stiffness", default=0.1)
             line = (
-                f"{p2}cloth {did} stretch={_world_num(d.get('stretch', 10.0))}"
-                f" bend={_world_num(d.get('bend', 0.1))} damping={_world_num(d.get('damping', 0.02))}"
+                f"{p2}cloth {did} stretch={_world_num(stretch)}"
+                f" bend={_world_num(bend)} damping={_world_num(d.get('damping', 0.02))}"
                 f" ipc={ipc_str}"
             )
-            pins = d.get("pins") or ()
+            pins = _first_present(d, "pins", "pinned_vertices") or ()
             if pins:
                 line += " pins=" + ",".join(str(int(v)) for v in pins)
             area_density = d.get("area_density")
             if area_density is not None:
                 line += f" area_density={_world_num(area_density)}"
-            margin = d.get("margin") if d.get("margin") is not None else d.get("contact_margin")
+            margin = _first_present(d, "margin", "contact_margin")
             if margin is not None:
                 line += f" margin={_world_num(margin)}"
             if d.get("self_collision"):
@@ -822,30 +1595,33 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
             line += f" graph={_gj(d['graph'])}"
             lines.append(line)
         elif kind == "tet_fem":
+            youngs = _first_present(d, "youngs", "youngs_modulus", default=5000.0)
+            poisson = _first_present(d, "poisson", "poisson_ratio", default=0.3)
             line = (
-                f"{p2}tet_fem {did} youngs={_world_num(d.get('youngs', 5000.0))}"
-                f" poisson={_world_num(d.get('poisson', 0.3))} density={_world_num(d.get('density', 1000.0))}"
+                f"{p2}tet_fem {did} youngs={_world_num(youngs)}"
+                f" poisson={_world_num(poisson)} density={_world_num(d.get('density', 1000.0))}"
             )
             damping = d.get("damping")
             if damping is not None:
                 line += f" damping={_world_num(damping)}"
-            pins = d.get("pins") if d.get("pins") is not None else d.get("pinned_vertices")
+            pins = _first_present(d, "pins", "pinned_vertices")
             if pins:
                 line += " pins=" + ",".join(str(int(v)) for v in pins)
             line += f" graph={_gj(d['graph'])}"
             lines.append(line)
         elif kind == "mpm":
             dims = d.get("dims", (16, 16, 16))
+            voxel = _first_present(d, "voxel", "voxel_size", default=0.1)
             line = (
                 f"{p2}mpm {did} material={_quote(str(d['material']))}"
                 f" dims={int(dims[0])},{int(dims[1])},{int(dims[2])}"
-                f" voxel={_world_num(d.get('voxel', 0.1))} origin={_world_nums(d.get('origin', (0.0, 0.0, 0.0)))}"
+                f" voxel={_world_num(voxel)} origin={_world_nums(d.get('origin', (0.0, 0.0, 0.0)))}"
                 f" density={_world_num(d.get('density', 1000.0))}"
             )
-            spacing = d.get("spacing") if d.get("spacing") is not None else d.get("particle_spacing")
+            spacing = _first_present(d, "spacing", "particle_spacing")
             if spacing is not None:
                 line += f" spacing={_world_num(spacing)}"
-            vel = d.get("vel") if d.get("vel") is not None else d.get("initial_velocity")
+            vel = _first_present(d, "vel", "initial_velocity")
             if vel is not None and any(float(c) != 0.0 for c in vel):
                 line += f" vel={_world_nums(vel)}"
             integrator = d.get("integrator")
@@ -853,25 +1629,29 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
                 integ_s = integrator.format_spec() if hasattr(integrator, "format_spec") else str(integrator).strip()
                 if integ_s and integ_s.lower() != "explicit_apic":
                     line += f" integrator={_quote(integ_s)}"
-            flip = d.get("flip") if d.get("flip") is not None else d.get("flip_ratio")
+            flip = _first_present(d, "flip", "flip_ratio")
             if flip is not None and float(flip) != 0.0:
                 line += f" flip={_world_num(flip)}"
-            friction = d.get("friction") if d.get("friction") is not None else d.get("boundary_friction")
+            friction = _first_present(d, "friction", "boundary_friction")
             if friction is not None:
                 line += f" friction={_world_num(friction)}"
             cfl = d.get("cfl")
             if cfl is not None:
                 line += f" cfl={_world_num(cfl)}"
-            if d.get("wrangle"):
-                line += f" wrangle={_quote(str(d['wrangle']))}"
+            wrangle = _first_present(d, "wrangle", "field_wrangle")
+            if wrangle:
+                line += f" wrangle={_quote(str(wrangle))}"
             line += f" graph={_gj(d['graph'])}"
             lines.append(line)
         elif kind == "fluid":
             dims = d.get("dims", (16, 16, 16))
+            voxel = _first_present(d, "voxel", "voxel_size", default=0.1)
+            buoyancy = _first_present(d, "buoyancy", "buoyancy_beta", default=1.5)
+            vorticity = _first_present(d, "vorticity", "vorticity_confinement", default=0.2)
             line = (
                 f"{p2}fluid {did} dims={int(dims[0])},{int(dims[1])},{int(dims[2])}"
-                f" voxel={_world_num(d.get('voxel', 0.1))} origin={_world_nums(d.get('origin', (0.0, 0.0, 0.0)))}"
-                f" buoyancy={_world_num(d.get('buoyancy', 1.5))} vorticity={_world_num(d.get('vorticity', 0.2))}"
+                f" voxel={_world_num(voxel)} origin={_world_nums(d.get('origin', (0.0, 0.0, 0.0)))}"
+                f" buoyancy={_world_num(buoyancy)} vorticity={_world_num(vorticity)}"
             )
             advection = d.get("advection")
             if advection is not None:
@@ -885,94 +1665,107 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
                     line += f" turbulence={_quote(turb_s)}"
             if not bool(d.get("open_top", True)):
                 line += " open_top=false"
-            mgpcg = d.get("mgpcg") if "mgpcg" in d else d.get("use_mgpcg", True)
+            mgpcg = _first_present(d, "mgpcg", "use_mgpcg", default=True)
             if not bool(mgpcg):
                 line += " mgpcg=false"
-            dissipation = (
-                d.get("dissipation") if d.get("dissipation") is not None else d.get("density_dissipation")
-            )
+            dissipation = _first_present(d, "dissipation", "density_dissipation")
             if dissipation is not None:
                 line += f" dissipation={_world_num(dissipation)}"
-            cooling = (
-                d.get("cooling") if d.get("cooling") is not None else d.get("temperature_cooling")
-            )
+            cooling = _first_present(d, "cooling", "temperature_cooling")
             if cooling is not None:
                 line += f" cooling={_world_num(cooling)}"
-            if d.get("wrangle"):
-                line += f" wrangle={_quote(str(d['wrangle']))}"
+            wrangle = _first_present(d, "wrangle", "field_wrangle")
+            if wrangle:
+                line += f" wrangle={_quote(str(wrangle))}"
             lines.append(line)
         elif kind == "articulation":
             line = f"{p2}articulation {did} {_physics_pose_fields(d)}"
-            q0 = d.get("q0") or ()
+            q0 = _first_present(d, "q0", "initial_q") or ()
             if q0:
                 line += f" q0={_world_nums(q0)}"
             if d.get("hydroelastic") or d.get("use_hydroelastic"):
                 line += " hydroelastic=true"
             if d.get("self_collision") or d.get("enable_self_collision"):
                 line += " self_collision=true"
-            hydro_modulus = (
-                d.get("hydro_modulus") if d.get("hydro_modulus") is not None else d.get("hydroelastic_modulus")
-            )
+            hydro_modulus = _first_present(d, "hydro_modulus", "hydroelastic_modulus")
             if hydro_modulus is not None:
                 line += f" hydro_modulus={_world_num(hydro_modulus)}"
-            if d.get("urdf"):
-                line += f" urdf={_quote(str(d['urdf']))}"
+            urdf = _first_present(d, "urdf", "urdf_xml")
+            if urdf:
+                line += f" urdf={_quote(str(urdf))}"
             lines.append(line)
         elif kind == "rod":
             pts = ";".join(_world_nums(pt) for pt in (d.get("points") or ()))
+            stretch = _first_present(d, "stretch", "stretch_compliance", default=1e-4)
+            bend = _first_present(d, "bend", "bend_compliance", default=1e-3)
+            twist = _first_present(d, "twist", "twist_compliance", default=1e-3)
             line = (
                 f"{p2}rod {did} points={_quote(pts)} radius={_world_num(d.get('radius', 0.01))}"
-                f" density={_world_num(d.get('density', 1200.0))} stretch={_world_num(d.get('stretch', 1e-4))}"
-                f" bend={_world_num(d.get('bend', 1e-3))} twist={_world_num(d.get('twist', 1e-3))}"
+                f" density={_world_num(d.get('density', 1200.0))} stretch={_world_num(stretch)}"
+                f" bend={_world_num(bend)} twist={_world_num(twist)}"
             )
-            pins = d.get("pins") if d.get("pins") is not None else d.get("pinned_nodes")
+            pins = _first_present(d, "pins", "pinned_nodes")
             if pins:
                 line += " pins=" + ",".join(str(int(v)) for v in pins)
             lines.append(line)
         elif kind == "cavity":
             dims = d.get("dims", (8, 8, 8))
+            voxel = _first_present(d, "voxel", "voxel_size", default=0.25)
+            c_val = _first_present(d, "c", "speed_of_sound", default=343.0)
+            rho_val = _first_present(d, "rho", "air_density", default=1.225)
             lines.append(
                 f"{p2}cavity {did} dims={int(dims[0])},{int(dims[1])},{int(dims[2])}"
-                f" voxel={_world_num(d.get('voxel', 0.25))} origin={_world_nums(d.get('origin', (0.0, 0.0, 0.0)))}"
-                f" c={_world_num(d.get('c', 343.0))} rho={_world_num(d.get('rho', 1.225))}"
+                f" voxel={_world_num(voxel)} origin={_world_nums(d.get('origin', (0.0, 0.0, 0.0)))}"
+                f" c={_world_num(c_val)} rho={_world_num(rho_val)}"
             )
         elif kind == "chip":
             dims = d.get("dims", (8, 8, 8))
+            mask = int(_first_present(d, "mask", "axiom_mask", default=0))
+            voxel = _first_present(d, "voxel", "voxel_size", default=1e-4)
             lines.append(
-                f"{p2}chip {did} mask={int(d.get('mask', 0))} dims={int(dims[0])},{int(dims[1])},{int(dims[2])}"
-                f" voxel={_world_num(d.get('voxel', 1e-4))} origin={_world_nums(d.get('origin', (0.0, 0.0, 0.0)))}"
+                f"{p2}chip {did} mask={mask} dims={int(dims[0])},{int(dims[1])},{int(dims[2])}"
+                f" voxel={_world_num(voxel)} origin={_world_nums(d.get('origin', (0.0, 0.0, 0.0)))}"
             )
 
     for p in phys.get("ports") or []:
+        a_id = _first_present(p, "a", "endpoint_a", default="")
+        b_id = _first_present(p, "b", "endpoint_b", default="")
+        z0 = _first_present(p, "z0", "z0_impedance", default=1.0)
         line = (
-            f"{p2}port {_world_name(str(p['id']))} a={_world_name(str(p['a']))}"
-            f" b={_world_name(str(p['b']))} kind={p['kind']} z0={_world_num(p.get('z0', 1.0))}"
+            f"{p2}port {_world_name(str(p['id']))} a={_world_name(str(a_id))}"
+            f" b={_world_name(str(b_id))} kind={p['kind']} z0={_world_num(z0)}"
         )
-        if p.get("substeps") is not None:
-            line += f" substeps={int(p['substeps'])}"
+        sub = _first_present(p, "substeps", "multirate_substeps")
+        if sub is not None:
+            line += f" substeps={int(sub)}"
         lines.append(line)
 
     for s in phys.get("sensors") or []:
         line = f"{p2}sensor {_world_name(str(s['id']))} kind={s['kind']} {_physics_pose_fields(s)}"
-        if s.get("mount"):
-            line += f" mount={_world_name(str(s['mount']))}"
+        mount = _first_present(s, "mount", "mount_domain")
+        if mount:
+            line += f" mount={_world_name(str(mount))}"
         if s.get("width") is not None and s.get("height") is not None:
             line += f" size={int(s['width'])},{int(s['height'])}"
-        if s.get("fov") is not None:
-            line += f" fov={_world_num(s['fov'])}"
+        fov = _first_present(s, "fov", "fov_y_deg")
+        if fov is not None:
+            line += f" fov={_world_num(fov)}"
         lines.append(line)
 
     for e in phys.get("emitters") or []:
+        pos = _first_present(e, "pos", "position", default=(0.0, 0.0, 0.0))
+        vel = _first_present(e, "vel", "velocity", default=(0.0, 0.0, 0.0))
         line = (
             f"{p2}emitter {_world_name(str(e['id']))} kind={e['kind']}"
-            f" pos={_world_nums(e.get('pos', (0.0, 0.0, 0.0)))}"
-            f" vel={_world_nums(e.get('vel', (0.0, 0.0, 0.0)))}"
+            f" pos={_world_nums(pos)}"
+            f" vel={_world_nums(vel)}"
             f" intensity={_world_num(e.get('intensity', 1.0))}"
         )
         if e.get("radius") is not None:
             line += f" radius={_world_num(e['radius'])}"
-        if e.get("freq") is not None:
-            line += f" freq={_world_num(e['freq'])}"
+        freq = _first_present(e, "freq", "freq_hz")
+        if freq is not None:
+            line += f" freq={_world_num(freq)}"
         lines.append(line)
 
     return lines
@@ -2497,16 +3290,104 @@ def _frames_on_clock(
     return [counted.get(f"k{n}", (None, None)) for n in range(len(times))]
 
 
+def _norm_hex_color(text: str) -> str | None:
+    if not _HEX_COLOR_RE.match(text):
+        return None
+    h = text[1:].lower()
+    if len(h) in (3, 4):
+        h = "".join(c * 2 for c in h)
+    if len(h) == 8 and h.endswith("ff"):
+        h = h[:6]
+    return "#" + h
+
+
+def _scalar_prop_matches(ours: Any, live: Any) -> bool:
+    if isinstance(live, list):
+        return False
+    if isinstance(live, bool):
+        if isinstance(ours, bool):
+            return ours is live
+        if isinstance(ours, str) and ours.strip().lower() in ("true", "false"):
+            return (ours.strip().lower() == "true") is live
+        return False
+    if isinstance(ours, bool):
+        return False
+    if isinstance(ours, (int, float)) and isinstance(live, (int, float)):
+        return _fmt_num(ours) == _fmt_num(live)
+    if isinstance(ours, (str, Path)) and isinstance(live, str):
+        s = str(ours)
+        if s == live:
+            return True
+        hc_a, hc_b = _norm_hex_color(s), _norm_hex_color(live)
+        return hc_a is not None and hc_a == hc_b
+    return False
+
+
+def _parse_frame_key(k: Any) -> int | None:
+    if isinstance(k, bool):
+        return None
+    if isinstance(k, int):
+        return k
+    if isinstance(k, str):
+        s = k.strip()
+        if s.endswith("f") and s[:-1].lstrip("+-").isdigit():
+            return int(s[:-1])
+    return None
+
+
+def _prop_matches_live(
+    key: str,
+    ours_val: Any,
+    live_props: dict[str, Any],
+    live_written: dict[str, Any],
+    rate: float,
+) -> bool:
+    """Return True iff `ours_val` already matches the live clip's parameter value in `view`."""
+    if key not in live_props and key not in live_written:
+        return False
+    if isinstance(ours_val, _KeyedText):
+        return key in live_written and str(ours_val) == str(live_written[key])
+    if isinstance(ours_val, dict):
+        if key in live_written and _fmt_value(ours_val, rate, key=key) == str(live_written[key]):
+            return True
+        live_val = live_props.get(key)
+        if not isinstance(live_val, list) or len(live_val) != len(ours_val):
+            return False
+        ours_items: list[tuple[int, Any, str]] = []
+        for kt, kv in ours_val.items():
+            kf = _parse_frame_key(kt)
+            if kf is None:
+                return False
+            if isinstance(kv, tuple) and len(kv) == 2:
+                ours_items.append((kf, kv[0], str(kv[1])))
+            else:
+                ours_items.append((kf, kv, "linear"))
+        ours_items.sort(key=lambda item: item[0])
+        for (kf, kv, ki), lk in zip(ours_items, live_val):
+            if not isinstance(lk, dict):
+                return False
+            if int(lk.get("frame", -1)) != kf:
+                return False
+            if str(lk.get("interp", "linear")) != ki:
+                return False
+            if not _scalar_prop_matches(kv, lk.get("value")):
+                return False
+        return True
+    if key not in live_props:
+        return False
+    return _scalar_prop_matches(ours_val, live_props[key])
+
+
 def _scan_kerf_ids(doc_text: str, folder: str | Path | None = None) -> dict[str, Any]:
     """The media, sequence, track, clip, transition and retired ids of a document, as the
     engine reads it (`_read_document_lenient`: a document it refuses is told as far as it
     reads). An empty text holds none and asks no engine.
 
     Each clip records its track, its first frame and its length in frames from its sequence's
-    start, its fx stack, whether it is enabled, its parent, its role, and the names of the
-    parameters it sets. Each sequence records its clock (what its line gives it but its name),
-    its world (`worlds`, None for none) and, where it still has one, the clip of a world of
-    before (`legacy_anchors`, as the engine's view says it).
+    start, its fx stack, whether it is enabled, its parent, its role, and the names and values
+    of the parameters it sets. Each sequence records its clock (what its line gives it but its
+    name), its world (`worlds`, None for none) and, where it still has one, the clip of a world
+    of before (`legacy_anchors`, as the engine's view says it).
     """
     scan: dict[str, Any] = {
         "media": {},
@@ -2534,7 +3415,12 @@ def _scan_kerf_ids(doc_text: str, folder: str | Path | None = None) -> dict[str,
         scan["markers"].setdefault(sid, set())
         clips = scan["clips"].setdefault(sid, {})
         transitions = scan["transitions"].setdefault(sid, set())
-        scan["worlds"][sid] = seq.get("world") or None
+        raw_world = seq.get("world")
+        world_dict = dict(raw_world) if isinstance(raw_world, dict) else {}
+        extras = _extract_world_extras_from_lines(view, sid)
+        for k, v in extras.items():
+            world_dict.setdefault(k, v)
+        scan["worlds"][sid] = world_dict or None
         if seq.get("legacyAnchor"):
             scan["legacy_anchors"][sid] = seq["legacyAnchor"]
         for track in seq.get("tracks") or []:
@@ -2542,10 +3428,13 @@ def _scan_kerf_ids(doc_text: str, folder: str | Path | None = None) -> dict[str,
             tracks.add(tid)
             transitions.update(str(t["id"]) for t in track.get("transitions") or [])
             for clip in track.get("clips") or []:
-                names = list(clip.get("props") or {})
-                names += [name for name in clip.get("written") or {} if name not in names]
+                prop_values = dict(clip.get("props") or {})
+                written_values = dict(clip.get("written") or {})
+                names = list(prop_values)
+                names += [name for name in written_values if name not in names]
                 clips[str(clip["id"])] = {
                     "gen": str(clip.get("fx") or "") if clip.get("kind") == "generator" else "",
+                    "name": clip.get("name"),
                     "track": tid,
                     "at": int(clip["startFrame"]),
                     "dur": int(clip["durationFrames"]),
@@ -2554,6 +3443,8 @@ def _scan_kerf_ids(doc_text: str, folder: str | Path | None = None) -> dict[str,
                     "enabled": bool(clip.get("enabled", True)),
                     "parent": clip.get("parent") or None,
                     "props": names,
+                    "prop_values": prop_values,
+                    "written": written_values,
                     "role": str(clip.get("role") or "foreground"),
                 }
     cur_seq: str | None = None
@@ -2756,7 +3647,7 @@ class Project:
                 if seq.metres is not None:
                     sset += f" metres={_fmt_num(seq.metres)}"
                 lines.append(sset)
-            lines.append(f"use {sid}")
+            seq_lines: list[str] = []
 
             known_tracks: set[str] = existing["tracks"].get(sid, set())
             known_buses: set[str] = existing["buses"].get(sid, set())
@@ -2766,9 +3657,9 @@ class Project:
 
             rate_f = float(seq.rate)
             if seq._tempo is not None:
-                lines.append(_fmt_tempo_cmd(seq._tempo))
+                seq_lines.append(_fmt_tempo_cmd(seq._tempo))
             for idx, warp in enumerate(seq._warps):
-                lines.append(_fmt_warp_cmd(warp, rate_f, compose=idx > 0))
+                seq_lines.append(_fmt_warp_cmd(warp, rate_f, compose=idx > 0))
             for b in seq._buses:
                 bid = b["id"]
                 if bid in known_buses:
@@ -2781,7 +3672,7 @@ class Project:
                         if v is not None:
                             bparts.append(f"{k}={_fmt_value(v, rate_f, key=k)}")
                     if bparts:
-                        lines.append(f"bus set {bid} " + " ".join(bparts))
+                        seq_lines.append(f"bus set {bid} " + " ".join(bparts))
                 else:
                     bl = f"bus add {bid}"
                     if b.get("name"):
@@ -2791,7 +3682,7 @@ class Project:
                     for k, v in b.get("params", {}).items():
                         if v is not None:
                             bl += f" {k}={_fmt_value(v, rate_f, key=k)}"
-                    lines.append(bl)
+                    seq_lines.append(bl)
             for b in seq._buses:
                 bid = b["id"]
                 for fx_id, fx_params in b.get("effects") or []:
@@ -2800,12 +3691,12 @@ class Project:
                         for k, v in fx_params.items()
                         if v is not None
                     )
-                    lines.append(f"bus fx {bid} add {fx_id} {fkv}" if fkv else f"bus fx {bid} add {fx_id}")
+                    seq_lines.append(f"bus fx {bid} add {fx_id} {fkv}" if fkv else f"bus fx {bid} add {fx_id}")
                 for send in b.get("sends") or []:
                     sl = f"bus send {bid} set {send['to']} level={_fmt_value(send['level'], rate_f, key='level')}"
                     if send.get("pre"):
                         sl += " pre=true"
-                    lines.append(sl)
+                    seq_lines.append(sl)
 
             locked_tracks: list[str] = []
             for tid in seq._track_order:
@@ -2816,7 +3707,7 @@ class Project:
                     tl = f"track add {tr.id} {tr.kind}"
                     if tr.name:
                         tl += f" name={_quote(tr.name)}"
-                    lines.append(tl)
+                    seq_lines.append(tl)
                 tset_parts: list[str] = []
                 if not tr.enabled:
                     tset_parts.append("enabled=false")
@@ -2832,21 +3723,21 @@ class Project:
                     if v is not None:
                         tset_parts.append(f"{k}={_fmt_value(v, rate_f, key=k)}")
                 if tset_parts:
-                    lines.append(f"track set {tr.id} " + " ".join(tset_parts))
+                    seq_lines.append(f"track set {tr.id} " + " ".join(tset_parts))
                 for fx_id, fx_params in tr.effects:
                     fkv = " ".join(
                         f"{k}={_fmt_value(v, rate_f, key=k)}"
                         for k, v in fx_params.items()
                         if v is not None
                     )
-                    lines.append(
+                    seq_lines.append(
                         f"track fx {tr.id} add {fx_id} {fkv}" if fkv else f"track fx {tr.id} add {fx_id}"
                     )
                 for send in tr.sends:
                     sl = f"track send {tr.id} set {send['to']} level={_fmt_value(send['level'], rate_f, key='level')}"
                     if send.get("pre"):
                         sl += " pre=true"
-                    lines.append(sl)
+                    seq_lines.append(sl)
                 if tr.locked:
                     locked_tracks.append(tr.id)
 
@@ -2874,18 +3765,20 @@ class Project:
                         cur_at, cur_dur = live["at"], live["dur"]
                         tgt_at, tgt_dur = frames[clip.id]
                         if live["track"] != clip.track or (tgt_at is not None and cur_at != tgt_at):
-                            lines.append(f"move {clip.id} on={clip.track} at={clip.at}")
+                            seq_lines.append(f"move {clip.id} on={clip.track} at={clip.at}")
                         if tgt_dur is not None and tgt_at is not None and cur_dur != tgt_dur:
-                            lines.append(f"trim {clip.id} out to={tgt_at + tgt_dur}f")
+                            seq_lines.append(f"trim {clip.id} out to={tgt_at + tgt_dur}f")
                         set_parts: list[str] = []
-                        if clip.name:
+                        if clip.name and live.get("name") != clip.name:
                             set_parts.append(f"name={_quote(clip.name)}")
                         if bool(live.get("enabled", True)) != clip.enabled:
                             set_parts.append(f"enabled={'true' if clip.enabled else 'false'}")
                         if clip.role is not None and live.get("role", "foreground") != clip.role:
                             set_parts.append(f"role={clip.role}")
+                        live_prop_values = live.get("prop_values") or {}
+                        live_written = live.get("written") or {}
                         for k, v in clip.props.items():
-                            if v is not None:
+                            if v is not None and not _prop_matches_live(k, v, live_prop_values, live_written, rate_f):
                                 set_parts.append(f"{k}={_fmt_value(v, rate_f, key=k)}")
                         if exact:
                             kept = {k for k, v in clip.props.items() if v is not None}
@@ -2900,7 +3793,7 @@ class Project:
                             if live.get("parent") and not clip.parent:
                                 set_parts.append('parent=""')
                         if set_parts:
-                            lines.append(f"set {clip.id} " + " ".join(set_parts))
+                            seq_lines.append(f"set {clip.id} " + " ".join(set_parts))
                         live_fx: list[str] = list(live["fx_ids"])
                         used_slots: set[int] = set()
                         for fx_id, fx_params in clip.effects:
@@ -2934,13 +3827,13 @@ class Project:
                                         reset_str = "reset=" + ",".join(to_reset)
                                 parts = " ".join(p for p in (reset_str, fkv) if p)
                                 if parts:
-                                    lines.append(f"fx {clip.id} set {matched_idx} {parts}")
+                                    seq_lines.append(f"fx {clip.id} set {matched_idx} {parts}")
                             elif fkv:
-                                lines.append(f"fx {clip.id} add {fx_id} {fkv}")
+                                seq_lines.append(f"fx {clip.id} add {fx_id} {fkv}")
                             else:
-                                lines.append(f"fx {clip.id} add {fx_id}")
+                                seq_lines.append(f"fx {clip.id} add {fx_id}")
                         if clip.speed_val is not None:
-                            lines.append(f"speed {clip.id} {_fmt_speed(clip.speed_val, rate_f)}")
+                            seq_lines.append(f"speed {clip.id} {_fmt_speed(clip.speed_val, rate_f)}")
                         live_masks: set[str] = set(live.get("masks") or ())
                         for mname, mspec in clip.masks:
                             mparts = [f"{mspec['_outline_key']}={mspec['_outline_val']}"]
@@ -2948,7 +3841,7 @@ class Project:
                                 if mk in mspec and mspec[mk] is not None:
                                     mparts.append(f"{mk}={_fmt_value(mspec[mk], rate_f, key=mk)}")
                             mverb = "set" if mname in live_masks else "add"
-                            lines.append(f"mask {clip.id} {mverb} {mname} " + " ".join(mparts))
+                            seq_lines.append(f"mask {clip.id} {mverb} {mname} " + " ".join(mparts))
                     else:
                         if clip.id in retired_ids:
                             raise ValueError(
@@ -2960,9 +3853,9 @@ class Project:
                         )
                         if clip.name:
                             cl += f" name={_quote(clip.name)}"
-                        lines.append(cl)
+                        seq_lines.append(cl)
                         if clip.speed_val is not None:
-                            lines.append(f"speed {clip.id} {_fmt_speed(clip.speed_val, rate_f)}")
+                            seq_lines.append(f"speed {clip.id} {_fmt_speed(clip.speed_val, rate_f)}")
                         # `overwrite` cannot place a clip switched off; a `set` right after does.
                         kv = " ".join(
                             ([] if clip.enabled else ["enabled=false"])
@@ -2974,13 +3867,13 @@ class Project:
                             ]
                         )
                         if kv:
-                            lines.append(f"set {clip.id} {kv}")
+                            seq_lines.append(f"set {clip.id} {kv}")
                         for mname, mspec in clip.masks:
                             mparts = [f"{mspec['_outline_key']}={mspec['_outline_val']}"]
                             for mk in ("closed", "mode", "inverted", "feather", "opacity", "expansion"):
                                 if mk in mspec and mspec[mk] is not None:
                                     mparts.append(f"{mk}={_fmt_value(mspec[mk], rate_f, key=mk)}")
-                            lines.append(f"mask {clip.id} add {mname} " + " ".join(mparts))
+                            seq_lines.append(f"mask {clip.id} add {mname} " + " ".join(mparts))
                         for fx_id, fx_params in clip.effects:
                             if fx_params:
                                 fkv = " ".join(
@@ -2988,29 +3881,29 @@ class Project:
                                     for k, v in fx_params.items()
                                     if v is not None
                                 )
-                                lines.append(f"fx {clip.id} add {fx_id} {fkv}")
+                                seq_lines.append(f"fx {clip.id} add {fx_id} {fkv}")
                             else:
-                                lines.append(f"fx {clip.id} add {fx_id}")
-                    if clip.parent:
+                                seq_lines.append(f"fx {clip.id} add {fx_id}")
+                    if clip.parent and (live is None or live.get("parent") != clip.parent):
                         parent_links.append((clip.id, clip.parent))
 
             for cid, parent_id in parent_links:
-                lines.append(f"set {cid} parent={parent_id}")
+                seq_lines.append(f"set {cid} parent={parent_id}")
             for ids, gid in seq._links:
                 ll = "link " + " ".join(ids)
                 if gid:
                     ll += f" as={gid}"
-                lines.append(ll)
+                seq_lines.append(ll)
             for ids, target in seq._attaches:
-                lines.append("attach " + " ".join(ids) + f" to={target}")
+                seq_lines.append("attach " + " ".join(ids) + f" to={target}")
 
             placed = {clip.id for tid in seq._track_order for clip in seq._tracks[tid].clips}
             for cid in disable_clips:
                 if cid in known_clips and cid not in placed and known_clips[cid].get("enabled", True):
-                    lines.append(f"set {cid} enabled=false")
+                    seq_lines.append(f"set {cid} enabled=false")
             for cid in delete_clips:
                 if cid in known_clips and cid not in placed:
-                    lines.append(f"delete {cid}")
+                    seq_lines.append(f"delete {cid}")
 
             if seq.world is not UNSAID:
                 # A document whose world is still kept in an anchor clip says none itself: the
@@ -3019,10 +3912,10 @@ class Project:
                 legacy = sid in existing["legacy_anchors"]
                 ours = world_lines(seq.world if isinstance(seq.world, dict) else None, 1)
                 if ours and (legacy or ours != world_lines(live_world, 1)):
-                    lines.append("world set" + ours[0].strip()[len("world"):])
-                    lines.extend(line[2:] for line in ours[1:])
+                    seq_lines.append("world set" + ours[0].strip()[len("world"):])
+                    seq_lines.extend(line[2:] for line in ours[1:])
                 elif not ours and (legacy or live_world):
-                    lines.append("world remove")
+                    seq_lines.append("world remove")
 
             for tr_id, _owner, a, b, fx, dur, align, params in seq._transitions:
                 pkv = " ".join(
@@ -3050,7 +3943,7 @@ class Project:
                     tl = f"transition add from={a} to={b} fx={fx} dur={dur} align={align} as={tr_id}"
                 if pkv:
                     tl += " " + pkv
-                lines.append(tl)
+                seq_lines.append(tl)
 
             for mk in seq._markers:
                 mk_id = mk["id"]
@@ -3068,10 +3961,14 @@ class Project:
                     ml += f" note={_quote(mk['note'])}"
                 if mk_id not in known_markers:
                     ml += f" as={mk_id}"
-                lines.append(ml)
+                seq_lines.append(ml)
 
             for tid in locked_tracks:
-                lines.append(f"track set {tid} locked=true")
+                seq_lines.append(f"track set {tid} locked=true")
+
+            if seq_lines:
+                lines.append(f"use {sid}")
+                lines.extend(seq_lines)
 
         return "\n".join(lines) + ("\n" if lines else "")
 

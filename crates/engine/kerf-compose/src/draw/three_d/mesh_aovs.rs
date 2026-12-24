@@ -104,6 +104,17 @@ impl Drawing {
                 let vis = zbuf::visibility(&tris, size);
                 zbuf::surface_aovs(&tris, Some(&packed.canonical), &vis, size, &camera)
             });
+        let mpfh = if sequence.metres_per_frame_height.is_finite()
+            && sequence.metres_per_frame_height > 0.0
+        {
+            sequence.metres_per_frame_height
+        } else {
+            1.0
+        };
+        let metric_out = sequence.frame == kerf_model::world::SpatialFrame::MetricYUp;
+        if metric_out && !packed.tris.is_empty() {
+            convert_surface_aovs_legacy_to_metric(&mut pixels, mpfh);
+        }
         if let Some(env_arc) = sequence.env_cache.as_ref() {
             let world_at = sequence
                 .warp
@@ -116,10 +127,20 @@ impl Drawing {
                 cache.sample_frame(world_at)
             };
             if let Some(sample) = sample {
-                let cam =
-                    physics::env_cache::resolve_env_camera(sequence, &sample, at, self.step, size);
-                let env_aovs =
+                let has_3d_tracks = !packed.tris.is_empty();
+                let cam = physics::env_cache::resolve_env_camera(
+                    sequence,
+                    &sample,
+                    at,
+                    self.step,
+                    size,
+                    has_3d_tracks,
+                );
+                let mut env_aovs =
                     physics::env_cache::render_sim_env_surface_aovs(&sample, cam, size, self.gpu());
+                if !metric_out {
+                    convert_surface_aovs_metric_to_legacy(&mut env_aovs, mpfh);
+                }
                 if packed.tris.is_empty() {
                     pixels = env_aovs;
                 } else {
@@ -145,5 +166,71 @@ impl Drawing {
             }
         }
         crate::MeshAovs { pixels, clips }
+    }
+}
+
+/// Lift covered legacy Y-down frame-height [`SurfaceAovs`] pixels into canonical Metric Y-Up SI
+/// meters (`depth` in meters, `world`/`canonical` lifted via [`kerf_geom::place::legacy_world_to_metric`];
+/// camera-space `normal` and pixel-space `motion` are invariant under orthogonal `diag(1,-1,-1)`).
+fn convert_surface_aovs_legacy_to_metric(aovs: &mut SurfaceAovs, mpfh: f64) {
+    let stride = zbuf::SURFACE_AOV_WORDS;
+    for px in aovs.words.chunks_exact_mut(stride) {
+        if px[12] == zbuf::VIS_EMPTY {
+            continue;
+        }
+        let d = f64::from(f32::from_bits(px[0])) * mpfh;
+        px[0] = (d as f32).to_bits();
+        let w = kerf_geom::place::legacy_world_to_metric(
+            [
+                f64::from(f32::from_bits(px[6])),
+                f64::from(f32::from_bits(px[7])),
+                f64::from(f32::from_bits(px[8])),
+            ],
+            mpfh,
+        );
+        px[6] = (w[0] as f32).to_bits();
+        px[7] = (w[1] as f32).to_bits();
+        px[8] = (w[2] as f32).to_bits();
+        if px[14] & (1 << 9) != 0 {
+            let c = kerf_geom::place::legacy_world_to_metric(
+                [
+                    f64::from(f32::from_bits(px[9])),
+                    f64::from(f32::from_bits(px[10])),
+                    f64::from(f32::from_bits(px[11])),
+                ],
+                mpfh,
+            );
+            px[9] = (c[0] as f32).to_bits();
+            px[10] = (c[1] as f32).to_bits();
+            px[11] = (c[2] as f32).to_bits();
+        }
+    }
+}
+
+/// Project covered Metric Y-Up SI meter [`SurfaceAovs`] pixels into legacy Y-down frame heights
+/// (exact inverse of [`convert_surface_aovs_legacy_to_metric`]).
+fn convert_surface_aovs_metric_to_legacy(aovs: &mut SurfaceAovs, mpfh: f64) {
+    let inv = 1.0 / mpfh;
+    let stride = zbuf::SURFACE_AOV_WORDS;
+    for px in aovs.words.chunks_exact_mut(stride) {
+        if px[12] == zbuf::VIS_EMPTY {
+            continue;
+        }
+        let d = f64::from(f32::from_bits(px[0])) * inv;
+        px[0] = (d as f32).to_bits();
+        let wx = f64::from(f32::from_bits(px[6])) * inv;
+        let wy = -f64::from(f32::from_bits(px[7])) * inv;
+        let wz = -f64::from(f32::from_bits(px[8])) * inv;
+        px[6] = (wx as f32).to_bits();
+        px[7] = (wy as f32).to_bits();
+        px[8] = (wz as f32).to_bits();
+        if px[14] & (1 << 9) != 0 {
+            let cx = f64::from(f32::from_bits(px[9])) * inv;
+            let cy = -f64::from(f32::from_bits(px[10])) * inv;
+            let cz = -f64::from(f32::from_bits(px[11])) * inv;
+            px[9] = (cx as f32).to_bits();
+            px[10] = (cy as f32).to_bits();
+            px[11] = (cz as f32).to_bits();
+        }
     }
 }

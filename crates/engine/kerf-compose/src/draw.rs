@@ -74,6 +74,7 @@ use titles::*;
 
 pub use ids::ID_COLORS;
 pub(crate) use share::{Shared, MOST_SHARING};
+pub(crate) use three_d::physics::env_cache::SimEnvTimelineCache;
 pub use three_d::physics::{ClothReading, SequenceWorldSpec};
 pub use three_d::world::{Form, InDepth, World};
 
@@ -187,6 +188,13 @@ impl Planned {
     /// The `kerf-sim` world of the program's sequence, from its clips that take part in one.
     pub(crate) fn world_spec(&self) -> Option<SequenceWorldSpec> {
         self.world_spec_of(&self.sequences[0])
+    }
+
+    /// Single shared Layer-1 [`SimEnvTimelineCache`] of the program's top sequence, if declared.
+    pub(crate) fn env_cache(&self) -> Option<Arc<std::sync::Mutex<SimEnvTimelineCache>>> {
+        self.sequences
+            .first()
+            .and_then(|seq| seq.env_cache.as_ref().map(Arc::clone))
     }
 
     fn world_spec_of(&self, plan: &SequencePlan) -> Option<SequenceWorldSpec> {
@@ -621,6 +629,13 @@ impl Drawing {
     /// drawing `me` of them.
     pub fn share_with(&mut self, shared: Arc<Shared>, me: usize) {
         self.sharing = Some(Sharing { shared, me });
+    }
+
+    /// Pointer identity of the top sequence's shared `Arc<Mutex<SimEnvTimelineCache>>`.
+    pub fn env_cache_ptr(&self) -> Option<usize> {
+        self.sequences
+            .first()
+            .and_then(|seq| seq.env_cache.as_ref().map(|arc| Arc::as_ptr(arc) as usize))
     }
 
     /// A clear picture of `w` by `h`: one kept, or a new one.

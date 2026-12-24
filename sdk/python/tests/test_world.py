@@ -3846,6 +3846,475 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             w.add_rod("r_bad_pin", points=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], pinned_nodes=(-1,))
 
+    @staticmethod
+    def _write_box_glb(path: Path, size: tuple[float, float, float], center: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> Path:
+        hx, hy, hz = size[0] * 0.5, size[1] * 0.5, size[2] * 0.5
+        cx, cy, cz = center
+        corners = [
+            (cx - hx, cy - hy, cz - hz),
+            (cx + hx, cy - hy, cz - hz),
+            (cx + hx, cy + hy, cz - hz),
+            (cx - hx, cy + hy, cz - hz),
+            (cx - hx, cy - hy, cz + hz),
+            (cx + hx, cy - hy, cz + hz),
+            (cx + hx, cy + hy, cz + hz),
+            (cx - hx, cy + hy, cz + hz),
+        ]
+        tris = [
+            (0, 1, 2), (0, 2, 3),
+            (4, 6, 5), (4, 7, 6),
+            (0, 4, 5), (0, 5, 1),
+            (2, 6, 7), (2, 7, 3),
+            (1, 5, 6), (1, 6, 2),
+            (0, 3, 7), (0, 7, 4),
+        ]
+        return flat_model(corners, tris).save(path)
+
+    def test_wave3_world_object_to_world_from_world_and_add_scene3d_frame_aware(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kerf_w3_frame_") as td:
+            glb = self._write_box_glb(Path(td) / "crate.glb", size=(0.6, 0.4, 0.2), center=(0.1, 0.2, 0.3))
+
+            # 1. Canonical metric_y_up: identity basis with glTF (no Y/Z flip), native metric scale when height=None.
+            w_metric = World(size=(320, 180), fps=30.0, duration_s=1.0, out_dir=Path(td) / "m")
+            self.assertEqual(w_metric.frame, "metric_y_up")
+            obj = w_metric.add_scene3d("crate", glb, pos=(1.0, 2.0, -3.0))
+            self.assertAlmostEqual(obj.tall_world, 0.4, places=6)
+            for got, want in zip(obj.bbox_min, (0.7, 1.8, -3.1)):
+                self.assertAlmostEqual(got, want, places=6)
+            for got, want in zip(obj.bbox_max, (1.3, 2.2, -2.9)):
+                self.assertAlmostEqual(got, want, places=6)
+
+            # Top-right-front corner in glTF (+X, +Y, +Z from middle=(0.1, 0.2, 0.3)) stays (+X, +Y, +Z) in metric_y_up.
+            corner_gltf = (0.4, 0.4, 0.4)
+            corner_w = obj.to_world(corner_gltf)
+            for got, want in zip(corner_w, (1.3, 2.2, -2.9)):
+                self.assertAlmostEqual(got, want, places=5)
+            self.assertGreater(corner_w[1], 2.0)  # +Y up preserved (no flip)
+            self.assertGreater(corner_w[2], -3.0)  # +Z preserved (no flip)
+            for got, want in zip(obj.from_world(corner_w), corner_gltf):
+                self.assertAlmostEqual(got, want, places=6)
+
+            # Explicit height + scale + rotation + animated offset_se3 round-trips cleanly in metric_y_up.
+            obj_rot = w_metric.add_scene3d("crate_rot", glb, pos=(0.5, 1.0, -2.0), rot=(15.0, 45.0, -20.0), height=0.8)
+            obj_rot.set_scale(1.5)
+            obj_rot.offset_se3(0.2, 0.5, -0.4, rx=10.0, ry=-30.0, at=0.5)
+            rng = random.Random(42)
+            for _ in range(25):
+                p = (rng.uniform(-2.0, 2.0), rng.uniform(-2.0, 2.0), rng.uniform(-2.0, 2.0))
+                t = rng.uniform(0.0, 1.0)
+                back = obj_rot.from_world(obj_rot.to_world(p, t=t), t=t)
+                for got, want in zip(back, p):
+                    self.assertAlmostEqual(got, want, places=6)
+
+            # 2. Legacy legacy_y_down: keeps default height=0.35 and gltf_to_world Y/Z flip.
+            w_leg = World(frame="legacy_y_down", size=(320, 180), fps=30.0, duration_s=1.0, out_dir=Path(td) / "l")
+            obj_leg = w_leg.add_scene3d("crate", glb, pos=(1.0, 2.0, -3.0))
+            self.assertAlmostEqual(obj_leg.tall_world, 0.35, places=6)
+            leg_corner = obj_leg.to_world(corner_gltf)
+            # glTF +Y up flips to -Y in legacy_y_down; glTF +Z flips to -Z.
+            self.assertLess(leg_corner[1], 2.0)
+            self.assertLess(leg_corner[2], -3.0)
+            for got, want in zip(obj_leg.from_world(leg_corner), corner_gltf):
+                self.assertAlmostEqual(got, want, places=6)
+
+    def test_wave3_set_collider_and_set_cloth_unified_with_physics_domains(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kerf_w3_col_") as td:
+            glb = self._write_box_glb(Path(td) / "crate.glb", size=(0.6, 0.2, 0.4))
+            w = World(size=(320, 180), fps=60.0, duration_s=1.0, out_dir=Path(td) / "w")
+            obj = w.add_scene3d("crate", glb, pos=(0.2, 1.0, -0.3))
+            self.assertIsNone(w.physics)
+
+            # 1. set_collider("dynamic") mirrors into _physics_domains with inferred metric AABB box.
+            obj.set_collider("dynamic", mass=2.5, restitution=0.3, friction=0.6)
+            self.assertEqual(len(w.physics_domains), 1)
+            dom = w.physics_domains[0]
+            self.assertEqual(dom["kind"], "body")
+            self.assertEqual(dom["id"], "crate")
+            self.assertFalse(dom["is_static"])
+            self.assertEqual(dom["shape"], "box:0.3,0.1,0.2")
+            self.assertEqual(dom["mass"], 2.5)
+            self.assertEqual(dom["pos"], [0.2, 1.0, -0.3])
+
+            # Pose and scale edits resync mirrored body in-place with zero duplicates.
+            obj.set_pose(0.5, 1.5, -0.1)
+            obj.set_scale(2.0)
+            self.assertEqual(len(w.physics_domains), 1)
+            self.assertEqual(w.physics_domains[0]["pos"], [0.5, 1.5, -0.1])
+            self.assertEqual(w.physics_domains[0]["shape"], "box:0.6,0.2,0.4")
+
+            # Re-calling set_collider updates in place (static / explicit collider), never duplicates.
+            obj.set_collider("static", restitution=0.1, friction=0.9)
+            self.assertEqual(len(w.physics_domains), 1)
+            self.assertTrue(w.physics_domains[0]["is_static"])
+            obj.set_collider("dynamic", collider=kpy.Collider.sphere(0.25), mass=3.0)
+            self.assertEqual(len(w.physics_domains), 1)
+            self.assertEqual(w.physics_domains[0]["shape"], "sphere:0.25")
+            self.assertFalse(w.physics_domains[0]["is_static"])
+
+            # Removing collider via "none" or None clears the mirrored entry and leaves w.physics=None.
+            obj.set_collider("none")
+            self.assertEqual(w.physics_domains, [])
+            self.assertIsNone(w.physics)
+            obj.set_collider("static")
+            self.assertEqual(len(w.physics_domains), 1)
+            obj.set_collider(None)
+            self.assertEqual(w.physics_domains, [])
+            self.assertIsNone(w.physics)
+
+            # Coexistence with explicit add_rigid: no duplicate body, preserves vel + explicit collider.
+            w.add_rigid(
+                "crate",
+                pos=(0.5, 1.5, -0.1),
+                vel=(1.5, 0.0, -0.25),
+                mass=3.0,
+                collider=kpy.Collider.capsule(0.1, 0.4),
+            )
+            obj.set_collider("dynamic", mass=4.0)
+            self.assertEqual(len(w.physics_domains), 1)
+            self.assertEqual(w.physics_domains[0]["shape"], "capsule:0.1,0.4")
+            self.assertEqual(w.physics_domains[0]["vel"], [1.5, 0.0, -0.25])
+            self.assertEqual(w.physics_domains[0]["mass"], 4.0)
+
+            # 2. set_cloth mirrors a cloth domain with valid Geo graph + pin indices, upserting cleanly.
+            curtain = w.add_scene3d("curtain", glb, pos=(0.0, 1.2, 0.0))
+            curtain.set_cloth(stretch=16.0, bending=0.004, cloth_pin="corners", use_ipc=True, self_collision=True)
+            cloths = [d for d in w.physics_domains if d["id"] == "curtain"]
+            self.assertEqual(len(cloths), 1)
+            self.assertEqual(cloths[0]["kind"], "cloth")
+            self.assertEqual(cloths[0]["stretch"], 16.0)
+            self.assertEqual(cloths[0]["bend"], 0.004)
+            self.assertTrue(cloths[0]["ipc"])
+            self.assertTrue(cloths[0]["self_collision"])
+            self.assertEqual(cloths[0]["pins"], [0, 4])
+            self.assertIn("nodes", cloths[0]["graph"])
+
+            curtain.set_cloth(cloth_pin="top")
+            cloths = [d for d in w.physics_domains if d["id"] == "curtain"]
+            self.assertEqual(len(cloths), 1)
+            self.assertEqual(cloths[0]["pins"], [0, 1, 2, 3, 4])
+
+            # add_scene3d(..., physics="static") also mirrors cleanly on creation.
+            pad = w.add_scene3d("pad", glb, pos=(0.0, 0.1, 0.0), physics="static")
+            pads = [d for d in w.physics_domains if d["id"] == "pad"]
+            self.assertEqual(len(pads), 1)
+            self.assertTrue(pads[0]["is_static"])
+            self.assertEqual(pad.physics, "static")
+
+            # Verify serialized PhysicsSystem carries all 3 mirrored domains with zero duplicates.
+            ids = [d["id"] for d in w.physics_domains]
+            self.assertEqual(ids, ["crate", "curtain", "pad"])
+            from kpy.project import _physics_lines
+
+            phys_text = "\n".join(_physics_lines(w.physics, 2))
+            self.assertIn("body crate ", phys_text)
+            self.assertIn("cloth curtain ", phys_text)
+            self.assertIn("body pad ", phys_text)
+            self.assertIn("static=true", phys_text)
+            try:
+                _find_kerf_bin()
+            except (FileNotFoundError, kpy.EngineUnavailable):
+                pass
+            else:
+                env_params = w.to_env().build_create_params()
+                env_doc = env_params["doc"]
+                self.assertEqual(env_doc.count("body crate "), 1)
+                self.assertEqual(env_doc.count("cloth curtain "), 1)
+                self.assertEqual(env_doc.count("body pad "), 1)
+
+            # Switching curtain from cloth -> static -> none leaves no stale cloth domain.
+            curtain.set_collider("static")
+            self.assertEqual([d["kind"] for d in w.physics_domains if d["id"] == "curtain"], ["body"])
+            curtain.set_collider(None)
+            self.assertEqual([d for d in w.physics_domains if d["id"] == "curtain"], [])
+
+    def test_wave3_world_json_schema_sync_load_and_to_edit_script_strict_idempotency(self) -> None:
+        """Pure-Python verification of `legacy.rs::world_json()` schema compatibility (including
+        alphabetical `GeoGraphSpec` keys + `null` optional fields, `f32`-widened colors, and
+        `ground_y=None`) across `World.load()`, `sync_from_project()`, and strictly idempotent
+        `to_edit_script(existing_doc=...) == ""`."""
+        from kpy import project as kproj
+
+        box_geo = kpy.Geo.box(size=(0.2, 0.2, 0.2), divs=(1, 1, 1))
+        grid_geo = kpy.Geo.grid(0.4, 0.4, 3, 3)
+
+        with tempfile.TemporaryDirectory(prefix="kerf_w3_idem_") as td:
+            root = Path(td) / "world"
+            glb = self._write_box_glb(Path(td) / "prop.glb", size=(0.4, 0.4, 0.4))
+            w = (
+                World(
+                    size=(320, 180),
+                    fps=60.0,
+                    duration_s=1.0,
+                    out_dir=root,
+                    clock_strata=kpy.ClockStrata(60, 240, 48_000, 96_000),
+                    gravity=(0.0, -3.72, 0.0),
+                    ground_y=None,
+                    substeps=8,
+                )
+                .add_rigid(
+                    "crate",
+                    pos=(0.2, 0.9, -0.1),
+                    vel=(0.5, 0.0, -0.2),
+                    omega=(0.0, 1.0, 0.0),
+                    mass=2.0,
+                    collider=kpy.Collider.capsule(0.08, 0.4),
+                    color=(0.75, 0.35, 0.22),
+                )
+                .add_fluid(
+                    "plume",
+                    dims=(10, 12, 10),
+                    voxel_size=0.08,
+                    origin=(-0.4, 0.0, -0.4),
+                    advection=kpy.FluidAdvection.covector_flow_map(6),
+                    turbulence=kpy.FluidTurbulence.wave_packet_sgs(0.22, 1e-4, 0.05),
+                    open_top=False,
+                    use_mgpcg=False,
+                    density_dissipation=0.02,
+                    temperature_cooling=0.05,
+                    field_wrangle="vec4(0.0, 1.0, 0.0, 0.0)",
+                )
+                .add_mpm(
+                    "snow",
+                    box_geo,
+                    material=kpy.MpmSnow(),
+                    dims=(8, 8, 8),
+                    voxel_size=0.05,
+                    particle_spacing=0.025,
+                    initial_velocity=(1.0, 0.0, 0.0),
+                    integrator=kpy.MpmIntegrator.implicit_cg(48, 1e-5),
+                    flip_ratio=0.95,
+                    boundary_friction=0.1,
+                    cfl=0.4,
+                )
+                .add_cloth(
+                    "silk",
+                    grid_geo,
+                    use_ipc=True,
+                    pinned_vertices=(0, 2),
+                    area_density=0.35,
+                    contact_margin=0.005,
+                    self_collision=True,
+                )
+                .add_port("p0", "crate", "plume", kind="fluid_structure", z0=120.0, substeps=4)
+                .add_sensor("cam0", kind="camera", pos=(0.0, 1.0, 2.5), size=(64, 48), fov=50.0)
+                .add_emitter("smoke0", kind="fluid_smoke", pos=(0.0, 0.2, 0.0), intensity=2.0, radius=0.15)
+            )
+            w.add_scene3d("hero", glb, pos=(0.0, 0.5, -1.0))
+            w.add_title("ttl", "Wave 3", pos=(0.0, 1.2, -1.0), size=0.08, color="#ffcc00")
+            w.add_light("key", kind="point", pos=(1.0, 2.0, 1.0), intensity=1.5)
+
+            # Build a synthetic `kerf check --view` matching `crates/core/kerf-lang/src/legacy.rs::world_json()`
+            # with NO `lines` fallback, Rust-sorted GeoGraphSpec keys + null optional fields, and f32-widened color.
+            rust_world_json = {
+                "frame": "metric_y_up",
+                "clock_strata": {"optical_hz": 60, "macro_hz": 240, "acoustic_hz": 48000, "micro_hz": 96000},
+                "physics": {
+                    "gravity": [0.0, -3.72, 0.0],
+                    "ground_y": None,
+                    "substeps": 8,
+                    "domains": [
+                        {
+                            "kind": "body",
+                            "id": "crate",
+                            "pos": [0.2, 0.9, -0.1],
+                            "q_wxyz": [1.0, 0.0, 0.0, 0.0],
+                            "vel": [0.5, 0.0, -0.2],
+                            "omega": [0.0, 1.0, 0.0],
+                            "mass": 2.0,
+                            "restitution": 0.2,
+                            "friction": 0.5,
+                            "shape": "capsule:0.08,0.4",
+                            "color": [0.75, struct.unpack("<f", struct.pack("<f", 0.35))[0], struct.unpack("<f", struct.pack("<f", 0.22))[0]],
+                            "is_static": False,
+                        },
+                        {
+                            "kind": "fluid",
+                            "id": "plume",
+                            "dims": [10, 12, 10],
+                            "voxel": 0.08,
+                            "origin": [-0.4, 0.0, -0.4],
+                            "buoyancy": 1.5,
+                            "vorticity": 0.2,
+                            "advection": "covector_flow_map:6",
+                            "turbulence": "wave_packet_sgs:0.22,0.0001,0.05",
+                            "open_top": False,
+                            "use_mgpcg": False,
+                            "density_dissipation": 0.02,
+                            "temperature_cooling": 0.05,
+                            "wrangle": "vec4(0.0, 1.0, 0.0, 0.0)",
+                        },
+                        {
+                            "kind": "mpm",
+                            "id": "snow",
+                            "material": "snow:140000,0.2,0.025,0.0075,10",
+                            "dims": [8, 8, 8],
+                            "voxel": 0.05,
+                            "origin": [0.0, 0.0, 0.0],
+                            "density": 1000.0,
+                            "particle_spacing": 0.025,
+                            "initial_velocity": [1.0, 0.0, 0.0],
+                            "integrator": "implicit_cg:48,0.00001",
+                            "flip_ratio": 0.95,
+                            "boundary_friction": 0.1,
+                            "cfl": 0.4,
+                            "graph": {
+                                "nodes": [{"divs": [1, 1, 1], "id": "n0", "op": "seed_box", "size": [0.2, 0.2, 0.2], "group": None}],
+                                "output": "n0",
+                            },
+                        },
+                        {
+                            "kind": "cloth",
+                            "id": "silk",
+                            "stretch": 10.0,
+                            "bend": 0.1,
+                            "damping": 0.02,
+                            "ipc": True,
+                            "pins": [0, 2],
+                            "area_density": 0.35,
+                            "contact_margin": 0.005,
+                            "self_collision": True,
+                            "graph": {
+                                "nodes": [{"cols": 3, "depth": 0.4, "id": "n0", "op": "seed_grid", "rows": 3, "width": 0.4}],
+                                "output": "n0",
+                            },
+                        },
+                    ],
+                    "ports": [{"id": "p0", "a": "crate", "b": "plume", "kind": "fluid_structure", "z0": 120.0, "substeps": 4}],
+                    "sensors": [{"id": "cam0", "kind": "camera", "pos": [0.0, 1.0, 2.5], "q_wxyz": [1.0, 0.0, 0.0, 0.0], "width": 64, "height": 48, "fov": 50.0}],
+                    "emitters": [{"id": "smoke0", "kind": "fluid_smoke", "pos": [0.0, 0.2, 0.0], "vel": [0.0, 0.0, 0.0], "intensity": 2.0, "radius": 0.15}],
+                },
+            }
+
+            # Verify `_meta_of_world` + `world_lines` produce identical lines for Python dict and Rust `world_json`.
+            meta = kw._meta_of_world(rust_world_json)
+            self.assertEqual(meta["frame"], "metric_y_up")
+            self.assertEqual(meta["clock_strata"], {"optical_hz": 60, "macro_hz": 240, "acoustic_hz": 48000, "micro_hz": 96000})
+            self.assertIsNone(meta["physics"]["ground_y"])
+            self.assertEqual(
+                kproj.world_lines(
+                    {"frame": w.frame, "clock_strata": w.clock_strata.to_dict(), "physics": w.physics}, 1
+                ),
+                kproj.world_lines(rust_world_json, 1),
+            )
+
+            # Pure-Python `Project.to_edit_script` idempotency against `legacy.rs::world_json()` (no `lines`).
+            proj_check = kproj.Project("w3_check", dir=root, rate=60, size=(320, 180))
+            seq_check = proj_check.sequence("main")
+            seq_check.world = {"frame": w.frame, "clock_strata": w.clock_strata.to_dict(), "physics": w.physics}
+            seq_check.camera("cam", track="CAM", at="0f", dur="61f", x=0.0, y=0.0, z=0.0, pan=0.0, tilt=0.0, roll=0.0, fov=40.0, geodesic=True)
+            synthetic_view = {
+                "media": [],
+                "retired": [],
+                "lines": [],
+                "sequences": [
+                    {
+                        "id": "main",
+                        "fps": 60.0,
+                        "width": 320,
+                        "height": 180,
+                        "world": rust_world_json,
+                        "tracks": [
+                            {
+                                "id": "CAM",
+                                "clips": [
+                                    {
+                                        "id": "cam",
+                                        "kind": "generator",
+                                        "fx": "camera",
+                                        "startFrame": 0,
+                                        "durationFrames": 61,
+                                        "enabled": True,
+                                        "props": {
+                                            "x": 0.0,
+                                            "y": 0.0,
+                                            "z": 0.0,
+                                            "pan": 0.0,
+                                            "tilt": 0.0,
+                                            "roll": 0.0,
+                                            "fov": 40.0,
+                                            "geodesic": True,
+                                        },
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+            with (
+                mock.patch.object(kproj, "_read_document_lenient", return_value=(synthetic_view, None)),
+                mock.patch.object(kproj, "_frames_on_clock", return_value=[(0, 61)]),
+            ):
+                self.assertEqual(proj_check.to_edit_script(existing_doc="kerf 1\n"), "")
+
+            # Verify `_sync_parsed(..., fresh=False, sync_world=True)` upgrades a legacy world cleanly.
+            legacy_target = World(frame="legacy_y_down", size=(320, 180), fps=60.0, duration_s=1.0, out_dir=Path(td) / "sync_tgt")
+            legacy_target._sync_parsed(
+                {"rate": 60.0, "size": (320, 180), "duration_s": 1.0, "clips": {}, "clip_order": [], "world": rust_world_json},
+                base_dir=root,
+                fresh=False,
+                sync_world=True,
+            )
+            self.assertEqual(legacy_target.frame, "metric_y_up")
+            self.assertEqual(legacy_target.clock_strata, kpy.ClockStrata(60, 240, 48_000, 96_000))
+            self.assertEqual(legacy_target.gravity, (0.0, -3.72, 0.0))
+            self.assertIsNone(legacy_target.ground_y)
+            self.assertEqual(legacy_target.substeps, 8)
+            self.assertEqual([d["id"] for d in legacy_target.physics_domains], ["crate", "plume", "snow", "silk"])
+            self.assertEqual(len(legacy_target.physics_ports), 1)
+            self.assertEqual(len(legacy_target.physics_sensors), 1)
+            self.assertEqual(len(legacy_target.physics_emitters), 1)
+
+            # Syncing from a clip-only document (world=None) must NOT downgrade frame or drop clock_strata/physics.
+            legacy_target._sync_parsed(
+                {"rate": 60.0, "size": (320, 180), "duration_s": 1.0, "clips": {}, "clip_order": [], "world": None},
+                base_dir=root,
+                fresh=False,
+                sync_world=True,
+            )
+            self.assertEqual(legacy_target.frame, "metric_y_up")
+            self.assertEqual(legacy_target.clock_strata, kpy.ClockStrata(60, 240, 48_000, 96_000))
+            self.assertEqual(len(legacy_target.physics_domains), 4)
+
+            # End-to-end check with real `kerf` binary when available.
+            try:
+                _find_kerf_bin()
+            except (FileNotFoundError, kpy.EngineUnavailable):
+                return
+
+            doc_path = w.save()
+            saved = doc_path.read_text(encoding="utf-8")
+
+            # 1. Strict idempotency: re-exporting an unchanged metric_y_up world yields `""`.
+            self.assertEqual(w.to_edit_script(existing_doc=saved), "")
+            self.assertEqual(w.to_edit_script(existing_doc=doc_path), "")
+
+            # 2. World.load() preserves frame, clock_strata (4-stratum), ground_y=None, and all physics.
+            reloaded = World.load(root)
+            self.assertEqual(reloaded.frame, "metric_y_up")
+            self.assertEqual(reloaded.clock_strata, kpy.ClockStrata(60, 240, 48_000, 96_000))
+            self.assertEqual(reloaded.gravity, (0.0, -3.72, 0.0))
+            self.assertIsNone(reloaded.ground_y)
+            self.assertEqual(reloaded.substeps, 8)
+            self.assertEqual([d["id"] for d in reloaded.physics_domains], ["crate", "plume", "snow", "silk"])
+            self.assertEqual(reloaded.to_kerf(), saved)
+            self.assertEqual(reloaded.to_edit_script(existing_doc=saved), "")
+
+            # 3. sync_from_project() on full document preserves/updates frame, clock_strata, and physics.
+            synced = World(frame="legacy_y_down", size=(320, 180), fps=60.0, duration_s=1.0, out_dir=Path(td) / "synced")
+            synced.sync_from_project(doc_path)
+            self.assertEqual(synced.frame, "metric_y_up")
+            self.assertEqual(synced.clock_strata, kpy.ClockStrata(60, 240, 48_000, 96_000))
+            self.assertIsNone(synced.ground_y)
+            self.assertEqual([d["id"] for d in synced.physics_domains], ["crate", "plume", "snow", "silk"])
+
+            # Mutating one title property emits a minimal edit script (only that clip, no `world set`).
+            reloaded.obj("ttl").opacity = 0.5
+            diff_script = reloaded.to_edit_script(existing_doc=saved)
+            self.assertIn("set ttl opacity=0.5", diff_script)
+            self.assertNotIn("world set", diff_script)
+            self.assertNotIn("set cam ", diff_script)
+
 
 if __name__ == "__main__":
     unittest.main()

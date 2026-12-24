@@ -270,38 +270,60 @@ impl kerf_world::backend::AovRenderBackend for WgpuAovRenderBackend {
         req: &kerf_world::backend::MeshAovSceneRequest<'_>,
     ) -> Option<kerf_world::backend::MeshAovFrameOutput> {
         let gpu = kerf_gpu::shared()?;
-        let w = req.camera.width.max(1);
-        let h = req.camera.height.max(1);
-        let packed = pack_env_scene_tris(req);
-        let surface_aovs = if packed.tris.is_empty() {
-            empty_surface_aovs(w as usize, h as usize)
-        } else {
-            let mut frame = gpu.frame();
-            let binned = frame.bin_meshes(
-                &packed.tris,
-                kerf_gpu::depth::RASTER_MOTION_STRIDE,
-                (w, h),
-                (packed.tile_shift, packed.max_nodes),
-                None,
-                &[],
-            )?;
-            let aovs = frame.vis_emit_aovs(&binned, None, &packed.camera)?;
-            frame.read_surface_aovs(&aovs)?
-        };
-        Some(shade_env_surface_aovs(
-            req,
-            &surface_aovs,
-            &packed.packed_to_src,
-        ))
+        let (surface_aovs, packed_to_src) = rasterize_env_scene_aovs(req, Some(gpu));
+        Some(shade_env_surface_aovs(req, &surface_aovs, &packed_to_src))
     }
 }
 
-pub(super) struct PackedEnvScene {
-    pub(super) tris: Vec<f32>,
-    pub(super) packed_to_src: Vec<usize>,
+/// Rasterize a Metric Y-Up [`kerf_world::backend::MeshAovSceneRequest`] into lossless
+/// [`kerf_raster::zbuf::SurfaceAovs`] on GPU when `gpu` is available, falling back to the
+/// deterministic CPU visibility rasterizer otherwise.
+pub(crate) fn rasterize_env_scene_aovs(
+    req: &kerf_world::backend::MeshAovSceneRequest<'_>,
+    gpu: Option<&kerf_gpu::Gpu>,
+) -> (kerf_raster::zbuf::SurfaceAovs, Vec<usize>) {
+    let w = req.camera.width.max(1);
+    let h = req.camera.height.max(1);
+    let packed = pack_env_scene_tris(req);
+    if packed.tris.is_empty() {
+        return (
+            empty_surface_aovs(w as usize, h as usize),
+            packed.packed_to_src,
+        );
+    }
+    if let Some(gpu) = gpu {
+        let mut frame = gpu.frame();
+        if let Some(binned) = frame.bin_meshes(
+            &packed.tris,
+            kerf_gpu::depth::RASTER_MOTION_STRIDE,
+            (w, h),
+            (packed.tile_shift, packed.max_nodes),
+            None,
+            &[],
+        ) && let Some(aovs) = frame.vis_emit_aovs(&binned, None, &packed.camera)
+            && let Some(read) = frame.read_surface_aovs(&aovs)
+        {
+            return (read, packed.packed_to_src);
+        }
+    }
+    let tris = kerf_raster::zbuf::RasterTris {
+        tris: &packed.tris,
+        stride: kerf_gpu::depth::RASTER_MOTION_STRIDE as usize,
+        materials: &[],
+        textures: &[],
+    };
+    let size = (w as usize, h as usize);
+    let vis = kerf_raster::zbuf::visibility(&tris, size);
+    let aovs = kerf_raster::zbuf::surface_aovs(&tris, None, &vis, size, &packed.camera);
+    (aovs, packed.packed_to_src)
+}
+
+pub(crate) struct PackedEnvScene {
+    pub(crate) tris: Vec<f32>,
+    pub(crate) packed_to_src: Vec<usize>,
     tile_shift: u32,
     max_nodes: u32,
-    pub(super) camera: kerf_raster::zbuf::SurfaceCamera,
+    pub(crate) camera: kerf_raster::zbuf::SurfaceCamera,
 }
 
 #[derive(Clone, Copy)]
@@ -612,7 +634,7 @@ pub(super) fn pack_env_scene_tris(
     }
 }
 
-pub(super) fn shade_env_surface_aovs(
+pub(crate) fn shade_env_surface_aovs(
     req: &kerf_world::backend::MeshAovSceneRequest<'_>,
     surface_aovs: &kerf_raster::zbuf::SurfaceAovs,
     packed_to_src: &[usize],

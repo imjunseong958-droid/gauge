@@ -178,7 +178,7 @@ const UNSEEN: &[&str] = &[
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RunInput {
-    /// Python source to save as `scripts/<name>.py` and run. `import kpy` (`Scene3D`, `Material`, `Project`, `World`, `Kernel`, `Transition`, `kpy.solve`, `kpy.posterior`, `kpy.show_image`) is available (`observe(op="catalog", help="python")`).
+    /// Python source to save as `scripts/<name>.py` and run. `import kpy` (`Scene3D`, `Material`, `Project`, `World`, `Geo`, `Kernel`, `Transition`, `kpy.solve`, `kpy.show_image`) is available (`observe(op="catalog", help="python")`).
     script: Option<String>,
     /// Instead of `script`: a `.py` file already in the project (relative path) to run.
     file: Option<String>,
@@ -195,7 +195,7 @@ struct RunInput {
 
 pub(super) fn metadata() -> (&'static str, Value, ToolAnnotations) {
     (
-        "Run a sandboxed Python authoring script with the `kpy` SDK in the project folder: procedural 3D `.glb` scenes (`Scene3D`), authored 4D scenes (`World`), math-computed filters/transitions (`Kernel`/`Transition`), Rust solvers (`kpy.solve`), Posterior v2 (`kpy.posterior`), inline visual inspection (`kpy.show_image`), and atomic CAS proposals (`Project.submit()` / `World.submit()`). Returns exit status, stdout/stderr, `wrote`, `sandbox`, optional inline `images`, and automatically collected `proposals` + `casAttachments`. Runs in `auto` mode; otherwise nothing is written and the user is asked (`asked`). See `observe` `catalog` `help: \"python\"`.",
+        "Run a sandboxed Python authoring script with the `kpy` SDK in the project folder: procedural 3D `.glb` scenes (`Scene3D`), unified 4D worlds & physics (`World`), math-computed filters/transitions (`Kernel`/`Transition`), Rust solvers (`kpy.solve`), offline `.kpb2` packing (`Project.pack_kpb2()`), inline visual inspection (`kpy.show_image`), and atomic CAS proposals (`Project.submit()` / `World.submit()`). Returns exit status, stdout/stderr, `wrote`, `sandbox`, optional inline `images`, and automatically collected `proposals` + `casAttachments`. Runs in `auto` mode; otherwise nothing is written and the user is asked (`asked`). See `observe` `catalog` `help: \"python\"`.",
         input_schema::<RunInput>(),
         ToolAnnotations {
             read_only_hint: Some(false),
@@ -1554,20 +1554,12 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../sdk/python/kpy/music.py"),
     ),
     (
-        "kpy/posterior.py",
-        include_str!("../../../../sdk/python/kpy/posterior.py"),
-    ),
-    (
         "kpy/project.py",
         include_str!("../../../../sdk/python/kpy/project.py"),
     ),
     (
         "kpy/sfx.py",
         include_str!("../../../../sdk/python/kpy/sfx.py"),
-    ),
-    (
-        "kpy/sim.py",
-        include_str!("../../../../sdk/python/kpy/sim.py"),
     ),
     (
         "kpy/solve.py",

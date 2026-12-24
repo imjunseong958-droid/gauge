@@ -753,19 +753,189 @@ def _world_said(value: Any) -> str:
     return _quote(str(value))
 
 
+def _physics_pose_fields(pose: Any) -> str:
+    """Format a `physics` entry SE(3) pose with `pos=x,y,z q=w,x,y,z` (matches `kerf-lang/src/world/physics.rs`)."""
+    if isinstance(pose, dict):
+        pos = pose.get("pos") or pose.get("trans") or (0.0, 0.0, 0.0)
+        q = pose.get("q_wxyz") or pose.get("quat_wxyz") or pose.get("q") or (1.0, 0.0, 0.0, 0.0)
+    else:
+        pos = (0.0, 0.0, 0.0)
+        q = (1.0, 0.0, 0.0, 0.0)
+    return f"pos={_world_nums(pos)} q={_world_nums(q)}"
+
+
+def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
+    """Serialize a `PhysicsSystem` dict verbatim to `kerf-lang/src/world/physics.rs` lines."""
+    p1 = "  " * depth
+    p2 = "  " * (depth + 1)
+    gravity = phys.get("gravity", (0.0, -9.81, 0.0))
+    substeps = max(1, int(phys.get("substeps", 4)))
+    head = f"{p1}physics gravity={_world_nums(gravity)}"
+    if phys.get("ground_y") is not None:
+        head += f" ground={_world_num(phys['ground_y'])}"
+    head += f" substeps={substeps}"
+    lines = [head]
+
+    def _gj(graph: Any) -> str:
+        if isinstance(graph, str):
+            return _quote(graph)
+        if hasattr(graph, "to_graph_spec"):
+            graph = graph.to_graph_spec()
+        return _quote(json.dumps(graph, separators=(",", ":"), allow_nan=False))
+
+    for d in phys.get("domains") or []:
+        kind = str(d["kind"])
+        did = _world_name(str(d["id"]))
+        if kind == "body":
+            static_str = "true" if d.get("is_static") else "false"
+            lines.append(
+                f"{p2}body {did} {_physics_pose_fields(d)} vel={_world_nums(d.get('vel', (0.0, 0.0, 0.0)))}"
+                f" omega={_world_nums(d.get('omega', (0.0, 0.0, 0.0)))} mass={_world_num(d.get('mass', 1.0))}"
+                f" restitution={_world_num(d.get('restitution', 0.2))} friction={_world_num(d.get('friction', 0.5))}"
+                f" shape={_quote(str(d['shape']))} color={_world_nums(d.get('color', (0.75, 0.35, 0.22)))}"
+                f" static={static_str}"
+            )
+        elif kind == "fracture":
+            lines.append(
+                f"{p2}fracture {did} density={_world_num(d.get('density', 2400.0))}"
+                f" glue={_world_num(d.get('glue', 50.0))} restitution={_world_num(d.get('restitution', 0.2))}"
+                f" friction={_world_num(d.get('friction', 0.5))} graph={_gj(d['graph'])}"
+            )
+        elif kind == "cloth":
+            ipc_str = "true" if d.get("ipc") else "false"
+            line = (
+                f"{p2}cloth {did} stretch={_world_num(d.get('stretch', 10.0))}"
+                f" bend={_world_num(d.get('bend', 0.1))} damping={_world_num(d.get('damping', 0.02))}"
+                f" ipc={ipc_str}"
+            )
+            pins = d.get("pins") or ()
+            if pins:
+                line += " pins=" + ",".join(str(int(v)) for v in pins)
+            line += f" graph={_gj(d['graph'])}"
+            lines.append(line)
+        elif kind == "tet_fem":
+            lines.append(
+                f"{p2}tet_fem {did} youngs={_world_num(d.get('youngs', 5000.0))}"
+                f" poisson={_world_num(d.get('poisson', 0.3))} density={_world_num(d.get('density', 1000.0))}"
+                f" graph={_gj(d['graph'])}"
+            )
+        elif kind == "mpm":
+            dims = d.get("dims", (16, 16, 16))
+            line = (
+                f"{p2}mpm {did} material={_quote(str(d['material']))}"
+                f" dims={int(dims[0])},{int(dims[1])},{int(dims[2])}"
+                f" voxel={_world_num(d.get('voxel', 0.1))} origin={_world_nums(d.get('origin', (0.0, 0.0, 0.0)))}"
+                f" density={_world_num(d.get('density', 1000.0))}"
+            )
+            if d.get("wrangle"):
+                line += f" wrangle={_quote(str(d['wrangle']))}"
+            line += f" graph={_gj(d['graph'])}"
+            lines.append(line)
+        elif kind == "fluid":
+            dims = d.get("dims", (16, 16, 16))
+            line = (
+                f"{p2}fluid {did} dims={int(dims[0])},{int(dims[1])},{int(dims[2])}"
+                f" voxel={_world_num(d.get('voxel', 0.1))} origin={_world_nums(d.get('origin', (0.0, 0.0, 0.0)))}"
+                f" buoyancy={_world_num(d.get('buoyancy', 1.5))} vorticity={_world_num(d.get('vorticity', 0.2))}"
+            )
+            if d.get("wrangle"):
+                line += f" wrangle={_quote(str(d['wrangle']))}"
+            lines.append(line)
+        elif kind == "articulation":
+            line = f"{p2}articulation {did} {_physics_pose_fields(d)}"
+            q0 = d.get("q0") or ()
+            if q0:
+                line += f" q0={_world_nums(q0)}"
+            if d.get("urdf"):
+                line += f" urdf={_quote(str(d['urdf']))}"
+            lines.append(line)
+        elif kind == "rod":
+            pts = ";".join(_world_nums(pt) for pt in (d.get("points") or ()))
+            lines.append(
+                f"{p2}rod {did} points={_quote(pts)} radius={_world_num(d.get('radius', 0.01))}"
+                f" density={_world_num(d.get('density', 1200.0))} stretch={_world_num(d.get('stretch', 1e-4))}"
+                f" bend={_world_num(d.get('bend', 1e-3))} twist={_world_num(d.get('twist', 1e-3))}"
+            )
+        elif kind == "cavity":
+            dims = d.get("dims", (8, 8, 8))
+            lines.append(
+                f"{p2}cavity {did} dims={int(dims[0])},{int(dims[1])},{int(dims[2])}"
+                f" voxel={_world_num(d.get('voxel', 0.25))} origin={_world_nums(d.get('origin', (0.0, 0.0, 0.0)))}"
+                f" c={_world_num(d.get('c', 343.0))} rho={_world_num(d.get('rho', 1.225))}"
+            )
+        elif kind == "chip":
+            dims = d.get("dims", (8, 8, 8))
+            lines.append(
+                f"{p2}chip {did} mask={int(d.get('mask', 0))} dims={int(dims[0])},{int(dims[1])},{int(dims[2])}"
+                f" voxel={_world_num(d.get('voxel', 1e-4))} origin={_world_nums(d.get('origin', (0.0, 0.0, 0.0)))}"
+            )
+
+    for p in phys.get("ports") or []:
+        line = (
+            f"{p2}port {_world_name(str(p['id']))} a={_world_name(str(p['a']))}"
+            f" b={_world_name(str(p['b']))} kind={p['kind']} z0={_world_num(p.get('z0', 1.0))}"
+        )
+        if p.get("substeps") is not None:
+            line += f" substeps={int(p['substeps'])}"
+        lines.append(line)
+
+    for s in phys.get("sensors") or []:
+        line = f"{p2}sensor {_world_name(str(s['id']))} kind={s['kind']} {_physics_pose_fields(s)}"
+        if s.get("mount"):
+            line += f" mount={_world_name(str(s['mount']))}"
+        if s.get("width") is not None and s.get("height") is not None:
+            line += f" size={int(s['width'])},{int(s['height'])}"
+        if s.get("fov") is not None:
+            line += f" fov={_world_num(s['fov'])}"
+        lines.append(line)
+
+    for e in phys.get("emitters") or []:
+        line = (
+            f"{p2}emitter {_world_name(str(e['id']))} kind={e['kind']}"
+            f" pos={_world_nums(e.get('pos', (0.0, 0.0, 0.0)))}"
+            f" vel={_world_nums(e.get('vel', (0.0, 0.0, 0.0)))}"
+            f" intensity={_world_num(e.get('intensity', 1.0))}"
+        )
+        if e.get("radius") is not None:
+            line += f" radius={_world_num(e['radius'])}"
+        if e.get("freq") is not None:
+            line += f" freq={_world_num(e['freq'])}"
+        lines.append(line)
+
+    return lines
+
+
 def world_lines(world: dict[str, Any] | None, depth: int = 1) -> list[str]:
     """A sequence's 4D world as the lines its document writes under the sequence's line,
     `depth` levels in: the form `kerf check --view` gives it as (`world` of a sequence).
 
-    Places (`at`, `mid`, `min`, `max`) are in the world's units, heights of the frame from its
-    middle with +x right, +y down and +z in; a `camera` key is a camera clip's own numbers, `x`
-    in widths. What an object `has` and `said` is written in the order of its names, so one
-    world has one spelling. None, or a world that says nothing, has no lines.
+    Supports canonical Right-Handed Y-up SI meter worlds (`frame=metric_y_up`), multirate
+    `Flicks` clock strata (`strata=O,M,A[,U]`), declarative `physics` blocks, and legacy
+    Y-down frame-height worlds (`frame=legacy_y_down`, omitted on print).
     """
     if not world:
         return []
     pad = "  " * depth
     head = "world"
+    frame = world.get("frame")
+    if frame == "metric_y_up":
+        head += " frame=metric_y_up"
+    strata = world.get("clock_strata")
+    if strata is not None:
+        if isinstance(strata, dict):
+            o_hz = int(strata["optical_hz"])
+            m_hz = int(strata["macro_hz"])
+            a_hz = int(strata["acoustic_hz"])
+            u_hz = strata.get("micro_hz")
+            head += (
+                f" strata={o_hz},{m_hz},{a_hz},{int(u_hz)}"
+                if u_hz is not None
+                else f" strata={o_hz},{m_hz},{a_hz}"
+            )
+        else:
+            vals = [int(v) for v in strata if v is not None]
+            if len(vals) in (3, 4):
+                head += " strata=" + ",".join(str(v) for v in vals)
     if world.get("fps") is not None:
         head += f" fps={_world_num(world['fps'])}"
     if world.get("seconds") is not None:
@@ -820,6 +990,8 @@ def world_lines(world: dict[str, Any] | None, depth: int = 1) -> list[str]:
                 lines.append(
                     f"{inner}  {word} " + " ".join(f"{n}={_world_said(values[n])}" for n in sorted(values))
                 )
+    if world.get("physics") is not None:
+        lines.extend(_physics_lines(world["physics"], depth + 1))
     return lines
 
 
@@ -3183,13 +3355,15 @@ class Project:
         frames: int | None = None,
         sheet: int | None = None,
         scale: float | None = None,
+        geode: str = "auto",
+        glint: str = "auto",
         path: str | Path | None = None,
     ) -> Path:
         doc = self._doc_path(path)
         out_p = Path(out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         at_str = _fmt_time(at, float(self.rate))
-        if not aov:
+        if not aov and geode == "auto" and glint == "auto":
             worker_params: dict[str, Any] = {
                 "project": str(doc),
                 "out": str(out_p.resolve()),
@@ -3232,6 +3406,10 @@ class Project:
             cmd.extend(["--sheet", str(int(sheet))])
         if scale is not None:
             cmd.extend(["--scale", _fmt_num(scale)])
+        if geode is not None:
+            cmd.extend(["--geode", str(geode)])
+        if glint is not None:
+            cmd.extend(["--glint", str(glint)])
         self._run_kerf(cmd)
         return out_p
 
@@ -3246,6 +3424,10 @@ class Project:
         draft: bool = False,
         no_sound: bool = False,
         no_cache: bool = False,
+        geode: str = "auto",
+        glint: str = "auto",
+        glint_nfe: int | None = None,
+        paired_refs: Sequence[str] | None = None,
         path: str | Path | None = None,
     ) -> Path:
         doc = self._doc_path(path)
@@ -3266,8 +3448,94 @@ class Project:
             cmd.append("--no-sound")
         if no_cache:
             cmd.append("--no-cache")
+        if geode is not None:
+            cmd.extend(["--geode", str(geode)])
+        if glint is not None:
+            cmd.extend(["--glint", str(glint)])
+        # Reserved forward-compat controls validated cleanly without breaking CLI invocation.
+        if glint_nfe is not None and int(glint_nfe) < 1:
+            raise ValueError(f"glint_nfe must be >= 1, got {glint_nfe!r}")
+        if paired_refs is not None:
+            _ = [str(r) for r in paired_refs]
         self._run_kerf(cmd)
         return out_p
+
+    @staticmethod
+    def kpb2_contract(*, kerf_bin: str | Path | None = None) -> dict[str, Any]:
+        """Return the offline Posterior v2 (`.kpb2`) container schema (`kerf posterior contract`)."""
+        exe = _spoken_for(kerf_bin) if kerf_bin is not None else _find_kerf_bin()
+        res = _kerf_ran(exe, ["posterior", "contract"])
+        text = res.stdout.strip()
+        return json.loads(text) if text else {}
+
+    def pack_kpb2(
+        self,
+        out_path: str | Path,
+        *,
+        sequence: str | None = None,
+        frames: str | None = None,
+        scale: float | None = None,
+        policy: str | None = None,
+        holdout: str | bool | None = None,
+        refs: Iterable[str] = (),
+        footage: str | None = None,
+        trust: str | None = None,
+        metres_per_frame_height: float | None = None,
+        cpu: bool = False,
+        kerf_bin: str | Path | None = None,
+        path: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Pack this project into a deterministic Posterior v2 (`.kpb2`) file (`kerf posterior pack`).
+
+        `footage` is `"behind"`, `"clean"` or a media's id: what every frame observes beside the
+        engine's picture; `trust` a media whose grey is how far each pixel of it is believed.
+        """
+        doc = self._doc_path(path)
+        out_p = Path(out_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        cmd = ["posterior", "pack", str(doc), "--out", str(out_p)]
+        if sequence is not None:
+            cmd.extend(["--seq", str(sequence)])
+        if frames is not None:
+            cmd.extend(["--frames", str(frames)])
+        if scale is not None:
+            cmd.extend(["--scale", f"{float(scale):g}"])
+        if policy is not None:
+            cmd.extend(["--policy", str(policy)])
+        if holdout is True:
+            cmd.append("--holdout")
+        elif isinstance(holdout, str) and holdout.strip():
+            cmd.append(f"--holdout={holdout.strip()}")
+        for ref in refs:
+            cmd.extend(["--ref", str(ref)])
+        if footage is not None:
+            cmd.extend(["--footage", str(footage)])
+        if trust is not None:
+            cmd.extend(["--trust", str(trust)])
+        if metres_per_frame_height is not None:
+            cmd.extend(["--metres-per-frame-height", f"{float(metres_per_frame_height):g}"])
+        if cpu:
+            cmd.append("--cpu")
+        exe = _spoken_for(kerf_bin) if kerf_bin is not None else _find_kerf_bin()
+        res = _kerf_ran(exe, cmd)
+        text = res.stdout.strip()
+        return json.loads(text) if text else {}
+
+    @staticmethod
+    def inspect_kpb2(
+        file: str | Path,
+        *,
+        verify: bool = False,
+        kerf_bin: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Inspect a `.kpb2` Posterior v2 file (`kerf posterior inspect [--verify]`)."""
+        cmd = ["posterior", "inspect", str(file)]
+        if verify:
+            cmd.append("--verify")
+        exe = _spoken_for(kerf_bin) if kerf_bin is not None else _find_kerf_bin()
+        res = _kerf_ran(exe, cmd)
+        text = res.stdout.strip()
+        return json.loads(text) if text else {}
 
     def export_kpb2(
         self,
@@ -3286,16 +3554,8 @@ class Project:
         kerf_bin: str | Path | None = None,
         path: str | Path | None = None,
     ) -> dict[str, Any]:
-        """Pack this project into a Posterior v2 (`.kpb2`) packet file (`kerf posterior pack`).
-
-        `footage` is `"behind"`, `"clean"` or a media's id: what every frame observes beside the
-        engine's picture; `trust` a media whose grey is how far each pixel of it is believed.
-        """
-        from . import posterior as _posterior
-
-        doc = self._doc_path(path)
-        return _posterior.pack(
-            doc,
+        """Alias of `pack_kpb2(...)` (`kerf posterior pack`)."""
+        return self.pack_kpb2(
             out_path,
             sequence=sequence,
             frames=frames,
@@ -3308,6 +3568,7 @@ class Project:
             metres_per_frame_height=metres_per_frame_height,
             cpu=cpu,
             kerf_bin=kerf_bin,
+            path=path,
         )
 
     def save_preset(

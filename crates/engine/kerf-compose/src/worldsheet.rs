@@ -467,7 +467,7 @@ impl CompiledWorldsheet {
         // Index clips on enabled video tracks to close active clips under `parent` references.
         let mut video_clips: HashMap<&str, &kerf_model::Clip> = HashMap::new();
         let mut overlapping_video: Vec<&kerf_model::Clip> = Vec::new();
-        let mut has_causal_physics = false;
+        let mut has_causal_physics = seq.world.as_ref().is_some_and(|w| w.physics.is_some());
 
         for track in &seq.tracks {
             if track.kind != TrackKind::Video || !track.enabled {

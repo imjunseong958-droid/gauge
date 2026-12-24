@@ -178,11 +178,47 @@ impl Drawing {
         drawn
     }
 
+    /// Render the sequence's Layer-1 `World::physics` [`SimEnvTimelineCache`] (meshes + fluid/MPM
+    /// sparse volumes) at observer time `at` for the active [`Pass`], returning `None` when the
+    /// sequence declares no `World::physics`.
+    pub(super) fn draw_sim_env_frame(
+        &self,
+        plan: &SequencePlan,
+        at: Time,
+        size: (usize, usize),
+        gpu: Option<&kerf_gpu::Gpu>,
+    ) -> Option<Image> {
+        let env_arc = plan.env_cache.as_ref()?;
+        let world_at = plan
+            .warp
+            .as_ref()
+            .map_or(at, |w| w.eval(at).max(Time::ZERO));
+        let sample = {
+            let mut cache = env_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.sample_frame(world_at)?
+        };
+        let cam =
+            three_d::physics::env_cache::resolve_env_camera(plan, &sample, at, self.step, size);
+        let draw_sky = self.current_pass() == Pass::Picture;
+        Some(three_d::physics::env_cache::render_sim_env_pass(
+            &sample,
+            cam,
+            size,
+            self.current_pass(),
+            gpu,
+            draw_sky,
+        ))
+    }
+
     /// [`Drawing::draw`], of the one track `angle` when it names one.
     pub(super) fn draw_of(&self, index: usize, at: Time, scale: f64, angle: Option<&Id>) -> Image {
         let plan = &self.sequences[index];
         let (w, h) = output_size(plan.width, plan.height, scale);
-        let mut canvas = spare::clear(w, h);
+        let mut canvas = self
+            .draw_sim_env_frame(plan, at, (w, h), None)
+            .unwrap_or_else(|| spare::clear(w, h));
         let tracks = self.in_order(plan, at, scale, angle);
         // Lit by the whole scene, whatever of it is drawn.
         let scene = in_depth(&tracks, at).then(|| self.scene(plan, &tracks, at, scale, (w, h), 0));

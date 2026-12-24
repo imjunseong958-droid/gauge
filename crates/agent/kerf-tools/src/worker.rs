@@ -55,6 +55,8 @@ const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Buffer chunk size for [`BufferedRw`].
 const IO_CHUNK_BYTES: usize = 8192;
 
+mod world_rpc;
+
 /// Supported worker methods advertised in `ping`.
 const CAPABILITIES: &[&str] = &[
     "ping",
@@ -70,6 +72,7 @@ const CAPABILITIES: &[&str] = &[
     "scene",
     "audio",
     "env.create",
+    "env.create_from_world",
     "env.reset",
     "env.step",
     "env.spatial_audio",
@@ -78,6 +81,7 @@ const CAPABILITIES: &[&str] = &[
     "env.real2sim",
     "env.close",
     "env.vec_create",
+    "env.vec_create_from_world",
     "env.vec_reset",
     "env.vec_step",
     "env.vec_spatial_audio",
@@ -85,6 +89,8 @@ const CAPABILITIES: &[&str] = &[
     "env.vec_shm_step",
     "env.vec_shm_close",
     "env.vec_close",
+    "world.optimize",
+    "world.bake",
     "kerfd",
     "shutdown",
 ];
@@ -942,8 +948,12 @@ fn handle_method(
         "index" => handle_index(router, params),
         "scene" => handle_scene(router, params),
         "audio" => handle_audio(router, params),
-        "env.create" => {
-            let res = handle_env_create(params)?;
+        "env.create" | "env.create_from_world" => {
+            let res = if method == "env.create" {
+                handle_env_create(params)?
+            } else {
+                world_rpc::handle_env_create_from_world(params)?
+            };
             if let (Some(track), Some(env_id)) =
                 (sessions, res.get("env_id").and_then(Value::as_str))
             {
@@ -968,8 +978,12 @@ fn handle_method(
             }
             Ok(res)
         }
-        "env.vec_create" => {
-            let res = handle_env_vec_create(params)?;
+        "env.vec_create" | "env.vec_create_from_world" => {
+            let res = if method == "env.vec_create" {
+                handle_env_vec_create(params)?
+            } else {
+                world_rpc::handle_env_vec_create_from_world(params)?
+            };
             if let (Some(track), Some(vec_id)) =
                 (sessions, res.get("vec_id").and_then(Value::as_str))
             {
@@ -994,6 +1008,8 @@ fn handle_method(
             }
             Ok(res)
         }
+        "world.optimize" => world_rpc::handle_world_optimize(router, params),
+        "world.bake" => world_rpc::handle_world_bake(router, params),
         other => Err(McpError::new(
             McpCode::UnknownTool,
             format!(

@@ -24,6 +24,13 @@ pub(super) struct SequencePlan {
     /// Shared by every drawing of the plan: it steps the same world from its checkpoints, which
     /// gives the same state at a time whatever was asked of it before.
     pub(super) physics: Option<Arc<std::sync::Mutex<three_d::physics::PhysicsWorld>>>,
+    /// Shared Flicks-checkpointed [`SimEnvTimelineCache`] lowered from Layer-1 `World::physics`.
+    pub(super) env_cache:
+        Option<Arc<std::sync::Mutex<three_d::physics::env_cache::SimEnvTimelineCache>>>,
+    /// Spatial frame declared on the sequence's Layer-1 [`kerf_model::World`].
+    pub(super) frame: kerf_model::world::SpatialFrame,
+    /// Metric scale (`metres_per_frame_height`) for bridging legacy Y-down camera clips to SI meters.
+    pub(super) metres_per_frame_height: f64,
     pub(super) physics_digest: Option<u64>,
     /// Content digest of precomputed audio-reactive feature curves referenced by expressions.
     pub(super) audio_digest: Option<u64>,

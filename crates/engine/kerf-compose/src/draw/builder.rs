@@ -93,14 +93,42 @@ impl<'a> Builder<'a> {
             (width, height),
             sequence.rate,
         );
-        let (physics, physics_digest) = match physics_built {
+        let (physics, mut physics_digest) = match physics_built {
             Some((world, digest)) => (Some(Arc::new(std::sync::Mutex::new(world))), Some(digest)),
             None => (None, None),
         };
+        let metres_per_frame_height = sequence.metres_per_frame_height();
+        let frame = sequence.world.as_ref().map_or(
+            kerf_model::world::SpatialFrame::LegacyFrameHeightsYDown,
+            |w| w.frame,
+        );
+        let env_cache = sequence
+            .world
+            .as_ref()
+            .filter(|w| w.physics.is_some())
+            .and_then(|world| {
+                let spec = kerf_world::env::EnvSpec::from_world(
+                    sequence.id.as_str(),
+                    world,
+                    metres_per_frame_height,
+                );
+                three_d::physics::env_cache::SimEnvTimelineCache::new(spec, 0).ok()
+            })
+            .map(|cache| {
+                let d = cache.digest();
+                physics_digest = Some(match physics_digest {
+                    Some(prev) => prev ^ d.rotate_left(17),
+                    None => d,
+                });
+                Arc::new(std::sync::Mutex::new(cache))
+            });
         Ok(SequencePlan {
             id: sequence.id.clone(),
             rigs,
             physics,
+            env_cache,
+            frame,
+            metres_per_frame_height,
             physics_digest,
             audio_digest: None,
             audio_table: None,

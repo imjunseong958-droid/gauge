@@ -136,6 +136,7 @@ pub struct MultimodalSensorRig {
     seed: u64,
     step_counter: u64,
     foley_events: Vec<FoleyEvent>,
+    prev_prop_vels: Vec<[f64; 3]>,
 }
 
 impl MultimodalSensorRig {
@@ -157,6 +158,7 @@ impl MultimodalSensorRig {
             seed,
             step_counter: 0,
             foley_events: Vec::new(),
+            prev_prop_vels: Vec::new(),
         }
     }
 
@@ -237,6 +239,55 @@ impl MultimodalSensorRig {
             contact_material,
         );
         self.foley_events.extend(new_events);
+
+        // Record dynamic rigid-prop impact impulses (e.g. ground or prop-prop bounces).
+        if env.step_index > 0 && self.prev_prop_vels.len() == env.props.len() {
+            let g = env.spec.gravity;
+            let time = Time::from_flicks((env.time_sec * FLICKS_PER_SECOND as f64).round() as i64);
+            for (i, (body, prev_v)) in env.props.iter().zip(self.prev_prop_vels.iter()).enumerate()
+            {
+                if body.inv_mass <= 0.0 {
+                    continue;
+                }
+                let free_v = [
+                    prev_v[0] + g[0] * dt,
+                    prev_v[1] + g[1] * dt,
+                    prev_v[2] + g[2] * dt,
+                ];
+                let dv = [
+                    body.twist.v[0] - free_v[0],
+                    body.twist.v[1] - free_v[1],
+                    body.twist.v[2] - free_v[2],
+                ];
+                let dv_mag = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
+                let mass = 1.0 / body.inv_mass;
+                let impulse = mass * dv_mag;
+                if impulse > 0.15 && dv_mag > 0.25 && impulse.is_finite() {
+                    let mat = env
+                        .spec
+                        .props
+                        .get(i)
+                        .map(
+                            |p| match p.acoustic_material.trim().to_ascii_lowercase().as_str() {
+                                "metal" => ModalMaterial::Metal,
+                                "wood" => ModalMaterial::Wood,
+                                "glass" => ModalMaterial::Glass,
+                                "ceramic" => ModalMaterial::Ceramic,
+                                _ => contact_material,
+                            },
+                        )
+                        .unwrap_or(contact_material);
+                    self.foley_events.push(FoleyEvent::Impact {
+                        time,
+                        impulse: impulse.clamp(0.1, 60.0),
+                        position: body.pose.trans,
+                        material: mat,
+                        pitch_scale: 1.0,
+                    });
+                }
+            }
+        }
+        self.prev_prop_vels = env.props.iter().map(|b| b.twist.v).collect();
 
         // Record coupled MPM / fluid turbulence and cloth rustle on the same Flicks stream.
         if let Some(mp) = env.multiphysics.as_ref() {
@@ -843,7 +894,7 @@ pub(crate) fn step_vec_env_mpm_coupled_batch(
 }
 
 /// Synchronize one [`SimEnv`] snapshot into a unified 6-buffer [`kerf_sim::WorldArena`].
-pub(crate) fn sync_env_arena_snapshot(env: &SimEnv) -> kerf_sim::WorldArena {
+pub fn sync_env_arena_snapshot(env: &SimEnv) -> kerf_sim::WorldArena {
     let mut arena = kerf_sim::WorldArena::new();
     let dt = if env.spec.fps.is_finite() && env.spec.fps > 0.0 {
         1.0 / env.spec.fps

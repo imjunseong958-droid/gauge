@@ -793,6 +793,8 @@ edge kerf-world env -> sensors_foley
 edge kerf-world env -> sim_graph
 edge kerf-world env -> transport
 edge kerf-world env -> volume
+edge kerf-world env::from_world -> geo_graph
+edge kerf-world env::from_world -> sensors_foley
 edge kerf-world env::from_world -> sim_graph
 edge kerf-world env::kpb2_export -> env::holdout
 edge kerf-world geo_graph -> backend
@@ -978,6 +980,7 @@ module crates/agent/kerf-tools/src/set_scale.rs
 module crates/agent/kerf-tools/src/stands.rs
 module crates/agent/kerf-tools/src/three_d.rs pub
 module crates/agent/kerf-tools/src/worker.rs pub lines=3152
+module crates/agent/kerf-tools/src/worker/world_rpc.rs
 module crates/compute/kerf-audio/src/atlas.rs pub
 module crates/compute/kerf-audio/src/atomic/daw_clip.rs
 module crates/compute/kerf-audio/src/atomic/mod.rs pub
@@ -1377,6 +1380,7 @@ module crates/engine/kerf-compose/src/draw/three_d/mesh.rs lines=4435
 module crates/engine/kerf-compose/src/draw/three_d/mesh/indirect.rs
 module crates/engine/kerf-compose/src/draw/three_d/mesh_aovs.rs
 module crates/engine/kerf-compose/src/draw/three_d/physics.rs
+module crates/engine/kerf-compose/src/draw/three_d/physics/env_cache.rs
 module crates/engine/kerf-compose/src/draw/three_d/seen.rs
 module crates/engine/kerf-compose/src/draw/three_d/surface.rs
 module crates/engine/kerf-compose/src/draw/three_d/texture.rs

@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
+use crate::sensors_foley::{sync_env_arena_snapshot, SensorSuiteSpec};
 use crate::sim_graph::{
     substep_flicks, Continua, CoupledClothSpec, CoupledFluidSpec, CoupledMpmSpec, CoupledRodSpec,
     LoopConstraintSpec,
@@ -858,15 +859,24 @@ impl SimEnv {
         self.articulation.skeleton.clamp_q(&mut self.articulation.q);
         self.articulation.refresh_kinematics();
 
-        // Build randomized dynamic props.
+        // Build randomized dynamic props (and fixed static obstacles when `p.mass <= 0.0`).
         self.props.clear();
         for p in &self.spec.props {
-            let pos = [
-                p.initial_pos[0] + rng.sym(dr.prop_pos_jitter[0]),
-                p.initial_pos[1] + rng.sym(dr.prop_pos_jitter[1]),
-                p.initial_pos[2] + rng.sym(dr.prop_pos_jitter[2]),
-            ];
-            let m = (p.mass * mass_scale).max(1e-4);
+            let is_static = p.mass <= 0.0;
+            let pos = if is_static {
+                p.initial_pos
+            } else {
+                [
+                    p.initial_pos[0] + rng.sym(dr.prop_pos_jitter[0]),
+                    p.initial_pos[1] + rng.sym(dr.prop_pos_jitter[1]),
+                    p.initial_pos[2] + rng.sym(dr.prop_pos_jitter[2]),
+                ]
+            };
+            let m = if is_static {
+                1.0
+            } else {
+                (p.mass * mass_scale).max(1e-4)
+            };
             let mut body = match p.shape {
                 PropShapeSpec::Box { half_extents } => {
                     RigidBody::dynamic_box(pos, [0.0; 3], half_extents, m)
@@ -875,6 +885,11 @@ impl SimEnv {
                     RigidBody::dynamic_sphere(pos, [0.0; 3], radius, m)
                 }
             };
+            if is_static {
+                body.inv_mass = 0.0;
+                body.inv_inertia = [0.0; 3];
+                body.twist = kerf_geom::lie::Twist::ZERO;
+            }
             body.friction = p.friction * friction_scale;
             body.restitution = p.restitution;
             self.props.push(body);
@@ -1185,7 +1200,7 @@ impl SimEnv {
     /// articulated robot, dynamic/static props, coupled cloth, Cosserat rods, and MPM particles.
     ///
     /// Shared identically across optical multi-view AOVs, BVH LiDAR, and 4D acoustic transfer.
-    fn build_scene_soup(&self) -> Result<SceneMeshSoup> {
+    pub fn build_scene_soup(&self) -> Result<SceneMeshSoup> {
         let mut soup = SceneMeshSoup::default();
         let fps = if self.spec.fps.is_finite() && self.spec.fps > 0.0 {
             self.spec.fps
@@ -2174,19 +2189,19 @@ impl SimEnv {
     }
 }
 
-/// Internal canonical triangle soup produced once by [`SimEnv::build_scene_soup`] and shared
-/// across optical multi-view AOVs, BVH LiDAR, and 4D acoustics.
+/// Canonical posed triangle soup produced once by [`SimEnv::build_scene_soup`] and shared
+/// across optical multi-view AOVs, BVH LiDAR, 4D acoustics, and `kerf-compose` rendering.
 #[derive(Clone, Debug, Default)]
-struct SceneMeshSoup {
-    positions: Vec<[f64; 3]>,
-    prev_positions: Vec<[f64; 3]>,
-    rest_positions: Vec<[f64; 3]>,
-    triangles: Vec<[u32; 3]>,
-    tri_normals: Vec<[f64; 3]>,
-    tri_colors: Vec<[f32; 3]>,
-    tri_surface_materials: Vec<crate::transport::SurfaceMaterial>,
-    tri_entity_ids: Vec<u32>,
-    tri_materials: Vec<kerf_geom::acoustics::AcousticMaterial>,
+pub struct SceneMeshSoup {
+    pub positions: Vec<[f64; 3]>,
+    pub prev_positions: Vec<[f64; 3]>,
+    pub rest_positions: Vec<[f64; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+    pub tri_normals: Vec<[f64; 3]>,
+    pub tri_colors: Vec<[f32; 3]>,
+    pub tri_surface_materials: Vec<crate::transport::SurfaceMaterial>,
+    pub tri_entity_ids: Vec<u32>,
+    pub tri_materials: Vec<kerf_geom::acoustics::AcousticMaterial>,
 }
 
 /// Shared posed [`UnifiedLBVH`] geometry + acoustic material metadata built once per scene frame

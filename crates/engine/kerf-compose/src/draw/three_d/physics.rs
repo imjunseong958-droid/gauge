@@ -2,6 +2,8 @@
 //! from a sequence's `physics=dynamic|static|cloth` clips and evaluated through `kerf-sim`'s
 //! unified [`kerf_sim::MultiphysicsTimeline`] and Merkle cache.
 
+pub(in crate::draw) mod env_cache;
+
 use super::*;
 use kerf_geom::lie::{Quat, Se3, Twist};
 use kerf_model::Physics;

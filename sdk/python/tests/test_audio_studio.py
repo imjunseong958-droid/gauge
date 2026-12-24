@@ -115,28 +115,27 @@ def test_daw_arrangement_and_path_absolutization() -> None:
     assert callable(proj.export_kerf)
 
 
-def test_spatial_sfx_3d_emitter_binding_and_occlusion_spec() -> None:
-    """Layer-1 SFX binds cleanly to 3D emitter + walls/room for 4D transfer without loading kpy.music."""
-    from kpy.sfx import AcousticEmitter, AcousticListener, AcousticWall, build_spatial_sfx_request
+def test_spatial_acoustics_unified_in_world_and_spatial_room() -> None:
+    """Spatial acoustics live in `World` & `kpy.music.SpatialRoom`; `kpy.sfx` stays pure timeline SFX."""
+    assert "AcousticEmitter" not in kpy.__all__
+    assert "render_spatial_sfx" not in kpy.__all__
 
-    assert "AcousticEmitter" in kpy.__all__
-    assert "render_spatial_sfx" in kpy.__all__
-
-    req = build_spatial_sfx_request(
-        [SfxRiser(time=0.0, duration_sec=1.5, start_hz=120.0, end_hz=3600.0)],
-        duration_sec=1.5,
-        out="out/hangar_riser.wav",
-        emitter=AcousticEmitter(id="turbine", position=(0.0, 1.0, -3.0), velocity=(0.0, 0.0, 15.0)),
-        listener=AcousticListener(position=(0.0, 1.0, 3.0)),
-        walls=[AcousticWall(center=(0.0, 1.0, 0.0), half_extents=(4.0, 3.0, 0.2), material="concrete")],
-        room_size=(12.0, 5.0, 12.0),
-        room_material="concrete",
+    w = (
+        kpy.World(fps=30.0, duration_s=1.0)
+        .add_acoustic_cavity("hangar", dims=(8, 8, 8), voxel_size=0.25, origin=(-1.0, 0.0, -1.0))
+        .add_emitter("turbine", kind="acoustic", pos=(0.0, 1.0, -3.0), vel=(0.0, 0.0, 15.0), intensity=0.9, freq=440.0)
+        .add_sensor("mic0", kind="microphone", pos=(0.0, 1.0, 3.0))
     )
-    assert req["op"] == "spatial_render"
-    assert req["emitter"]["id"] == "turbine"
-    assert req["emitter"]["velocity"] == [0.0, 0.0, 15.0]
-    assert req["walls"][0]["material"] == "concrete"
-    assert req["room_size"] == [12.0, 5.0, 12.0]
+    doc = w.to_kerf()
+    assert "cavity hangar" in doc
+    assert "emitter turbine kind=acoustic_source" in doc
+    assert "sensor mic0 kind=acoustic_mic" in doc
+
+    room = kpy.music.SpatialRoom(room_size=(12.0, 5.0, 12.0), room_material="concrete")
+    rspec = room.to_spec()
+    assert rspec["room_size"] == [12.0, 5.0, 12.0]
+    assert rspec["room_material"] == "concrete"
+    assert rspec["emitter"]["id"] == "instrument"
 
 
 def test_atomic_graph_builder_spec() -> None:

@@ -582,7 +582,7 @@ impl PartMaterial {
 /// How a scene is seen and lit at a moment, in output pixels.
 pub(super) struct Scene {
     /// What it is seen by, onto the output picture.
-    camera: Camera,
+    pub(super) camera: Camera,
     lights: Vec<Light>,
     /// What may be in a light's way, when one says it casts shadows ([`Scene::casts_shadows`]).
     pub casters: Vec<Caster>,

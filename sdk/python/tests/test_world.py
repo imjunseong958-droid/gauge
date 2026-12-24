@@ -191,7 +191,7 @@ def full_world(out_dir: str | Path) -> World:
     model whose clip moves its joints (`handles`), a model from a `.glb` made elsewhere with a
     rigid edit on a moving base, a hidden object on a moving base, a child of a visible parent
     and one of a hidden parent, and a 3D title."""
-    w = World(size=(640, 360), fps=30.0, duration_s=2.0, out_dir=out_dir)
+    w = World(frame="legacy_y_down", size=(640, 360), fps=30.0, duration_s=2.0, out_dir=out_dir)
     w.camera = WorldCamera(
         [
             CameraKey(t=0.0, x=0.0, y=0.0, z=-2.4, fov=40.0),
@@ -226,7 +226,7 @@ def random_world(seed: int, out_dir: str | Path) -> World:
     fps = rnd.choice([24.0, 25.0, 30.0, 30.0, 60.0, 29.97, 23.976])
     frames = rnd.randint(6, 40)
     duration = frames / fps if rnd.random() < 0.7 else rnd.uniform(0.3, 1.6)
-    w = World(size=rnd.choice([(640, 360), (320, 320), (360, 640)]), fps=fps, duration_s=duration, out_dir=out_dir)
+    w = World(frame="legacy_y_down", size=rnd.choice([(640, 360), (320, 320), (360, 640)]), fps=fps, duration_s=duration, out_dir=out_dir)
     end = kw._frame_of(w.duration_s, fps)
 
     def at() -> float:
@@ -617,7 +617,7 @@ class SavedForm(WorldCase):
         self.assertEqual({k: v for k, v in now.items() if k in before}, before)
 
     def test_the_anchor_id_is_reserved(self):
-        w = World(out_dir=self.tmp)
+        w = World(frame="legacy_y_down", out_dir=self.tmp)
         with self.assertRaisesRegex(ValueError, "world_meta"):
             w.add_title("world_meta", "no")
         with self.assertRaisesRegex(ValueError, "world_meta"):
@@ -653,7 +653,7 @@ class Invariants(WorldCase):
         no object `.glb` is written for them."""
 
         def empty(root: Path) -> World:
-            return World(size=(320, 180), fps=24.0, duration_s=1.5, out_dir=root)
+            return World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.5, out_dir=root)
 
         def empty_with_camera(root: Path) -> World:
             w = empty(root)
@@ -689,7 +689,7 @@ class Invariants(WorldCase):
     def test_i2_a_hidden_object_keeps_its_clip_switched_off_and_all_of_its_content(self):
         """I2: `visible=False` is the clip's `enabled=false`: the object, its `.glb` and its edits
         are all still there, and showing it again is one clip parameter."""
-        a = World(size=(640, 360), fps=30.0, duration_s=1.0, out_dir=self.tmp)
+        a = World(frame="legacy_y_down", size=(640, 360), fps=30.0, duration_s=1.0, out_dir=self.tmp)
         ghost = a.add_scene3d("ghost", made_elsewhere(4), pos=(0.3, -0.1, 0.2), height=0.4)
         ghost.base_track = moving_base(ghost.mid_world)
         ghost.offset_se3(dx=0.1, ry=25.0).hide()
@@ -715,7 +715,7 @@ class Invariants(WorldCase):
     def test_i3_pbr_scalars_survive_unlit_toggles_across_save_and_load(self):
         """I3: `roughness`, `metallic` and `emissive`, set in either material mode, come back
         after save -> load and a switch to `relightable_pbr`, and no switch writes a `.glb`."""
-        a = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
+        a = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
         a.add_scene3d("was_pbr", triangle(), pos=(0.1, 0.0, 0.3)).set_material_mode(
             "relightable_pbr", roughness=0.37, metallic=0.81, emissive=1.25
         )
@@ -759,7 +759,7 @@ class Invariants(WorldCase):
         for fps, duration in cases:
             with self.subTest(fps=fps, duration=duration):
                 root = self.tmp / f"{fps}_{duration}"
-                w = World(size=(320, 180), fps=fps, duration_s=duration, out_dir=root)
+                w = World(frame="legacy_y_down", size=(320, 180), fps=fps, duration_s=duration, out_dir=root)
                 w.add_title("t", "T")
                 w.add_scene3d("p", triangle(), pos=(0.1, 0.0, 0.3))
                 w.add_light("l", kind="point", pos=(0.0, -0.5, -0.5))
@@ -830,7 +830,7 @@ class Invariants(WorldCase):
         self.assertEqual((out["ok"], out["mode"], out["dry_run"]), (True, "proposal_dry_run", True))
         self.assertEqual(sorted(n.split("_")[0] for n in out["new_assets"]), ["assets/actor"])
         self.assertIn("clip actor", out["diff"])
-        empty = World(out_dir=self.tmp / "empty")
+        empty = World(frame="legacy_y_down", out_dir=self.tmp / "empty")
         empty.add_title("t", "T")
         self.assertEqual(empty.stage_proposal(dry_run=True)["new_assets"], [])
         self.assertEqual(list((self.tmp / "empty").iterdir()), [])
@@ -955,7 +955,7 @@ class Invariants(WorldCase):
         self.need_kerf()
 
         def build() -> World:
-            w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
+            w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
             w.add_scene3d("m", triangle(), pos=(0.3, -0.1, 0.2)).set_material_mode("relightable_pbr", roughness=0.4)
             return w
 
@@ -979,7 +979,7 @@ class Invariants(WorldCase):
         kerf_bin, kerfd_bin = self.need_kerfd()
         ask = functools.partial(self.ask_kerfd, kerfd_bin)
 
-        w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
+        w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
         w.add_scene3d("m", triangle(), pos=(0.3, -0.1, 0.2)).set_material_mode("unlit_footage")
         w.save()
         self.kerf("--dir", str(self.tmp), "--kerfd", kerfd_bin, "proposals")
@@ -1062,7 +1062,7 @@ class WorldJsonOfBefore(WorldCase):
         self.assertEqual(sorted(f.name for f in self.tmp.iterdir()), ["world.json"])
 
         self.need_kerf()
-        saved = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
+        saved = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
         saved.add_title("ttl", "Hi")
         saved.save()
         self.assertTrue(manifest.is_file())
@@ -1078,7 +1078,7 @@ class WorldJsonOfBefore(WorldCase):
         itself `kerf.world.object.v1`) is refused with what to do, not loaded as if it were
         authored, which would quietly drop the track it was solved on."""
         self.need_kerf()
-        world = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
+        world = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
         world.add_scene3d("layer", triangle(), pos=(0.0, 0.0, 1.0), height=0.3)
         world.save()
         World.load(self.tmp)
@@ -1102,7 +1102,7 @@ def keyed_numbers(doc: str, clip_id: str, name: str) -> list[tuple[str, str]]:
 def carried_world(out_dir: Path) -> tuple[World, WorldObject]:
     """A world at 10 fps with a mesh `c` on a scaled, moving parent `p`, keyed off its parent's
     keys and eased, which the SDK writes keyed on every frame of a stretch; and `c`."""
-    world = World(size=(320, 180), fps=10, duration_s=2.0, out_dir=out_dir)
+    world = World(frame="legacy_y_down", size=(320, 180), fps=10, duration_s=2.0, out_dir=out_dir)
     box = Scene3D("box")
     box.box((0.3, 0.3, 0.3))
     parent = world.add_scene3d("p", box, height=0.2).set_scale(1.3)
@@ -1212,7 +1212,7 @@ class RoundTrips(WorldCase):
         document has it."""
         self.need_kerf()
         root = self.tmp / "w"
-        w = World(size=(384, 216), fps=10, duration_s=2.0, out_dir=root)
+        w = World(frame="legacy_y_down", size=(384, 216), fps=10, duration_s=2.0, out_dir=root)
         box = Scene3D("box")
         box.box((0.9, 0.25, 0.4))
         a = w.add_scene3d("a", box, height=0.2).set_scale(1.4)
@@ -1262,7 +1262,7 @@ class RoundTrips(WorldCase):
         for case, (sign, last_tilt, camera_edit) in enumerate(cases):
             with self.subTest(tilt=sign, last_tilt=last_tilt):
                 root = self.tmp / f"tilt{case}"
-                a = World(size=(640, 360), fps=30.0, duration_s=1.0, out_dir=root)
+                a = World(frame="legacy_y_down", size=(640, 360), fps=30.0, duration_s=1.0, out_dir=root)
                 a.camera = WorldCamera(
                     [CameraKey(t=0.0, z=-2.0, pan=35.0, tilt=sign, roll=-20.0), CameraKey(t=1.0, x=0.1, z=-2.0, pan=80.0, tilt=last_tilt, roll=10.0)],
                     aspect=a.aspect,
@@ -1290,7 +1290,7 @@ class RoundTrips(WorldCase):
         """The document is the truth: what an editor changes in `project.kerf` is what loads. For
         an object whose placement the anchor holds, the change is an edit `reset_edits()` takes
         off."""
-        a = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
+        a = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
         a.add_scene3d("b", triangle(), pos=(0.16, 0.0, 0.5)).offset_se3(dx=0.02)
         a.add_scene3d("q", triangle(), pos=(-0.16, 0.1, 0.5), height=0.3)
         a.add_light("key", kind="point", pos=(0.0, -0.5, -0.5), intensity=1.0)
@@ -1328,7 +1328,7 @@ class RoundTrips(WorldCase):
         for case in range(20):
             with self.subTest(case=case):
                 root = self.tmp / f"e{case}"
-                a = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=root)
+                a = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=root)
                 obj = a.add_scene3d("m", triangle(), pos=(0.3, -0.1, 0.2))
                 kept = [round(rnd.uniform(0.3, 0.9), 5) for _ in range(6)]
                 obj.set_material_mode("unlit_footage", roughness=kept[0], metallic=kept[1], emissive=kept[2])
@@ -1374,7 +1374,7 @@ class RoundTrips(WorldCase):
             with self.subTest(seed=seed):
                 root = self.tmp / f"k{seed}"
                 keyed = "handles=" + keyed_handles(seed)
-                a = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=root)
+                a = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=root)
                 a.add_scene3d("b", skinned(), pos=(0.3, -0.1, 0.2))
                 a.add_scene3d("other", skinned(2), pos=(-0.3, 0.1, 0.4))
                 doc_path = a.save()
@@ -1431,7 +1431,7 @@ def world_of_titles(out_dir: Path, *, carriage_return: bool) -> tuple[World, dic
     if carriage_return:
         marks.append("\r")
     said = {f"t{i}": f"a{mark}b {mark}" for i, mark in enumerate(marks)}
-    w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=out_dir)
+    w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=out_dir)
     for name, text in said.items():
         w.add_title(name, text)
     return w, said
@@ -1641,7 +1641,7 @@ class WithKerf(WorldCase):
                     scene = Scene3D("marked")
                     scene.box(size=(1.0, 1.0, 1.0), mat=Material(color="#ffffff", unlit=True))
                     scene.box(size=(0.25, 0.25, 0.25), pos=g, mat=red)
-                    through_scene = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"scene_{size[0]}_{scale}")
+                    through_scene = World(frame="legacy_y_down", size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"scene_{size[0]}_{scale}")
                     through_scene.camera = WorldCamera([camera], aspect=through_scene.aspect)
                     origin = (-0.1, 0.05, 0.6)
                     marked = through_scene.add_scene3d("marked", scene, pos=origin, rot=(10.0, 25.0, 0.0), height=0.5)
@@ -1649,7 +1649,7 @@ class WithKerf(WorldCase):
                     place = marked.to_world(g)
                     self.assertTrue(all(abs(a - b) < 1e-9 for a, b in zip(marked.from_world(place), g)))
                     # Any point of the model, at any time of an edited motion, comes back.
-                    roaming = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"roam_{size[0]}_{scale}")
+                    roaming = World(frame="legacy_y_down", size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"roam_{size[0]}_{scale}")
                     moving = roaming.add_scene3d("moving", marked.glb_path, pos=origin, rot=(10.0, 25.0, 0.0), height=0.5)
                     moving.set_scale(scale)
                     moving.offset_se3(0.2, -0.1, 0.3, rx=20.0, ry=-35.0, at=1.0)
@@ -1666,7 +1666,7 @@ class WithKerf(WorldCase):
                     marker = Scene3D("marker")
                     marker.box(size=(0.25, 0.25, 0.25), mat=red)
                     middle, tall = marked._fit()
-                    through_world = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"world_{size[0]}_{scale}")
+                    through_world = World(frame="legacy_y_down", size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"world_{size[0]}_{scale}")
                     through_world.camera = WorldCamera([camera], aspect=through_world.aspect)
                     alone = through_world.add_scene3d("marker", marker, pos=place, rot=(10.0, 25.0, 0.0), height=0.25 * 0.5 * scale / tall)
                     alone.set_material_mode("unlit_footage")
@@ -1724,7 +1724,7 @@ class WithKerf(WorldCase):
         for size in ((320, 180), (180, 320)):
             aspect = size[0] / size[1]
             camera = CameraKey.from_eye((0.0, 0.0, -1.4), aspect)
-            moving = World(size=size, fps=24, duration_s=2.0, out_dir=self.tmp / f"moving_{size[0]}")
+            moving = World(frame="legacy_y_down", size=size, fps=24, duration_s=2.0, out_dir=self.tmp / f"moving_{size[0]}")
             moving.camera = WorldCamera([camera], aspect=aspect)
             marked = moving.add_scene3d("marked", scene, pos=(-0.2, 0.1, 0.4), rot=(10.0, 25.0, 0.0), height=0.35)
             marked.set_material_mode("unlit_footage")
@@ -1733,7 +1733,7 @@ class WithKerf(WorldCase):
                 (2.0, SE3.from_kerf_euler_deg(-20.0, -35.0, 25.0, (0.25, -0.1, 0.9))),
             ]
             marked.offset_se3(0.05, 0.15, -0.15, rx=30.0, ry=20.0, at=1.0)
-            rig = World(size=size, fps=24, duration_s=2.0, out_dir=self.tmp / f"rig_{size[0]}")
+            rig = World(frame="legacy_y_down", size=size, fps=24, duration_s=2.0, out_dir=self.tmp / f"rig_{size[0]}")
             rig.camera = WorldCamera([camera], aspect=aspect)
             base = rig.add_scene3d("base", plain, pos=(0.1, -0.05, 0.6), rot=(15.0, -30.0, 40.0), height=0.2).set_scale(1.3)
             holder = rig.add_scene3d("holder", plain, height=0.2, parent=base).set_scale(0.8)
@@ -1753,7 +1753,7 @@ class WithKerf(WorldCase):
                 rx, ry, rz = there.to_kerf_euler_deg()
                 carried.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=at)
             # A model its physics moves is where the engine works out as it draws: no place.
-            fall = World(size=size, fps=24, duration_s=2.0, out_dir=self.tmp / f"fall_{size[0]}")
+            fall = World(frame="legacy_y_down", size=size, fps=24, duration_s=2.0, out_dir=self.tmp / f"fall_{size[0]}")
             falling = fall.add_scene3d("falling", scene, height=0.35).set_collider("dynamic")
             with self.assertRaises(ValueError):
                 falling.to_world(g)
@@ -1774,7 +1774,7 @@ class WithKerf(WorldCase):
                     turn = SE3(R=tuple(tuple(ways[c][r] for c in range(3)) for r in range(3)), t=(0.0, 0.0, 0.0))
                     for point in (g, (0.1, -0.2, 0.3)):
                         self.assertLess(math.dist(model.from_world(model.to_world(point, t=t), t=t), point), 1e-9)
-                    alone = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"alone_{model.id}_{size[0]}_{frame}")
+                    alone = World(frame="legacy_y_down", size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"alone_{model.id}_{size[0]}_{frame}")
                     alone.camera = WorldCamera([camera], aspect=aspect)
                     tall = 0.25 * 0.35 * model.scale / (most[1] - least[1])
                     put = alone.add_scene3d("marker", marker, pos=place, rot=turn.to_kerf_euler_deg(), height=tall)
@@ -1915,7 +1915,7 @@ class WithKerf(WorldCase):
                 aspect = size[0] / size[1]
                 drawn = {}
                 for name, path in (("file", model), ("plain", plain)):
-                    world = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"{make.__name__}_{name}_{size[0]}")
+                    world = World(frame="legacy_y_down", size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"{make.__name__}_{name}_{size[0]}")
                     world.camera = WorldCamera([CameraKey.from_eye((0.0, 0.0, -2.5), aspect)], aspect=aspect)
                     obj = world.add_scene3d("model", path, pos=(0.05, -0.02, 0.0), rot=(0.0, 0.0, 0.0), height=0.3)
                     obj.set_material_mode("unlit_footage")
@@ -1979,8 +1979,8 @@ class WithKerf(WorldCase):
             for name, parent_keys in (("moving", moving), ("still", still), ("nested", moving)):
                 with self.subTest(size=size, parent=name):
                     folder = self.tmp / f"{name}_{size[0]}x{size[1]}"
-                    held = World(size=size, fps=10.0, duration_s=2.0, out_dir=folder / "held")
-                    free = World(size=size, fps=10.0, duration_s=2.0, out_dir=folder / "free")
+                    held = World(frame="legacy_y_down", size=size, fps=10.0, duration_s=2.0, out_dir=folder / "held")
+                    free = World(frame="legacy_y_down", size=size, fps=10.0, duration_s=2.0, out_dir=folder / "free")
                     outer = held.add_scene3d("rig", model("rig"), height=0.2)
                     inner = held.add_scene3d("arm", model("arm"), height=0.1, parent=outer)
                     parent = inner if name == "nested" else outer
@@ -2046,8 +2046,8 @@ class WithKerf(WorldCase):
                 for target in ("thing", "sign", "deep", "under_sign"):
                     with self.subTest(size=size, parent=name, carried=target):
                         folder = self.tmp / f"{target}_{name}_{size[0]}x{size[1]}"
-                        held = World(size=size, fps=10.0, duration_s=2.0, out_dir=folder / "held")
-                        free = World(size=size, fps=10.0, duration_s=2.0, out_dir=folder / "free")
+                        held = World(frame="legacy_y_down", size=size, fps=10.0, duration_s=2.0, out_dir=folder / "held")
+                        free = World(frame="legacy_y_down", size=size, fps=10.0, duration_s=2.0, out_dir=folder / "free")
                         parent = held.add_scene3d("rig", model("rig"), height=0.2).set_scale(1.6)
                         # Nothing to hide behind, which its copy with no parent does not have.
                         parent.opacity = 0.0
@@ -2116,7 +2116,7 @@ class WithKerf(WorldCase):
                     seq.light_rig(preset, prefix="relight", shadow=0.4)
                     proj.save()
                     relit_dir = self.tmp / f"relit_{size[0]}_{preset}"
-                    World(size=size, out_dir=relit_dir).relight(preset, shadow=0.4).save()
+                    World(frame="legacy_y_down", size=size, out_dir=relit_dir).relight(preset, shadow=0.4).save()
 
                     def places(folder: Path) -> dict:
                         # Each light whole: where it is, and its kind, color and strength.
@@ -2188,7 +2188,7 @@ class WithKerf(WorldCase):
         writes the role, not an id. A mesh given no role and named as a shell was before roles
         (`bg_shell...`) is one still, as it was for a script of before."""
         self.need_kerf()
-        w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
+        w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
         w.add_scene3d("sky", triangle(5), pos=(0.0, 0.0, 3.0), height=3.0).role = "shell"
         w.add_scene3d("far", triangle(3), pos=(0.0, 0.0, 2.0), height=1.0).role = "plate"
         w.add_scene3d("bg_shell_room", triangle(4), pos=(0.0, 0.0, 2.5), height=2.0)
@@ -2278,7 +2278,7 @@ class WithKerf(WorldCase):
             root = self.tmp / name
             root.mkdir()
             (root / "project.kerf").write_text(text, encoding="utf-8")
-            w = World(size=(320, 180), fps=29.97, duration_s=4.0, out_dir=root)
+            w = World(frame="legacy_y_down", size=(320, 180), fps=29.97, duration_s=4.0, out_dir=root)
             w.sync_from_project(root)
             moves.append([k.to_dict() for k in w.camera.keys])
         self.assertEqual([k["x"] for k in moves[0]], [0.0, 1.0, 1.0])
@@ -2297,7 +2297,7 @@ class WithKerf(WorldCase):
             "    clip cam gen=camera@1 at=0f dur=24f\n      set x={0f:0 12f:2} color=#FFF\n",
             encoding="utf-8",
         )
-        w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
+        w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
         with self.assertWarnsRegex(UserWarning, "line 7"):
             w.sync_from_project(self.tmp)
         self.assertEqual([(k.t, k.x) for k in w.camera.keys], [(0.0, 0.0), (0.5, 2.0)])
@@ -2307,7 +2307,7 @@ class WithKerf(WorldCase):
         engine makes of them, on this world as it is now, saved or not. Only what the script
         sets is taken, and a script the engine refuses changes nothing and says why."""
         self.need_kerf()
-        w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp / "w")
+        w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp / "w")
         w.camera = WorldCamera([CameraKey(t=0.0, x=0.0, y=0.25, z=-2.0)], aspect=w.aspect)
         script = self.tmp / "edit.kerf"
         script.write_text("use main\nlet far = 3\nset cam x={0f:0 0.5s:${far}:ease}\n", encoding="utf-8")
@@ -2325,7 +2325,7 @@ class WithKerf(WorldCase):
         12, and its x there is what the curve from the first key comes to: eased in, a
         quarter of the way, where a straight line would be half way."""
         self.need_kerf()
-        w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp / "w")
+        w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp / "w")
         w.camera = WorldCamera([CameraKey(t=0.0, x=0.0, y=0.0, z=-2.0)], aspect=w.aspect)
         script = self.tmp / "edit.kerf"
         script.write_text("use main\nset cam x={0f:0:ease-in 24f:4} y={0f:0 12f:0.5 24f:0}\n", encoding="utf-8")
@@ -2344,7 +2344,7 @@ class WithKerf(WorldCase):
             encoding="utf-8",
         )
         for fps in (24.0, 30.0):
-            w = World(size=(320, 180), fps=fps, duration_s=2.0, out_dir=self.tmp / f"w{fps}")
+            w = World(frame="legacy_y_down", size=(320, 180), fps=fps, duration_s=2.0, out_dir=self.tmp / f"w{fps}")
             w.sync_from_project(self.tmp)
             self.assertEqual(
                 [(k.t, k.x, k.y) for k in w.camera.keys], [(0.0, 0.0, 0.0), (0.5, 1.0, 0.5), (1.0, 4.0, 0.0)], fps
@@ -2424,7 +2424,7 @@ class WithKerf(WorldCase):
         """A world's rate is the one its document writes: at 23.98, which the engine counts as
         24000/1001, a key thousands of frames in loads on the frame it was saved on."""
         self.need_kerf()
-        w = World(size=(320, 180), fps=23.98, duration_s=200.0, out_dir=self.tmp)
+        w = World(frame="legacy_y_down", size=(320, 180), fps=23.98, duration_s=200.0, out_dir=self.tmp)
         w.camera = WorldCamera(
             [CameraKey(t=frame / 23.98, x=x, z=-2.0) for frame, x in ((0, 0.0), (4000, 1.0), (4700, 2.0))],
             aspect=w.aspect,
@@ -2456,7 +2456,7 @@ class WithKerf(WorldCase):
             for n, point in enumerate(((0.4, -0.25, 0.7), (-0.615, 0.1, -1.2), (0.0, 0.0, 0.0))):
                 with self.subTest(size=size, point=point):
                     folder = self.tmp / f"eye_{size[0]}_{n}"
-                    w = World(size=size, fps=30.0, duration_s=1.0, out_dir=folder)
+                    w = World(frame="legacy_y_down", size=size, fps=30.0, duration_s=1.0, out_dir=folder)
                     w.camera = WorldCamera([CameraKey.from_eye(point, w.aspect, pan=7.0, fov=35.0)], aspect=w.aspect)
                     w.add_scene3d("thing", triangle(), pos=point, height=0.2)
                     w.save()
@@ -2563,7 +2563,7 @@ class WithKerf(WorldCase):
         self.need_kerf()
         root = self.tmp / "w"
         doc_path = root / "project.kerf"
-        w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=root)
+        w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=root)
         w.add_scene3d("b", skinned(), pos=(0.0, 0.0, 0.0), height=0.5)
         w.add_title("ttl", "one").hide()
         w.save()
@@ -2679,7 +2679,7 @@ class EngineContract(WorldCase):
         stand_in = self.tmp / "kerf_silent"
         stand_in.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(2)\n")
         stand_in.chmod(0o755)
-        w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
+        w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
         before = [(k.t, k.x) for k in w.camera.keys]
         with mock.patch.dict(os.environ, {"KERF_BIN": str(stand_in)}):
             with self.assertRaises(kpy.EngineUnavailable):
@@ -3216,7 +3216,7 @@ class KernelAuthoringTests(unittest.TestCase):
             self.assertNotIn('cloth_pin="corners"', doc_text)
 
             root = Path(td) / "world_cloth"
-            w = World(size=(128, 72), fps=24.0, duration_s=1.0, out_dir=root)
+            w = World(frame="legacy_y_down", size=(128, 72), fps=24.0, duration_s=1.0, out_dir=root)
             scene = Scene3D()
             scene.box(size=(0.3, 0.3, 0.3))
             obj = w.add_scene3d("curtain", scene, pos=(0.0, 0.0, 0.4))
@@ -3408,6 +3408,55 @@ class DocumentsReadByWorkerOrAlone(unittest.TestCase):
         self.assertEqual(by_worker, alone)
         self.assertEqual(frames, [(30, 75)])
         project._read_document_lenient.cache_clear()
+
+
+class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
+    def test_default_metric_y_up_and_full_physics_kerf_parse_print_roundtrip(self) -> None:
+        w = (
+            World(
+                size=(320, 180),
+                fps=60.0,
+                duration_s=1.0,
+                clock_strata=kpy.ClockStrata(60, 240, 48_000),
+                gravity=(0.0, -9.81, 0.0),
+                ground_y=0.0,
+                substeps=4,
+            )
+            .add_rigid("crate", pos=(0.2, 0.9, -0.1), q_wxyz=(1.0, 0.0, 0.0, 0.0), mass=2.0, collider=kpy.Collider.box((0.15, 0.15, 0.15)))
+            .add_rigid("floor_pad", pos=(0.0, 0.05, 0.0), mass=0.0, collider=kpy.Collider.box((1.0, 0.05, 1.0)), is_static=True)
+            .add_mpm("metal_bar", kpy.Geo.box((0.2, 0.1, 0.1)), material=kpy.MpmMetal(), dims=(8, 8, 8), voxel=0.05)
+            .add_cloth("flag", kpy.Geo.grid(0.4, 0.4, 3, 3), pins=(0, 3))
+            .add_rod("cable", points=[(0.0, 0.8, 0.0), (0.4, 0.8, 0.0)], radius=0.01)
+            .add_acoustic_cavity("room", dims=(6, 6, 6), voxel=0.25, origin=(-0.75, 0.0, -0.75))
+            .add_port("p0", "crate", "room", kind="acoustic_radiation", z0=413.0, substeps=200)
+            .add_sensor("cam0", kind="camera", pos=(0.0, 0.8, 2.0), size=(64, 48), fov=50.0)
+            .add_sensor("mic0", kind="microphone", pos=(0.0, 0.8, 1.5))
+            .add_emitter("hum", kind="acoustic", pos=(0.3, 0.5, -0.2), intensity=0.9, freq=220.0)
+        )
+        self.assertEqual(w.frame, "metric_y_up")
+        doc = w.to_kerf()
+        self.assertIn("frame=metric_y_up", doc)
+        self.assertIn("strata=60,240,48000", doc)
+        self.assertIn("physics gravity=0,-9.81,0 ground=0 substeps=4", doc)
+        self.assertIn("static=true", doc)
+        self.assertIn("metal:1000000,0.3,5000,0.1", doc)
+        self.assertIn("kind=vibro_acoustic", doc)
+        self.assertIn("kind=acoustic_mic", doc)
+        self.assertIn("kind=acoustic_source", doc)
+
+        try:
+            _find_kerf_bin()
+        except FileNotFoundError:
+            return
+        with tempfile.TemporaryDirectory(prefix="kerf_metric_rt_") as tmp:
+            reloaded = World._from_doc_text(doc, base_dir=Path(tmp), out_dir=Path(tmp) / "out")
+            self.assertEqual(reloaded.frame, "metric_y_up")
+            self.assertEqual(reloaded.clock_strata, kpy.ClockStrata(60, 240, 48_000))
+            self.assertEqual(len(reloaded.physics_domains), 6)
+            self.assertEqual(len(reloaded.physics_ports), 1)
+            self.assertEqual(len(reloaded.physics_sensors), 2)
+            self.assertEqual(len(reloaded.physics_emitters), 1)
+            self.assertEqual(reloaded.to_kerf(), doc)
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ const GUIDE: &str = "You edit video in Kerf. A project is a `.kerf` text documen
 
 ## Tools (Code-First 3-Tool Surface)
 - `observe`: reads state, frames, G-buffers, numeric measures, catalog, manuals, and skills; changes nothing.
-- `python`: runs sandboxed Python with the bundled `kpy` SDK (`Project`, `Sequence`, `World`, `Scene3D`, `Kernel`, `Transition`, `kpy.solve`, `kpy.posterior`) and automatically collects the CAS `proposals` it submits (`Project.submit()` / `World.submit()`: accepted where the person allows, else staged; `help: \"python\"`).
+- `python`: runs sandboxed Python with the bundled `kpy` SDK (`Project`, `Sequence`, `World`, `Scene3D`, `Geo`, `Kernel`, `Transition`, `kpy.solve`) and automatically collects the CAS `proposals` it submits (`Project.submit()` / `World.submit()`: accepted where the person allows, else staged; `help: \"python\"`).
 - `produce`: renders video (the finished file too: `render` `quality: \"master\"` or `\"review\"` into `deliveries/`, then `job` with `wait` and say where it is), hands off `.otio`/`.fcpxml` and `.srt`/`.vtt` captions, exports `.kpb2`, saves `.kerfpreset`, and runs generation `make` steps.
 
 ## Authoring & manuals

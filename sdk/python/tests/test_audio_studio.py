@@ -200,3 +200,58 @@ def test_atomic_micro_analog_and_minimum_jerk_python() -> None:
     assert spec["curves"][0]["target"]["target"] == "opto_sidechain"
 
 
+def test_absolutize_paths_resolves_input_wav() -> None:
+    """Regression: `sfx._absolutize_paths` must resolve relative `input_wav` paths (used by `render_atomic`)."""
+    from pathlib import Path
+
+    from kpy.sfx import _absolutize_paths
+
+    resolved = _absolutize_paths(
+        {
+            "op": "render_atomic",
+            "input_wav": "takes/gtr.wav",
+            "out": "mix/reamp.wav",
+            "nested": {"input_wav": "/abs/already.wav"},
+        },
+        Path("/tmp/work"),
+    )
+    assert resolved["input_wav"] == "/tmp/work/takes/gtr.wav"
+    assert resolved["out"] == "/tmp/work/mix/reamp.wav"
+    assert resolved["nested"]["input_wav"] == "/abs/already.wav"
+
+
+def test_legacy_daw_classes_emit_deprecation_warning_while_atomic_graph_is_clean() -> None:
+    """Legacy MIDI/DAW classes emit `DeprecationWarning` pointing to Post-DAW `World` APIs; `AtomicGraph` stays clean."""
+    import warnings
+
+    music = kpy.music
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        g = music.AtomicGraph(oversample=2)
+        n = g.node()
+        g.add_capacitor(n, 1e-3)
+        g.tap_node(n)
+    assert [w for w in caught if issubclass(w.category, DeprecationWarning)] == []
+
+    for factory in (
+        lambda: music.Score.at_bpm(120.0),
+        lambda: music.AnalogVoice(),
+        lambda: music.StiffStringVoice(),
+        lambda: music.SynthPatch(name="p", engine={"engine": "analog"}),
+        lambda: music.AuditionCandidate(id="c", name="C", recipe="sav_felt_piano"),
+        lambda: music.DawBus(id="b1"),
+        lambda: music.DawTrack.sfx(id="t1", events=[]),
+        lambda: music.DawProject(name="legacy"),
+    ):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            factory()
+        deps = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+        assert deps, "expected DeprecationWarning"
+        msg = str(deps[0].message)
+        assert "World.add_acoustic_body" in msg
+        assert "World.add_circuit" in msg
+        assert "World.annotate" in msg
+
+
+

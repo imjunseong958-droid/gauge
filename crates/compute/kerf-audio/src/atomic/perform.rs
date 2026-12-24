@@ -7,7 +7,7 @@
 //!    $\dot{\theta}_i = \omega_0 + \Delta\omega_i + \frac{K}{N}\sum_j \sin(\theta_j - \theta_i + \alpha_{ij}) + \xi_i^{\text{pink}}(t)$
 //!    so multi-player rhythms lock into a living, persistent phase pocket with fractal human drift.
 //! 3. **Ornstein–Uhlenbeck Strike Humanization**: smooth correlated drift of strike coordinates
-//!    `(r, theta)` and velocity across consecutive hits using [`crate::synth::OuDrift`].
+//!    `(r, theta)` and velocity across consecutive hits using [`kerf_sim::acoustics::OuDrift`].
 //! 4. **Optimal-Transport + Modulation-Scattering Physical Inverse Fitting ([`match_timbre`])**:
 //!    deterministic Separable CMA-ES (Ros & Hansen 2008) + coordinate pattern polish minimizing
 //!    `ERB-W1` + temporal modulation scattering distance from [`crate::atlas`].
@@ -277,7 +277,7 @@ pub struct HumanizedStrike {
 }
 
 /// Generate temporally correlated `(r, theta, velocity)` strike variations using Kerf's exact
-/// Gillespie Ornstein–Uhlenbeck process ([`crate::synth::OuDrift`]).
+/// Gillespie Ornstein–Uhlenbeck process ([`kerf_sim::acoustics::OuDrift`]).
 pub fn humanize_strikes(spec: &StrikeHumanizeSpec, onsets_sec: &[f64]) -> Vec<HumanizedStrike> {
     if onsets_sec.is_empty() {
         return Vec::new();

@@ -1424,9 +1424,9 @@ mod tests {
     #[test]
     fn mixed_cache_name_invalidates_on_scene_digest_and_patch_edit() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let patch_path = dir.path().join("tone.json");
-        let mut p1 = kerf_audio::synth::recipes::sav_felt_piano(1);
-        std::fs::write(&patch_path, serde_json::to_vec(&p1).unwrap()).expect("write v1");
+        let graph_path = dir.path().join("tone.json");
+        let mut g1 = kerf_audio::atomic::atomic_snare_spec(185.0, 1.35, 1.0, 0.25, 5.0);
+        std::fs::write(&graph_path, serde_json::to_vec(&g1).unwrap()).expect("write v1");
 
         let doc = format!(
             concat!(
@@ -1435,10 +1435,10 @@ mod tests {
                 "sequence s1 rate=24 size=640x360 audio=48000\n",
                 "  track A1 audio\n",
                 "    fx audio.analog_fx@1 kind=tape drive=1.4 mix=1\n",
-                "    clip c1 gen=audio.synth@1 at=0f dur=24f\n",
-                "      set patch_file=\"{}\"\n"
+                "    clip c1 gen=audio.atomic@1 at=0f dur=24f\n",
+                "      set file=\"{}\"\n"
             ),
-            patch_path.display()
+            graph_path.display()
         );
         let parsed = kerf_lang::parse_document(&doc, kerf_model::Catalog::builtin()).unwrap();
         let base_prog = kerf_audio::Program::new_in_dir(
@@ -1469,14 +1469,13 @@ mod tests {
             "moving a 3D wall / changing scene_digest must invalidate mixed audio cache key"
         );
 
-        // Mutate the JSON patch sidecar in-place: mixed::name must invalidate immediately.
-        p1.name = "edited_warm_piano_patch".to_owned();
-        p1.bus_fx.output_gain = 1.42;
-        std::fs::write(&patch_path, serde_json::to_vec_pretty(&p1).unwrap()).expect("write v2");
+        // Mutate the JSON atomic graph sidecar in-place: mixed::name must invalidate immediately.
+        g1.output_gain = 1.42;
+        std::fs::write(&graph_path, serde_json::to_vec_pretty(&g1).unwrap()).expect("write v2");
         let key_v2 = name(&base_prog, 0, 24_000, &[]).unwrap();
         assert_ne!(
             key_v1, key_v2,
-            "in-place synth patch JSON edit must invalidate mixed audio cache key"
+            "in-place atomic graph JSON edit must invalidate mixed audio cache key"
         );
     }
 }

@@ -396,6 +396,11 @@ impl Program {
                                 into.insert(path.clone());
                             }
                         }
+                        SourcePlan::Atomic(atomic) => {
+                            for path in &atomic.external_files {
+                                into.insert(path.clone());
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1245,17 +1250,18 @@ impl<'a> Planner<'a> {
                     Err(err) => return self.leave(err, false),
                 },
                 "audio.atomic" => {
-                    let fp =
-                        static_str(params, "file").map(|f| resolve_sidecar(&self.base_dir, &f));
-                    match crate::atomic::parse_atomic_clip_spec(
-                        clip.id.as_str(),
-                        static_str(params, "graph"),
-                        fp,
-                    ) {
+                    let graph_param = static_str(params, "graph");
+                    let fp = if graph_param.is_none() {
+                        static_str(params, "file").map(|f| resolve_sidecar(&self.base_dir, &f))
+                    } else {
+                        None
+                    };
+                    let external_files = fp.clone().into_iter().collect();
+                    match crate::atomic::parse_atomic_clip_spec(clip.id.as_str(), graph_param, fp) {
                         Ok(graph) => (
                             SourcePlan::Atomic(Arc::new(AtomicVoicePlan {
                                 graph,
-                                duration_sec: clip.duration.seconds().max(0.05),
+                                external_files,
                             })),
                             0,
                         ),
@@ -1314,10 +1320,4 @@ fn shift_foley_event_to_clip(ev: FoleyEvent, clip_start: i64, clip_end: i64) -> 
         return None;
     }
     Some(ev.with_time(Time::from_flicks(f - clip_start)))
-}
-
-/// Convenience helper converting sample count at [`RATE`] to duration in seconds.
-#[expect(dead_code, reason = "internal helper for timing diagnostics")]
-pub(crate) fn samples_to_seconds(samples: i64) -> f64 {
-    samples as f64 / f64::from(RATE)
 }

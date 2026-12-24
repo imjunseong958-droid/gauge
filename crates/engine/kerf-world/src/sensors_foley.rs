@@ -5,13 +5,19 @@
 //! foley & 3-Band Hybrid Room Acoustics) directly to [`crate::env::SimEnv`] and
 //! [`kerf_sim::fracture::BreakEvent`]s.
 
-use kerf_audio::foley::{
-    encode_wav_stereo_48k, synthesize_custom_modal_foley, synthesize_foley, CustomModalImpact,
-    FoleyEvent, FoleyListener, ModalMaterial, ModalMode,
-};
-use kerf_geom::lie::Se3;
+use std::collections::BTreeMap;
+
+use kerf_geom::lie::{Quat, Se3};
 use kerf_model::time::FLICKS_PER_SECOND;
+use kerf_model::world::{
+    AnnotationInterpolation, AnnotationOrigin, AnnotationTable, AnnotationValue, ControlAnnotation,
+};
 use kerf_model::Time;
+use kerf_sim::acoustics::{
+    encode_wav_stereo_48k, synthesize_custom_modal_foley, synthesize_foley,
+    synthesize_foley_spatial, CustomModalImpact, FoleyEvent, FoleyListener, ModalMaterial,
+    ModalMode,
+};
 use kerf_sim::articulation::ArticulationContactPatch;
 use kerf_sim::fracture::BreakEvent;
 use kerf_sim::sensors::{
@@ -99,6 +105,18 @@ pub fn stereo_camera_pair(
     }
 }
 
+/// World-fixed or link-mounted physical 3D stereo microphone (`SensorKind::AcousticMic`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AcousticMicSpec {
+    pub name: String,
+    #[serde(default)]
+    pub articulation_index: usize,
+    #[serde(default)]
+    pub mount_link: Option<usize>,
+    #[serde(default)]
+    pub pose: Se3,
+}
+
 /// Complete non-visual Physical AI sensor suite attached to a [`SimEnv`].
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SensorSuiteSpec {
@@ -110,6 +128,8 @@ pub struct SensorSuiteSpec {
     pub imus: Vec<ImuSpec>,
     #[serde(default)]
     pub lidars: Vec<LidarSpec>,
+    #[serde(default)]
+    pub acoustic_mics: Vec<AcousticMicSpec>,
 }
 
 impl SensorSuiteSpec {
@@ -118,6 +138,7 @@ impl SensorSuiteSpec {
             && self.tactile.is_empty()
             && self.imus.is_empty()
             && self.lidars.is_empty()
+            && self.acoustic_mics.is_empty()
     }
 }
 
@@ -131,8 +152,8 @@ pub struct SensorSuiteReading {
     pub lidars: Vec<LidarScan>,
 }
 
-/// Stateful runner sampling all configured non-visual sensors and recording synchronized foley
-/// acoustic events across a [`SimEnv`] episode.
+/// Stateful runner sampling all configured non-visual sensors, recording synchronized foley
+/// acoustic events, and auto-recording physical events into an [`AnnotationTable`].
 #[derive(Clone, Debug)]
 pub struct MultimodalSensorRig {
     pub spec: SensorSuiteSpec,
@@ -141,6 +162,7 @@ pub struct MultimodalSensorRig {
     step_counter: u64,
     foley_events: Vec<FoleyEvent>,
     prev_prop_vels: Vec<[f64; 3]>,
+    annotations: AnnotationTable,
 }
 
 impl MultimodalSensorRig {
@@ -163,12 +185,18 @@ impl MultimodalSensorRig {
             step_counter: 0,
             foley_events: Vec::new(),
             prev_prop_vels: Vec::new(),
+            annotations: AnnotationTable::new(),
         }
     }
 
     /// Recorded physics-synchronized acoustic events accumulated over the episode.
     pub fn foley_events(&self) -> &[FoleyEvent] {
         &self.foley_events
+    }
+
+    /// Auto-recorded Layer-P physical events (impacts, fractures, acoustic peaks) in exact Flicks.
+    pub fn recorded_annotations(&self) -> &AnnotationTable {
+        &self.annotations
     }
 
     /// Sample all Force/Torque, Tactile, IMU, and BVH LiDAR sensors from `env`, and record any
@@ -287,10 +315,8 @@ impl MultimodalSensorRig {
                 let mass = 1.0 / body.inv_mass;
                 let impulse = mass * dv_mag;
                 if impulse > 0.15 && dv_mag > 0.25 && impulse.is_finite() {
-                    let mat = env
-                        .spec
-                        .props
-                        .get(i)
+                    let prop_spec = env.spec.props.get(i);
+                    let mat = prop_spec
                         .map(
                             |p| match p.acoustic_material.trim().to_ascii_lowercase().as_str() {
                                 "metal" => ModalMaterial::Metal,
@@ -301,22 +327,78 @@ impl MultimodalSensorRig {
                             },
                         )
                         .unwrap_or(contact_material);
+                    let clamped_imp = impulse.clamp(0.1, 60.0);
                     self.foley_events.push(FoleyEvent::Impact {
                         time,
-                        impulse: impulse.clamp(0.1, 60.0),
+                        impulse: clamped_imp,
                         position: body.pose.trans,
                         material: mat,
                         pitch_scale: 1.0,
+                    });
+                    let dom_name = prop_spec
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| format!("prop_{i}"));
+                    let mut val = BTreeMap::new();
+                    val.insert("impulse".to_owned(), clamped_imp);
+                    val.insert("x".to_owned(), body.pose.trans[0]);
+                    val.insert("y".to_owned(), body.pose.trans[1]);
+                    val.insert("z".to_owned(), body.pose.trans[2]);
+                    let mut tags = BTreeMap::new();
+                    tags.insert("kind".to_owned(), "impact".to_owned());
+                    self.annotations.push(ControlAnnotation {
+                        id: format!("auto_impact_{}_{}", self.step_counter, i),
+                        domain: dom_name,
+                        port: "impact".to_owned(),
+                        t_flicks: env.current_flicks,
+                        duration_flicks: None,
+                        value: AnnotationValue::Map(val),
+                        interpolation: AnnotationInterpolation::Impulse,
+                        origin: AnnotationOrigin::AutoRecordedEvent,
+                        tags,
                     });
                 }
             }
         }
         self.prev_prop_vels = env.props.iter().map(|b| b.twist.v).collect();
 
-        // Record coupled MPM / fluid turbulence and cloth rustle on the same Flicks stream.
+        // Record coupled MPM / fluid turbulence, cloth rustle, and 5-Atom acoustic energy peaks.
         if let Some(mp) = env.multiphysics.as_ref() {
             self.foley_events
                 .extend(multiphysics_to_foley(env.time_sec, dt, mp));
+            for ab in &mp.acoustic_bodies {
+                if ab.domain.last_rms > 1e-3 && ab.domain.last_rms.is_finite() {
+                    let mut tags = BTreeMap::new();
+                    tags.insert("kind".to_owned(), "acoustic_energy_peak".to_owned());
+                    self.annotations.push(ControlAnnotation {
+                        id: format!("auto_peak_{}_{}", ab.id, self.step_counter),
+                        domain: ab.id.clone(),
+                        port: "acoustic_peak".to_owned(),
+                        t_flicks: env.current_flicks,
+                        duration_flicks: None,
+                        value: AnnotationValue::Scalar(ab.domain.last_rms),
+                        interpolation: AnnotationInterpolation::StepZoh,
+                        origin: AnnotationOrigin::AutoRecordedEvent,
+                        tags,
+                    });
+                }
+            }
+            for ac in &mp.analog_circuits {
+                if ac.domain.last_rms > 1e-3 && ac.domain.last_rms.is_finite() {
+                    let mut tags = BTreeMap::new();
+                    tags.insert("kind".to_owned(), "circuit_energy_peak".to_owned());
+                    self.annotations.push(ControlAnnotation {
+                        id: format!("auto_peak_{}_{}", ac.id, self.step_counter),
+                        domain: ac.id.clone(),
+                        port: "circuit_peak".to_owned(),
+                        t_flicks: env.current_flicks,
+                        duration_flicks: None,
+                        value: AnnotationValue::Scalar(ac.domain.last_rms),
+                        interpolation: AnnotationInterpolation::StepZoh,
+                        origin: AnnotationOrigin::AutoRecordedEvent,
+                        tags,
+                    });
+                }
+            }
         }
 
         SensorSuiteReading {
@@ -328,11 +410,27 @@ impl MultimodalSensorRig {
         }
     }
 
-    /// Append newly emitted RBD fracture [`BreakEvent`]s to the synchronized foley timeline.
+    /// Append newly emitted RBD fracture [`BreakEvent`]s to the synchronized foley timeline and
+    /// auto-recorded [`AnnotationTable`].
     pub fn record_fracture_breaks(&mut self, events: &[BreakEvent], material: ModalMaterial) {
         if !events.is_empty() {
             self.foley_events
                 .extend(break_events_to_foley(events, material));
+            for (i, ev) in events.iter().enumerate() {
+                let mut tags = BTreeMap::new();
+                tags.insert("kind".to_owned(), "fracture".to_owned());
+                self.annotations.push(ControlAnnotation {
+                    id: format!("auto_fracture_{}_{}", self.step_counter, i),
+                    domain: "fracture".to_owned(),
+                    port: "break".to_owned(),
+                    t_flicks: ev.time.flicks(),
+                    duration_flicks: None,
+                    value: AnnotationValue::Scalar(ev.impulse.abs()),
+                    interpolation: AnnotationInterpolation::Impulse,
+                    origin: AnnotationOrigin::AutoRecordedEvent,
+                    tags,
+                });
+            }
         }
     }
 
@@ -343,7 +441,8 @@ impl MultimodalSensorRig {
     }
 
     /// Synthesize the episode's physics foley through the shared scene [`TriangleBvh`] acoustic
-    /// transfer operator ($\mathcal{P}_{4\text{D}}$) from `camera_idx`'s `Se3` pose.
+    /// transfer operator ($\mathcal{P}_{4\text{D}}$) from the active [`AcousticMicSpec`] (or
+    /// `camera_idx`'s `Se3` pose when no mic is declared).
     pub fn render_spatial_foley_wav(
         &self,
         env: &SimEnv,
@@ -359,25 +458,16 @@ impl MultimodalSensorRig {
             scene.diffracting_edges = Some(&mesh.diffracting_edges);
         }
         scene.ground_y = Some(env.spec.ground_y);
-        let listener_pose = env
-            .resolved_camera_poses()
-            .get(camera_idx)
-            .copied()
-            .unwrap_or(Se3::IDENTITY);
+        let listener_pose = primary_listener_pose(env, camera_idx);
         let listener = kerf_geom::acoustics::AcousticListener::new(listener_pose, [0.0; 3]);
-        let pcm = kerf_audio::synthesize_foley_spatial(
-            &self.foley_events,
-            duration_sec,
-            &scene,
-            listener,
-        );
+        let pcm = synthesize_foley_spatial(&self.foley_events, duration_sec, &scene, listener);
         encode_wav_stereo_48k(&pcm)
     }
 
     /// Synthesize the episode's physics contacts from **real colliding body meshes and masses**
     /// through the unified 5-Atom Exterior-GENERIC [`kerf_sim::acoustics`] multirate Dirac port
     /// (`240 Hz -> 48 kHz`) + bidirectional SPR air radiation + 3-Band Hybrid Room Acoustics
-    /// from `camera_idx`'s `Se3` pose.
+    /// captured by the active [`AcousticMicSpec`] (falling back to `camera_idx`'s `Se3` pose).
     pub fn render_atomic_foley_wav(
         &self,
         env: &SimEnv,
@@ -393,11 +483,7 @@ impl MultimodalSensorRig {
             scene.diffracting_edges = Some(&mesh.diffracting_edges);
         }
         scene.ground_y = Some(env.spec.ground_y);
-        let listener_pose = env
-            .resolved_camera_poses()
-            .get(camera_idx)
-            .copied()
-            .unwrap_or(Se3::IDENTITY);
+        let listener_pose = primary_listener_pose(env, camera_idx);
         let listener = kerf_geom::acoustics::AcousticListener::new(listener_pose, [0.0; 3]);
         let bodies = extract_collider_acoustic_bodies(env);
         let pcm = kerf_sim::acoustics::synthesize_atomic_foley_from_bodies(
@@ -411,7 +497,8 @@ impl MultimodalSensorRig {
     }
 }
 
-/// Extract real colliding body meshes & masses from [`SimEnv`] for 5-Atom DEC modal compilation.
+/// Extract real colliding body meshes & masses from [`SimEnv`] for 5-Atom DEC modal compilation,
+/// honoring declared `acoustic_material` before name substring fallback.
 fn extract_collider_acoustic_bodies(
     env: &SimEnv,
 ) -> Vec<kerf_sim::acoustics::ColliderAcousticBody> {
@@ -424,15 +511,38 @@ fn extract_collider_acoustic_bodies(
                 .spec
                 .props
                 .get(idx)
-                .map(|p| match p.name.to_ascii_lowercase().as_str() {
-                    s if s.contains("metal") || s.contains("steel") || s.contains("bell") => {
-                        ModalMaterial::Metal
-                    }
-                    s if s.contains("glass") => ModalMaterial::Glass,
-                    s if s.contains("ceramic") => ModalMaterial::Ceramic,
-                    s if s.contains("wood") => ModalMaterial::Wood,
-                    _ => ModalMaterial::Concrete,
-                })
+                .map(
+                    |p| match p.acoustic_material.trim().to_ascii_lowercase().as_str() {
+                        "metal" | "steel" | "bell" => ModalMaterial::Metal,
+                        "glass" => ModalMaterial::Glass,
+                        "ceramic" => ModalMaterial::Ceramic,
+                        "wood" => ModalMaterial::Wood,
+                        "concrete" => match p.name.to_ascii_lowercase().as_str() {
+                            s if s.contains("metal")
+                                || s.contains("steel")
+                                || s.contains("bell") =>
+                            {
+                                ModalMaterial::Metal
+                            }
+                            s if s.contains("glass") => ModalMaterial::Glass,
+                            s if s.contains("ceramic") => ModalMaterial::Ceramic,
+                            s if s.contains("wood") => ModalMaterial::Wood,
+                            _ => ModalMaterial::Concrete,
+                        },
+                        _ => match p.name.to_ascii_lowercase().as_str() {
+                            s if s.contains("metal")
+                                || s.contains("steel")
+                                || s.contains("bell") =>
+                            {
+                                ModalMaterial::Metal
+                            }
+                            s if s.contains("glass") => ModalMaterial::Glass,
+                            s if s.contains("ceramic") => ModalMaterial::Ceramic,
+                            s if s.contains("wood") => ModalMaterial::Wood,
+                            _ => ModalMaterial::Concrete,
+                        },
+                    },
+                )
                 .unwrap_or(ModalMaterial::Metal);
             kerf_sim::acoustics::collider_body_from_rigid(body, mat)
         })
@@ -1000,6 +1110,486 @@ pub fn sync_env_arena_snapshot(env: &SimEnv) -> kerf_sim::WorldArena {
     arena
 }
 
+/// Resolve world-space `Se3` poses of all declared [`AcousticMicSpec`] sensors (supporting both
+/// world-fixed mics and link-mounted mics on primary or extra articulations).
+pub fn resolved_mic_poses(env: &SimEnv) -> Vec<Se3> {
+    env.spec
+        .sensors
+        .acoustic_mics
+        .iter()
+        .map(|m| {
+            if let Some(link_idx) = m.mount_link
+                && let Some(link_pose) = env
+                    .articulation_at(m.articulation_index)
+                    .and_then(|art| art.link_poses().get(link_idx))
+            {
+                link_pose.compose(&m.pose)
+            } else {
+                m.pose
+            }
+        })
+        .collect()
+}
+
+/// Active acoustic listener `Se3` pose: selects declared [`AcousticMicSpec`] `mic_idx` (or mic 0)
+/// when any `AcousticMic` is configured on `env`, falling back to `camera_idx`'s pose otherwise.
+pub fn primary_listener_pose(env: &SimEnv, camera_idx: usize) -> Se3 {
+    let mics = resolved_mic_poses(env);
+    if !mics.is_empty() {
+        return mics
+            .get(camera_idx)
+            .or_else(|| mics.first())
+            .copied()
+            .unwrap_or(Se3::IDENTITY);
+    }
+    env.resolved_camera_poses()
+        .get(camera_idx)
+        .copied()
+        .unwrap_or(Se3::IDENTITY)
+}
+
+/// Apply Flicks-indexed [`ControlAnnotation`] streams targeting `Articulation` actuators
+/// (`joint_torque`, `joint_target`, `action`) and `Camera` sensors (`se3_pose`).
+pub(crate) fn apply_annotation_controls(
+    env: &mut SimEnv,
+    frame_start_flicks: i64,
+    frame_span: i64,
+) {
+    use kerf_sim::port_hamiltonian::{evaluate_annotation_at_flicks, EvaluatedAnnotation};
+
+    env.camera_pose_overrides
+        .resize(env.spec.cameras.len(), None);
+    env.camera_pose_overrides.fill(None);
+    if env.spec.annotations.is_empty() {
+        return;
+    }
+    for ann in &env.spec.annotations {
+        let Some(ev) = evaluate_annotation_at_flicks(ann, frame_start_flicks, frame_span) else {
+            continue;
+        };
+        if ann.domain == env.primary_articulation_id {
+            apply_articulation_annotation(&mut env.articulation, &ann.port, &ev);
+        } else if let Some(extra) = env
+            .extra_articulations
+            .iter_mut()
+            .find(|a| a.id == ann.domain)
+        {
+            apply_articulation_annotation(&mut extra.domain, &ann.port, &ev);
+        } else if let Some(ci) = env.spec.cameras.iter().position(|c| c.name == ann.domain)
+            && matches!(ann.port.as_str(), "se3_pose" | "pose")
+            && let EvaluatedAnnotation::Se3 { pose, .. } = ev
+        {
+            env.camera_pose_overrides[ci] = Some(pose);
+        }
+    }
+}
+
+fn apply_articulation_annotation(
+    art: &mut kerf_sim::articulation::ArticulationState,
+    port: &str,
+    ev: &kerf_sim::port_hamiltonian::EvaluatedAnnotation,
+) {
+    let vs = ev.to_vec();
+    match port {
+        "joint_torque" | "torque" => {
+            for (i, act) in art.actuators.iter_mut().enumerate() {
+                if let Some(&tau) = vs.get(i).or_else(|| vs.first()) {
+                    act.kp = 0.0;
+                    act.kd = 0.0;
+                    act.feedforward_tau += tau;
+                    if act.max_effort <= 0.0 {
+                        act.max_effort = 150.0;
+                    }
+                }
+            }
+        }
+        "joint_target" | "q_target" | "action" => {
+            for (i, act) in art.actuators.iter_mut().enumerate() {
+                if let Some(&q) = vs.get(i).or_else(|| vs.first()) {
+                    act.target_q = q;
+                    if act.kp <= 0.0 {
+                        act.kp = 120.0;
+                        act.kd = 18.0;
+                        act.max_effort = 150.0;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Mix active Layer-P 5-Atom `AcousticBody` & `AnalogCircuit` stereo radiation into `out_interleaved`
+/// using physical inverse-distance attenuation and equal-power stereo panning from `listener_pose`.
+pub(crate) fn append_atomic_box_audio(
+    mp: &kerf_sim::coupling::CoupledMultiphysicsWorld,
+    listener_pose: Se3,
+    num_samples: usize,
+    out_interleaved: &mut [f32],
+) {
+    let mix_stereo = |src_pos: [f64; 3], stereo: &[f32], out: &mut [f32]| {
+        if stereo.is_empty() {
+            return;
+        }
+        let rel = listener_pose.inverse().apply_point(src_pos);
+        let dist = (rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2])
+            .sqrt()
+            .max(0.25);
+        let atten = (1.0 / (1.0 + 0.5 * dist)) as f32;
+        let pan = (rel[0] / dist).clamp(-1.0, 1.0) as f32;
+        let angle = (pan + 1.0) * 0.25 * std::f32::consts::PI;
+        let gl = angle.cos() * atten;
+        let gr = angle.sin() * atten;
+        let frames = num_samples.min(stereo.len() / 2).min(out.len() / 2);
+        for f in 0..frames {
+            let mono = 0.5 * (stereo[2 * f] + stereo[2 * f + 1]);
+            out[2 * f] += mono * gl;
+            out[2 * f + 1] += mono * gr;
+        }
+    };
+    for ab in &mp.acoustic_bodies {
+        mix_stereo(
+            ab.domain.pose.trans,
+            &ab.domain.last_stereo,
+            out_interleaved,
+        );
+    }
+    for ac in &mp.analog_circuits {
+        mix_stereo(
+            ac.domain.pose.trans,
+            &ac.domain.last_stereo,
+            out_interleaved,
+        );
+    }
+}
+
+pub(crate) fn serialize_annotations<S: serde::Serializer>(
+    anns: &[ControlAnnotation],
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    let vals: Vec<serde_json::Value> = anns
+        .iter()
+        .map(|a| serde_json::from_str(&a.to_json()).unwrap_or(serde_json::Value::Null))
+        .collect();
+    vals.serialize(s)
+}
+
+pub(crate) fn deserialize_annotations<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<ControlAnnotation>, D::Error> {
+    let vals = Vec::<serde_json::Value>::deserialize(d)?;
+    let mut out = Vec::with_capacity(vals.len());
+    for v in vals {
+        let id = v
+            .get("id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("ann")
+            .to_owned();
+        let domain = v
+            .get("domain")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let port = v
+            .get("port")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let t_flicks = v.get("t_flicks").and_then(|x| x.as_i64()).unwrap_or(0);
+        let duration_flicks = v.get("duration_flicks").and_then(|x| x.as_i64());
+        let interpolation = v
+            .get("interpolation")
+            .and_then(|x| x.as_str())
+            .and_then(AnnotationInterpolation::from_id)
+            .unwrap_or_default();
+        let origin = v
+            .get("origin")
+            .and_then(|x| x.as_str())
+            .and_then(AnnotationOrigin::from_id)
+            .unwrap_or_default();
+        let mut tags = BTreeMap::new();
+        if let Some(obj) = v.get("tags").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                if let Some(s) = val.as_str() {
+                    tags.insert(k.clone(), s.to_owned());
+                }
+            }
+        }
+        let value = parse_annotation_value_from_json(v.get("value"))
+            .unwrap_or(AnnotationValue::Scalar(0.0));
+        out.push(ControlAnnotation {
+            id,
+            domain,
+            port,
+            t_flicks,
+            duration_flicks,
+            value,
+            interpolation,
+            origin,
+            tags,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_annotation_value_from_json(val: Option<&serde_json::Value>) -> Option<AnnotationValue> {
+    let v = val?;
+    let kind = v.get("kind")?.as_str()?;
+    let data = v.get("data")?;
+    let f64_vec = |a: &serde_json::Value| -> Option<Vec<f64>> {
+        a.as_array()?
+            .iter()
+            .map(|x| x.as_f64().filter(|n| n.is_finite()))
+            .collect()
+    };
+    match kind {
+        "scalar" => Some(AnnotationValue::Scalar(data.as_f64()?)),
+        "vec" => Some(AnnotationValue::Vec(f64_vec(data)?)),
+        "map" => {
+            let mut m = BTreeMap::new();
+            for (k, val) in data.as_object()? {
+                m.insert(k.clone(), val.as_f64()?);
+            }
+            Some(AnnotationValue::Map(m))
+        }
+        "curve" => {
+            let mut pts = Vec::new();
+            for item in data.as_array()? {
+                let pair = item.as_array()?;
+                if pair.len() == 2 {
+                    pts.push((pair[0].as_i64()?, f64_vec(&pair[1])?));
+                }
+            }
+            Some(AnnotationValue::Curve(pts))
+        }
+        "se3_spline" => {
+            let mut pts = Vec::new();
+            for item in data.as_array()? {
+                let pair = item.as_array()?;
+                if pair.len() == 2 {
+                    let t = pair[0].as_i64()?;
+                    let pos = f64_vec(pair[1].get("pos").or_else(|| pair[1].get("trans"))?)?;
+                    let q = f64_vec(pair[1].get("q_wxyz").or_else(|| pair[1].get("q"))?)?;
+                    if pos.len() == 3 && q.len() == 4 {
+                        pts.push((
+                            t,
+                            Se3::new(Quat::new(q[0], q[1], q[2], q[3]), [pos[0], pos[1], pos[2]]),
+                        ));
+                    }
+                }
+            }
+            Some(AnnotationValue::Se3Spline(pts))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn summarize_multiphysics(
+    world: &kerf_sim::coupling::CoupledMultiphysicsWorld,
+    last_momentum_residual: f64,
+    current_flicks: i64,
+    tel: (Option<f64>, f64, f64, usize, f64, bool, usize),
+) -> crate::env::MultiphysicsSummary {
+    let (
+        tel_peak_temp,
+        chip_joule_heat_w,
+        chip_maxwell_residual,
+        multirate_audit_count,
+        multirate_max_balance_residual,
+        multirate_all_passive,
+        tel_etg_islands,
+    ) = tel;
+    let mut mpm_particle_count = 0usize;
+    let mut com_sum = [0.0f64; 3];
+    for mpm_named in &world.mpms {
+        let n = mpm_named.domain.particles().len();
+        if n > 0 {
+            let st = mpm_named.domain.stats(0);
+            mpm_particle_count += st.particle_count;
+            for k in 0..3 {
+                com_sum[k] += st.center_of_mass[k] * st.particle_count as f64;
+            }
+        }
+    }
+    let mpm_center_of_mass =
+        (mpm_particle_count > 0).then(|| com_sum.map(|v| v / mpm_particle_count as f64));
+    let fluid_active_blocks = world
+        .fluids
+        .iter()
+        .map(|f| {
+            f.domain
+                .grid
+                .extract_sparse_volumes(1e-3)
+                .0
+                .active_block_count()
+        })
+        .sum();
+    let rod_tip_positions = world
+        .rods
+        .iter()
+        .filter_map(|r| r.domain.positions.last().copied())
+        .collect();
+    let chip_peak_temp_k = tel_peak_temp.or_else(|| {
+        world.chip_fields.iter().fold(None, |acc: Option<f64>, c| {
+            let t = c
+                .domain
+                .temperature_field()
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            t.is_finite()
+                .then(|| acc.map_or(t, |prev| prev.max(t)))
+                .or(acc)
+        })
+    });
+    let etg_island_count = if tel_etg_islands > 0 {
+        tel_etg_islands
+    } else {
+        world.etg_plan().0.islands.len()
+    };
+    crate::env::MultiphysicsSummary {
+        mpm_particle_count,
+        mpm_center_of_mass,
+        fluid_active_blocks,
+        rod_tip_positions,
+        last_momentum_residual,
+        current_flicks,
+        chip_peak_temp_k,
+        chip_joule_heat_w,
+        chip_maxwell_residual,
+        acoustic_cavity_count: world.acoustic_cavities.len(),
+        multirate_audit_count,
+        multirate_max_balance_residual,
+        multirate_all_passive,
+        etg_island_count,
+    }
+}
+
+pub(crate) fn resolved_acoustic_sources_and_listener(
+    env: &SimEnv,
+    camera_idx: usize,
+) -> (
+    kerf_geom::acoustics::AcousticListener,
+    Vec<(kerf_sim::acoustics::SpatialAudioSource, Option<u32>)>,
+) {
+    let sub3 = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let mul3 = |a: [f64; 3], s: f64| [a[0] * s, a[1] * s, a[2] * s];
+    let len3 = |a: [f64; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+
+    let listener_pose = primary_listener_pose(env, camera_idx);
+    let prev_cam_pose = env
+        .prev_cam_poses
+        .get(camera_idx)
+        .copied()
+        .unwrap_or(listener_pose);
+    let fps = if env.spec.fps.is_finite() && env.spec.fps > 0.0 {
+        env.spec.fps
+    } else {
+        24.0
+    };
+    let listener_vel = mul3(sub3(listener_pose.trans, prev_cam_pose.trans), fps);
+    let listener = kerf_geom::acoustics::AcousticListener::new(listener_pose, listener_vel);
+
+    let mut raw_sources: Vec<(kerf_sim::acoustics::SpatialAudioSource, Option<u32>)> =
+        Vec::with_capacity(env.spec.acoustic_emitters.len() + env.props.len() + 1);
+    for em in &env.spec.acoustic_emitters {
+        raw_sources.push((
+            kerf_sim::acoustics::SpatialAudioSource {
+                id: em.id.clone(),
+                position: em.position,
+                velocity: em.velocity,
+                gain: em.gain.clamp(0.0, 4.0) as f32,
+                directivity: em.directivity.clamp(0.0, 1.0) as f32,
+                freq_hz: em.freq_hz,
+            },
+            None,
+        ));
+    }
+    for (i, body) in env.props.iter().enumerate() {
+        if body.inv_mass <= 0.0 {
+            continue;
+        }
+        let speed = len3(body.twist.v);
+        let name = env
+            .spec
+            .props
+            .get(i)
+            .map_or_else(|| format!("prop_{i}"), |p| p.name.clone());
+        let eid = env.prop_ids.get(i).copied().unwrap_or(1000 + i as u32);
+        raw_sources.push((
+            kerf_sim::acoustics::SpatialAudioSource {
+                id: name,
+                position: body.pose.trans,
+                velocity: body.twist.v,
+                gain: (0.15 + 0.35 * speed).min(1.0) as f32,
+                directivity: 0.25,
+                freq_hz: None,
+            },
+            Some(eid),
+        ));
+    }
+    if let Some(ee) = env.articulation.link_poses().last() {
+        let prev = env.prev_link_poses.last().copied().unwrap_or(*ee);
+        let vel = mul3(sub3(ee.trans, prev.trans), fps);
+        let speed = len3(vel);
+        let ee_eid = 2 + env.articulation.link_poses().len().saturating_sub(1) as u32;
+        raw_sources.push((
+            kerf_sim::acoustics::SpatialAudioSource {
+                id: format!("{}_ee", env.spec.name),
+                position: ee.trans,
+                velocity: vel,
+                gain: (0.1 + 0.3 * speed).min(1.0) as f32,
+                directivity: 0.2,
+                freq_hz: None,
+            },
+            Some(ee_eid),
+        ));
+    }
+    (listener, raw_sources)
+}
+
+pub(crate) fn solve_acoustic_frame_transfers(
+    env: &SimEnv,
+    camera_idx: usize,
+) -> (
+    kerf_geom::acoustics::AcousticListener,
+    Vec<kerf_sim::acoustics::SpatialAudioSource>,
+    Vec<kerf_geom::acoustics::AcousticTransfer>,
+) {
+    let mesh = env.cached_acoustic_bvh_mesh();
+    let mut scene = kerf_geom::acoustics::AcousticScene::new(&mesh.bvh, &mesh.normals);
+    if !mesh.materials.is_empty() {
+        scene.tri_materials = Some(&mesh.materials);
+    }
+    if !mesh.entity_ids.is_empty() {
+        scene.tri_entity_ids = Some(&mesh.entity_ids);
+    }
+    if !mesh.diffracting_edges.is_empty() {
+        scene.diffracting_edges = Some(&mesh.diffracting_edges);
+    }
+    scene.ground_y = Some(env.spec.ground_y);
+
+    let (listener, raw_sources) = resolved_acoustic_sources_and_listener(env, camera_idx);
+    let mut sources = Vec::with_capacity(raw_sources.len());
+    let mut transfers = Vec::with_capacity(raw_sources.len());
+    for (src, ignore_eid) in raw_sources {
+        let emitter = kerf_geom::acoustics::AcousticEmitter {
+            id: src.id.clone(),
+            position: src.position,
+            velocity: src.velocity,
+            forward: [0.0, 0.0, 1.0],
+            directivity: f64::from(src.directivity),
+            gain: f64::from(src.gain),
+            entity_id: ignore_eid,
+        };
+        transfers.push(kerf_sim::accel::solve_scene_transfer(
+            &scene, &emitter, &listener,
+        ));
+        sources.push(src);
+    }
+    (listener, sources, transfers)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,6 +1681,9 @@ mod tests {
             tet_fems: Vec::new(),
             chip_fields: Vec::new(),
             acoustic_cavities: Vec::new(),
+            acoustic_bodies: Vec::new(),
+            analog_circuits: Vec::new(),
+            annotations: Vec::new(),
             dirac_ports: Vec::new(),
             clock_strata: Default::default(),
             field_wrangle: None,
@@ -1144,6 +1737,7 @@ mod tests {
                 max_range: 10.0,
                 range_noise_std: 0.0,
             }],
+            acoustic_mics: Vec::new(),
         };
 
         let mut rig = MultimodalSensorRig::new(rig_spec, 99);

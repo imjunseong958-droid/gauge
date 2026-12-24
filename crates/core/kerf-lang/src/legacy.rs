@@ -484,6 +484,37 @@ fn physics_json(phys: &PhysicsSystem) -> Json {
         .collect();
     out.insert("emitters".into(), Json::Array(emitters));
 
+    let annotations: Vec<Json> = phys
+        .annotations
+        .iter()
+        .map(|a| {
+            let mut m = Map::new();
+            m.insert("id".into(), a.id.as_str().into());
+            m.insert("domain".into(), a.domain.as_str().into());
+            m.insert("port".into(), a.port.as_str().into());
+            m.insert("t_flicks".into(), a.t_flicks.into());
+            if let Some(dur) = a.duration_flicks {
+                m.insert("duration_flicks".into(), dur.into());
+            }
+            m.insert("interpolation".into(), a.interpolation.id().into());
+            m.insert("origin".into(), a.origin.id().into());
+            m.insert(
+                "value".into(),
+                serde_json::from_str(&a.value.to_json()).unwrap_or_else(|_| json!({})),
+            );
+            if !a.tags.is_empty() {
+                let tags: Map<String, Json> = a
+                    .tags
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Json::String(v.clone())))
+                    .collect();
+                m.insert("tags".into(), Json::Object(tags));
+            }
+            Json::Object(m)
+        })
+        .collect();
+    out.insert("annotations".into(), Json::Array(annotations));
+
     Json::Object(out)
 }
 
@@ -775,6 +806,44 @@ fn physics_domain_json(domain: &PhysicsDomainSpec) -> Json {
             m.insert("voxel".into(), (*voxel_size).into());
             m.insert("origin".into(), json!(origin));
         }
+        PhysicsDomainSpec::AcousticBody {
+            id,
+            pose,
+            graph_json,
+            material,
+        } => {
+            m.insert("kind".into(), "acoustic_body".into());
+            m.insert("id".into(), id.as_str().into());
+            m.insert("pos".into(), json!(pose.trans));
+            m.insert(
+                "q_wxyz".into(),
+                json!([pose.rot.w, pose.rot.x, pose.rot.y, pose.rot.z]),
+            );
+            m.insert("material".into(), material.as_str().into());
+            m.insert(
+                "graph".into(),
+                serde_json::from_str::<Json>(graph_json)
+                    .unwrap_or_else(|_| Json::String(graph_json.clone())),
+            );
+        }
+        PhysicsDomainSpec::AnalogCircuit {
+            id,
+            pose,
+            graph_json,
+        } => {
+            m.insert("kind".into(), "circuit".into());
+            m.insert("id".into(), id.as_str().into());
+            m.insert("pos".into(), json!(pose.trans));
+            m.insert(
+                "q_wxyz".into(),
+                json!([pose.rot.w, pose.rot.x, pose.rot.y, pose.rot.z]),
+            );
+            m.insert(
+                "graph".into(),
+                serde_json::from_str::<Json>(graph_json)
+                    .unwrap_or_else(|_| Json::String(graph_json.clone())),
+            );
+        }
     }
     Json::Object(m)
 }
@@ -846,9 +915,11 @@ mod tests {
     use super::*;
     use kerf_model::world::physics::{GeoGraphSpec, Quat, Se3};
     use kerf_model::world::{
-        ColliderDecl, DiracCouplingKind, DiracPortDecl, EmitterDecl, EmitterKind, MpmMaterialDecl,
-        SensorDecl, SensorKind,
+        AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ColliderDecl,
+        ControlAnnotation, DiracCouplingKind, DiracPortDecl, EmitterDecl, EmitterKind,
+        MpmMaterialDecl, SensorDecl, SensorKind,
     };
+    use std::collections::BTreeMap;
 
     #[test]
     fn world_json_emits_frame_clock_strata_and_full_wave1_physics() {
@@ -865,6 +936,8 @@ mod tests {
             nodes: Vec::new(),
             output: "out".into(),
         };
+        let mut ann_tags = BTreeMap::new();
+        ann_tags.insert("phrase".into(), "A".into());
         world.physics = Some(Box::new(PhysicsSystem {
             gravity: [0.0, -9.81, 0.0],
             ground_y: Some(0.0),
@@ -981,6 +1054,17 @@ mod tests {
                     voxel_size: 1e-4,
                     origin: [0.0; 3],
                 },
+                PhysicsDomainSpec::AcousticBody {
+                    id: "cello".into(),
+                    pose: Se3::from_translation([0.5, 0.8, 0.0]),
+                    graph_json: "{\"num_nodes\":2}".into(),
+                    material: "wood".into(),
+                },
+                PhysicsDomainSpec::AnalogCircuit {
+                    id: "ladder".into(),
+                    pose: Se3::from_translation([-0.5, 0.4, 0.0]),
+                    graph_json: "{\"num_nodes\":3}".into(),
+                },
             ],
             ports: vec![DiracPortDecl {
                 id: "p0".into(),
@@ -1008,6 +1092,20 @@ mod tests {
                 radius: Some(0.1),
                 freq_hz: Some(220.0),
             }],
+            annotations: vec![ControlAnnotation {
+                id: "bow0".into(),
+                domain: "cello".into(),
+                port: "bow_contact".into(),
+                t_flicks: 0,
+                duration_flicks: Some(705_600_000),
+                value: AnnotationValue::Curve(vec![
+                    (0, vec![0.4, 0.8]),
+                    (705_600_000, vec![0.2, 0.5]),
+                ]),
+                interpolation: AnnotationInterpolation::Pchip,
+                origin: AnnotationOrigin::UserControl,
+                tags: ann_tags,
+            }],
         }));
 
         let v = world_json(&world);
@@ -1017,7 +1115,7 @@ mod tests {
         assert_eq!(v["physics"]["substeps"], 6);
         assert_eq!(v["physics"]["ground_y"], 0.0);
         let domains = v["physics"]["domains"].as_array().expect("domains array");
-        assert_eq!(domains.len(), 9);
+        assert_eq!(domains.len(), 11);
         assert_eq!(domains[0]["kind"], "body");
         assert_eq!(domains[0]["shape"], "capsule:0.1,0.5");
         assert_eq!(domains[1]["area_density"], 0.4);
@@ -1041,9 +1139,18 @@ mod tests {
         assert_eq!(domains[6]["pins"], json!([0, 2]));
         assert_eq!(domains[7]["kind"], "cavity");
         assert_eq!(domains[8]["mask"], 0x46);
+        assert_eq!(domains[9]["kind"], "acoustic_body");
+        assert_eq!(domains[9]["material"], "wood");
+        assert_eq!(domains[9]["graph"]["num_nodes"], 2);
+        assert_eq!(domains[10]["kind"], "circuit");
+        assert_eq!(domains[10]["graph"]["num_nodes"], 3);
         assert_eq!(v["physics"]["ports"][0]["substeps"], 200);
         assert_eq!(v["physics"]["sensors"][0]["width"], 320);
         assert_eq!(v["physics"]["emitters"][0]["freq"], 220.0);
+        assert_eq!(v["physics"]["annotations"][0]["id"], "bow0");
+        assert_eq!(v["physics"]["annotations"][0]["interpolation"], "pchip");
+        assert_eq!(v["physics"]["annotations"][0]["tags"]["phrase"], "A");
+        assert_eq!(v["physics"]["annotations"][0]["value"]["kind"], "curve");
 
         // Legacy default world omits `frame`, `clock_strata`, and `physics`.
         let legacy = world_json(&World::default());

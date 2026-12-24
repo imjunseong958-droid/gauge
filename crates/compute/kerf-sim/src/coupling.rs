@@ -503,6 +503,12 @@ pub struct CoupledMultiphysicsWorld {
     pub fractures: Vec<NamedDomain<crate::fracture::FractureWorld>>,
     pub chip_fields: Vec<NamedDomain<crate::port_hamiltonian::CochainFieldSolver>>,
     pub acoustic_cavities: Vec<NamedDomain<crate::acoustics::CoupledAcousticCavity>>,
+    /// 5-Atom Exterior-GENERIC sounding bodies (`PhysicsDomainSpec::AcousticBody`) living in Layer P.
+    pub acoustic_bodies: Vec<NamedDomain<crate::port_hamiltonian::AtomicAcousticBox>>,
+    /// 5-Atom Exterior-GENERIC nonlinear analog circuits (`PhysicsDomainSpec::AnalogCircuit`).
+    pub analog_circuits: Vec<NamedDomain<crate::port_hamiltonian::AtomicCircuitBox>>,
+    /// Unified Flicks-indexed spatiotemporal [`kerf_model::world::ControlAnnotation`] streams.
+    pub annotations: Vec<kerf_model::world::ControlAnnotation>,
     pub dirac_ports: Vec<ResolvedDiracPort>,
     pub clock_strata: kerf_model::world::MultirateClockStrata,
     pub scheduler: crate::acoustics::FlicksMultirateScheduler,
@@ -533,6 +539,9 @@ impl Default for CoupledMultiphysicsWorld {
             fractures: Vec::new(),
             chip_fields: Vec::new(),
             acoustic_cavities: Vec::new(),
+            acoustic_bodies: Vec::new(),
+            analog_circuits: Vec::new(),
+            annotations: Vec::new(),
             dirac_ports: Vec::new(),
             clock_strata,
             scheduler,

@@ -309,6 +309,30 @@ fn default_air_density() -> f64 {
     1.225
 }
 
+fn default_acoustic_body_material() -> String {
+    "metal".to_owned()
+}
+
+/// 5-Atom Exterior-GENERIC sounding body (`PhysicsDomainSpec::AcousticBody`) in Layer P.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct CoupledAcousticBodySpec {
+    #[serde(default)]
+    pub pose: Se3,
+    #[serde(default)]
+    pub graph_json: String,
+    #[serde(default = "default_acoustic_body_material")]
+    pub material: String,
+}
+
+/// 5-Atom Exterior-GENERIC nonlinear analog circuit (`PhysicsDomainSpec::AnalogCircuit`) in Layer P.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct CoupledCircuitSpec {
+    #[serde(default)]
+    pub pose: Se3,
+    #[serde(default)]
+    pub graph_json: String,
+}
+
 pub(crate) fn serialize_clock_strata<S: serde::Serializer>(
     v: &kerf_model::world::MultirateClockStrata,
     s: S,
@@ -681,6 +705,9 @@ pub(crate) struct Continua<'a> {
     pub(crate) tet_fems: &'a [NamedDomain<CoupledTetFemSpec>],
     pub(crate) chip_fields: &'a [NamedDomain<CoupledChipSpec>],
     pub(crate) acoustic_cavities: &'a [NamedDomain<CoupledAcousticCavitySpec>],
+    pub(crate) acoustic_bodies: &'a [NamedDomain<CoupledAcousticBodySpec>],
+    pub(crate) analog_circuits: &'a [NamedDomain<CoupledCircuitSpec>],
+    pub(crate) annotations: &'a [kerf_model::world::ControlAnnotation],
 }
 
 impl Continua<'_> {
@@ -693,6 +720,9 @@ impl Continua<'_> {
             && self.tet_fems.is_empty()
             && self.chip_fields.is_empty()
             && self.acoustic_cavities.is_empty()
+            && self.acoustic_bodies.is_empty()
+            && self.analog_circuits.is_empty()
+            && self.annotations.is_empty()
     }
 
     /// Instantiates every continuum, slender body, volumetric FEM solid, and Voronoi fracture
@@ -1012,6 +1042,48 @@ impl Continua<'_> {
                     .push(NamedDomain::new(&cav_named.id, cavity));
             }
         }
+
+        for ab in self.acoustic_bodies {
+            let trimmed = ab.domain.graph_json.trim();
+            let parsed_spec: Option<kerf_sim::acoustics::AtomicGraphSpec> = if trimmed.is_empty() {
+                None
+            } else {
+                serde_json::from_str(trimmed).ok()
+            };
+            let b = kerf_sim::port_hamiltonian::AtomicAcousticBox::from_spec(
+                &ab.id,
+                ab.domain.pose,
+                &ab.domain.material,
+                parsed_spec.as_ref(),
+            )
+            .map_err(|e| {
+                EngineError::msg(format!(
+                    "initializing {whose} acoustic_body `{}`: {e}",
+                    ab.id
+                ))
+            })?;
+            world.acoustic_bodies.push(NamedDomain::new(&ab.id, b));
+        }
+
+        for ac in self.analog_circuits {
+            let trimmed = ac.domain.graph_json.trim();
+            let parsed_spec: Option<kerf_sim::acoustics::AtomicGraphSpec> = if trimmed.is_empty() {
+                None
+            } else {
+                serde_json::from_str(trimmed).ok()
+            };
+            let b = kerf_sim::port_hamiltonian::AtomicCircuitBox::from_spec(
+                &ac.id,
+                ac.domain.pose,
+                parsed_spec.as_ref(),
+            )
+            .map_err(|e| {
+                EngineError::msg(format!("initializing {whose} circuit `{}`: {e}", ac.id))
+            })?;
+            world.analog_circuits.push(NamedDomain::new(&ac.id, b));
+        }
+
+        world.annotations.extend(self.annotations.iter().cloned());
 
         Ok(out)
     }

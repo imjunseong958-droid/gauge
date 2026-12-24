@@ -56,9 +56,9 @@ pub(crate) use coupled::{
     serialize_dirac_ports, Continua, Wave2Telemetry,
 };
 pub use coupled::{
-    seed_capsule_mesh, seed_cup_mesh, CoupledAcousticCavitySpec, CoupledChipSpec, CoupledClothSpec,
-    CoupledFractureSpec, CoupledRodSpec, CoupledTetFemSpec, FluidAdvectionSpec,
-    FluidTurbulenceSpec, LoopConstraintSpec, TetFemSpec,
+    seed_capsule_mesh, seed_cup_mesh, CoupledAcousticBodySpec, CoupledAcousticCavitySpec,
+    CoupledChipSpec, CoupledCircuitSpec, CoupledClothSpec, CoupledFractureSpec, CoupledRodSpec,
+    CoupledTetFemSpec, FluidAdvectionSpec, FluidTurbulenceSpec, LoopConstraintSpec, TetFemSpec,
 };
 
 /// The flicks one of a frame's `substeps` takes at `fps`: the whole number of them nearest to
@@ -2154,6 +2154,9 @@ fn run_sim_request_with_loader(
                 tet_fems: &[],
                 chip_fields: &[],
                 acoustic_cavities: &[],
+                acoustic_bodies: &[],
+                analog_circuits: &[],
+                annotations: &[],
             }
             .put_into(&mut world, step_flicks, "coupled")?;
             let cloth_base_geo = built.cloth_rests.into_iter().next();

@@ -333,6 +333,7 @@ const BRIEF_PHYSICS_PROPS: &[&str] = &[
 /// every effect, so the reference has room for what every edit is written by.
 const BRIEF: &[(&str, &[&str])] = &[
     ("audio.analog_fx", &[]),
+    ("audio.atomic", &[]),
     ("audio.compressor", &[]),
     ("audio.delay", &[]),
     ("audio.denoise", &[]),

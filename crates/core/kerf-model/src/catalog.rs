@@ -1112,7 +1112,7 @@ fn builtin_catalog() -> Catalog {
             "audio.synth",
             FxKind::Generator,
             Domain::Audio,
-            "Sound Physics synth (ZDF, SAV, reed/bow).",
+            "Deprecated synth.",
         )
         .category("Audio")
         .param(P::text("recipe", "sav_felt_piano").doc("Open recipe name (`list_recipes`)."))
@@ -1128,7 +1128,7 @@ fn builtin_catalog() -> Catalog {
             "audio.sfx",
             FxKind::Generator,
             Domain::Audio,
-            "In-engine procedural SFX (impact, whoosh, riser, fire, wind).",
+            "Deprecated SFX.",
         )
         .category("Audio")
         .param(P::choice(
@@ -1159,7 +1159,7 @@ fn builtin_catalog() -> Catalog {
             "audio.foley",
             FxKind::Generator,
             Domain::Audio,
-            "Physics-synced 48 kHz stereo modal foley.",
+            "5-Atom foley.",
         )
         .category("Audio")
         .param(P::text("events", "").doc("Inline JSON array of `FoleyEvent` records."))
@@ -1178,6 +1178,15 @@ fn builtin_catalog() -> Catalog {
                 .unit("deg")
                 .doc("3D listener yaw rotation (degrees) steering equal-power stereo panning."),
         ),
+        FxDef::new(
+            "audio.atomic",
+            FxKind::Generator,
+            Domain::Audio,
+            "5-Atom graph.",
+        )
+        .category("Audio")
+        .param(P::text("graph", "").doc("Inline `AtomicGraphSpec` JSON."))
+        .param(P::file("file", &["json"]).doc("`AtomicGraphSpec` JSON sidecar.")),
         FxDef::new(
             "crossfade",
             FxKind::Transition,

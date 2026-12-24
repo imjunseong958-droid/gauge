@@ -12,9 +12,9 @@ use kerf_geom::sop::{seed_box, seed_sphere};
 use kerf_interchange::urdf::read_urdf;
 use kerf_media::error::{EngineError, Result};
 use kerf_model::world::{
-    ColliderDecl, DiracCouplingKind, DiracPortDecl, EmitterKind, FluidAdvectionDecl,
-    FluidTurbulenceDecl, MpmIntegratorDecl, MpmMaterialDecl, MultirateClockStrata,
-    PhysicsDomainSpec, SensorKind, SpatialFrame, World,
+    ColliderDecl, ControlAnnotation, DiracCouplingKind, DiracPortDecl, EmitterKind,
+    FluidAdvectionDecl, FluidTurbulenceDecl, MpmIntegratorDecl, MpmMaterialDecl,
+    MultirateClockStrata, PhysicsDomainSpec, SensorKind, SpatialFrame, World,
 };
 use kerf_sim::articulation::{ArticulationConfig, ArticulationState};
 use kerf_sim::coupling::{CoupledMultiphysicsWorld, NamedDomain};
@@ -24,89 +24,40 @@ use serde::{Deserialize, Serialize};
 use super::{
     add3, cross3, default_ambient, default_fps, default_gravity, default_ground_y,
     default_light_color, default_light_dir, default_max_steps, default_substeps, eval_geo_graph,
-    mul3, normalize_or, sub3, sync_env_arena_snapshot, ActionMode, CoupledAcousticCavitySpec,
-    CoupledChipSpec, CoupledClothSpec, CoupledFluidSpec, CoupledFractureSpec, CoupledMpmSpec,
-    CoupledRodSpec, CoupledTetFemSpec, DiffusionMetadata, EnvAcousticEmitterSpec, EnvCameraSpec,
-    EnvPropSpec, EnvSpec, LoopConstraintSpec, MultiphysicsSummary, PropShapeSpec, SceneMeshSoup,
-    SensorSuiteSpec, SimEnv,
+    mul3, normalize_or, sub3, sync_env_arena_snapshot, ActionMode, CoupledAcousticBodySpec,
+    CoupledAcousticCavitySpec, CoupledChipSpec, CoupledCircuitSpec, CoupledClothSpec,
+    CoupledFluidSpec, CoupledFractureSpec, CoupledMpmSpec, CoupledRodSpec, CoupledTetFemSpec,
+    DiffusionMetadata, EnvAcousticEmitterSpec, EnvCameraSpec, EnvPropSpec, EnvSpec,
+    LoopConstraintSpec, PropShapeSpec, SceneMeshSoup, SensorSuiteSpec, SimEnv,
 };
 use crate::geo_graph::GeoGraphSpec;
+use crate::sensors_foley::{deserialize_annotations, AcousticMicSpec};
 use crate::sim_graph::{
     deserialize_clock_strata, deserialize_dirac_ports, seed_capsule_mesh, seed_cup_mesh,
     substep_flicks, Continua, FluidAdvectionSpec, FluidEmitterSpec, FluidTurbulenceSpec,
-    MpmIntegratorSpec, MpmMaterialSpec, Wave2Telemetry,
+    MpmIntegratorSpec, MpmMaterialSpec,
 };
 
 pub(super) fn summarize_multiphysics(
     world: &CoupledMultiphysicsWorld,
     last_momentum_residual: f64,
     current_flicks: i64,
-    tel: &Wave2Telemetry,
-) -> MultiphysicsSummary {
-    let mut mpm_particle_count = 0usize;
-    let mut com_sum = [0.0f64; 3];
-    for mpm_named in &world.mpms {
-        let n = mpm_named.domain.particles().len();
-        if n > 0 {
-            let st = mpm_named.domain.stats(0);
-            mpm_particle_count += st.particle_count;
-            for k in 0..3 {
-                com_sum[k] += st.center_of_mass[k] * st.particle_count as f64;
-            }
-        }
-    }
-    let mpm_center_of_mass =
-        (mpm_particle_count > 0).then(|| com_sum.map(|v| v / mpm_particle_count as f64));
-    let fluid_active_blocks = world
-        .fluids
-        .iter()
-        .map(|f| {
-            f.domain
-                .grid
-                .extract_sparse_volumes(1e-3)
-                .0
-                .active_block_count()
-        })
-        .sum();
-    let rod_tip_positions = world
-        .rods
-        .iter()
-        .filter_map(|r| r.domain.positions.last().copied())
-        .collect();
-    let chip_peak_temp_k = tel.chip_peak_temp_k.or_else(|| {
-        world.chip_fields.iter().fold(None, |acc: Option<f64>, c| {
-            let t = c
-                .domain
-                .temperature_field()
-                .iter()
-                .copied()
-                .fold(f64::NEG_INFINITY, f64::max);
-            t.is_finite()
-                .then(|| acc.map_or(t, |prev| prev.max(t)))
-                .or(acc)
-        })
-    });
-    let etg_island_count = if tel.etg_island_count > 0 {
-        tel.etg_island_count
-    } else {
-        world.etg_plan().0.islands.len()
-    };
-    MultiphysicsSummary {
-        mpm_particle_count,
-        mpm_center_of_mass,
-        fluid_active_blocks,
-        rod_tip_positions,
+    tel: &crate::sim_graph::Wave2Telemetry,
+) -> super::MultiphysicsSummary {
+    crate::sensors_foley::summarize_multiphysics(
+        world,
         last_momentum_residual,
         current_flicks,
-        chip_peak_temp_k,
-        chip_joule_heat_w: tel.chip_joule_heat_w,
-        chip_maxwell_residual: tel.chip_maxwell_residual,
-        acoustic_cavity_count: world.acoustic_cavities.len(),
-        multirate_audit_count: tel.multirate_audit_count,
-        multirate_max_balance_residual: tel.multirate_max_balance_residual,
-        multirate_all_passive: tel.multirate_all_passive,
-        etg_island_count,
-    }
+        (
+            tel.chip_peak_temp_k,
+            tel.chip_joule_heat_w,
+            tel.chip_maxwell_residual,
+            tel.multirate_audit_count,
+            tel.multirate_max_balance_residual,
+            tel.multirate_all_passive,
+            tel.etg_island_count,
+        ),
+    )
 }
 
 pub(super) fn init_multiphysics_world(env: &mut SimEnv) -> Result<()> {
@@ -119,6 +70,9 @@ pub(super) fn init_multiphysics_world(env: &mut SimEnv) -> Result<()> {
         tet_fems: &env.spec.tet_fems,
         chip_fields: &env.spec.chip_fields,
         acoustic_cavities: &env.spec.acoustic_cavities,
+        acoustic_bodies: &env.spec.acoustic_bodies,
+        analog_circuits: &env.spec.analog_circuits,
+        annotations: &env.spec.annotations,
     };
     if continua.is_empty() && env.spec.dirac_ports.is_empty() {
         env.multiphysics = None;
@@ -310,6 +264,12 @@ pub(super) struct EnvSpecWire {
     pub chip_fields: Vec<NamedDomain<CoupledChipSpec>>,
     #[serde(default)]
     pub acoustic_cavities: Vec<NamedDomain<CoupledAcousticCavitySpec>>,
+    #[serde(default)]
+    pub acoustic_bodies: Vec<NamedDomain<CoupledAcousticBodySpec>>,
+    #[serde(default)]
+    pub analog_circuits: Vec<NamedDomain<CoupledCircuitSpec>>,
+    #[serde(default, deserialize_with = "deserialize_annotations")]
+    pub annotations: Vec<ControlAnnotation>,
     #[serde(default, deserialize_with = "deserialize_dirac_ports")]
     pub dirac_ports: Vec<DiracPortDecl>,
     #[serde(default, deserialize_with = "deserialize_clock_strata")]
@@ -404,6 +364,9 @@ impl From<EnvSpecWire> for EnvSpec {
             tet_fems: w.tet_fems,
             chip_fields: w.chip_fields,
             acoustic_cavities: w.acoustic_cavities,
+            acoustic_bodies: w.acoustic_bodies,
+            analog_circuits: w.analog_circuits,
+            annotations: w.annotations,
             dirac_ports: w.dirac_ports,
             clock_strata: w.clock_strata,
             field_wrangle: w.field_wrangle,
@@ -982,6 +945,9 @@ impl EnvSpec {
         let mut tet_fems: Vec<NamedDomain<CoupledTetFemSpec>> = Vec::new();
         let mut chip_fields: Vec<NamedDomain<CoupledChipSpec>> = Vec::new();
         let mut acoustic_cavities: Vec<NamedDomain<CoupledAcousticCavitySpec>> = Vec::new();
+        let mut acoustic_bodies: Vec<NamedDomain<CoupledAcousticBodySpec>> = Vec::new();
+        let mut analog_circuits: Vec<NamedDomain<CoupledCircuitSpec>> = Vec::new();
+        let mut annotations: Vec<ControlAnnotation> = Vec::new();
         let mut dirac_ports: Vec<DiracPortDecl> = Vec::new();
         let clock_strata = world.clock_strata.as_deref().copied().unwrap_or_default();
         let field_wrangle = None;
@@ -995,6 +961,7 @@ impl EnvSpec {
             }
             substeps = phys.substeps.max(1) as usize;
             dirac_ports = phys.ports.clone();
+            annotations = phys.annotations.clone();
 
             for emitter in &phys.emitters {
                 let pos = lift_pt(emitter.position);
@@ -1367,6 +1334,36 @@ impl EnvSpec {
                             },
                         ));
                     }
+                    PhysicsDomainSpec::AcousticBody {
+                        id,
+                        pose,
+                        graph_json,
+                        material,
+                    } => {
+                        record_foley = true;
+                        acoustic_bodies.push(NamedDomain::new(
+                            id.clone(),
+                            CoupledAcousticBodySpec {
+                                pose: lift_se3(*pose),
+                                graph_json: graph_json.clone(),
+                                material: material.clone(),
+                            },
+                        ));
+                    }
+                    PhysicsDomainSpec::AnalogCircuit {
+                        id,
+                        pose,
+                        graph_json,
+                    } => {
+                        record_foley = true;
+                        analog_circuits.push(NamedDomain::new(
+                            id.clone(),
+                            CoupledCircuitSpec {
+                                pose: lift_se3(*pose),
+                                graph_json: graph_json.clone(),
+                            },
+                        ));
+                    }
                 }
             }
 
@@ -1530,6 +1527,12 @@ impl EnvSpec {
                     }
                     SensorKind::AcousticMic => {
                         record_foley = true;
+                        sensors.acoustic_mics.push(AcousticMicSpec {
+                            name: sensor.id.clone(),
+                            articulation_index: mount_art,
+                            mount_link,
+                            pose,
+                        });
                     }
                 }
             }
@@ -1587,6 +1590,9 @@ impl EnvSpec {
             tet_fems,
             chip_fields,
             acoustic_cavities,
+            acoustic_bodies,
+            analog_circuits,
+            annotations,
             dirac_ports,
             clock_strata,
             field_wrangle,
@@ -1827,6 +1833,7 @@ mod tests {
                     freq_hz: None,
                 },
             ],
+            annotations: Vec::new(),
         }));
 
         let mut env =
@@ -3000,5 +3007,313 @@ mod tests {
             peak_step10 > peak_step1 + 1e-4,
             "render_spatial_audio must reflect fresh Step-10 impact from ring tail, not stale Step 1: step1={peak_step1}, step10={peak_step10}"
         );
+    }
+
+    #[test]
+    fn post_daw_gate4_unified_annotations_acoustic_mic_5atom_foley_and_auto_recording() {
+        use kerf_model::time::FLICKS_PER_SECOND;
+        use kerf_model::world::{
+            AnnotationInterpolation as Interp, AnnotationOrigin, AnnotationValue as Val,
+            ControlAnnotation,
+        };
+        use std::collections::BTreeMap;
+
+        const ARM_URDF: &str = r#"<?xml version="1.0"?>
+<robot name="post_daw_arm">
+  <link name="base">
+    <inertial><mass value="4.0"/><inertia ixx="0.08" ixy="0" ixz="0" iyy="0.08" iyz="0" izz="0.08"/></inertial>
+    <visual><geometry><box size="0.2 0.15 0.2"/></geometry></visual>
+  </link>
+  <link name="forearm">
+    <inertial><origin xyz="0.25 0 0"/><mass value="1.0"/><inertia ixx="0.01" ixy="0" ixz="0" iyy="0.03" iyz="0" izz="0.03"/></inertial>
+    <visual><origin xyz="0.25 0 0"/><geometry><box size="0.5 0.08 0.08"/></geometry></visual>
+  </link>
+  <joint name="shoulder" type="revolute">
+    <parent link="base"/>
+    <child link="forearm"/>
+    <origin xyz="0 0.2 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-2.0" upper="2.0" effort="80" velocity="6"/>
+  </joint>
+</robot>"#;
+
+        let mut world = World::metric_y_up();
+        world.fps = Some(24.0);
+        world.seconds = Some(1.0);
+        let mut bow_map = BTreeMap::new();
+        bow_map.insert("bow_vel".to_owned(), 0.65);
+        bow_map.insert("bow_force".to_owned(), 1.8);
+        world.physics = Some(Box::new(PhysicsSystem {
+            gravity: [0.0, -9.81, 0.0],
+            ground_y: Some(0.0),
+            substeps: 4,
+            domains: vec![
+                PhysicsDomainSpec::Articulation {
+                    id: "arm".to_owned(),
+                    urdf_xml: Some(ARM_URDF.to_owned()),
+                    base_pose: Se3::from_translation([0.0, 0.2, 0.0]),
+                    initial_q: vec![0.0],
+                    use_hydroelastic: false,
+                    enable_self_collision: false,
+                    hydroelastic_modulus: None,
+                },
+                PhysicsDomainSpec::RigidBody {
+                    id: "steel_ball".to_owned(),
+                    pose: Se3::from_translation([0.0, 0.45, 0.0]),
+                    linear_vel: [0.0, -3.5, 0.0],
+                    angular_vel: [0.0; 3],
+                    mass: 2.0,
+                    restitution: 0.4,
+                    friction: 0.4,
+                    collider: ColliderDecl::Sphere { radius: 0.12 },
+                    color: [0.7, 0.7, 0.8],
+                    is_static: false,
+                },
+                PhysicsDomainSpec::AcousticBody {
+                    id: "cello".to_owned(),
+                    pose: Se3::from_translation([1.2, 0.6, 0.0]),
+                    graph_json: String::new(),
+                    material: "wood".to_owned(),
+                },
+                PhysicsDomainSpec::AnalogCircuit {
+                    id: "moog".to_owned(),
+                    pose: Se3::from_translation([1.2, 0.4, 0.0]),
+                    graph_json: String::new(),
+                },
+                PhysicsDomainSpec::ChipCochainField {
+                    id: "die".to_owned(),
+                    axiom_mask: kerf_sim::AxiomMask::CHIP_PDE.0,
+                    dims: [4, 4, 2],
+                    voxel_size: 1e-4,
+                    origin: [0.0; 3],
+                },
+                PhysicsDomainSpec::AcousticCavity {
+                    id: "studio".to_owned(),
+                    dims: [5, 4, 5],
+                    voxel_size: 0.45,
+                    origin: [-1.125, 0.0, -1.125],
+                    speed_of_sound: 343.0,
+                    air_density: 1.225,
+                },
+            ],
+            ports: vec![DiracPortDecl {
+                id: "cello_room".to_owned(),
+                endpoint_a: "cello".to_owned(),
+                endpoint_b: "studio".to_owned(),
+                kind: DiracCouplingKind::VibroAcoustic,
+                z0_impedance: 413.0,
+                multirate_substeps: Some(200),
+            }],
+            sensors: vec![
+                SensorDecl {
+                    id: "cam0".to_owned(),
+                    kind: SensorKind::Camera,
+                    pose: Se3::from_translation([0.0, 1.0, 2.5]),
+                    mount_domain: None,
+                    width: Some(32),
+                    height: Some(24),
+                    fov_y_deg: Some(50.0),
+                },
+                SensorDecl {
+                    id: "boom_mic".to_owned(),
+                    kind: SensorKind::AcousticMic,
+                    pose: Se3::from_translation([0.0, 0.6, 1.0]),
+                    mount_domain: Some("shoulder".to_owned()),
+                    width: None,
+                    height: None,
+                    fov_y_deg: None,
+                },
+            ],
+            emitters: Vec::new(),
+            annotations: vec![
+                ControlAnnotation {
+                    id: "arm_tau".to_owned(),
+                    domain: "arm".to_owned(),
+                    port: "joint_torque".to_owned(),
+                    t_flicks: 0,
+                    duration_flicks: Some(FLICKS_PER_SECOND),
+                    value: Val::Scalar(18.0),
+                    interpolation: Interp::StepZoh,
+                    origin: AnnotationOrigin::UserControl,
+                    tags: BTreeMap::new(),
+                },
+                ControlAnnotation {
+                    id: "cello_bow".to_owned(),
+                    domain: "cello".to_owned(),
+                    port: "bow_contact".to_owned(),
+                    t_flicks: 0,
+                    duration_flicks: Some(FLICKS_PER_SECOND),
+                    value: Val::Map(bow_map),
+                    interpolation: Interp::Linear,
+                    origin: AnnotationOrigin::UserControl,
+                    tags: BTreeMap::new(),
+                },
+                ControlAnnotation {
+                    id: "cello_hit".to_owned(),
+                    domain: "cello".to_owned(),
+                    port: "hammer".to_owned(),
+                    t_flicks: 0,
+                    duration_flicks: None,
+                    value: Val::Scalar(0.25),
+                    interpolation: Interp::Impulse,
+                    origin: AnnotationOrigin::UserControl,
+                    tags: BTreeMap::new(),
+                },
+                ControlAnnotation {
+                    id: "moog_drive".to_owned(),
+                    domain: "moog".to_owned(),
+                    port: "v_in".to_owned(),
+                    t_flicks: 0,
+                    duration_flicks: Some(FLICKS_PER_SECOND),
+                    value: Val::Curve(vec![(0, vec![2.0]), (FLICKS_PER_SECOND, vec![4.0])]),
+                    interpolation: Interp::Pchip,
+                    origin: AnnotationOrigin::UserControl,
+                    tags: BTreeMap::new(),
+                },
+                ControlAnnotation {
+                    id: "chip_vdd".to_owned(),
+                    domain: "die".to_owned(),
+                    port: "vdd_pulse".to_owned(),
+                    t_flicks: 0,
+                    duration_flicks: Some(FLICKS_PER_SECOND),
+                    value: Val::Scalar(5.0),
+                    interpolation: Interp::StepZoh,
+                    origin: AnnotationOrigin::UserControl,
+                    tags: BTreeMap::new(),
+                },
+                ControlAnnotation {
+                    id: "cam_dolly".to_owned(),
+                    domain: "cam0".to_owned(),
+                    port: "se3_pose".to_owned(),
+                    t_flicks: 0,
+                    duration_flicks: Some(FLICKS_PER_SECOND),
+                    value: Val::Se3Spline(vec![
+                        (0, Se3::from_translation([0.0, 1.0, 2.5])),
+                        (
+                            FLICKS_PER_SECOND / 3,
+                            Se3::from_translation([0.5, 1.1, 2.3]),
+                        ),
+                        (
+                            (2 * FLICKS_PER_SECOND) / 3,
+                            Se3::from_translation([1.0, 1.2, 2.1]),
+                        ),
+                        (FLICKS_PER_SECOND, Se3::from_translation([1.5, 1.3, 1.9])),
+                    ]),
+                    interpolation: Interp::Se3LieSpline,
+                    origin: AnnotationOrigin::UserControl,
+                    tags: BTreeMap::new(),
+                },
+            ],
+        }));
+
+        let mut env = SimEnv::from_world("post_daw_world", &world, 1.0, 0).expect("SimEnv");
+        let mic_pose_0 = env.resolved_mic_poses()[0];
+        let mut max_cello_rms = 0.0f64;
+        let mut max_moog_rms = 0.0f64;
+        for _ in 0..8 {
+            env.step(&EnvAction::default()).expect("step");
+            if let Some(mp) = env.multiphysics.as_ref() {
+                max_cello_rms = max_cello_rms.max(mp.acoustic_bodies[0].domain.last_rms);
+                max_moog_rms = max_moog_rms.max(mp.analog_circuits[0].domain.last_rms);
+            }
+        }
+        // 1. All 5 domains responded to the single Flicks ControlAnnotation timeline:
+        assert!(
+            env.articulation.q[0].abs() > 0.05,
+            "Articulation must move under joint_torque annotation, got q={:?}",
+            env.articulation.q
+        );
+        assert!(
+            max_cello_rms > 1e-4,
+            "AcousticBody must radiate 5-Atom audio, got rms={max_cello_rms}"
+        );
+        assert!(
+            max_moog_rms > 1e-4,
+            "AnalogCircuit must produce nonlinear output, got rms={max_moog_rms}"
+        );
+        let chip_temp = env.multiphysics.as_ref().unwrap().chip_fields[0]
+            .domain
+            .last_metrics
+            .peak_temp_k;
+        assert!(
+            chip_temp > 293.0,
+            "ChipCochainField must heat under vdd_pulse annotation, got T={chip_temp}"
+        );
+        let cam_pose = env.resolved_camera_poses()[0];
+        assert!(
+            cam_pose.trans[0] > 0.15,
+            "Camera must follow SE(3) Lie spline annotation, got {:?}",
+            cam_pose.trans
+        );
+
+        // 2. Mounted AcousticMic pose tracks the moving robot shoulder link!
+        let mic_pose_8 = env.resolved_mic_poses()[0];
+        let mic_disp = crate::env::len3(sub3(mic_pose_8.trans, mic_pose_0.trans));
+        assert!(
+            mic_disp > 0.02,
+            "mounted AcousticMic must move with robot link, disp={mic_disp}"
+        );
+
+        // 3. Moving AcousticMic left vs right of the sounding AcousticBody flips stereo pan!
+        env.spec.sensors.acoustic_mics[0].mount_link = None;
+        env.spec.sensors.acoustic_mics[0].pose = Se3::from_translation([0.0, 0.6, 0.5]); // body at x=+1.2 => RIGHT!
+        let audio_right = env.render_spatial_audio(0, 48_000, 400, None).unwrap();
+        let (l_r, r_r) = stereo_rms(&audio_right.interleaved_f32);
+        env.spec.sensors.acoustic_mics[0].pose = Se3::from_translation([2.4, 0.6, 0.5]); // body at x=+1.2 => LEFT!
+        let audio_left = env.render_spatial_audio(0, 48_000, 400, None).unwrap();
+        let (l_l, r_l) = stereo_rms(&audio_left.interleaved_f32);
+        assert!(
+            r_r > l_r * 1.15 && l_l > r_l * 1.15,
+            "moving AcousticMic must flip stereo pan: body-right=({l_r:.5},{r_r:.5}), body-left=({l_l:.5},{r_l:.5})"
+        );
+
+        // 4. SimEnv::render_foley_wav() uses 5-Atom engine and produces valid non-silent WAV!
+        let wav = env.render_foley_wav().expect("5-Atom render_foley_wav");
+        assert!(wav.len() > 44 && &wav[0..4] == b"RIFF");
+        let max_pcm = wav[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_pcm > 10,
+            "5-Atom render_foley_wav must be audible, max_pcm={max_pcm}"
+        );
+
+        // 5. Auto-recorded AnnotationTable captured physical impacts & acoustic peaks in Flicks!
+        let table = env.recorded_annotations().expect("AnnotationTable");
+        assert!(
+            table
+                .records
+                .iter()
+                .any(|r| r.origin == AnnotationOrigin::AutoRecordedEvent && r.port == "impact"),
+            "AnnotationTable must auto-record rigid body impact"
+        );
+        assert!(
+            table
+                .records
+                .iter()
+                .any(|r| r.origin == AnnotationOrigin::AutoRecordedEvent
+                    && r.port == "acoustic_peak"),
+            "AnnotationTable must auto-record AcousticBody energy peak"
+        );
+        let json_val: serde_json::Value =
+            serde_json::from_str(&table.to_json()).expect("valid JSON export");
+        assert!(json_val.as_array().unwrap().len() >= 2);
+    }
+
+    fn stereo_rms(interleaved: &[f32]) -> (f64, f64) {
+        let mut sl = 0.0f64;
+        let mut sr = 0.0f64;
+        let mut n = 0usize;
+        for ch in interleaved.as_chunks::<2>().0 {
+            sl += f64::from(ch[0]) * f64::from(ch[0]);
+            sr += f64::from(ch[1]) * f64::from(ch[1]);
+            n += 1;
+        }
+        let d = n.max(1) as f64;
+        ((sl / d).sqrt(), (sr / d).sqrt())
     }
 }

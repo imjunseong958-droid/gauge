@@ -5,6 +5,8 @@
 //! Run:
 //!   cargo run --release -p kerf-audio --example sound_physics_audition -- <out_dir>
 
+#![expect(deprecated, reason = "legacy V1 Sound Physics audition example")]
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};

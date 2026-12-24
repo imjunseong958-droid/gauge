@@ -754,10 +754,28 @@ def _world_said(value: Any) -> str:
     return _quote(str(value))
 
 
+FLICKS_PER_SECOND: int = 705_600_000
+
 _FRAME_NAME_ALIASES: dict[str, str] = {
     "metric_y_up": "metric_y_up",
     "legacy_y_down": "legacy_y_down",
     "legacy_frame_heights_y_down": "legacy_y_down",
+}
+
+_ANNOTATION_INTERP_ALIASES: dict[str, str] = {
+    "impulse": "impulse",
+    "step_zoh": "step_zoh",
+    "step": "step_zoh",
+    "zoh": "step_zoh",
+    "linear": "linear",
+    "pchip": "pchip",
+    "se3_lie_spline": "se3_lie_spline",
+    "se3": "se3_lie_spline",
+}
+
+_ANNOTATION_ORIGIN_ALIASES: dict[str, str] = {
+    "user_control": "user_control",
+    "auto_recorded_event": "auto_recorded_event",
 }
 
 
@@ -768,6 +786,148 @@ def _normalize_frame_name(frame: str) -> str:
             f"unknown spatial frame `{frame!r}` (expected 'metric_y_up', 'legacy_y_down', or 'legacy_frame_heights_y_down')"
         )
     return _FRAME_NAME_ALIASES[key]
+
+
+def _normalize_annotation_interp(value: Any) -> str:
+    if value is None:
+        return "linear"
+    key = str(value).strip().lower()
+    if key not in _ANNOTATION_INTERP_ALIASES:
+        raise ValueError(
+            f"unknown annotation interpolation `{value!r}` "
+            "(expected impulse|step_zoh|linear|pchip|se3_lie_spline)"
+        )
+    return _ANNOTATION_INTERP_ALIASES[key]
+
+
+def _normalize_annotation_origin(value: Any) -> str:
+    if value is None:
+        return "user_control"
+    key = str(value).strip().lower()
+    if key not in _ANNOTATION_ORIGIN_ALIASES:
+        raise ValueError(
+            f"unknown annotation origin `{value!r}` (expected user_control|auto_recorded_event)"
+        )
+    return _ANNOTATION_ORIGIN_ALIASES[key]
+
+
+def _finite_f64(value: Any, label: str = "number") -> float:
+    if isinstance(value, bool):
+        raise TypeError(f"{label} must be numeric, not bool")
+    fv = float(value)
+    if not math.isfinite(fv):
+        raise ValueError(f"{label} must be finite, got {value!r}")
+    return fv
+
+
+def _normalize_annotation_value(value: Any) -> dict[str, Any]:
+    """Normalize a canonical `ControlAnnotation` value dict `{'kind': ..., 'data': ...}`."""
+    if isinstance(value, str):
+        value = json.loads(value)
+    if not isinstance(value, dict) or "kind" not in value or "data" not in value:
+        raise ValueError(f"annotation value must be a {{'kind', 'data'}} object, got {value!r}")
+    kind = str(value["kind"]).strip().lower()
+    data = value["data"]
+    if kind == "scalar":
+        return {"kind": "scalar", "data": _finite_f64(data, "annotation scalar")}
+    if kind == "vec":
+        return {"kind": "vec", "data": [_finite_f64(c, "annotation vec element") for c in data]}
+    if kind == "map":
+        if not isinstance(data, dict):
+            raise ValueError("annotation `map` data must be a dict")
+        return {
+            "kind": "map",
+            "data": {str(k): _finite_f64(v, f"annotation map[{k!r}]") for k, v in sorted(data.items())},
+        }
+    if kind == "curve":
+        pts: list[list[Any]] = []
+        prev_t: int | None = None
+        for item in data:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise ValueError(f"annotation `curve` keyframe must be [t_flicks, [v...]], got {item!r}")
+            t_raw, vals_raw = item
+            if isinstance(t_raw, bool):
+                raise TypeError("curve t_flicks must be int, not bool")
+            t_i = int(t_raw)
+            if prev_t is not None and t_i < prev_t:
+                raise ValueError(f"annotation `curve` keyframes must have non-decreasing t_flicks ({t_i} < {prev_t})")
+            prev_t = t_i
+            vs = (
+                [_finite_f64(vals_raw, "curve value")]
+                if isinstance(vals_raw, (int, float)) and not isinstance(vals_raw, bool)
+                else [_finite_f64(c, "curve value") for c in vals_raw]
+            )
+            pts.append([t_i, vs])
+        return {"kind": "curve", "data": pts}
+    if kind == "se3_spline":
+        pts = []
+        prev_t = None
+        for item in data:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise ValueError(f"annotation `se3_spline` keyframe must be [t_flicks, pose], got {item!r}")
+            t_raw, p_raw = item
+            if isinstance(t_raw, bool):
+                raise TypeError("se3_spline t_flicks must be int, not bool")
+            t_i = int(t_raw)
+            if prev_t is not None and t_i < prev_t:
+                raise ValueError(
+                    f"annotation `se3_spline` keyframes must have non-decreasing t_flicks ({t_i} < {prev_t})"
+                )
+            prev_t = t_i
+            if not isinstance(p_raw, dict):
+                raise TypeError(f"annotation `se3_spline` pose must be a dict, got {type(p_raw).__name__}")
+            pos_raw = _first_present(p_raw, "pos", "trans", default=(0.0, 0.0, 0.0))
+            q_raw = _first_present(p_raw, "q_wxyz", "quat_wxyz", "q", default=(1.0, 0.0, 0.0, 0.0))
+            pos_f = [_finite_f64(c, "se3_spline pos") for c in pos_raw]
+            q_f = [_finite_f64(c, "se3_spline q_wxyz") for c in q_raw]
+            if len(pos_f) != 3 or len(q_f) != 4:
+                raise ValueError("annotation `se3_spline` pose requires 3D pos and 4D q_wxyz")
+            pts.append([t_i, {"pos": pos_f, "q_wxyz": q_f}])
+        return {"kind": "se3_spline", "data": pts}
+    raise ValueError(f"unknown annotation value kind `{kind}`")
+
+
+def _fmt_annotation_value_json(val: dict[str, Any]) -> str:
+    """Format a normalized `AnnotationValue` matching Rust `AnnotationValue::to_json()` byte-for-byte."""
+    norm = _normalize_annotation_value(val)
+    kind = norm["kind"]
+    data = norm["data"]
+    if kind == "scalar":
+        return f'{{"kind":"scalar","data":{_world_num(data)}}}'
+    if kind == "vec":
+        return f'{{"kind":"vec","data":[{_world_nums(data)}]}}'
+    if kind == "map":
+        pairs = ",".join(f"{json.dumps(k)}:{_world_num(v)}" for k, v in sorted(data.items()))
+        return f'{{"kind":"map","data":{{{pairs}}}}}'
+    if kind == "curve":
+        items = ",".join(f"[{int(t)},[{_world_nums(vs)}]]" for t, vs in data)
+        return f'{{"kind":"curve","data":[{items}]}}'
+    if kind == "se3_spline":
+        items = ",".join(
+            f'[{int(t)},{{"pos":[{_world_nums(p["pos"])}],"q_wxyz":[{_world_nums(p["q_wxyz"])}]}}]'
+            for t, p in data
+        )
+        return f'{{"kind":"se3_spline","data":[{items}]}}'
+    raise ValueError(f"unknown annotation value kind `{kind}`")
+
+
+def _normalize_atomic_graph_value(graph: Any) -> dict[str, Any] | str:
+    """Normalize an `AtomicGraph`, dict, or JSON string into canonical sorted JSON dict (or raw string fallback)."""
+    if hasattr(graph, "to_spec"):
+        graph = graph.to_spec()
+    elif hasattr(graph, "to_graph_spec"):
+        graph = graph.to_graph_spec()
+    elif isinstance(graph, str):
+        try:
+            parsed = json.loads(graph)
+        except ValueError:
+            return graph
+        if isinstance(parsed, dict):
+            return _canon_graph_json(parsed)
+        return graph
+    if isinstance(graph, dict):
+        return _canon_graph_json(graph)
+    return {}
 
 
 def _clean_f32_num(v: Any) -> float:
@@ -1153,6 +1313,33 @@ def _normalize_physics_dict(phys: dict[str, Any]) -> dict[str, Any]:
                     "origin": [float(c) for c in (raw.get("origin") or (0.0, 0.0, 0.0))],
                 }
             )
+        elif kind == "acoustic_body":
+            pos = _first_present(raw, "pos", "trans", default=(0.0, 0.0, 0.0))
+            q = _first_present(raw, "q_wxyz", "quat_wxyz", "q", default=(1.0, 0.0, 0.0, 0.0))
+            graph_raw = _first_present(raw, "graph", "graph_json", default={})
+            domains.append(
+                {
+                    "kind": "acoustic_body",
+                    "id": did,
+                    "pos": [float(c) for c in pos],
+                    "q_wxyz": [float(c) for c in q],
+                    "material": str(raw.get("material") or "metal"),
+                    "graph": _normalize_atomic_graph_value(graph_raw),
+                }
+            )
+        elif kind in ("circuit", "analog_circuit"):
+            pos = _first_present(raw, "pos", "trans", default=(0.0, 0.0, 0.0))
+            q = _first_present(raw, "q_wxyz", "quat_wxyz", "q", default=(1.0, 0.0, 0.0, 0.0))
+            graph_raw = _first_present(raw, "graph", "graph_json", default={})
+            domains.append(
+                {
+                    "kind": "circuit",
+                    "id": did,
+                    "pos": [float(c) for c in pos],
+                    "q_wxyz": [float(c) for c in q],
+                    "graph": _normalize_atomic_graph_value(graph_raw),
+                }
+            )
         else:
             domains.append(copy.deepcopy(raw))
 
@@ -1215,6 +1402,29 @@ def _normalize_physics_dict(phys: dict[str, Any]) -> dict[str, Any]:
             eentry["freq"] = float(freq)
         emitters.append(eentry)
 
+    annotations: list[dict[str, Any]] = []
+    for a in phys.get("annotations") or ():
+        if not isinstance(a, dict):
+            continue
+        aentry: dict[str, Any] = {
+            "id": str(a["id"]),
+            "domain": str(a["domain"]),
+            "port": str(a["port"]),
+            "t_flicks": int(_first_present(a, "t_flicks", "t", default=0)),
+            "interpolation": _normalize_annotation_interp(_first_present(a, "interpolation", "interp")),
+            "origin": _normalize_annotation_origin(a.get("origin")),
+            "value": _normalize_annotation_value(a["value"]),
+        }
+        dur = _first_present(a, "duration_flicks", "dur")
+        if dur is not None:
+            aentry["duration_flicks"] = int(dur)
+        tags_raw = a.get("tags")
+        if isinstance(tags_raw, str):
+            tags_raw = json.loads(tags_raw)
+        if isinstance(tags_raw, dict) and tags_raw:
+            aentry["tags"] = {str(k): str(v) for k, v in sorted(tags_raw.items())}
+        annotations.append(aentry)
+
     return {
         "gravity": gravity,
         "ground_y": ground_y,
@@ -1223,6 +1433,7 @@ def _normalize_physics_dict(phys: dict[str, Any]) -> dict[str, Any]:
         "ports": ports,
         "sensors": sensors,
         "emitters": emitters,
+        "annotations": annotations,
     }
 
 
@@ -1289,6 +1500,7 @@ def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[
                 "ports": [],
                 "sensors": [],
                 "emitters": [],
+                "annotations": [],
             }
             extras["physics"] = phys
             continue
@@ -1473,6 +1685,44 @@ def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[
                     "origin": _fcsv(kv.get("origin", "0,0,0")),
                 }
             )
+        elif head == "acoustic_body":
+            phys["domains"].append(
+                {
+                    "kind": "acoustic_body",
+                    "id": eid,
+                    "pos": _fcsv(kv.get("pos", "0,0,0")),
+                    "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
+                    "material": kv.get("material", "metal"),
+                    "graph": _normalize_atomic_graph_value(kv["graph"]) if "graph" in kv else {},
+                }
+            )
+        elif head == "circuit":
+            phys["domains"].append(
+                {
+                    "kind": "circuit",
+                    "id": eid,
+                    "pos": _fcsv(kv.get("pos", "0,0,0")),
+                    "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
+                    "graph": _normalize_atomic_graph_value(kv["graph"]) if "graph" in kv else {},
+                }
+            )
+        elif head == "annotate":
+            aentry: dict[str, Any] = {
+                "id": eid,
+                "domain": kv.get("domain", ""),
+                "port": kv.get("port", ""),
+                "t_flicks": int(kv.get("t", 0)),
+                "interpolation": _normalize_annotation_interp(kv.get("interp")),
+                "origin": _normalize_annotation_origin(kv.get("origin")),
+                "value": _normalize_annotation_value(kv["value"]) if "value" in kv else {"kind": "scalar", "data": 0.0},
+            }
+            if "dur" in kv:
+                aentry["duration_flicks"] = int(kv["dur"])
+            if "tags" in kv:
+                tags_parsed = json.loads(kv["tags"])
+                if isinstance(tags_parsed, dict) and tags_parsed:
+                    aentry["tags"] = {str(k): str(v) for k, v in sorted(tags_parsed.items())}
+            phys["annotations"].append(aentry)
         elif head == "port":
             entry = {
                 "id": eid,
@@ -1542,6 +1792,8 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
     def _gj(graph: Any) -> str:
         if hasattr(graph, "to_graph_spec"):
             graph = graph.to_graph_spec()
+        elif hasattr(graph, "to_spec"):
+            graph = graph.to_spec()
         elif isinstance(graph, str):
             try:
                 graph = json.loads(graph)
@@ -1726,6 +1978,17 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
                 f"{p2}chip {did} mask={mask} dims={int(dims[0])},{int(dims[1])},{int(dims[2])}"
                 f" voxel={_world_num(voxel)} origin={_world_nums(d.get('origin', (0.0, 0.0, 0.0)))}"
             )
+        elif kind == "acoustic_body":
+            material = _world_name(str(d.get("material") or "metal"))
+            graph_val = _first_present(d, "graph", "graph_json", default={})
+            lines.append(
+                f"{p2}acoustic_body {did} {_physics_pose_fields(d)} material={material} graph={_gj(graph_val)}"
+            )
+        elif kind in ("circuit", "analog_circuit"):
+            graph_val = _first_present(d, "graph", "graph_json", default={})
+            lines.append(
+                f"{p2}circuit {did} {_physics_pose_fields(d)} graph={_gj(graph_val)}"
+            )
 
     for p in phys.get("ports") or []:
         a_id = _first_present(p, "a", "endpoint_a", default="")
@@ -1766,6 +2029,32 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
         freq = _first_present(e, "freq", "freq_hz")
         if freq is not None:
             line += f" freq={_world_num(freq)}"
+        lines.append(line)
+
+    for a in phys.get("annotations") or []:
+        aid = _world_name(str(a["id"]))
+        dom = _world_name(str(a["domain"]))
+        port = _world_name(str(a["port"]))
+        t_fl = int(_first_present(a, "t_flicks", "t", default=0))
+        line = f"{p2}annotate {aid} domain={dom} port={port} t={t_fl}"
+        dur = _first_present(a, "duration_flicks", "dur")
+        if dur is not None:
+            line += f" dur={int(dur)}"
+        interp = _normalize_annotation_interp(_first_present(a, "interpolation", "interp"))
+        if interp != "linear":
+            line += f" interp={interp}"
+        origin = _normalize_annotation_origin(a.get("origin"))
+        if origin != "user_control":
+            line += f" origin={origin}"
+        tags = a.get("tags") or {}
+        if tags:
+            tags_s = json.dumps(
+                {str(k): str(v) for k, v in sorted(tags.items())},
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+            line += f" tags={_quote(tags_s)}"
+        line += f" value={_quote(_fmt_annotation_value_json(a['value']))}"
         lines.append(line)
 
     return lines

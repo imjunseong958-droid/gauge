@@ -438,7 +438,9 @@ fn extract_world_graph_and_wrangle(
             | PhysicsDomainSpec::Articulation { .. }
             | PhysicsDomainSpec::CosseratRod { .. }
             | PhysicsDomainSpec::AcousticCavity { .. }
-            | PhysicsDomainSpec::ChipCochainField { .. } => {}
+            | PhysicsDomainSpec::ChipCochainField { .. }
+            | PhysicsDomainSpec::AcousticBody { .. }
+            | PhysicsDomainSpec::AnalogCircuit { .. } => {}
         }
     }
     (None, None)

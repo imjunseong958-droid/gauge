@@ -1,5 +1,10 @@
 //! `kpy.music.SpatialRoom` and `spatial_render` directly through `kerf-sim`'s unified 3-Band Hybrid Room Acoustics solver (zero `OnceLock`).
 
+#![expect(
+    deprecated,
+    reason = "verifies legacy spatial_render studio compatibility"
+)]
+
 use kerf_audio::studio::{run_studio_request, AudioStudioRequest};
 use serde_json::{json, Value};
 

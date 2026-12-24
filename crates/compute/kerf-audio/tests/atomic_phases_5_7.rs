@@ -1121,6 +1121,10 @@ fn wiring_declarative_ir_adaa_spr_qav_gibbs_and_waveline_morph() {
 }
 
 #[test]
+#[expect(
+    deprecated,
+    reason = "exercises legacy DAW/studio compatibility wiring"
+)]
 fn wiring_scene_btm_diffraction_daw_mixer_studio_and_adjoint() {
     use kerf_audio::atomic::{
         atomic_snare_spec, match_modal_timbre_adjoint, match_timbre, ClosedLoopBowedConfig,

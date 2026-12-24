@@ -9,7 +9,8 @@ use crate::daw::{
     DawProject,
 };
 use crate::foley::{encode_wav_stereo_48k, FoleyListener};
-use crate::sfx::{read_wav_pcm16_stereo_48k, synthesize_sfx, SfxEvent};
+use crate::sfx::{synthesize_sfx, SfxEvent};
+use crate::source::read_wav_pcm16_stereo_48k;
 use crate::spatial::{solve_room_transfer, spatialize_in_room_3band};
 use crate::synth::{note_hz, recipes, render_patch_score, Score, ScoreNote, SynthPatch};
 use crate::{CHANNELS, RATE};
@@ -499,8 +500,7 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
             let mut compiled = CompiledAtomicGraph::compile(graph)?;
             let stats = compiled.compiler_stats().clone();
             let mut pcm = if let Some(in_wav) = input_wav {
-                let stereo =
-                    crate::sfx::read_wav_pcm16_stereo_48k(&resolve_path(base_dir, in_wav))?;
+                let stereo = read_wav_pcm16_stereo_48k(&resolve_path(base_dir, in_wav))?;
                 let frames = stereo.len() / CHANNELS;
                 let mono: Vec<f64> = (0..frames)
                     .map(|i| {

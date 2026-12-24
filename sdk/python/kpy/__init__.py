@@ -73,6 +73,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "Transition": (".kernel", "Transition"),
     "compile_check": (".kernel", "compile_check"),
     # project
+    "FLICKS_PER_SECOND": (".project", "FLICKS_PER_SECOND"),
     "ClipRef": (".project", "ClipRef"),
     "DocumentError": (".project", "DocumentError"),
     "EngineUnavailable": (".project", "EngineUnavailable"),
@@ -121,6 +122,7 @@ __all__ = [
     "DocumentError",
     "DomainRandomization",
     "EngineUnavailable",
+    "FLICKS_PER_SECOND",
     "FluidAdvection",
     "FluidTurbulence",
     "FractureConstraint",

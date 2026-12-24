@@ -19,9 +19,10 @@
 pub mod physics;
 
 pub use physics::{
-    ColliderDecl, DiracCouplingKind, DiracPortDecl, EmitterDecl, EmitterKind, FluidAdvectionDecl,
-    FluidTurbulenceDecl, MpmIntegratorDecl, MpmMaterialDecl, MultirateClockStrata,
-    PhysicsDomainSpec, PhysicsSystem, SensorDecl, SensorKind, SpatialFrame,
+    AnnotationInterpolation, AnnotationOrigin, AnnotationTable, AnnotationValue, ColliderDecl,
+    ControlAnnotation, DiracCouplingKind, DiracPortDecl, EmitterDecl, EmitterKind,
+    FluidAdvectionDecl, FluidTurbulenceDecl, MpmIntegratorDecl, MpmMaterialDecl,
+    MultirateClockStrata, PhysicsDomainSpec, PhysicsSystem, SensorDecl, SensorKind, SpatialFrame,
 };
 
 use crate::clock::ClockMorphism;

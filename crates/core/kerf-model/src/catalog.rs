@@ -1028,28 +1028,6 @@ fn builtin_catalog() -> Catalog {
         )
         .param(P::number("mix", 0.3).range(0.0, 1.0)),
         FxDef::new(
-            "audio.analog_fx",
-            FxKind::Effect,
-            Domain::Audio,
-            "Analog FX (tape, chorus, hall, ZDF, body).",
-        )
-        .category("Audio")
-        .param(P::choice(
-            "kind",
-            &[
-                "tape", "chorus", "hall_reverb", "ladder_filter", "svf_filter", "sallen_key",
-                "diode_ladder", "body_resonator",
-            ],
-        ))
-        .param(P::number("drive", 1.2).range(0.1, 8.0))
-        .param(P::number("cutoff", 4000.0).range(25.0, 20_000.0).unit("Hz"))
-        .param(P::number("resonance", 0.25).range(0.0, 1.05))
-        .param(P::number("tone", 0.45).range(0.0, 1.0))
-        .param(P::number("rate", 0.5).range(0.05, 10.0).unit("Hz"))
-        .param(P::number("decay", 2.2).range(0.1, 12.0).unit("s"))
-        .param(P::number("seed", 1.0).range(0.0, 1_000_000.0))
-        .param(P::number("mix", 1.0).range(0.0, 1.0)),
-        FxDef::new(
             "audio.kernel",
             FxKind::Effect,
             Domain::Audio,
@@ -1108,53 +1086,6 @@ fn builtin_catalog() -> Catalog {
                 .doc("When >= 0.5, enforces exact bit-identical P=I spatial bypass."),
         )
         .param(P::number("mix", 1.0).range(0.0, 1.0).doc("Wet/dry blend.")),
-        FxDef::new(
-            "audio.synth",
-            FxKind::Generator,
-            Domain::Audio,
-            "Deprecated synth.",
-        )
-        .category("Audio")
-        .param(P::text("recipe", "sav_felt_piano").doc("Open recipe name (`list_recipes`)."))
-        .param(P::text("patch", "").doc("Inline `SynthPatch` JSON overriding `recipe`."))
-        .param(P::file("patch_file", &["json"]).doc("`SynthPatch` JSON sidecar."))
-        .param(P::text("score", "").doc("Inline continuous-gesture `Score` JSON."))
-        .param(P::file("file", &["json"]).doc("`Score` JSON sidecar."))
-        .param(P::number("bpm", 120.0).range(10.0, 960.0))
-        .param(P::number("start_beat", 0.0).range(0.0, 1_000_000.0))
-        .param(P::number("seed", 1.0).range(0.0, 1_000_000.0))
-        .param(P::number("tail_s", 1.5).range(0.0, 60.0).unit("s")),
-        FxDef::new(
-            "audio.sfx",
-            FxKind::Generator,
-            Domain::Audio,
-            "Deprecated SFX.",
-        )
-        .category("Audio")
-        .param(P::choice(
-            "kind",
-            &[
-                "impact",
-                "whoosh",
-                "riser",
-                "downlifter",
-                "fire",
-                "wind",
-                "custom",
-            ],
-        ))
-        .param(
-            P::text("events", "")
-                .doc("Optional inline JSON array of `SfxEvent` specs (takes precedence when non-empty)."),
-        )
-        .param(P::file("file", &["json"]).doc("Optional `SfxEvent` JSON sidecar."))
-        .param(P::choice(
-            "material",
-            &["concrete", "metal", "wood", "glass", "ceramic"],
-        ))
-        .param(P::number("intensity", 0.8).range(0.0, 10.0))
-        .param(P::number("pitch_hz", 220.0).range(20.0, 12000.0).unit("Hz"))
-        .param(P::number("seed", 1.0)),
         FxDef::new(
             "audio.foley",
             FxKind::Generator,

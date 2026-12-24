@@ -1204,7 +1204,9 @@ impl CochainFieldSolver {
         let mut maxwell_residual = 0.0;
         let mut max_div_b = 0.0;
 
-        // 1. POISSON (0-form electrostatics: d0^T star1^sigma d0 phi = I_ext -> E = d0 phi -> Joule)
+        // 1. POISSON (0-form electrostatics: d0^T star1^sigma d0 phi = I_ext -> E_elec = d0 phi -> Joule)
+        //    When MAXWELL is also enabled, keep the electrostatic gradient in a separate buffer so
+        //    it does not overwrite the rotational Maxwell 1-cochain `self.e_1` (Helmholtz split).
         if mask.contains(AxiomMask::POISSON) {
             let mut i_ext = vec![0.0; n0];
             let src = ext_current.unwrap_or(&self.default_ext_current);
@@ -1230,19 +1232,23 @@ impl CochainFieldSolver {
             };
             self.phi_0.field.values.fill(0.0);
             let _ = elec_prob.solve_amortized(&i_ext, &mut self.phi_0.field.values, &mut ctx)?;
+            let mut e_elec = vec![0.0; n1];
             self.complex
-                .grad_0(&self.phi_0.field.values, &mut self.e_1.field.values)
+                .grad_0(&self.phi_0.field.values, &mut e_elec)
                 .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+            if !mask.contains(AxiomMask::MAXWELL) {
+                self.e_1.field.values.copy_from_slice(&e_elec);
+            }
             let ohmic = AtomPortLaw {
                 kind: AtomPortLawKind::LinearConductance {
                     conductance: self.hs_elec_star1.clone(),
                 },
                 thermal_target: Some(0),
             };
-            let (j_flux, q_w) = ohmic.eval_dissipation(&self.e_1.field.values);
+            let (j_flux, q_w) = ohmic.eval_dissipation(&e_elec);
             total_joule_w += q_w;
             for (e, &[u, v]) in self.complex.edge_nodes.iter().enumerate() {
-                let qe = (self.e_1.field.values[e] * j_flux[e]).max(0.0);
+                let qe = (e_elec[e] * j_flux[e]).max(0.0);
                 joule_nodal_w[u as usize] += 0.5 * qe;
                 joule_nodal_w[v as usize] += 0.5 * qe;
             }

@@ -1,16 +1,15 @@
 ---
 name: music-production
-description: Compose, design physical/analog timbres in pure code, spatialize in 3D rooms, audition variations, and mix multi-track music in Kerf using lazy `kpy.music`, `kpy.sfx`, and canonical `.kerf` timelines — zero external plugins required.
+description: Compose, design physical/analog timbres in pure code, spatialize in 3D rooms, optimize expressive gestures, and mix audio in Kerf using unified `kpy.World`, `kpy.AtomicGraph`, `ControlAnnotation`, and canonical `.kerf` timelines — zero external plugins or legacy DAW/MIDI abstractions.
 ---
 
-# Producing music in Kerf
+# Producing music and sound in Kerf (Post-DAW)
 
-- Author **everything in code** on Kerf's unified 48 kHz stereo Rust Sound Physics Engine — no external VST3/CLAP plugins, `.kerfpatch` hunting, or 7-bit MIDI bottlenecks:
-  - **Musical instruments & sound design (`kpy.music`, `audio.synth`)**: start from any open recipe (`vintage_analog_pad`, `moog_ladder_bass`, `ms20_resonant_lead`, `tzfm_wavefold_bell`, `sav_felt_piano`, `sav_electric_tine`, `sav_acoustic_guitar`, `phs_reed_horn`, `phs_bowed_cello`) via `kpy.music.list_recipes()` or construct/mutate `SynthPatch` directly in Python (`AnalogVoice` 4x ZDF Ladder/SVF/Sallen–Key/Diode filters + TZFM + ADAA2 wavefolder; `StiffStringVoice` SAV $O(M)$ stiff strings + Hunt–Crossley hammers + passive bridge; passive reed bore & stick-slip bowed string).
-  - **Expressive continuous scores (`Score`, `ScoreNote`, `GestureCurve`)**: write exact Hz pitches (12-TET, Just Intonation, or microtonal), micro-timing (`micro_ms`), portamento (`glide_ms`), delayed vibrato, sustain pedal, and continuous breath/bow/brightness curves on Kerf's shared flicks `TempoMap`.
-  - **SFX, foley & recorded audio**: layer procedural risers/impacts/whooshes (`kpy.sfx`, `audio.sfx`), 3D physics foley (`audio.foley`), and live recorded vocals/acoustic stems (`DawTrack.audio_clip`).
-- **Closed-loop sound design & ear-first iteration**:
-  1. **Design & compare up to 8 timbre variations in one turn**: pass 2–8 modified `SynthPatch` candidates (dry or in-context over `backing_wav`) to `kpy.music.audition_sheet(candidates, out="audition.wav", backing_wav="mix.wav", score=part)` and listen directly.
-  2. **Spatialize instruments in real 3D room physics**: pass `spatial=kpy.music.SpatialRoom(room_size=..., room_material=...)` to `kpy.music.render_synth(...)` (or declare acoustic cavities/emitters/mics in `kpy.World` / attach `audio.world_mic` in the `.kerf` timeline) to couple musical voices to Kerf's 3D BVH/ARC acoustic transfer operator.
-  3. **Mix & inspect spectral balance**: call `kpy.music.render_arrangement(project, out="mix.wav", stems_out="stems/")` with native `AnalogFx` (tape hysteresis, BBD chorus, FDN hall, ZDF filters, acoustic body), EQ3, compressor, delay, limiter, and aux sends. Read `lufs_est`, `true_peak_db`, and `mix_fingerprint.erb_spectrum` (or `analyze_wav(..., backing_wav=...)` for ERB masking overlap) before adding the next layer.
-  4. **Export to editable `.kerf` timeline**: call `project.export_kerf(out="song.kerf")` so music, 3D scenes, physics simulations, and video cuts live in ONE unified project.
+- Author **everything as physics in code** on Kerf's unified 48 kHz stereo Rust Sound Physics & Multi-Physics Engine — no external VST3/CLAP plugins, no separate DAW/MIDI sequencer, and no 7-bit MIDI bottlenecks:
+  - **Physical instruments & analog circuits (`kpy.AtomicGraph`, `World.add_acoustic_body`, `World.add_circuit`, `Sequence.audio_atomic`)**: compose instruments, soundboards, wavefolders, ladder filters, BBD/tape stages, and nonlinear circuits directly from the 5 Port-Hamiltonian atoms (`Storage`, `Dissipation`, `Gyro`, `Nonlinearity`, `Waveguide`) wired via energy-preserving `Dirac` / `Coupler` junctions.
+  - **Expressive continuous gestures (`World.annotate`, `kpy.minimum_jerk_points`)**: author exact-Flicks continuous curves and impulses on any Layer-P domain port (bow force/velocity, pluck/hammer impulse, pitch, vowel formants, circuit bias) instead of discrete MIDI notes.
+  - **3D room acoustics, foley & recorded audio**: couple `AcousticBody` and `AnalogCircuit` domains into 3D `AcousticCavity` rooms (`World.add_acoustic_cavity`) and Dirac ports (`World.couple`), capture stereo mixes with `World.add_sensor(..., kind="microphone")` / `audio.world_mic`, and layer `audio.atomic`, `audio.foley`, and recorded audio clips directly on the shared `.kerf` timeline.
+- **Closed-loop sound design & inverse optimization**:
+  1. **Direct audition & spectral inspection**: render `AtomicGraph` clips via `kerf audio` (`render_atomic`, `render_vocal`, `render_bowed`) or `SimEnv.render_foley_wav()`, and inspect `lufs_est`, `true_peak_db`, and 24-band ERB perceptual fingerprints with `analyze_wav` (including `backing_wav` masking overlap).
+  2. **Differentiable gesture & timbre optimization**: call `World.optimize(targets={"acoustic": ...}, domain=...)` to optimize `ControlAnnotation` curves against target waveforms using exact discrete symplectic modal adjoints (`SymplecticModalAdjoint`) and L-BFGS.
+  3. **One unified `.kerf` timeline**: music, foley, 3D rooms, multi-physics simulations, and cinema edits share the same `World`, `Sequence`, and Flicks clock.

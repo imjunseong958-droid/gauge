@@ -216,7 +216,7 @@ def _run_cli_via_worker(
 
     client = _ipc_worker.get_worker(
         None,
-        kerf_bin=kerf,
+        locate_kerf=lambda: kerf,
         match_dir=False,
     )
     if client is None:
@@ -2683,100 +2683,36 @@ class Sequence:
             id or self._next_id("aud"), content, at, dur, track, kind="audio", props=props
         )
 
-    def audio_synth(
+    def audio_atomic(
         self,
         id: str | None = None,
         *,
-        recipe: str | None = None,
-        patch: str | dict[str, Any] | Any | None = None,
-        patch_file: str | Path | None = None,
-        score: str | dict[str, Any] | Any | None = None,
+        graph: str | dict[str, Any] | Any | None = None,
         file: str | Path | None = None,
-        bpm: float | int | None = None,
-        start_beat: float | int | None = None,
-        seed: int | None = None,
-        tail_s: float | int | None = None,
         at: str | int | float = "0f",
         dur: str | int | float = "48f",
         track: str = "A1",
         **props: Any,
     ) -> ClipRef:
-        """Place a `gen=audio.synth@1` pure-code Sound Physics clip on an audio track."""
+        """Place a `gen=audio.atomic@1` 5-Atom Exterior-GENERIC sound graph clip on an audio track."""
         p = dict(props)
-        if recipe is not None:
-            p["recipe"] = str(recipe)
-        if patch is not None:
-            patch_obj = patch.to_spec() if hasattr(patch, "to_spec") else patch
-            p["patch"] = (
-                patch_obj
-                if isinstance(patch_obj, str)
-                else json.dumps(patch_obj, separators=(",", ":"))
-            )
-        if patch_file is not None:
-            p["patch_file"] = Path(patch_file)
-        if score is not None:
-            score_obj = score.to_spec() if hasattr(score, "to_spec") else score
-            p["score"] = (
-                score_obj
-                if isinstance(score_obj, str)
-                else json.dumps(score_obj, separators=(",", ":"))
+        if graph is not None:
+            graph_obj = graph.to_spec() if hasattr(graph, "to_spec") else graph
+            p["graph"] = (
+                graph_obj
+                if isinstance(graph_obj, str)
+                else json.dumps(graph_obj, separators=(",", ":"))
             )
         if file is not None:
             p["file"] = Path(file)
-        if bpm is not None:
-            p["bpm"] = bpm
-        if start_beat is not None:
-            p["start_beat"] = start_beat
-        if seed is not None:
-            p["seed"] = int(seed)
-        if tail_s is not None:
-            p["tail_s"] = tail_s
         return self._place(
-            id or self._next_id("synth"),
-            "gen=audio.synth@1",
+            id or self._next_id("atomic"),
+            "gen=audio.atomic@1",
             at,
             dur,
             track,
             kind="audio",
             props=p,
-        )
-
-    def audio_sfx(
-        self,
-        id: str | None = None,
-        *,
-        kind: str = "impact",
-        events: str | list[Any] | tuple[Any, ...] | None = None,
-        file: str | Path | None = None,
-        material: str | None = None,
-        intensity: float | int | None = None,
-        pitch_hz: float | int | None = None,
-        seed: float | int | None = None,
-        at: str | int | float = "0f",
-        dur: str | int | float = "48f",
-        track: str = "A1",
-        **props: Any,
-    ) -> ClipRef:
-        """Place a `gen=audio.sfx@1` procedural SFX clip on an audio track."""
-        p: dict[str, Any] = {"kind": str(kind), **props}
-        if events is not None:
-            p["events"] = (
-                events
-                if isinstance(events, str)
-                else json.dumps(list(events), separators=(",", ":"))
-            )
-        if file is not None:
-            p["file"] = Path(file)
-        if material is not None:
-            p["material"] = str(material)
-        if intensity is not None:
-            p["intensity"] = intensity
-        if pitch_hz is not None:
-            p["pitch_hz"] = pitch_hz
-        if seed is not None:
-            p["seed"] = seed
-        return self._place(
-            id or self._next_id("sfx"), "gen=audio.sfx@1", at, dur, track, kind="audio", props=p
         )
 
     def audio_foley(

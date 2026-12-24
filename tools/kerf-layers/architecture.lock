@@ -107,7 +107,7 @@ wire apps/kerfd -> kerf-runtime
 wire apps/kerfd -> kerf-sidecar
 wire kerf-audio -> kerf-geom
 wire kerf-audio -> kerf-kernel
-wire kerf-audio -> kerf-lang
+wire kerf-audio -> kerf-lang dev
 wire kerf-audio -> kerf-model
 wire kerf-audio -> kerf-sim
 wire kerf-bridge -> kerf-cloud
@@ -987,7 +987,6 @@ module crates/compute/kerf-audio/src/atomic/daw_clip.rs
 module crates/compute/kerf-audio/src/atomic/mod.rs pub
 module crates/compute/kerf-audio/src/atomic/perform.rs
 module crates/compute/kerf-audio/src/curve.rs
-module crates/compute/kerf-audio/src/daw.rs pub
 module crates/compute/kerf-audio/src/fx/biquad.rs
 module crates/compute/kerf-audio/src/fx/denoise.rs
 module crates/compute/kerf-audio/src/fx/dynamics.rs
@@ -996,20 +995,10 @@ module crates/compute/kerf-audio/src/fx/mod.rs
 module crates/compute/kerf-audio/src/lib.rs
 module crates/compute/kerf-audio/src/mixer.rs
 module crates/compute/kerf-audio/src/program.rs
-module crates/compute/kerf-audio/src/sfx.rs pub
-module crates/compute/kerf-audio/src/sfx.rs::time_secs_serde
 module crates/compute/kerf-audio/src/source.rs
 module crates/compute/kerf-audio/src/spatial.rs pub
 module crates/compute/kerf-audio/src/stretch.rs
 module crates/compute/kerf-audio/src/studio.rs pub
-module crates/compute/kerf-audio/src/synth/circuit.rs
-module crates/compute/kerf-audio/src/synth/continuous.rs
-module crates/compute/kerf-audio/src/synth/dsp.rs
-module crates/compute/kerf-audio/src/synth/mod.rs pub
-module crates/compute/kerf-audio/src/synth/mod.rs::recipes pub
-module crates/compute/kerf-audio/src/synth/modal.rs
-module crates/compute/kerf-audio/src/synth/poly.rs
-module crates/compute/kerf-audio/src/synth/score.rs
 module crates/compute/kerf-draw/src/blend.rs pub
 module crates/compute/kerf-draw/src/color.rs pub
 module crates/compute/kerf-draw/src/effect.rs pub
@@ -1293,7 +1282,7 @@ module crates/core/kerf-lang/src/sound.rs
 module crates/core/kerf-lang/src/text.rs
 module crates/core/kerf-lang/src/world.rs
 module crates/core/kerf-lang/src/world/physics.rs
-module crates/core/kerf-model/src/catalog.rs pub lines=1706
+module crates/core/kerf-model/src/catalog.rs pub lines=1652
 module crates/core/kerf-model/src/clock.rs pub
 module crates/core/kerf-model/src/clock/tests.rs
 module crates/core/kerf-model/src/diag.rs pub
@@ -1518,8 +1507,7 @@ module tools/kerf-layers/src/source.rs pub
 module tools/kerf-layers/src/tree.rs pub
 module tools/kerf-layers/src/wiring.rs pub
 
-excused apps/kerf 3
-excused kerf-audio 1
+excused apps/kerf 2
 excused kerf-bridge 4
 excused kerf-cloud 14
 excused kerf-collab 4
@@ -1544,7 +1532,7 @@ excused kerf-sidecar 9
 excused kerf-sim 4
 excused kerf-solve 9
 excused kerf-text 1
-excused kerf-tools 4
+excused kerf-tools 3
 excused kerf-track 6
 excused kerf-world 5
 

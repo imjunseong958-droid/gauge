@@ -779,10 +779,8 @@ pub(crate) fn run_scene(spec: &Path, requested: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// `kerf audio <spec>`: run procedural SFX (`sfx_render`), 3D BVH/ARC spatial acoustics
-/// (`spatial_render`), or pure-code Sound Physics music studio operations (`list_recipes`,
-/// `render_synth`, `audition_sheet`, `analyze_wav`, `render_arrangement`, `export_kerf_project`).
-#[expect(deprecated, reason = "legacy Post-DAW deprecation shim")]
+/// `kerf audio <spec>`: run Post-DAW 5-Atom physical sound graphs (`render_atomic`,
+/// `render_vocal`, `render_bowed`) or perceptual ERB WAV analysis (`analyze_wav`).
 pub(crate) fn run_audio(spec: &Path, requested: Option<&Path>) -> Result<()> {
     let raw =
         std::fs::read_to_string(spec).map_err(|e| anyhow!("reading {}: {e}", spec.display()))?;

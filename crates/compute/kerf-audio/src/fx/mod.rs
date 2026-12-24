@@ -21,10 +21,6 @@ use crate::curve::number;
 use crate::spatial::{
     AcousticTransferNode, AcousticTransferProvider, SpatialStage, SpatialTransferConfig,
 };
-use crate::synth::{
-    AnalogFilter, AnalogFilterKind, BbdChorus, BodyProfile, BodyResonator, HallFdnReverb,
-    TapeHysteresis,
-};
 use crate::{time_of, CONTROL, RATE};
 use kerf_geom::acoustics::{
     solve_retarded_direct_path, AcousticEmitter, AcousticListener, AcousticTransfer,
@@ -49,7 +45,6 @@ pub(crate) enum Kind {
     Denoise,
     Delay,
     Reverb,
-    AnalogFx,
     Kernel,
     WorldMic,
 }
@@ -66,7 +61,6 @@ impl Kind {
             "audio.denoise" => Self::Denoise,
             "audio.delay" => Self::Delay,
             "audio.reverb" => Self::Reverb,
-            "audio.analog_fx" => Self::AnalogFx,
             "audio.kernel" => Self::Kernel,
             "audio.world_mic" => Self::WorldMic,
             _ => return None,
@@ -84,7 +78,6 @@ impl Kind {
             Self::Denoise => "audio.denoise",
             Self::Delay => "audio.delay",
             Self::Reverb => "audio.reverb",
-            Self::AnalogFx => "audio.analog_fx",
             Self::Kernel => "audio.kernel",
             Self::WorldMic => "audio.world_mic",
         }
@@ -108,15 +101,6 @@ impl Kind {
             Self::Denoise => &["reduction_db", "noise_db"],
             Self::Delay => &["time_ms", "feedback", "mix"],
             Self::Reverb => &["size", "mix"],
-            Self::AnalogFx => &[
-                "drive",
-                "cutoff",
-                "resonance",
-                "tone",
-                "rate",
-                "decay",
-                "mix",
-            ],
             Self::Kernel => &[
                 "freq", "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "mix",
             ],
@@ -137,19 +121,6 @@ impl Kind {
             ],
         }
     }
-}
-
-/// Static topology selection for a pure-code `audio.analog_fx` stage.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct AnalogFxPlan {
-    pub kind: String,
-    pub drive: f64,
-    pub cutoff: f64,
-    pub resonance: f64,
-    pub tone: f64,
-    pub rate: f64,
-    pub decay: f64,
-    pub seed: u64,
 }
 
 /// Pre-compiled [`kerf_kernel::program::CompiledProgram`] for an `audio.kernel` stage.
@@ -179,13 +150,6 @@ fn static_text(params: &kerf_model::Params, name: &str) -> Option<String> {
             Some(t.trim().to_owned())
         }
         _ => None,
-    }
-}
-
-fn static_number(params: &kerf_model::Params, name: &str, default: f64) -> f64 {
-    match params.get(name) {
-        Some(Param::Static(Value::Number(v))) if v.is_finite() => *v,
-        _ => default,
     }
 }
 
@@ -220,7 +184,6 @@ impl PartialEq for WorldMicPlan {
 pub(crate) struct EffectPlan {
     kind: Kind,
     params: Vec<Param>,
-    analog_fx: Option<AnalogFxPlan>,
     kernel: Option<CompiledAudioKernel>,
     world_mic: Option<WorldMicPlan>,
 }
@@ -255,21 +218,6 @@ impl EffectPlan {
                 })
             })
             .collect();
-        let analog_fx = if kind == Kind::AnalogFx {
-            let fx_kind = static_text(&effect.params, "kind").unwrap_or_else(|| "tape".to_owned());
-            Some(AnalogFxPlan {
-                kind: fx_kind,
-                drive: static_number(&effect.params, "drive", 1.2),
-                cutoff: static_number(&effect.params, "cutoff", 4000.0),
-                resonance: static_number(&effect.params, "resonance", 0.25),
-                tone: static_number(&effect.params, "tone", 0.45),
-                rate: static_number(&effect.params, "rate", 0.5),
-                decay: static_number(&effect.params, "decay", 2.2),
-                seed: static_number(&effect.params, "seed", 1.0).max(0.0).round() as u64,
-            })
-        } else {
-            None
-        };
         let kernel = if kind == Kind::Kernel {
             let code = static_text(&effect.params, "code")
                 .unwrap_or_else(|| "vec2(left, right)".to_owned());
@@ -294,7 +242,6 @@ impl EffectPlan {
         Some(Self {
             kind,
             params,
-            analog_fx,
             kernel,
             world_mic,
         })
@@ -431,142 +378,6 @@ impl Processor for AudioKernelProcessor {
             let wr = if out[1].is_finite() { out[1] } else { 0.0 };
             pair[0] = pair[0] * dry + wl * wet;
             pair[1] = pair[1] * dry + wr * wet;
-        }
-    }
-}
-
-enum AnalogFxEngine {
-    Tape(Box<TapeHysteresis>),
-    Chorus(Box<BbdChorus>),
-    HallReverb(Box<HallFdnReverb>),
-    Filter(Box<(AnalogFilter, AnalogFilter)>),
-    Body(Box<(BodyResonator, BodyResonator)>),
-}
-
-/// Pure-code continuous-time analog/physical coloration [`Processor`] (`audio.analog_fx`)
-/// with zero latency and bit-exact chunk-size invariance.
-struct AnalogFxProcessor {
-    engine: AnalogFxEngine,
-    drive: f64,
-    cutoff: f64,
-    resonance: f64,
-    tone: f64,
-    mix: f32,
-}
-
-impl AnalogFxProcessor {
-    fn new(spec: Option<&AnalogFxPlan>) -> Self {
-        let sr = f64::from(RATE);
-        let default = AnalogFxPlan {
-            kind: "tape".to_owned(),
-            drive: 1.2,
-            cutoff: 4000.0,
-            resonance: 0.25,
-            tone: 0.45,
-            rate: 0.5,
-            decay: 2.2,
-            seed: 1,
-        };
-        let p = spec.unwrap_or(&default);
-        let engine = match p.kind.to_ascii_lowercase().as_str() {
-            "chorus" => AnalogFxEngine::Chorus(Box::new(BbdChorus::new(
-                sr,
-                p.rate.clamp(0.05, 10.0),
-                p.tone.clamp(0.0, 1.0),
-                1.0,
-            ))),
-            "hall_reverb" => AnalogFxEngine::HallReverb(Box::new(HallFdnReverb::new(
-                sr,
-                p.decay.clamp(0.1, 12.0),
-                p.tone.clamp(0.0, 1.0),
-                18.0,
-                p.rate.clamp(0.0, 1.0),
-                1.0,
-            ))),
-            "ladder_filter" => AnalogFxEngine::Filter(Box::new((
-                AnalogFilter::new(AnalogFilterKind::Ladder4P, sr),
-                AnalogFilter::new(AnalogFilterKind::Ladder4P, sr),
-            ))),
-            "svf_filter" => AnalogFxEngine::Filter(Box::new((
-                AnalogFilter::new(AnalogFilterKind::Svf2P, sr),
-                AnalogFilter::new(AnalogFilterKind::Svf2P, sr),
-            ))),
-            "sallen_key" => AnalogFxEngine::Filter(Box::new((
-                AnalogFilter::new(AnalogFilterKind::SallenKey2P, sr),
-                AnalogFilter::new(AnalogFilterKind::SallenKey2P, sr),
-            ))),
-            "diode_ladder" => AnalogFxEngine::Filter(Box::new((
-                AnalogFilter::new(AnalogFilterKind::DiodeLadder4P, sr),
-                AnalogFilter::new(AnalogFilterKind::DiodeLadder4P, sr),
-            ))),
-            "body_resonator" => {
-                let profile = match p.decay.round() as i32 {
-                    1 => BodyProfile::AcousticGuitar,
-                    2 => BodyProfile::BowedWoodBody,
-                    3 => BodyProfile::ElectricTinePickup,
-                    4 => BodyProfile::Transparent,
-                    _ => BodyProfile::SpruceSoundboard,
-                };
-                AnalogFxEngine::Body(Box::new((
-                    BodyResonator::from_profile(profile, sr),
-                    BodyResonator::from_profile(profile, sr),
-                )))
-            }
-            _ => AnalogFxEngine::Tape(Box::new(TapeHysteresis::new(
-                sr,
-                p.drive.clamp(0.1, 8.0),
-                p.tone.clamp(0.0, 1.0),
-                0.35,
-                p.rate.clamp(0.0, 1.0) * 0.25,
-                p.seed,
-            ))),
-        };
-        Self {
-            engine,
-            drive: p.drive.clamp(0.1, 8.0),
-            cutoff: p.cutoff.clamp(25.0, 20_000.0),
-            resonance: p.resonance.clamp(0.0, 1.05),
-            tone: p.tone.clamp(0.0, 1.0),
-            mix: 1.0,
-        }
-    }
-}
-
-impl Processor for AnalogFxProcessor {
-    fn set(&mut self, values: &[f64]) {
-        if values.len() < 7 {
-            return;
-        }
-        self.drive = values[0].clamp(0.1, 8.0);
-        self.cutoff = values[1].clamp(25.0, 20_000.0);
-        self.resonance = values[2].clamp(0.0, 1.05);
-        self.tone = values[3].clamp(0.0, 1.0);
-        self.mix = values[6].clamp(0.0, 1.0) as f32;
-    }
-
-    fn run(&mut self, frames: &mut [f32]) {
-        let sr = f64::from(RATE);
-        let wet = self.mix;
-        let dry = 1.0 - wet;
-        for pair in frames.as_chunks_mut::<2>().0 {
-            let l = f64::from(pair[0]);
-            let r = f64::from(pair[1]);
-            let (wl, wr) = match &mut self.engine {
-                AnalogFxEngine::Tape(t) => t.process_stereo(l, r),
-                AnalogFxEngine::Chorus(c) => c.process_stereo(l, r),
-                AnalogFxEngine::HallReverb(h) => h.process_stereo(l, r),
-                AnalogFxEngine::Filter(pair_f) => (
-                    pair_f
-                        .0
-                        .process(l, self.cutoff, self.resonance, self.drive, self.tone, sr),
-                    pair_f
-                        .1
-                        .process(r, self.cutoff, self.resonance, self.drive, self.tone, sr),
-                ),
-                AnalogFxEngine::Body(pair_b) => (pair_b.0.process(l), pair_b.1.process(r)),
-            };
-            pair[0] = pair[0] * dry + (wl as f32) * wet;
-            pair[1] = pair[1] * dry + (wr as f32) * wet;
         }
     }
 }
@@ -741,7 +552,6 @@ fn processor(plan: &EffectPlan) -> Box<dyn Processor> {
         Kind::Denoise => Box::new(denoise::Denoise::new()),
         Kind::Delay => Box::new(echo::Echo::delay()),
         Kind::Reverb => Box::new(echo::Echo::reverb()),
-        Kind::AnalogFx => Box::new(AnalogFxProcessor::new(plan.analog_fx.as_ref())),
         Kind::Kernel => Box::new(AudioKernelProcessor::new(plan.kernel.as_ref())),
         Kind::WorldMic => Box::new(WorldMicProcessor::new(plan.world_mic.as_ref())),
     }

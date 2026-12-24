@@ -2852,7 +2852,7 @@ sequence s1 rate=24 size=1920x1080 audio=48000
   bus master
     fx audio.limiter@1 limit_db=-1
   bus verb to=master gain=-3 pan=0.1
-    fx audio.analog_fx@1 kind=hall_reverb decay=2.8 mix=0.75
+    fx audio.reverb@1 size=0.8 mix=0.75
   bus delay to=master
     send verb level=-6
     fx audio.delay@1 time_ms=250 feedback=0.4 mix=0.5
@@ -2860,11 +2860,9 @@ sequence s1 rate=24 size=1920x1080 audio=48000
     fx audio.eq3@1 low=2 mid=0 high=1
     send verb level=-12 pre=true
     send delay level=-9
-    clip m1 gen=audio.synth@1 at=0f dur=48f
-      set recipe=\"sav_felt_piano\" tail_s=0.5
+    clip m1 gen=audio.atomic@1 at=0f dur=48f
+      set file=\"graph.json\"
   track A2 audio bus=master
-    clip sfx1 gen=audio.sfx@1 at=0f dur=24f
-      set kind=riser intensity=0.8
     clip fol1 gen=audio.foley@1 at=24f dur=24f
       set material=metal scale=1.2
 ";

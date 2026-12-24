@@ -1342,11 +1342,17 @@ pub struct AtomicAcousticBox {
     pub ambient_k: f64,
     pub accumulated_entropy: f64,
     pub last_stereo: Vec<f32>,
+    /// Bounded episode-wide stereo PCM accumulation (interleaved 48 kHz `f32`, capped at 60 s).
+    pub episode_stereo: Vec<f32>,
+    /// Most recent outgoing scattering waves emitted by `step_ports` for bilateral Dirac coupling.
+    pub last_outgoing_waves: Vec<f64>,
     pub last_rms: f64,
     flicks_rem: i64,
 }
 
 impl AtomicAcousticBox {
+    const MAX_EPISODE_STEREO_SAMPLES: usize = 48_000 * 2 * 60;
+
     /// Compile a 5-Atom `AtomicAcousticBox` from an optional [`crate::acoustics::AtomicGraphSpec`]
     /// and `material` (falling back to a resonant 5-Atom modal body when `spec` is `None` or empty).
     pub fn from_spec(
@@ -1381,9 +1387,24 @@ impl AtomicAcousticBox {
             ambient_k: 293.15,
             accumulated_entropy: 0.0,
             last_stereo: Vec::new(),
+            episode_stereo: Vec::new(),
+            last_outgoing_waves: vec![0.0],
             last_rms: 0.0,
             flicks_rem: 0,
         })
+    }
+
+    /// Return the most recent `num_samples` stereo frames (`2 * num_samples` interleaved `f32`)
+    /// from the episode accumulator (falling back to `last_stereo` when empty).
+    pub fn recent_stereo(&self, num_samples: usize) -> &[f32] {
+        let want = num_samples * 2;
+        if !self.episode_stereo.is_empty() {
+            let start = self.episode_stereo.len().saturating_sub(want);
+            &self.episode_stereo[start..]
+        } else {
+            let start = self.last_stereo.len().saturating_sub(want);
+            &self.last_stereo[start..]
+        }
     }
 }
 
@@ -1407,7 +1428,7 @@ impl ExergeticPortBox for AtomicAcousticBox {
         excitations: &[PortExcitation<'_>],
     ) -> PortBoxStepOutput {
         use kerf_model::time::FLICKS_PER_SECOND;
-        let a_in = incoming_waves.first().copied().unwrap_or(0.0);
+        let a_in: f64 = incoming_waves.iter().copied().sum();
         let e_before = self.energy();
         let drive = apply_excitations_to_atomic_net(
             &mut self.graph.net,
@@ -1422,6 +1443,13 @@ impl ExergeticPortBox for AtomicAcousticBox {
         self.graph.render_block(n_samples, &mut stereo);
         let sum_sq: f64 = stereo.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
         let rms = (sum_sq / (stereo.len().max(1) as f64)).sqrt();
+        let mean_mono: f64 = stereo
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[l, r]| 0.5 * (f64::from(l) + f64::from(r)))
+            .sum::<f64>()
+            / (n_samples.max(1) as f64);
         let e_after = self.energy();
         let dt_sec = (dt_flicks.max(1) as f64) / (FLICKS_PER_SECOND as f64);
         let ext_work = drive * rms * dt_sec;
@@ -1430,9 +1458,20 @@ impl ExergeticPortBox for AtomicAcousticBox {
         self.accumulated_entropy += ds;
         self.last_rms = rms;
         self.last_stereo = stereo.clone();
-        let v_out = stereo.last().copied().map(f64::from).unwrap_or(0.0);
-        let b_out = (a_in - (2.0 * self.z0_impedance.max(1e-6)).sqrt() * v_out * 0.01)
+        self.episode_stereo.extend_from_slice(&stereo);
+        if self.episode_stereo.len() > Self::MAX_EPISODE_STEREO_SAMPLES {
+            let excess = self.episode_stereo.len() - Self::MAX_EPISODE_STEREO_SAMPLES;
+            self.episode_stereo.drain(..(excess & !1));
+        }
+        let v_out = if mean_mono.abs() > 1e-9 {
+            mean_mono.signum() * rms
+        } else {
+            stereo.last().copied().map(f64::from).unwrap_or(0.0)
+        };
+        let z0 = self.z0_impedance.max(1e-6);
+        let b_out = (a_in - (2.0 / z0).sqrt() * v_out)
             .clamp(-(a_in.abs() + rms + 1.0), a_in.abs() + rms + 1.0);
+        self.last_outgoing_waves = vec![b_out];
         PortBoxStepOutput {
             outgoing_waves: vec![b_out],
             stereo_audio: stereo,
@@ -1453,11 +1492,17 @@ pub struct AtomicCircuitBox {
     pub ambient_k: f64,
     pub accumulated_entropy: f64,
     pub last_stereo: Vec<f32>,
+    /// Bounded episode-wide stereo PCM accumulation (interleaved 48 kHz `f32`, capped at 60 s).
+    pub episode_stereo: Vec<f32>,
+    /// Most recent outgoing scattering waves emitted by `step_ports` for bilateral Dirac coupling.
+    pub last_outgoing_waves: Vec<f64>,
     pub last_rms: f64,
     flicks_rem: i64,
 }
 
 impl AtomicCircuitBox {
+    const MAX_EPISODE_STEREO_SAMPLES: usize = 48_000 * 2 * 60;
+
     /// Compile a 5-Atom `AtomicCircuitBox` from an optional [`crate::acoustics::AtomicGraphSpec`].
     pub fn from_spec(
         id: impl Into<String>,
@@ -1488,9 +1533,24 @@ impl AtomicCircuitBox {
             ambient_k: 293.15,
             accumulated_entropy: 0.0,
             last_stereo: Vec::new(),
+            episode_stereo: Vec::new(),
+            last_outgoing_waves: vec![0.0],
             last_rms: 0.0,
             flicks_rem: 0,
         })
+    }
+
+    /// Return the most recent `num_samples` stereo frames (`2 * num_samples` interleaved `f32`)
+    /// from the episode accumulator (falling back to `last_stereo` when empty).
+    pub fn recent_stereo(&self, num_samples: usize) -> &[f32] {
+        let want = num_samples * 2;
+        if !self.episode_stereo.is_empty() {
+            let start = self.episode_stereo.len().saturating_sub(want);
+            &self.episode_stereo[start..]
+        } else {
+            let start = self.last_stereo.len().saturating_sub(want);
+            &self.last_stereo[start..]
+        }
     }
 }
 
@@ -1514,7 +1574,7 @@ impl ExergeticPortBox for AtomicCircuitBox {
         excitations: &[PortExcitation<'_>],
     ) -> PortBoxStepOutput {
         use kerf_model::time::FLICKS_PER_SECOND;
-        let a_in = incoming_waves.first().copied().unwrap_or(0.0);
+        let a_in: f64 = incoming_waves.iter().copied().sum();
         let e_before = self.energy();
         let drive = apply_excitations_to_atomic_net(
             &mut self.graph.net,
@@ -1529,6 +1589,13 @@ impl ExergeticPortBox for AtomicCircuitBox {
         self.graph.render_block(n_samples, &mut stereo);
         let sum_sq: f64 = stereo.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
         let rms = (sum_sq / (stereo.len().max(1) as f64)).sqrt();
+        let mean_mono: f64 = stereo
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[l, r]| 0.5 * (f64::from(l) + f64::from(r)))
+            .sum::<f64>()
+            / (n_samples.max(1) as f64);
         let e_after = self.energy();
         let dt_sec = (dt_flicks.max(1) as f64) / (FLICKS_PER_SECOND as f64);
         let ext_work = drive * rms * dt_sec;
@@ -1537,9 +1604,20 @@ impl ExergeticPortBox for AtomicCircuitBox {
         self.accumulated_entropy += ds;
         self.last_rms = rms;
         self.last_stereo = stereo.clone();
-        let v_out = stereo.last().copied().map(f64::from).unwrap_or(0.0);
-        let b_out = (a_in - (2.0 * self.z0_impedance.max(1e-6)).sqrt() * v_out * 0.01)
+        self.episode_stereo.extend_from_slice(&stereo);
+        if self.episode_stereo.len() > Self::MAX_EPISODE_STEREO_SAMPLES {
+            let excess = self.episode_stereo.len() - Self::MAX_EPISODE_STEREO_SAMPLES;
+            self.episode_stereo.drain(..(excess & !1));
+        }
+        let v_out = if mean_mono.abs() > 1e-9 {
+            mean_mono.signum() * rms
+        } else {
+            stereo.last().copied().map(f64::from).unwrap_or(0.0)
+        };
+        let z0 = self.z0_impedance.max(1e-6);
+        let b_out = (a_in - (2.0 / z0).sqrt() * v_out)
             .clamp(-(a_in.abs() + rms + 1.0), a_in.abs() + rms + 1.0);
+        self.last_outgoing_waves = vec![b_out];
         PortBoxStepOutput {
             outgoing_waves: vec![b_out],
             stereo_audio: stereo,

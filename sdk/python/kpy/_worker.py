@@ -592,7 +592,7 @@ class WorkerClient:
             return self.call("cli.exec", params)
         except KerfError as exc:
             # Older endpoints / external `kerf-mcp` socket servers may not expose `cli.exec`.
-            if exc.code in ("METHOD_NOT_FOUND", "UNKNOWN_METHOD"):
+            if exc.code in ("METHOD_NOT_FOUND", "UNKNOWN_METHOD", "UNKNOWN_TOOL"):
                 return {"unsupported": True}
             raise
 

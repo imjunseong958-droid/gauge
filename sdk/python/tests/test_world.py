@@ -4326,7 +4326,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
         self.assertEqual(kpy.FLICKS_PER_SECOND, 705_600_000)
 
         # Build a real 5-Atom AtomicGraph for the acoustic body (no deprecation warning).
-        cello_graph = kpy.music.AtomicGraph(oversample=1, output_gain=0.9)
+        cello_graph = kpy.AtomicGraph(oversample=1, output_gain=0.9)
         n0 = cello_graph.node()
         cello_graph.add_capacitor(n0, 0.01)
         cello_graph.add_conductance(n0, 0.2)

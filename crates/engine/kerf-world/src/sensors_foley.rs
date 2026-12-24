@@ -486,13 +486,80 @@ impl MultimodalSensorRig {
         let listener_pose = primary_listener_pose(env, camera_idx);
         let listener = kerf_geom::acoustics::AcousticListener::new(listener_pose, [0.0; 3]);
         let bodies = extract_collider_acoustic_bodies(env);
-        let pcm = kerf_sim::acoustics::synthesize_atomic_foley_from_bodies(
+        let mut pcm = kerf_sim::acoustics::synthesize_atomic_foley_from_bodies(
             &self.foley_events,
             &bodies,
             duration_sec,
             &scene,
             listener,
         );
+        // Unify ALL Layer-P sound sources (collider foley + 5-Atom AcousticBody + AnalogCircuit
+        // + 3D DEC AcousticCavity) into the single episode WAV at `listener_pose`.
+        if let Some(mp) = env.multiphysics.as_ref() {
+            let min_samples = ((duration_sec.max(0.05) * 48_000.0).round() as usize) * 2;
+            let max_box_samples = mp
+                .acoustic_bodies
+                .iter()
+                .map(|b| b.domain.episode_stereo.len())
+                .chain(
+                    mp.analog_circuits
+                        .iter()
+                        .map(|c| c.domain.episode_stereo.len()),
+                )
+                .max()
+                .unwrap_or(0);
+            let target_len = pcm.len().max(min_samples).max(max_box_samples);
+            if pcm.len() < target_len {
+                pcm.resize(target_len, 0.0);
+            }
+            let total_frames = pcm.len() / 2;
+            let mix_episode = |src_pos: [f64; 3], stereo: &[f32], out: &mut [f32]| {
+                if stereo.is_empty() {
+                    return;
+                }
+                let rel = listener_pose.inverse().apply_point(src_pos);
+                let dist = (rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2])
+                    .sqrt()
+                    .max(0.25);
+                let atten = (1.0 / (1.0 + 0.5 * dist)) as f32;
+                let pan = (rel[0] / dist).clamp(-1.0, 1.0) as f32;
+                let angle = (pan + 1.0) * 0.25 * std::f32::consts::PI;
+                let gl = angle.cos() * atten;
+                let gr = angle.sin() * atten;
+                let frames = (stereo.len() / 2).min(out.len() / 2);
+                for f in 0..frames {
+                    let mono = 0.5 * (stereo[2 * f] + stereo[2 * f + 1]);
+                    out[2 * f] += mono * gl;
+                    out[2 * f + 1] += mono * gr;
+                }
+            };
+            for ab in &mp.acoustic_bodies {
+                let src = if !ab.domain.episode_stereo.is_empty() {
+                    &ab.domain.episode_stereo
+                } else {
+                    &ab.domain.last_stereo
+                };
+                mix_episode(ab.domain.pose.trans, src, &mut pcm);
+            }
+            for ac in &mp.analog_circuits {
+                let src = if !ac.domain.episode_stereo.is_empty() {
+                    &ac.domain.episode_stereo
+                } else {
+                    &ac.domain.last_stereo
+                };
+                mix_episode(ac.domain.pose.trans, src, &mut pcm);
+            }
+            for cav in &mp.acoustic_cavities {
+                if cav.domain.buffered_samples() > 0 {
+                    let cav_pcm = cav
+                        .domain
+                        .sample_latest_at_mic(listener_pose.trans, total_frames);
+                    for (dst, src) in pcm.iter_mut().zip(&cav_pcm) {
+                        *dst += *src;
+                    }
+                }
+            }
+        }
         encode_wav_stereo_48k(&pcm)
     }
 }
@@ -978,6 +1045,11 @@ pub(crate) fn step_vec_env_mpm_coupled_batch(
                     && w.rods.is_empty()
                     && w.tet_bodies.is_empty()
                     && w.fractures.is_empty()
+                    && w.chip_fields.is_empty()
+                    && w.acoustic_cavities.is_empty()
+                    && w.acoustic_bodies.is_empty()
+                    && w.analog_circuits.is_empty()
+                    && w.dirac_ports.is_empty()
             })
     });
     if !can_batch {
@@ -1250,14 +1322,14 @@ pub(crate) fn append_atomic_box_audio(
     for ab in &mp.acoustic_bodies {
         mix_stereo(
             ab.domain.pose.trans,
-            &ab.domain.last_stereo,
+            ab.domain.recent_stereo(num_samples),
             out_interleaved,
         );
     }
     for ac in &mp.analog_circuits {
         mix_stereo(
             ac.domain.pose.trans,
-            &ac.domain.last_stereo,
+            ac.domain.recent_stereo(num_samples),
             out_interleaved,
         );
     }
@@ -1476,22 +1548,44 @@ pub(crate) fn resolved_acoustic_sources_and_listener(
     let mul3 = |a: [f64; 3], s: f64| [a[0] * s, a[1] * s, a[2] * s];
     let len3 = |a: [f64; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
 
-    let listener_pose = primary_listener_pose(env, camera_idx);
-    let prev_cam_pose = env
-        .prev_cam_poses
-        .get(camera_idx)
-        .copied()
-        .unwrap_or(listener_pose);
+    let mic_poses = resolved_mic_poses(env);
+    let (listener_pose, listener_vel) = if let Some(&mic_pose) = mic_poses.first() {
+        // Compute true velocity for an AcousticMic: if mounted on a link of an articulation,
+        // derive velocity from that link's twist; otherwise a static world mic has zero velocity
+        // (never subtract `prev_cam_poses` from a mic pose!).
+        let mic_vel = env
+            .spec
+            .sensors
+            .acoustic_mics
+            .first()
+            .and_then(|m| {
+                let link_idx = m.mount_link?;
+                let art = env.articulation_at(m.articulation_index)?;
+                art.link_twists().get(link_idx).map(|tw| tw.v)
+            })
+            .unwrap_or([0.0; 3]);
+        (mic_pose, mic_vel)
+    } else {
+        let lp = primary_listener_pose(env, camera_idx);
+        let prev_cam_pose = env.prev_cam_poses.get(camera_idx).copied().unwrap_or(lp);
+        let fps_v = if env.spec.fps.is_finite() && env.spec.fps > 0.0 {
+            env.spec.fps
+        } else {
+            24.0
+        };
+        (lp, mul3(sub3(lp.trans, prev_cam_pose.trans), fps_v))
+    };
     let fps = if env.spec.fps.is_finite() && env.spec.fps > 0.0 {
         env.spec.fps
     } else {
         24.0
     };
-    let listener_vel = mul3(sub3(listener_pose.trans, prev_cam_pose.trans), fps);
     let listener = kerf_geom::acoustics::AcousticListener::new(listener_pose, listener_vel);
 
     let mut raw_sources: Vec<(kerf_sim::acoustics::SpatialAudioSource, Option<u32>)> =
-        Vec::with_capacity(env.spec.acoustic_emitters.len() + env.props.len() + 1);
+        Vec::with_capacity(
+            env.spec.acoustic_emitters.len() + env.props.len() + 1 + env.extra_articulations.len(),
+        );
     for em in &env.spec.acoustic_emitters {
         raw_sources.push((
             kerf_sim::acoustics::SpatialAudioSource {
@@ -1544,6 +1638,29 @@ pub(crate) fn resolved_acoustic_sources_and_listener(
             },
             Some(ee_eid),
         ));
+    }
+    for (ei, extra) in env.extra_articulations.iter().enumerate() {
+        if let Some(ee) = extra.domain.link_poses().last() {
+            let vel = extra
+                .domain
+                .link_twists()
+                .last()
+                .map_or([0.0; 3], |tw| tw.v);
+            let speed = len3(vel);
+            let ee_eid =
+                200 + (ei as u32) * 64 + extra.domain.link_poses().len().saturating_sub(1) as u32;
+            raw_sources.push((
+                kerf_sim::acoustics::SpatialAudioSource {
+                    id: format!("{}_ee", extra.id),
+                    position: ee.trans,
+                    velocity: vel,
+                    gain: (0.1 + 0.3 * speed).min(1.0) as f32,
+                    directivity: 0.2,
+                    freq_hz: None,
+                },
+                Some(ee_eid),
+            ));
+        }
     }
     (listener, raw_sources)
 }

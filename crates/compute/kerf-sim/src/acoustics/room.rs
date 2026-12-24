@@ -1005,7 +1005,7 @@ impl CoupledAcousticCavity {
             new_grid.origin_m[1] + 0.50 * ext[1],
             new_grid.origin_m[2] + 0.35 * ext[2],
         ];
-        let room = HybridRoomAcoustics::from_compiled_cavity(
+        let mut room = HybridRoomAcoustics::from_compiled_cavity(
             &new_grid,
             &modal_data,
             emitter_pos,
@@ -1013,6 +1013,16 @@ impl CoupledAcousticCavity {
             self.material,
             self.crossover_hz,
         )?;
+        // Preserve modal displacement/velocity energy across voxel-boundary recompilation so
+        // moving solids do not abruptly silence active cavity resonance.
+        if let (Some(old_m), Some(new_m)) = (
+            self.room.lf_net.modals.first(),
+            room.lf_net.modals.first_mut(),
+        ) {
+            let n_copy = old_m.q.len().min(new_m.q.len());
+            new_m.q[..n_copy].copy_from_slice(&old_m.q[..n_copy]);
+            new_m.v[..n_copy].copy_from_slice(&old_m.v[..n_copy]);
+        }
         self.grid = new_grid;
         self.modal_data = modal_data;
         self.room = room;
@@ -1070,23 +1080,56 @@ impl CoupledAcousticCavity {
     }
 
     /// Non-draining readout of the **most recent** `num_samples` stereo frames (`2 * num_samples`
-    /// interleaved `f32`) from the tail of the internal ring buffer (padding any remainder with
-    /// live modal/FDN decay evaluated at `mic_pos_m`). Safe for `&self` queries such as
-    /// `SimEnv::render_spatial_audio` without replaying stale front-of-ring audio.
+    /// interleaved `f32`) from the tail of the internal ring buffer, spatially evaluated at
+    /// `mic_pos_m` (and padding any remainder with live modal/FDN decay evaluated at `mic_pos_m`).
     pub fn sample_latest_at_mic(&self, mic_pos_m: [f64; 3], num_samples: usize) -> Vec<f32> {
         let mut out = Vec::with_capacity(num_samples * 2);
         let take_n = num_samples.min(self.ring_stereo.len());
         let start = self.ring_stereo.len() - take_n;
+        let ear_l = [mic_pos_m[0] - 0.09, mic_pos_m[1], mic_pos_m[2]];
+        let ear_r = [mic_pos_m[0] + 0.09, mic_pos_m[1], mic_pos_m[2]];
+        let rl = self.modal_data.port_vector_at(ear_l, 1.0);
+        let rr = self.modal_data.port_vector_at(ear_r, 1.0);
+        let l2 = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let ref_l = l2(&self.room.ear_readout_l).max(1e-6);
+        let ref_r = l2(&self.room.ear_readout_r).max(1e-6);
+        let mic_moved = (mic_pos_m[0] - self.default_mic_pos[0]).abs()
+            + (mic_pos_m[1] - self.default_mic_pos[1]).abs()
+            + (mic_pos_m[2] - self.default_mic_pos[2]).abs()
+            > 1e-4;
+        let (gl, gr) = if mic_moved {
+            let ext = self.grid.extents_m();
+            let center = [
+                self.grid.origin_m[0] + 0.5 * ext[0],
+                self.grid.origin_m[1] + 0.5 * ext[1],
+                self.grid.origin_m[2] + 0.5 * ext[2],
+            ];
+            let dist_mic = ((mic_pos_m[0] - center[0]).powi(2)
+                + (mic_pos_m[1] - center[1]).powi(2)
+                + (mic_pos_m[2] - center[2]).powi(2))
+            .sqrt();
+            let dist_ref = ((self.default_mic_pos[0] - center[0]).powi(2)
+                + (self.default_mic_pos[1] - center[1]).powi(2)
+                + (self.default_mic_pos[2] - center[2]).powi(2))
+            .sqrt();
+            let dist_scale = ((1.0 + 0.5 * dist_ref) / (1.0 + 0.5 * dist_mic)).clamp(0.1, 3.0);
+            let nl = (l2(&rl) / ref_l).clamp(0.25, 2.5);
+            let nr = (l2(&rr) / ref_r).clamp(0.25, 2.5);
+            let pan = ((center[0] - mic_pos_m[0]) / (dist_mic + 1.0)).clamp(-1.0, 1.0);
+            let angle = (pan + 1.0) * std::f64::consts::FRAC_PI_4;
+            (
+                (dist_scale * nl * angle.cos() * std::f64::consts::SQRT_2) as f32,
+                (dist_scale * nr * angle.sin() * std::f64::consts::SQRT_2) as f32,
+            )
+        } else {
+            (1.0f32, 1.0f32)
+        };
         for &[l, r] in self.ring_stereo.iter().skip(start) {
-            out.push(l);
-            out.push(r);
+            out.push(l * gl);
+            out.push(r * gr);
         }
         if take_n < num_samples {
             let mut room_clone = self.room.clone();
-            let ear_l = [mic_pos_m[0] - 0.09, mic_pos_m[1], mic_pos_m[2]];
-            let ear_r = [mic_pos_m[0] + 0.09, mic_pos_m[1], mic_pos_m[2]];
-            let rl = self.modal_data.port_vector_at(ear_l, 1.0);
-            let rr = self.modal_data.port_vector_at(ear_r, 1.0);
             if rl.len() == room_clone.ear_readout_l.len() {
                 room_clone.ear_readout_l = rl;
                 room_clone.ear_readout_r = rr;

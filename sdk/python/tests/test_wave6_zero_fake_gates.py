@@ -204,6 +204,8 @@ class Wave6ZeroFakeGatesTests(unittest.TestCase):
             self.assertIn("def SkelRoot ", usda)
             self.assertIn("def Skeleton ", usda)
             self.assertIn("def SkelAnimation ", usda)
+            self.assertIn("SkelBindingAPI", usda)
+            self.assertIn("rel skel:skeleton =", usda)
             self.assertIn('def Xform "Fracture_glass_block"', usda)
             self.assertIn('def Mesh "Cloth_banner"', usda)
             self.assertIn('def Mesh "TetFem_gel_cube"', usda)

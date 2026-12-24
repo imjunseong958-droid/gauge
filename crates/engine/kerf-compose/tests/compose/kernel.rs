@@ -1420,7 +1420,7 @@ sequence main rate=24 size=160x90 audio=48000
     fx audio.kernel@1 code="vec2(left * 0.8, right * 0.8)"
   track A1 audio
     fx audio.kernel@1 code="vec2(left, right)"
-    clip s1 gen=audio.sfx@1 at=0f dur=24f
+    clip s1 gen=audio.foley@1 at=0f dur=24f
       fx audio.kernel@1 code="vec2(sin(phase), cos(phase))"
 "#;
     let ok_proj = parse_document(ok_doc, Catalog::builtin())
@@ -1438,7 +1438,7 @@ sequence main rate=24 size=160x90 audio=48000
     fx audio.kernel@1 code="vec2(missing_bus_var, 0.0)"
   track A1 audio
     fx audio.kernel@1 code="vec2(missing_track_var, 0.0)"
-    clip s1 gen=audio.sfx@1 at=0f dur=24f
+    clip s1 gen=audio.foley@1 at=0f dur=24f
       fx audio.kernel@1 code="vec2(missing_clip_var, 0.0)"
 "#;
     let bad_proj = parse_document(bad_doc, Catalog::builtin())

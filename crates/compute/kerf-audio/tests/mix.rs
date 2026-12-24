@@ -699,30 +699,29 @@ sequence s1 rate=24 size=64x36 audio=48000
     }
 }
 
-/// Unified DAG carrying `tempo`, pre/post aux sends, track insert FX, `audio.synth`, `audio.sfx`,
-/// `audio.foley`, and `audio.analog_fx` must be bit-for-bit chunk-size invariant across arbitrary
-/// block cuts.
+/// Unified Layer-E DAG carrying `tempo`, pre/post aux sends, track insert FX, `audio.atomic`,
+/// and `audio.foley` must be bit-for-bit chunk-size invariant across arbitrary block cuts.
 #[test]
-fn unified_synth_sfx_foley_analog_fx_dag_is_chunk_size_invariant() {
-    let score_json = r#"{"notes":[{"beat":0.0,"duration_beats":1.0,"freq_hz":261.6256,"velocity":0.82},{"beat":0.5,"duration_beats":0.75,"freq_hz":391.9954,"velocity":0.76}]}"#;
+fn unified_atomic_and_foley_dag_is_chunk_size_invariant() {
+    let graph_json = serde_json::to_string(&kerf_audio::atomic::atomic_snare_spec(
+        185.0, 1.35, 1.0, 0.25, 5.0,
+    ))
+    .unwrap();
     let doc = format!(
         "\
 sequence s1 rate=24 size=64x36 audio=48000
   tempo bpm=120
   bus master
     fx audio.limiter limit_db=-2 release_ms=60
-  bus tape to=master gain=-3
-    fx audio.analog_fx kind=tape drive=1.5 mix=0.8
+  bus room to=master gain=-3
+    fx audio.reverb size=0.6 mix=0.7
   track A1 audio bus=master gain=-2 pan=-0.2
     fx audio.eq3 low=1 mid=0 high=2
-    send tape level=-6 pre=true
-    clip m1 gen=audio.synth@1 at=0s dur=1s
-      set recipe=\"sav_felt_piano\" score={score_json:?}
-  track A2 audio bus=master gain=-4
-    send tape level=-9
-    clip sfx1 gen=audio.sfx@1 at=0s dur=1s
-      set kind=riser intensity=0.6
-  track A3 audio bus=master gain=-3
+    send room level=-6 pre=true
+    clip a1 gen=audio.atomic@1 at=0s dur=1s
+      set graph={graph_json:?}
+  track A2 audio bus=master gain=-3
+    send room level=-9
     clip f1 gen=audio.foley@1 at=0s dur=1s
       set material=metal scale=0.9
 "
@@ -732,8 +731,8 @@ sequence s1 rate=24 size=64x36 audio=48000
     let frames = RATE as usize / 2;
     let whole = prog.render(sources(), 0, frames);
     assert!(
-        rms(whole.iter().copied()) > 0.01,
-        "unified Synth+SFX+Foley+AnalogFX DAG must emit audible stereo signal"
+        rms(whole.iter().copied()) > 0.005,
+        "unified Atomic+Foley+Layer-E FX DAG must emit audible stereo signal"
     );
     for block in [1usize, 13, 257, 1024] {
         let mut mixer = Mixer::new(&prog, sources(), 0);
@@ -760,8 +759,8 @@ sequence s1 rate=24 size=64x36 audio=48000
   bus master
     fx audio.kernel code="vec2(left * p0 + 0.25 * sin(phase), right * p0 - 0.25 * sin(phase))" freq=220 p0=0.5 mix=1.0
   track A1 audio bus=master
-    clip sfx1 gen=audio.sfx@1 at=0s dur=1s
-      set kind=impact intensity=0.4
+    clip f1 gen=audio.foley@1 at=0s dur=1s
+      set material=metal scale=0.4
 "#;
     let proj = project(doc);
     let prog = program(&proj);

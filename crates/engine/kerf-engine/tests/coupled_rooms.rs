@@ -1,9 +1,4 @@
-//! `kpy.music.SpatialRoom` and `spatial_render` directly through `kerf-sim`'s unified 3-Band Hybrid Room Acoustics solver (zero `OnceLock`).
-
-#![expect(
-    deprecated,
-    reason = "verifies legacy spatial_render studio compatibility"
-)]
+//! 3-Band Hybrid Room Acoustics coupled-rooms test directly through `render_atomic` (zero legacy DAW/SFX).
 
 use kerf_audio::studio::{run_studio_request, AudioStudioRequest};
 use serde_json::{json, Value};
@@ -26,18 +21,21 @@ fn building(door: bool) -> Value {
 
 fn late_reverb(door: bool, from: [f64; 3], to: [f64; 3]) -> Value {
     kerf_engine::init_unified_backends();
+    let graph = kerf_audio::atomic::atomic_snare_spec(185.0, 1.35, 1.0, 0.25, 5.0);
     let request: AudioStudioRequest = serde_json::from_value(json!({
-        "op": "spatial_render",
-        "events": [],
-        "emitter": {"id": "s", "position": from, "velocity": [0.0, 0.0, 0.0]},
-        "listener": {"pose": {"rot": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}, "trans": to}, "velocity": [0.0, 0.0, 0.0]},
-        "walls": building(door),
-        "room_size": [24.0, 6.0, 12.0],
-        "room_material": "concrete",
+        "op": "render_atomic",
+        "graph": graph,
         "duration_sec": 0.1,
+        "spatial": {
+            "emitter": {"id": "s", "position": from, "velocity": [0.0, 0.0, 0.0]},
+            "listener": {"pose": {"rot": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}, "trans": to}, "velocity": [0.0, 0.0, 0.0]},
+            "walls": building(door),
+            "room_size": [24.0, 6.0, 12.0],
+            "room_material": "concrete",
+        },
         "out": format!("kerf_coupled_{}.wav", std::process::id()),
     }))
-    .expect("a spatial render");
+    .expect("a render_atomic spatial request");
     let told = run_studio_request(&request, &std::env::temp_dir()).expect("rendered");
     let _ = std::fs::remove_file(told["out"].as_str().unwrap());
     told["transfer"]["late_reverb"].clone()

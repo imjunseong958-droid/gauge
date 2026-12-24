@@ -87,21 +87,12 @@ impl<'a> Builder<'a> {
             }
         }
         let rigs = rigs(sequence, &tracks);
-        let physics_built = three_d::physics::build_sequence_physics(
-            &tracks,
-            &rigs,
-            (width, height),
-            sequence.rate,
-        );
-        let (physics, mut physics_digest) = match physics_built {
-            Some((world, digest)) => (Some(Arc::new(std::sync::Mutex::new(world))), Some(digest)),
-            None => (None, None),
-        };
         let metres_per_frame_height = sequence.metres_per_frame_height();
         let frame = sequence.world.as_ref().map_or(
             kerf_model::world::SpatialFrame::LegacyFrameHeightsYDown,
             |w| w.frame,
         );
+        let mut physics_digest: Option<u64> = None;
         let env_cache = sequence
             .world
             .as_ref()
@@ -115,13 +106,27 @@ impl<'a> Builder<'a> {
                 three_d::physics::env_cache::SimEnvTimelineCache::new(spec, 0).ok()
             })
             .map(|cache| {
-                let d = cache.digest();
-                physics_digest = Some(match physics_digest {
-                    Some(prev) => prev ^ d.rotate_left(17),
-                    None => d,
-                });
+                physics_digest = Some(cache.digest());
                 Arc::new(std::sync::Mutex::new(cache))
             });
+        // Never run legacy `SequencePhysics` alongside a unified `SimEnvTimelineCache`:
+        // a sequence with `world.physics` uses `SimEnv` as its single physics authority.
+        let physics = if env_cache.is_some() {
+            None
+        } else {
+            match three_d::physics::build_sequence_physics(
+                &tracks,
+                &rigs,
+                (width, height),
+                sequence.rate,
+            ) {
+                Some((world, digest)) => {
+                    physics_digest = Some(digest);
+                    Some(Arc::new(std::sync::Mutex::new(world)))
+                }
+                None => None,
+            }
+        };
         Ok(SequencePlan {
             id: sequence.id.clone(),
             rigs,

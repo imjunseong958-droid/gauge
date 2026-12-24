@@ -1434,7 +1434,7 @@ mod tests {
                 "project name=\"cache_key_check\"\n",
                 "sequence s1 rate=24 size=640x360 audio=48000\n",
                 "  track A1 audio\n",
-                "    fx audio.analog_fx@1 kind=tape drive=1.4 mix=1\n",
+                "    fx audio.eq3@1 low=1.5 mid=0 high=1\n",
                 "    clip c1 gen=audio.atomic@1 at=0f dur=24f\n",
                 "      set file=\"{}\"\n"
             ),

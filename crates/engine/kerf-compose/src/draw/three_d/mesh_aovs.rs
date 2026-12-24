@@ -141,7 +141,24 @@ impl Drawing {
                 if !metric_out {
                     convert_surface_aovs_metric_to_legacy(&mut env_aovs, mpfh);
                 }
+                // Remap SimEnv entity IDs into `clips` so word 12 always indexes `clips` safely
+                // without colliding with 3D track clip indices `0..track_clips`.
+                let mut env_entity_to_clip: std::collections::HashMap<u32, u32> =
+                    std::collections::HashMap::new();
+                let mut map_env_entity = |eid: u32, clips: &mut Vec<String>| -> u32 {
+                    *env_entity_to_clip.entry(eid).or_insert_with(|| {
+                        let idx = clips.len() as u32;
+                        clips.push(format!("sim_env:entity:{eid}"));
+                        idx
+                    })
+                };
                 if packed.tris.is_empty() {
+                    let stride = zbuf::SURFACE_AOV_WORDS;
+                    for px in env_aovs.words.chunks_exact_mut(stride) {
+                        if px[12] != zbuf::VIS_EMPTY {
+                            px[12] = map_env_entity(px[12], &mut clips);
+                        }
+                    }
                     pixels = env_aovs;
                 } else {
                     let stride = zbuf::SURFACE_AOV_WORDS;
@@ -160,6 +177,7 @@ impl Drawing {
                         {
                             pixels.words[base..base + stride]
                                 .copy_from_slice(&env_aovs.words[base..base + stride]);
+                            pixels.words[base + 12] = map_env_entity(env_tri, &mut clips);
                         }
                     }
                 }

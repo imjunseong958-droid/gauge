@@ -581,8 +581,8 @@ sequence main rate=24 size=320x180 audio=48000
   track a1 audio solo=true bus=drums gain=-3
     send reverb level=-6 pre=true
     fx audio.eq3 low=1.5
-    clip sfx1 gen=audio.sfx@1 at=0s dur=1s
-      set kind=riser
+    clip fol1 gen=audio.foley@1 at=0s dur=1s
+      set material=metal
 "#;
         let project = kerf_lang::parse_document(src, Catalog::builtin())
             .expect("parse unified audio/tempo doc")

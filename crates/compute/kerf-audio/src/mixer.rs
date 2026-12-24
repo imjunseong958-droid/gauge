@@ -15,13 +15,10 @@ use crate::curve::{amplitude, number, pan};
 use crate::foley::synthesize_foley;
 use crate::fx::Chain;
 use crate::program::{
-    AtomicVoicePlan, FoleyVoicePlan, Program, SendPlan, SeqPlan, SfxVoicePlan, SourcePlan,
-    SynthVoicePlan, VoicePlan,
+    AtomicVoicePlan, FoleyVoicePlan, Program, SendPlan, SeqPlan, SourcePlan, VoicePlan,
 };
-use crate::sfx::synthesize_sfx;
 use crate::source::{copy_from, Library, Reader};
 use crate::stretch::{Input, Stretch, HOP, WINDOW};
-use crate::synth::{ScheduledScoreEvent, Score, SoundPhysicsSynth, SynthPatch};
 use crate::{sample_of, time_of, CHANNELS, RATE};
 use kerf_model::{Param, Time, Value};
 use std::collections::HashMap;
@@ -722,89 +719,6 @@ impl Reader for Silence {
     }
 }
 
-/// Streaming, chunk-size-invariant, zero-latency Sound Physics instrument [`Reader`] backed
-/// directly by [`SoundPhysicsSynth`].
-struct SynthReader {
-    patch: SynthPatch,
-    score: Arc<Score>,
-    events: Arc<Vec<ScheduledScoreEvent>>,
-    total_samples: usize,
-    synth: SoundPhysicsSynth,
-    ev_cursor: usize,
-    internal_cursor: i64,
-    buf_start: i64,
-    buf: Vec<f32>,
-}
-
-impl SynthReader {
-    const BLOCK_FRAMES: usize = 256;
-
-    fn new(spec: &SynthVoicePlan) -> Self {
-        Self {
-            patch: spec.patch.clone(),
-            score: spec.score.clone(),
-            events: spec.events.clone(),
-            total_samples: spec.total_samples,
-            synth: SoundPhysicsSynth::new(spec.patch.clone(), f64::from(RATE)),
-            ev_cursor: 0,
-            internal_cursor: 0,
-            buf_start: 0,
-            buf: Vec::new(),
-        }
-    }
-
-    fn reset(&mut self) {
-        self.synth = SoundPhysicsSynth::new(self.patch.clone(), f64::from(RATE));
-        self.ev_cursor = 0;
-        self.internal_cursor = 0;
-        self.buf_start = 0;
-        self.buf.clear();
-    }
-
-    fn advance_block(&mut self) {
-        let prev_len = self.buf.len();
-        self.buf
-            .resize(prev_len + Self::BLOCK_FRAMES * CHANNELS, 0.0);
-        self.synth.render_block(
-            &self.score,
-            &self.events,
-            &mut self.ev_cursor,
-            self.total_samples,
-            &mut self.buf[prev_len..],
-        );
-        self.internal_cursor += Self::BLOCK_FRAMES as i64;
-    }
-}
-
-impl Reader for SynthReader {
-    fn read(&mut self, first: i64, out: &mut [f32]) {
-        let req_frames = (out.len() / CHANNELS) as i64;
-        if req_frames == 0 {
-            return;
-        }
-        let target_end = first + req_frames;
-        if target_end <= 0 {
-            out.fill(0.0);
-            return;
-        }
-        if first < self.buf_start {
-            self.reset();
-        }
-        while self.internal_cursor < target_end {
-            self.advance_block();
-        }
-        copy_from(&self.buf, first - self.buf_start, out);
-
-        const KEEP_BEHIND: i64 = 4096;
-        if first - KEEP_BEHIND > self.buf_start {
-            let drop_frames = (first - KEEP_BEHIND - self.buf_start) as usize;
-            let drop_samples = (drop_frames * CHANNELS).min(self.buf.len());
-            self.buf.drain(..drop_samples);
-            self.buf_start += (drop_samples / CHANNELS) as i64;
-        }
-    }
-}
-
 /// Streaming, chunk-size-invariant, zero-latency 5-Atom physical sound graph [`Reader`]
 /// backed directly by [`CompiledAtomicGraph`](kerf_sim::acoustics::CompiledAtomicGraph).
 struct AtomicReader {
@@ -893,49 +807,40 @@ impl Reader for AtomicReader {
     }
 }
 
-/// Lazily synthesized procedural SFX or physics modal foley [`Reader`].
-enum LazySynthKind {
-    Sfx(Arc<SfxVoicePlan>),
-    Foley(Arc<FoleyVoicePlan>),
-}
-
-struct LazySynthReader {
-    kind: LazySynthKind,
+/// Lazily synthesized physics modal foley [`Reader`].
+struct FoleyReader {
+    spec: Arc<FoleyVoicePlan>,
     pcm: Option<Vec<f32>>,
 }
 
-impl LazySynthReader {
+impl FoleyReader {
     fn ensure_pcm(&mut self) -> &[f32] {
-        self.pcm.get_or_insert_with(|| match &self.kind {
-            LazySynthKind::Sfx(spec) => {
-                synthesize_sfx(&spec.events, spec.duration_sec, spec.listener)
-            }
-            LazySynthKind::Foley(spec) => {
-                let mut pcm = if let Some(provider) = spec.acoustic_provider.as_deref() {
-                    crate::spatial::synthesize_foley_with_provider(
-                        &spec.events,
-                        spec.duration_sec,
-                        spec.listener,
-                        spec.listener_yaw_deg,
-                        &spec.sequence_id,
-                        spec.clip_start,
-                        provider,
-                    )
-                } else {
-                    synthesize_foley(&spec.events, spec.duration_sec, spec.listener)
-                };
-                if (spec.scale - 1.0).abs() > 1e-6 {
-                    for s in &mut pcm {
-                        *s *= spec.scale;
-                    }
+        self.pcm.get_or_insert_with(|| {
+            let spec = &self.spec;
+            let mut pcm = if let Some(provider) = spec.acoustic_provider.as_deref() {
+                crate::spatial::synthesize_foley_with_provider(
+                    &spec.events,
+                    spec.duration_sec,
+                    spec.listener,
+                    spec.listener_yaw_deg,
+                    &spec.sequence_id,
+                    spec.clip_start,
+                    provider,
+                )
+            } else {
+                synthesize_foley(&spec.events, spec.duration_sec, spec.listener)
+            };
+            if (spec.scale - 1.0).abs() > 1e-6 {
+                for s in &mut pcm {
+                    *s *= spec.scale;
                 }
-                pcm
             }
+            pcm
         })
     }
 }
 
-impl Reader for LazySynthReader {
+impl Reader for FoleyReader {
     fn read(&mut self, first: i64, out: &mut [f32]) {
         let pcm = self.ensure_pcm();
         copy_from(pcm, first, out);
@@ -986,13 +891,8 @@ impl VoiceNode {
                 };
                 Box::new(Nested::new(nested, library, floor, reverse, held))
             }
-            SourcePlan::Synth(spec) => Box::new(SynthReader::new(spec)),
-            SourcePlan::Sfx(spec) => Box::new(LazySynthReader {
-                kind: LazySynthKind::Sfx(spec.clone()),
-                pcm: None,
-            }),
-            SourcePlan::Foley(spec) => Box::new(LazySynthReader {
-                kind: LazySynthKind::Foley(spec.clone()),
+            SourcePlan::Foley(spec) => Box::new(FoleyReader {
+                spec: spec.clone(),
                 pcm: None,
             }),
             SourcePlan::Atomic(spec) => Box::new(AtomicReader::new(spec)),

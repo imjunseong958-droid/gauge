@@ -799,18 +799,18 @@ impl CoupledMultiphysicsWorld {
                 _ => None,
             })
             .collect();
-        let etg_iface_rank = if !self.phs_ports.is_empty() && !self.cloths.is_empty() {
-            self.etg_plan()
-                .1
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(8)
-                .clamp(4, 32)
+        let cloth_etg_ranks: Vec<usize> = if !self.phs_ports.is_empty() && !self.cloths.is_empty() {
+            (0..self.cloths.len())
+                .map(|ci| {
+                    self.etg_rank_for(DiracDomainRef::Cloth(ci))
+                        .unwrap_or(8)
+                        .clamp(4, 32)
+                })
+                .collect()
         } else {
-            8
+            Vec::new()
         };
-        for cloth_named in &mut self.cloths {
+        for (ci, cloth_named) in self.cloths.iter_mut().enumerate() {
             let cloth = &mut cloth_named.domain;
             let mut cloth_spec = cloth.spec.clone();
             cloth_spec.gravity = self.gravity;
@@ -850,6 +850,7 @@ impl CoupledMultiphysicsWorld {
                     valid_phs_ports,
                 ) {
                     phs.gravity = self.gravity;
+                    let etg_iface_rank = cloth_etg_ranks.get(ci).copied().unwrap_or(8);
                     let ds_cfg = crate::accel::DiracSchurConfig {
                         interface_rank: etg_iface_rank,
                         ..crate::accel::DiracSchurConfig::default()
@@ -2632,5 +2633,122 @@ mod tests {
             pos2.abs() > pos1.abs(),
             "step 2 must continue integrating macro_pos continuously rather than resetting to 0: pos1={pos1} pos2={pos2}"
         );
+    }
+
+    #[test]
+    fn p1_real_dirac_cayley_fsi_ete_and_adelic_guard() {
+        use kerf_model::world::{DiracCouplingKind, DiracPortDecl};
+
+        // 1. Mechanical Cayley-Tustin elastic port stores real energy & conserves momentum.
+        let mut w_m = CoupledMultiphysicsWorld {
+            gravity: [0.0; 3],
+            ..Default::default()
+        };
+        w_m.add_rigid_body_named(
+            "a",
+            RigidBody::dynamic_sphere([0.0, 0.0, 0.0], [2.0, 0.0, 0.0], 0.1, 2.0),
+        );
+        w_m.add_rigid_body_named(
+            "b",
+            RigidBody::dynamic_sphere([0.5, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.1, 3.0),
+        );
+        w_m.attach_dirac_port(&DiracPortDecl {
+            id: "mech_ab".to_owned(),
+            endpoint_a: "a".to_owned(),
+            endpoint_b: "b".to_owned(),
+            kind: DiracCouplingKind::Mechanical,
+            z0_impedance: 4.0,
+            multirate_substeps: None,
+        })
+        .unwrap();
+        let p0 = 2.0 * w_m.rigid_bodies[0].twist.v[0] + 3.0 * w_m.rigid_bodies[1].twist.v[0];
+        let _ = w_m.step(1.0 / 120.0).unwrap();
+        let p1 = 2.0 * w_m.rigid_bodies[0].twist.v[0] + 3.0 * w_m.rigid_bodies[1].twist.v[0];
+        assert!((p1 - p0).abs() < 1e-9, "momentum drift: p0={p0} p1={p1}");
+        assert!(
+            w_m.dirac_ports[0].stored_energy_j > 0.0,
+            "Cayley-Tustin port must store reversible elastic energy"
+        );
+
+        // 2. FluidStructure Redheffer-Cayley port localizes momentum exchange to coupling shell.
+        let mut w_fsi = CoupledMultiphysicsWorld {
+            gravity: [0.0; 3],
+            ..Default::default()
+        };
+        let fl_cfg = crate::fluid::FluidConfig {
+            dims: [12, 12, 12],
+            voxel_size: 0.1,
+            origin: [0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        let grid = crate::fluid::FluidGrid::new(fl_cfg).unwrap();
+        w_fsi.fluids.push(NamedDomain::new(
+            "fl".to_owned(),
+            CoupledFluidDomain {
+                grid,
+                emitters: Vec::new(),
+            },
+        ));
+        w_fsi.add_rigid_body_named(
+            "probe",
+            RigidBody::dynamic_sphere([0.2, 0.2, 0.2], [3.0, 0.0, 0.0], 0.1, 2.0),
+        );
+        w_fsi
+            .attach_dirac_port(&DiracPortDecl {
+                id: "fsi_p".to_owned(),
+                endpoint_a: "fl".to_owned(),
+                endpoint_b: "probe".to_owned(),
+                kind: DiracCouplingKind::FluidStructure,
+                z0_impedance: 5.0,
+                multirate_substeps: None,
+            })
+            .unwrap();
+        let _ = w_fsi.step(1.0 / 120.0).unwrap();
+        let u_slice = w_fsi.fluids[0].domain.grid.velocity_slices().0;
+        let near_u = u_slice[(2 * 12 + 2) * 13 + 2].abs();
+        let far_u = u_slice[(11 * 12 + 11) * 13 + 11].abs();
+        assert!(
+            near_u > far_u * 2.0 + 1e-6,
+            "localized FSI shell must excite near fluid more than far corner: near={near_u}, far={far_u}"
+        );
+
+        // 3. Open Problem #904 Adelic guarded PCG falls back cleanly on corrupt preconditioner.
+        struct BadPrecond;
+        impl crate::accel::SpdOperator for BadPrecond {
+            fn apply_spd(&self, _r: &[f64], z: &mut [f64]) -> crate::accel::SimSolveResult<()> {
+                for v in z {
+                    *v = f64::NAN;
+                }
+                Ok(())
+            }
+        }
+        let k_mat = kerf_geom::dec::CsrMatrix::from_triplets(
+            3,
+            3,
+            &[
+                (0, 0, 4.0),
+                (0, 1, -1.0),
+                (1, 0, -1.0),
+                (1, 1, 4.0),
+                (1, 2, -1.0),
+                (2, 1, -1.0),
+                (2, 2, 4.0),
+            ],
+        )
+        .unwrap();
+        let rhs = [1.0, 2.0, 3.0];
+        let mut u = [0.0; 3];
+        let bad = BadPrecond;
+        let (_, rel_res, _) = crate::accel::solve_csr_pcg_certified_adelic_guarded(
+            &k_mat,
+            &rhs,
+            &mut u,
+            Some(&bad),
+            None,
+            None,
+            (1e-10, 50),
+        )
+        .expect("Adelic guard must fall back cleanly to FP64 ZeroModel");
+        assert!(rel_res < 1e-9 && u.iter().all(|v| v.is_finite()));
     }
 }

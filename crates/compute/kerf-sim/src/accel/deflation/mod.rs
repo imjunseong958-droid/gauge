@@ -1348,6 +1348,11 @@ pub fn solve_csr_pcg_adelic_guarded(
         Ok(d) => d,
         Err(_) => (true_rel_res - rel_res_rec).abs(),
     };
+    if used_learned && etg_partition::should_grow_rank_from_ritz(&cert, 1.0e4) {
+        // Post-hoc ETG Ritz growth trigger (Open Problem #903): invalidate the cached basis
+        // so the next solve rebuilds/re-enriches the deflation subspace.
+        cache.invalidate();
+    }
     if build_rejected {
         cache.update_last_adelic_recovery(true_rel_res, drift, cert);
     } else {
@@ -1363,6 +1368,68 @@ pub fn solve_csr_pcg_adelic_guarded(
         });
     }
     Ok((iters, true_rel_res))
+}
+
+/// Adelic dual-error guarded wrapper around [`solve_csr_pcg_certified`] for all live
+/// GEODE-preconditioned PCG sites (Dirac–Schur interface, Hodge Maxwell HX, Contact AL-SSN,
+/// Saltation, and NILSAS adjoints; Open Problem #904).
+///
+/// Computes exact FP64 true residual drift and validates the Lanczos–Sturm Ritz certificate;
+/// on any guard violation or solver error under `precond`, resets `u_out` and cleanly re-solves
+/// on pure FP64 `ZeroModel` (`fallback_precond`).
+pub fn solve_csr_pcg_certified_adelic_guarded(
+    k_mat: &CsrMatrix,
+    rhs: &[f64],
+    u_out: &mut [f64],
+    precond: Option<&dyn SpdOperator>,
+    fallback_precond: Option<&dyn SpdOperator>,
+    free_mask: Option<&[bool]>,
+    tol_max: (f64, usize),
+) -> SimSolveResult<(usize, f64, LanczosRitzCertificate)> {
+    let (tol, max_iters) = tol_max;
+    let n = k_mat.n_rows;
+    let all_free;
+    let mask: &[bool] = match free_mask {
+        Some(m) => m,
+        None => {
+            all_free = vec![true; n];
+            &all_free
+        }
+    };
+    let b_norm = rhs
+        .iter()
+        .zip(mask)
+        .filter_map(|(&bi, &f)| f.then_some(bi * bi))
+        .sum::<f64>()
+        .sqrt();
+
+    let primary = solve_csr_pcg_certified(k_mat, rhs, u_out, precond, free_mask, tol, max_iters);
+    let tripped = match &primary {
+        Ok((_, rr, cert)) => {
+            let all_fin = u_out.iter().all(|v| v.is_finite());
+            let tr = if all_fin {
+                true_free_rel_residual(k_mat, rhs, u_out, mask, b_norm)
+            } else {
+                f64::INFINITY
+            };
+            check_adelic_pcg_guard(tr, *rr, cert, tol, all_fin).is_err()
+        }
+        Err(_) => true,
+    };
+
+    if precond.is_some() && tripped {
+        u_out.fill(0.0);
+        return solve_csr_pcg_certified(
+            k_mat,
+            rhs,
+            u_out,
+            fallback_precond,
+            free_mask,
+            tol,
+            max_iters,
+        );
+    }
+    primary
 }
 
 #[cfg(test)]

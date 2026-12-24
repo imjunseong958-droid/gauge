@@ -368,6 +368,96 @@ impl FluidGrid {
         }
     }
 
+    /// Exchange localized Robin-Cayley FSI momentum strictly with MAC faces inside the coupling
+    /// shell $\|x - \text{center}\| \le R_{\text{shell}}$ (falling back to the nearest cell if
+    /// `center` lies outside the grid), returning the exact total momentum impulse (N·s) added
+    /// to the fluid so the caller applies `-imp` to the solid with machine-precision conservation.
+    pub fn exchange_localized_shell_momentum(
+        &mut self,
+        center: [f64; 3],
+        shell_radius: f64,
+        solid_vel: [f64; 3],
+        g_robin: f64,
+        dt: f64,
+    ) -> [f64; 3] {
+        let h = f64::from(self.cfg.voxel_size).max(1e-4);
+        let r_eff = shell_radius.max(1.5 * h);
+        let r2 = r_eff * r_eff;
+        let orig = self.cfg.origin.map(f64::from);
+        let cell_mass = (h * h * h * 1.225).max(1e-6);
+        let (_, total_mass) = self.mean_velocity_and_mass();
+        let m_u = total_mass / self.u.len().max(1) as f64;
+        let m_v = total_mass / self.v.len().max(1) as f64;
+        let m_w = total_mass / self.w.len().max(1) as f64;
+        let alpha_max =
+            (g_robin.max(0.0) * dt / (cell_mass + g_robin.max(0.0) * dt)).clamp(0.0, 0.5);
+        if alpha_max <= 0.0 {
+            return [0.0; 3];
+        }
+        let mut net_imp = [0.0f64; 3];
+        let mut touched = 0usize;
+        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
+        for k in 0..nz {
+            let cz = orig[2] + (k as f64 + 0.5) * h;
+            let dz = cz - center[2];
+            if dz * dz > r2 {
+                continue;
+            }
+            for j in 0..ny {
+                let cy = orig[1] + (j as f64 + 0.5) * h;
+                let dy = cy - center[1];
+                if dy * dy + dz * dz > r2 {
+                    continue;
+                }
+                for i in 0..nx {
+                    let cx = orig[0] + (i as f64 + 0.5) * h;
+                    let dx = cx - center[0];
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 > r2 {
+                        continue;
+                    }
+                    let w_loc = 1.0 - (d2.sqrt() / r_eff).clamp(0.0, 1.0);
+                    let a = alpha_max * (0.25 + 0.75 * w_loc);
+                    let u_i = (k * ny + j) * (nx + 1) + i;
+                    let v_i = (k * (ny + 1) + j) * nx + i;
+                    let w_i = (k * ny + j) * nx + i;
+                    let (u0, v0, w0) = (self.u[u_i], self.v[v_i], self.w[w_i]);
+                    self.u[u_i] = u0 + (a * (solid_vel[0] - f64::from(u0))) as f32;
+                    self.v[v_i] = v0 + (a * (solid_vel[1] - f64::from(v0))) as f32;
+                    self.w[w_i] = w0 + (a * (solid_vel[2] - f64::from(w0))) as f32;
+                    net_imp[0] += m_u * (f64::from(self.u[u_i]) - f64::from(u0));
+                    net_imp[1] += m_v * (f64::from(self.v[v_i]) - f64::from(v0));
+                    net_imp[2] += m_w * (f64::from(self.w[w_i]) - f64::from(w0));
+                    touched += 1;
+                }
+            }
+        }
+        if touched == 0 && nx > 0 && ny > 0 && nz > 0 {
+            let ci = ((center[0] - orig[0]) / h - 0.5)
+                .round()
+                .clamp(0.0, (nx - 1) as f64) as usize;
+            let cj = ((center[1] - orig[1]) / h - 0.5)
+                .round()
+                .clamp(0.0, (ny - 1) as f64) as usize;
+            let ck = ((center[2] - orig[2]) / h - 0.5)
+                .round()
+                .clamp(0.0, (nz - 1) as f64) as usize;
+            let u_i = (ck * ny + cj) * (nx + 1) + ci;
+            let v_i = (ck * (ny + 1) + cj) * nx + ci;
+            let w_i = (ck * ny + cj) * nx + ci;
+            let (u0, v0, w0) = (self.u[u_i], self.v[v_i], self.w[w_i]);
+            self.u[u_i] = u0 + (alpha_max * (solid_vel[0] - f64::from(u0))) as f32;
+            self.v[v_i] = v0 + (alpha_max * (solid_vel[1] - f64::from(v0))) as f32;
+            self.w[w_i] = w0 + (alpha_max * (solid_vel[2] - f64::from(w0))) as f32;
+            net_imp = [
+                m_u * (f64::from(self.u[u_i]) - f64::from(u0)),
+                m_v * (f64::from(self.v[v_i]) - f64::from(v0)),
+                m_w * (f64::from(self.w[w_i]) - f64::from(w0)),
+            ];
+        }
+        net_imp
+    }
+
     /// Compute instantaneous velocity-CFL and Beale–Kato–Majda (BKM) vortex-stretching metrics.
     pub fn stability_metrics(&self, dt: f32) -> FluidStabilityMetrics {
         compute_stability_metrics(

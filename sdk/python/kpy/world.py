@@ -45,7 +45,7 @@ import warnings
 import weakref
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Literal, Sequence
 
 _SAFE_OBJ_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -1517,18 +1517,402 @@ class WorldObject:
 
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Layer-1 SpatialFrame, Multirate ClockStrata, & Exterior-GENERIC PhysicsSystem
+# ---------------------------------------------------------------------------
+
+SpatialFrameLiteral = Literal["metric_y_up", "legacy_y_down", "legacy_frame_heights_y_down"]
+
+_FRAME_ALIASES: dict[str, str] = {
+    "metric_y_up": "metric_y_up",
+    "legacy_y_down": "legacy_y_down",
+    "legacy_frame_heights_y_down": "legacy_y_down",
+}
+
+_PORT_KIND_ALIASES: dict[str, str] = {
+    "mechanical": "mechanical",
+    "vibro_acoustic": "vibro_acoustic",
+    "acoustic_radiation": "vibro_acoustic",
+    "fluid_structure": "fluid_structure",
+    "electro_thermo_elastic": "electro_thermo_elastic",
+    "thermal_elastic": "electro_thermo_elastic",
+    "em_thermal": "electro_thermo_elastic",
+}
+
+_SENSOR_KIND_ALIASES: dict[str, str] = {
+    "camera": "camera",
+    "lidar": "lidar",
+    "force_torque": "force_torque",
+    "tactile": "tactile",
+    "imu": "imu",
+    "acoustic_mic": "acoustic_mic",
+    "microphone": "acoustic_mic",
+    "mic": "acoustic_mic",
+}
+
+_EMITTER_KIND_ALIASES: dict[str, str] = {
+    "fluid_smoke": "fluid_smoke",
+    "fluid": "fluid_smoke",
+    "smoke": "fluid_smoke",
+    "acoustic_source": "acoustic_source",
+    "acoustic": "acoustic_source",
+    "sound": "acoustic_source",
+}
+
+
+def _normalize_frame(frame: str) -> str:
+    key = str(frame).strip()
+    if key not in _FRAME_ALIASES:
+        raise ValueError(
+            f"unknown spatial frame `{frame!r}` (expected 'metric_y_up', 'legacy_y_down', or 'legacy_frame_heights_y_down')"
+        )
+    return _FRAME_ALIASES[key]
+
+
+def _normalize_port_kind(kind: str) -> str:
+    key = str(kind).strip().lower()
+    if key not in _PORT_KIND_ALIASES:
+        raise ValueError(
+            f"unknown Dirac port kind `{kind!r}` (expected mechanical, vibro_acoustic, fluid_structure, or electro_thermo_elastic)"
+        )
+    return _PORT_KIND_ALIASES[key]
+
+
+def _normalize_sensor_kind(kind: str) -> str:
+    key = str(kind).strip().lower()
+    if key not in _SENSOR_KIND_ALIASES:
+        raise ValueError(
+            f"unknown sensor kind `{kind!r}` (expected camera, lidar, force_torque, tactile, imu, or acoustic_mic)"
+        )
+    return _SENSOR_KIND_ALIASES[key]
+
+
+def _normalize_emitter_kind(kind: str) -> str:
+    key = str(kind).strip().lower()
+    if key not in _EMITTER_KIND_ALIASES:
+        raise ValueError(
+            f"unknown emitter kind `{kind!r}` (expected fluid_smoke or acoustic_source)"
+        )
+    return _EMITTER_KIND_ALIASES[key]
+
+
+def _fnum(v: float) -> str:
+    f = float(v)
+    if not math.isfinite(f):
+        raise ValueError(f"non-finite number: {v!r}")
+    if f == 0.0:
+        return "0"
+    if f.is_integer() and abs(f) < 1e15:
+        return str(int(f))
+    return repr(f)
+
+
+def _norm_quat_wxyz(q: Sequence[float] | None) -> tuple[float, float, float, float]:
+    if q is None:
+        return (1.0, 0.0, 0.0, 0.0)
+    vals = [float(c) for c in q]
+    if len(vals) != 4:
+        raise ValueError(f"quaternion must have 4 components (w, x, y, z), got {q!r}")
+    return (vals[0], vals[1], vals[2], vals[3])
+
+
+def _graph_to_spec_dict(graph: Any) -> dict[str, Any]:
+    if hasattr(graph, "to_graph_spec"):
+        return dict(graph.to_graph_spec())
+    if isinstance(graph, str):
+        parsed = json.loads(graph)
+        if not isinstance(parsed, dict):
+            raise ValueError("graph JSON must decode to a JSON object")
+        return parsed
+    if isinstance(graph, dict):
+        return dict(graph)
+    raise TypeError(f"expected Geo, dict, or JSON string for graph, got {type(graph).__name__}")
+
+
+@dataclass(frozen=True)
+class ClockStrata:
+    """Multirate clock strata anchored to exact integer `Flicks` (705,600,000 Hz)."""
+
+    optical_hz: int = 60
+    macro_hz: int = 240
+    acoustic_hz: int = 48_000
+    micro_hz: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "optical_hz": int(self.optical_hz),
+            "macro_hz": int(self.macro_hz),
+            "acoustic_hz": int(self.acoustic_hz),
+        }
+        if self.micro_hz is not None:
+            out["micro_hz"] = int(self.micro_hz)
+        return out
+
+    @classmethod
+    def coerce(cls, value: ClockStrata | dict[str, Any] | Sequence[int] | None) -> ClockStrata | None:
+        if value is None:
+            return None
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, dict):
+            return cls(
+                optical_hz=int(value["optical_hz"]),
+                macro_hz=int(value["macro_hz"]),
+                acoustic_hz=int(value["acoustic_hz"]),
+                micro_hz=int(value["micro_hz"]) if value.get("micro_hz") is not None else None,
+            )
+        parts = [int(v) for v in value]
+        if len(parts) == 3:
+            return cls(parts[0], parts[1], parts[2], None)
+        if len(parts) == 4:
+            return cls(parts[0], parts[1], parts[2], parts[3])
+        raise ValueError(f"clock_strata must have 3 or 4 Hz integers, got {value!r}")
+
+
+@dataclass(frozen=True)
+class Collider:
+    """Declarative SI-meter rigid-body collider matching `kerf_model::world::ColliderDecl`."""
+
+    spec: str
+
+    @classmethod
+    def box(cls, half_extents: Vec3) -> Collider:
+        hx, hy, hz = (float(c) for c in half_extents)
+        return cls(f"box:{_fnum(hx)},{_fnum(hy)},{_fnum(hz)}")
+
+    @classmethod
+    def sphere(cls, radius: float) -> Collider:
+        return cls(f"sphere:{_fnum(radius)}")
+
+    @classmethod
+    def capsule(cls, radius: float, length: float) -> Collider:
+        return cls(f"capsule:{_fnum(radius)},{_fnum(length)}")
+
+    @classmethod
+    def cup(
+        cls,
+        outer_radius: float = 0.08,
+        inner_radius: float = 0.068,
+        height: float = 0.14,
+        bottom_thickness: float = 0.015,
+    ) -> Collider:
+        return cls(
+            f"cup:{_fnum(outer_radius)},{_fnum(inner_radius)},{_fnum(height)},{_fnum(bottom_thickness)}"
+        )
+
+    @classmethod
+    def plane(cls, normal: Vec3 = (0.0, 1.0, 0.0), offset: float = 0.0) -> Collider:
+        nx, ny, nz = (float(c) for c in normal)
+        return cls(f"plane:{_fnum(nx)},{_fnum(ny)},{_fnum(nz)},{_fnum(offset)}")
+
+    def format_spec(self) -> str:
+        return self.spec
+
+    @classmethod
+    def coerce(cls, value: Collider | str | None) -> Collider:
+        if value is None:
+            return cls.box((0.1, 0.1, 0.1))
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, str):
+            return cls(value.strip())
+        raise TypeError(f"expected Collider or shape spec string, got {type(value).__name__}")
+
+
+class MpmMaterial:
+    """Base class for Layer-1 MPM continuum materials matching `kerf_model::world::MpmMaterialDecl`."""
+
+    def format_spec(self) -> str:
+        raise NotImplementedError
+
+    @classmethod
+    def coerce(cls, value: MpmMaterial | str | None) -> str:
+        if value is None:
+            return MpmLiquid().format_spec()
+        if isinstance(value, MpmMaterial):
+            return value.format_spec()
+        if isinstance(value, str):
+            return value.strip()
+        raise TypeError(f"expected MpmMaterial or material spec string, got {type(value).__name__}")
+
+
+@dataclass(frozen=True)
+class MpmLiquid(MpmMaterial):
+    """Weakly-compressible MLS-MPM liquid."""
+
+    bulk_modulus: float = 300.0
+    gamma: float = 3.0
+    viscosity: float = 0.04
+
+    def format_spec(self) -> str:
+        return f"liquid:{_fnum(self.bulk_modulus)},{_fnum(self.gamma)},{_fnum(self.viscosity)}"
+
+
+@dataclass(frozen=True)
+class MpmNeoHookean(MpmMaterial):
+    """Hyperelastic Neo-Hookean MLS-MPM solid."""
+
+    youngs_modulus: float = 5000.0
+    poisson_ratio: float = 0.3
+
+    def format_spec(self) -> str:
+        return f"neo_hookean:{_fnum(self.youngs_modulus)},{_fnum(self.poisson_ratio)}"
+
+
+@dataclass(frozen=True)
+class MpmSnow(MpmMaterial):
+    """Elastoplastic snow with critical stretch/compression clamping & hardening."""
+
+    youngs_modulus: float = 140_000.0
+    poisson_ratio: float = 0.2
+    critical_compression: float = 0.025
+    critical_stretch: float = 0.0075
+    hardening: float = 10.0
+
+    def format_spec(self) -> str:
+        return (
+            f"snow:{_fnum(self.youngs_modulus)},{_fnum(self.poisson_ratio)},"
+            f"{_fnum(self.critical_compression)},{_fnum(self.critical_stretch)},{_fnum(self.hardening)}"
+        )
+
+
+@dataclass(frozen=True)
+class MpmSand(MpmMaterial):
+    """Drucker-Prager granular sand continuum."""
+
+    youngs_modulus: float = 35_370.0
+    poisson_ratio: float = 0.3
+    friction_angle_deg: float = 30.0
+    cohesion: float = 0.0
+
+    def format_spec(self) -> str:
+        return (
+            f"sand:{_fnum(self.youngs_modulus)},{_fnum(self.poisson_ratio)},"
+            f"{_fnum(self.friction_angle_deg)},{_fnum(self.cohesion)}"
+        )
+
+
+@dataclass(frozen=True)
+class MpmMetal(MpmMaterial):
+    """Von Mises elastoplastic metal with isotropic hardening."""
+
+    youngs_modulus: float = 1_000_000.0
+    poisson_ratio: float = 0.3
+    yield_stress: float = 5000.0
+    hardening: float = 0.1
+
+    def format_spec(self) -> str:
+        return (
+            f"metal:{_fnum(self.youngs_modulus)},{_fnum(self.poisson_ratio)},"
+            f"{_fnum(self.yield_stress)},{_fnum(self.hardening)}"
+        )
+
+
+@dataclass(frozen=True)
+class SimReport:
+    """Structured simulation / USD bake report returned by `World.export_usd()`."""
+
+    solver: str
+    frames: int
+    fps: float
+    piece_count: int = 0
+    min_y: float = 0.0
+    max_speed: float = 0.0
+    final_positions: tuple[tuple[float, float, float], ...] = ()
+    usd_out: Path | None = None
+    usd_bytes: int = 0
+    gpu_accelerated: bool = False
+    foley_event_count: int = 0
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> SimReport:
+        usd_raw = data.get("usd_out")
+        positions = tuple(
+            (float(p[0]), float(p[1]), float(p[2]))
+            for p in (data.get("final_positions") or ())
+            if len(p) == 3
+        )
+        return cls(
+            solver=str(data.get("solver", "world_bake")),
+            frames=int(data.get("frames", 0)),
+            fps=float(data.get("fps", 24.0)),
+            piece_count=int(data.get("piece_count", 0)),
+            min_y=float(data.get("min_y", 0.0)),
+            max_speed=float(data.get("max_speed", 0.0)),
+            final_positions=positions,
+            usd_out=Path(usd_raw) if usd_raw else None,
+            usd_bytes=int(data.get("usd_bytes", 0)),
+            gpu_accelerated=bool(data.get("gpu_accelerated", False)),
+            foley_event_count=int(data.get("foley_event_count", 0)),
+            raw=dict(data),
+        )
+
+
+@dataclass(frozen=True)
+class InverseDesignReport:
+    """Structured report returned by `World.optimize()` (`world.optimize` RPC)."""
+
+    name: str
+    point_count: int
+    optimized_param_indices: tuple[int, ...]
+    optimized_params: tuple[float, ...]
+    initial_loss: float
+    final_loss: float
+    grad_norm: float
+    iterations: int
+    converged: bool
+    used_implicit_adjoint: bool = False
+    used_contact_saltation: bool = False
+    saltation_events_applied: int = 0
+    used_nilsas: bool = False
+    nilsas_regime_used: str | None = None
+    final_centroid: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    final_rms_extent: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    usd_out: Path | None = None
+    usd_bytes: int = 0
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> InverseDesignReport:
+        c = data.get("final_centroid") or (0.0, 0.0, 0.0)
+        e = data.get("final_rms_extent") or (0.0, 0.0, 0.0)
+        usd_raw = data.get("usd_out")
+        return cls(
+            name=str(data.get("name", "inverse_design")),
+            point_count=int(data.get("point_count", 0)),
+            optimized_param_indices=tuple(int(i) for i in (data.get("optimized_param_indices") or ())),
+            optimized_params=tuple(float(v) for v in (data.get("optimized_params") or ())),
+            initial_loss=float(data.get("initial_loss", 0.0)),
+            final_loss=float(data.get("final_loss", 0.0)),
+            grad_norm=float(data.get("grad_norm", 0.0)),
+            iterations=int(data.get("iterations", 0)),
+            converged=bool(data.get("converged", False)),
+            used_implicit_adjoint=bool(data.get("used_implicit_adjoint", False)),
+            used_contact_saltation=bool(data.get("used_contact_saltation", False)),
+            saltation_events_applied=int(data.get("saltation_events_applied", 0)),
+            used_nilsas=bool(data.get("used_nilsas", False)),
+            nilsas_regime_used=str(data["nilsas_regime_used"]) if data.get("nilsas_regime_used") is not None else None,
+            final_centroid=(float(c[0]), float(c[1]), float(c[2])),
+            final_rms_extent=(float(e[0]), float(e[1]), float(e[2])),
+            usd_out=Path(usd_raw) if usd_raw else None,
+            usd_bytes=int(data.get("usd_bytes", 0)),
+            raw=dict(data),
+        )
+
+
 # The world
 # ---------------------------------------------------------------------------
 
 
 class World:
-    """An authored world: `Scene3D` models, 3D titles, lights and a camera in one metric Kerf
-    frame, compiled deterministically to a canonical `.kerf` (`world.to_project()`, `save()`).
+    """Unified Layer-1 4D World: visual objects, lights, camera, spatial frame, multirate
+    `Flicks` clock strata, and Exterior-GENERIC `PhysicsSystem` compiled deterministically to
+    canonical `.kerf` IR (`to_kerf()`, `to_project()`, `to_env()`, `to_vec_env()`, `optimize()`,
+    `export_usd()`, `export_dataset()`).
 
-    Every place it takes or gives (`add_scene3d`, `add_title`, `add_light`, an object's pose and
-    edits, `matrix_sheet`'s objects and lights) is in world units, frame heights each way
-    whatever the frame's shape; `aspect` comes in only where a clip is written or read. The
-    camera's keys are the exception the module says: a lens's numbers (`CameraKey`).
+    Defaults to canonical Right-Handed Y-up SI meters (`frame="metric_y_up"`). Legacy NLE
+    Y-down frame-height scenes pass `frame="legacy_y_down"` (or `"legacy_frame_heights_y_down"`).
     """
 
     def __init__(
@@ -1539,6 +1923,11 @@ class World:
         duration_s: float = 2.0,
         out_dir: str | Path | None = None,
         camera: WorldCamera | None = None,
+        frame: SpatialFrameLiteral = "metric_y_up",
+        clock_strata: ClockStrata | dict[str, Any] | Sequence[int] | None = None,
+        gravity: Vec3 | None = None,
+        ground_y: float | None = 0.0,
+        substeps: int | None = None,
     ) -> None:
         self.size: tuple[int, int] = (int(size[0]), int(size[1]))
         self.fps: float = float(fps)
@@ -1550,6 +1939,23 @@ class World:
             else Path(tempfile.mkdtemp(prefix="kerf_world_"))
         )
         self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.frame: str = _normalize_frame(frame)
+        self.clock_strata: ClockStrata | None = ClockStrata.coerce(clock_strata)
+        self._has_physics: bool = (
+            gravity is not None or substeps is not None or ground_y != 0.0
+        )
+        self.gravity: Vec3 = (
+            (float(gravity[0]), float(gravity[1]), float(gravity[2]))
+            if gravity is not None
+            else (0.0, -9.81, 0.0)
+        )
+        self.ground_y: float | None = None if ground_y is None else float(ground_y)
+        self.substeps: int = max(1, int(substeps)) if substeps is not None else 4
+        self._physics_domains: list[dict[str, Any]] = []
+        self._physics_ports: list[dict[str, Any]] = []
+        self._physics_sensors: list[dict[str, Any]] = []
+        self._physics_emitters: list[dict[str, Any]] = []
+
         self.camera: WorldCamera = camera if camera is not None else WorldCamera(aspect=self.aspect)
         self._objects: dict[str, WorldObject] = {}
         self._object_order: list[str] = []
@@ -1564,6 +1970,429 @@ class World:
         self._emit_memo: dict[str, tuple[Any, dict[str, Any]]] = {}
         # Asset files each staged proposal created: what `discard_proposal()` may remove.
         self._staged_assets: dict[str, list[str]] = {}
+
+    @property
+    def physics(self) -> dict[str, Any] | None:
+        """Return the declarative Layer-1 `PhysicsSystem` dictionary, or `None` if unused."""
+        if (
+            not self._has_physics
+            and not self._physics_domains
+            and not self._physics_ports
+            and not self._physics_sensors
+            and not self._physics_emitters
+        ):
+            return None
+        return {
+            "gravity": [float(c) for c in self.gravity],
+            "ground_y": self.ground_y,
+            "substeps": max(1, int(self.substeps)),
+            "domains": [dict(d) for d in self._physics_domains],
+            "ports": [dict(p) for p in self._physics_ports],
+            "sensors": [dict(s) for s in self._physics_sensors],
+            "emitters": [dict(e) for e in self._physics_emitters],
+        }
+
+    @property
+    def physics_domains(self) -> list[dict[str, Any]]:
+        return list(self._physics_domains)
+
+    @property
+    def physics_ports(self) -> list[dict[str, Any]]:
+        return list(self._physics_ports)
+
+    @property
+    def physics_sensors(self) -> list[dict[str, Any]]:
+        return list(self._physics_sensors)
+
+    @property
+    def physics_emitters(self) -> list[dict[str, Any]]:
+        return list(self._physics_emitters)
+
+    def _replace_or_append_entry(self, entries: list[dict[str, Any]], entry: dict[str, Any]) -> None:
+        self._has_physics = True
+        eid = entry["id"]
+        for i, existing in enumerate(entries):
+            if existing.get("id") == eid:
+                entries[i] = entry
+                return
+        entries.append(entry)
+
+    def add_rigid(
+        self,
+        id: str,
+        *,
+        pos: Vec3 = (0.0, 0.0, 0.0),
+        q_wxyz: Sequence[float] = (1.0, 0.0, 0.0, 0.0),
+        vel: Vec3 = (0.0, 0.0, 0.0),
+        omega: Vec3 = (0.0, 0.0, 0.0),
+        mass: float = 1.0,
+        restitution: float = 0.2,
+        friction: float = 0.5,
+        collider: Collider | str | None = None,
+        shape: Collider | str | None = None,
+        color: Vec3 = (0.75, 0.35, 0.22),
+        is_static: bool = False,
+        static: bool | None = None,
+    ) -> World:
+        """Add a rigid-body domain (`body`) to this world's `PhysicsSystem`."""
+        col = Collider.coerce(collider if collider is not None else shape)
+        stat = bool(static) if static is not None else bool(is_static)
+        self._replace_or_append_entry(
+            self._physics_domains,
+            {
+                "kind": "body",
+                "id": str(id),
+                "pos": [float(c) for c in pos],
+                "q_wxyz": list(_norm_quat_wxyz(q_wxyz)),
+                "vel": [float(c) for c in vel],
+                "omega": [float(c) for c in omega],
+                "mass": float(mass),
+                "restitution": float(restitution),
+                "friction": float(friction),
+                "shape": col.format_spec(),
+                "color": [float(c) for c in color],
+                "is_static": stat,
+            },
+        )
+        return self
+
+    def add_fracture(
+        self,
+        id: str,
+        graph: Any,
+        *,
+        density: float = 2400.0,
+        glue_strength: float = 50.0,
+        glue: float | None = None,
+        restitution: float = 0.2,
+        friction: float = 0.5,
+    ) -> World:
+        """Add an RBD Voronoi fracture domain (`fracture`) seeded from a `Geo` DAG."""
+        self._replace_or_append_entry(
+            self._physics_domains,
+            {
+                "kind": "fracture",
+                "id": str(id),
+                "graph": _graph_to_spec_dict(graph),
+                "density": float(density),
+                "glue": float(glue if glue is not None else glue_strength),
+                "restitution": float(restitution),
+                "friction": float(friction),
+            },
+        )
+        return self
+
+    def add_cloth(
+        self,
+        id: str,
+        graph: Any,
+        *,
+        stretch: float = 10.0,
+        bend: float = 0.1,
+        damping: float = 0.02,
+        use_ipc: bool = False,
+        ipc: bool | None = None,
+        pinned_vertices: Sequence[int] = (),
+        pins: Sequence[int] | None = None,
+    ) -> World:
+        """Add a DEC / IPC deformable cloth domain (`cloth`) seeded from a `Geo` DAG."""
+        pin_list = [int(v) for v in (pins if pins is not None else pinned_vertices)]
+        self._replace_or_append_entry(
+            self._physics_domains,
+            {
+                "kind": "cloth",
+                "id": str(id),
+                "graph": _graph_to_spec_dict(graph),
+                "stretch": float(stretch),
+                "bend": float(bend),
+                "damping": float(damping),
+                "ipc": bool(ipc) if ipc is not None else bool(use_ipc),
+                "pins": pin_list,
+            },
+        )
+        return self
+
+    def add_tet_fem(
+        self,
+        id: str,
+        graph: Any,
+        *,
+        youngs: float = 5000.0,
+        poisson: float = 0.3,
+        density: float = 1000.0,
+    ) -> World:
+        """Add a tetrahedral FEM volumetric solid domain (`tet_fem`)."""
+        self._replace_or_append_entry(
+            self._physics_domains,
+            {
+                "kind": "tet_fem",
+                "id": str(id),
+                "graph": _graph_to_spec_dict(graph),
+                "youngs": float(youngs),
+                "poisson": float(poisson),
+                "density": float(density),
+            },
+        )
+        return self
+
+    def add_mpm(
+        self,
+        id: str,
+        graph: Any,
+        *,
+        material: MpmMaterial | str | None = None,
+        dims: tuple[int, int, int] = (16, 16, 16),
+        voxel_size: float = 0.1,
+        voxel: float | None = None,
+        origin: Vec3 = (0.0, 0.0, 0.0),
+        density: float = 1000.0,
+        field_wrangle: str | None = None,
+        wrangle: str | None = None,
+    ) -> World:
+        """Add an MLS-MPM/APIC continuum domain (`mpm`) supporting Liquid/NeoHookean/Snow/Sand/Metal."""
+        fw = wrangle if wrangle is not None else field_wrangle
+        entry: dict[str, Any] = {
+            "kind": "mpm",
+            "id": str(id),
+            "graph": _graph_to_spec_dict(graph),
+            "material": MpmMaterial.coerce(material),
+            "dims": [int(dims[0]), int(dims[1]), int(dims[2])],
+            "voxel": float(voxel if voxel is not None else voxel_size),
+            "origin": [float(c) for c in origin],
+            "density": float(density),
+        }
+        if fw is not None:
+            entry["wrangle"] = str(fw)
+        self._replace_or_append_entry(self._physics_domains, entry)
+        return self
+
+    def add_fluid(
+        self,
+        id: str,
+        *,
+        dims: tuple[int, int, int] = (16, 16, 16),
+        voxel_size: float = 0.1,
+        voxel: float | None = None,
+        origin: Vec3 = (0.0, 0.0, 0.0),
+        buoyancy: float = 1.5,
+        vorticity: float = 0.2,
+        field_wrangle: str | None = None,
+        wrangle: str | None = None,
+    ) -> World:
+        """Add an Eulerian 3D MAC pyro/smoke fluid domain (`fluid`)."""
+        fw = wrangle if wrangle is not None else field_wrangle
+        entry: dict[str, Any] = {
+            "kind": "fluid",
+            "id": str(id),
+            "dims": [int(dims[0]), int(dims[1]), int(dims[2])],
+            "voxel": float(voxel if voxel is not None else voxel_size),
+            "origin": [float(c) for c in origin],
+            "buoyancy": float(buoyancy),
+            "vorticity": float(vorticity),
+        }
+        if fw is not None:
+            entry["wrangle"] = str(fw)
+        self._replace_or_append_entry(self._physics_domains, entry)
+        return self
+
+    def add_articulation(
+        self,
+        id: str,
+        *,
+        urdf: str | None = None,
+        urdf_xml: str | None = None,
+        pos: Vec3 = (0.0, 0.0, 0.0),
+        q_wxyz: Sequence[float] = (1.0, 0.0, 0.0, 0.0),
+        initial_q: Sequence[float] = (),
+        q0: Sequence[float] | None = None,
+    ) -> World:
+        """Add a Featherstone O(n) ABA articulated robot domain (`articulation`)."""
+        xml = urdf_xml if urdf_xml is not None else urdf
+        q_init = [float(v) for v in (q0 if q0 is not None else initial_q)]
+        entry: dict[str, Any] = {
+            "kind": "articulation",
+            "id": str(id),
+            "pos": [float(c) for c in pos],
+            "q_wxyz": list(_norm_quat_wxyz(q_wxyz)),
+            "q0": q_init,
+        }
+        if xml is not None:
+            entry["urdf"] = str(xml)
+        self._replace_or_append_entry(self._physics_domains, entry)
+        return self
+
+    def add_rod(
+        self,
+        id: str,
+        points: Sequence[Vec3],
+        *,
+        radius: float = 0.01,
+        density: float = 1200.0,
+        stretch: float = 1e-4,
+        bend: float = 1e-3,
+        twist: float = 1e-3,
+    ) -> World:
+        """Add a 1D Cosserat rod domain (`rod`)."""
+        self._replace_or_append_entry(
+            self._physics_domains,
+            {
+                "kind": "rod",
+                "id": str(id),
+                "points": [[float(c) for c in pt] for pt in points],
+                "radius": float(radius),
+                "density": float(density),
+                "stretch": float(stretch),
+                "bend": float(bend),
+                "twist": float(twist),
+            },
+        )
+        return self
+
+    def add_acoustic_cavity(
+        self,
+        id: str,
+        *,
+        dims: tuple[int, int, int] = (8, 8, 8),
+        voxel_size: float = 0.25,
+        voxel: float | None = None,
+        origin: Vec3 = (0.0, 0.0, 0.0),
+        speed_of_sound: float = 343.0,
+        c: float | None = None,
+        air_density: float = 1.225,
+        rho: float | None = None,
+    ) -> World:
+        """Add a 3D acoustic cavity domain (`cavity`)."""
+        self._replace_or_append_entry(
+            self._physics_domains,
+            {
+                "kind": "cavity",
+                "id": str(id),
+                "dims": [int(dims[0]), int(dims[1]), int(dims[2])],
+                "voxel": float(voxel if voxel is not None else voxel_size),
+                "origin": [float(c0) for c0 in origin],
+                "c": float(c if c is not None else speed_of_sound),
+                "rho": float(rho if rho is not None else air_density),
+            },
+        )
+        return self
+
+    def add_chip_field(
+        self,
+        id: str,
+        *,
+        axiom_mask: int = 0,
+        mask: int | None = None,
+        dims: tuple[int, int, int] = (8, 8, 8),
+        voxel_size: float = 1e-4,
+        voxel: float | None = None,
+        origin: Vec3 = (0.0, 0.0, 0.0),
+    ) -> World:
+        """Add a discrete exterior-calculus chip/EM cochain field domain (`chip`)."""
+        self._replace_or_append_entry(
+            self._physics_domains,
+            {
+                "kind": "chip",
+                "id": str(id),
+                "mask": int(mask if mask is not None else axiom_mask),
+                "dims": [int(dims[0]), int(dims[1]), int(dims[2])],
+                "voxel": float(voxel if voxel is not None else voxel_size),
+                "origin": [float(c) for c in origin],
+            },
+        )
+        return self
+
+    def add_port(
+        self,
+        id: str,
+        endpoint_a: str,
+        endpoint_b: str,
+        *,
+        kind: str = "mechanical",
+        z0: float = 1.0,
+        z0_impedance: float | None = None,
+        multirate_substeps: int | None = None,
+        substeps: int | None = None,
+    ) -> World:
+        """Add a Z0-normalized Exterior-GENERIC Dirac coupling port (`port`)."""
+        z_val = float(z0_impedance if z0_impedance is not None else z0)
+        if not math.isfinite(z_val) or z_val <= 0.0:
+            raise ValueError(f"Dirac port `{id}` requires z0 > 0, got {z_val!r}")
+        sub = substeps if substeps is not None else multirate_substeps
+        entry: dict[str, Any] = {
+            "id": str(id),
+            "a": str(endpoint_a),
+            "b": str(endpoint_b),
+            "kind": _normalize_port_kind(kind),
+            "z0": z_val,
+        }
+        if sub is not None:
+            entry["substeps"] = max(1, int(sub))
+        self._replace_or_append_entry(self._physics_ports, entry)
+        return self
+
+    def add_sensor(
+        self,
+        id: str,
+        *,
+        kind: str = "camera",
+        pos: Vec3 = (0.0, 0.0, 0.0),
+        q_wxyz: Sequence[float] = (1.0, 0.0, 0.0, 0.0),
+        mount: str | None = None,
+        mount_domain: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        size: tuple[int, int] | None = None,
+        fov: float | None = None,
+        fov_y_deg: float | None = None,
+    ) -> World:
+        """Add a multimodal virtual sensor (`camera`, `lidar`, `force_torque`, `tactile`, `imu`, `acoustic_mic`)."""
+        w = int(size[0]) if size is not None else (int(width) if width is not None else None)
+        h = int(size[1]) if size is not None else (int(height) if height is not None else None)
+        fov_val = fov_y_deg if fov_y_deg is not None else fov
+        mount_val = mount_domain if mount_domain is not None else mount
+        entry: dict[str, Any] = {
+            "id": str(id),
+            "kind": _normalize_sensor_kind(kind),
+            "pos": [float(c) for c in pos],
+            "q_wxyz": list(_norm_quat_wxyz(q_wxyz)),
+        }
+        if mount_val is not None:
+            entry["mount"] = str(mount_val)
+        if w is not None and h is not None:
+            entry["width"] = w
+            entry["height"] = h
+        if fov_val is not None:
+            entry["fov"] = float(fov_val)
+        self._replace_or_append_entry(self._physics_sensors, entry)
+        return self
+
+    def add_emitter(
+        self,
+        id: str,
+        *,
+        kind: str = "acoustic_source",
+        pos: Vec3 = (0.0, 0.0, 0.0),
+        vel: Vec3 = (0.0, 0.0, 0.0),
+        intensity: float = 1.0,
+        radius: float | None = None,
+        freq: float | None = None,
+        freq_hz: float | None = None,
+    ) -> World:
+        """Add a physical emitter (`fluid_smoke` or `acoustic_source`)."""
+        f_val = freq_hz if freq_hz is not None else freq
+        entry: dict[str, Any] = {
+            "id": str(id),
+            "kind": _normalize_emitter_kind(kind),
+            "pos": [float(c) for c in pos],
+            "vel": [float(c) for c in vel],
+            "intensity": float(intensity),
+        }
+        if radius is not None:
+            entry["radius"] = float(radius)
+        if f_val is not None:
+            entry["freq"] = float(f_val)
+        self._replace_or_append_entry(self._physics_emitters, entry)
+        return self
 
     @property
     def objects(self) -> list[WorldObject]:
@@ -2298,6 +3127,7 @@ class World:
         *,
         write_assets: bool,
         live: dict[str, Any] | None = None,
+        size_override: tuple[int, int] | None = None,
     ) -> tuple[Project, dict[str, Any]]:
         """Build the `Project` of this world and report `{"new_assets", "clips"}`.
 
@@ -2312,8 +3142,9 @@ class World:
         assets_dir = self.out_dir / "assets"
         if write_assets:
             assets_dir.mkdir(parents=True, exist_ok=True)
-        proj = Project(name, dir=self.out_dir, rate=self.fps, size=self.size)
-        seq = proj.sequence(sequence, rate=self.fps, size=self.size)
+        out_size = size_override if size_override is not None else self.size
+        proj = Project(name, dir=self.out_dir, rate=self.fps, size=out_size)
+        seq = proj.sequence(sequence, rate=self.fps, size=out_size)
         n_frames = self._dur_frames()
         live_clips: dict[str, Any] = (live or {}).get("clips", {})
         taken: set[str] = set((live or {}).get("tracks", ()))
@@ -2575,15 +3406,228 @@ class World:
         *,
         sequence: str = "main",
         track_prefix: str = "V",
+        width: int | None = None,
+        height: int | None = None,
     ) -> Project:
         """Compile the world into a canonical `.kerf` `Project`.
 
         The clips say everything that renders. Each mesh clip names an immutable
         `assets/<id>_<hash12>.glb`, written into `<out_dir>/assets` if it is not there yet, and
-        the sequence's `world` block says what only the world holds (camera base keys,
-        retimes, an edited object's placement, ...), when it holds any of it.
+        the sequence's `world` block says the spatial frame, clock strata, physics system, and
+        any world metadata.
         """
-        return self._compile(name, sequence, track_prefix, write_assets=True)[0]
+        size_override = None
+        if width is not None or height is not None:
+            size_override = (
+                int(width if width is not None else self.size[0]),
+                int(height if height is not None else self.size[1]),
+            )
+        return self._compile(
+            name,
+            sequence,
+            track_prefix,
+            write_assets=True,
+            size_override=size_override,
+        )[0]
+
+    def to_kerf(
+        self,
+        name: str = "Sovereign4DWorld",
+        *,
+        sequence: str = "main",
+        track_prefix: str = "V",
+        width: int | None = None,
+        height: int | None = None,
+    ) -> str:
+        """Serialize this `World` directly to a canonical `.kerf` document string."""
+        size_override = None
+        if width is not None or height is not None:
+            size_override = (
+                int(width if width is not None else self.size[0]),
+                int(height if height is not None else self.size[1]),
+            )
+        proj, _ = self._compile(
+            name,
+            sequence,
+            track_prefix,
+            write_assets=False,
+            size_override=size_override,
+        )
+        return proj.to_kerf()
+
+    def to_env(
+        self,
+        *,
+        seed: int = 0,
+        render_aovs: bool = False,
+        action_mode: str | dict[str, Any] = "torque",
+        geode: str = "auto",
+        glint: str = "off",
+        sequence: str = "main",
+        metres_per_frame_height: float | None = None,
+    ) -> Any:
+        """Lower this `World` directly into a closed-loop `KerfEnv` (`env.create_from_world`)."""
+        from .env import KerfEnv
+
+        return KerfEnv(
+            world_doc=self.to_kerf(sequence=sequence),
+            seed=int(seed),
+            render_aovs=bool(render_aovs),
+            action_mode=action_mode,
+            geode=str(geode),
+            glint=str(glint),
+            sequence=sequence,
+            metres_per_frame_height=metres_per_frame_height,
+            project_dir=self.out_dir,
+        )
+
+    def to_vec_env(
+        self,
+        num_envs: int = 4,
+        *,
+        seed: int = 0,
+        shm: bool = True,
+        render_aovs: bool = False,
+        action_mode: str | dict[str, Any] = "torque",
+        sequence: str = "main",
+        metres_per_frame_height: float | None = None,
+    ) -> Any:
+        """Lower this `World` directly into a Rayon-parallel `KerfVecEnv` (`env.vec_create_from_world`)."""
+        from .env import KerfVecEnv
+
+        return KerfVecEnv(
+            world_doc=self.to_kerf(sequence=sequence),
+            num_envs=max(1, int(num_envs)),
+            seed=int(seed),
+            shm=bool(shm),
+            render_aovs=bool(render_aovs),
+            action_mode=action_mode,
+            sequence=sequence,
+            metres_per_frame_height=metres_per_frame_height,
+            project_dir=self.out_dir,
+        )
+
+    def optimize(
+        self,
+        targets: dict[str, Any],
+        params: Any = (0, 1, 2),
+        *,
+        regime: str = "auto",
+        max_iters: int = 40,
+        grad_tol: float = 1e-6,
+        domain: str | None = None,
+        wrangle: str | None = None,
+        graph: Any = None,
+        usd_out: str | Path | None = None,
+    ) -> InverseDesignReport:
+        """Run bi-level differentiable 4D inverse design on the persistent worker (`world.optimize`)."""
+        from . import _worker
+
+        client = _worker.get_worker(
+            self.out_dir,
+            locate_kerf=_find_kerf_bin,
+            match_dir=False,
+        )
+        if client is None:
+            raise RuntimeError("World.optimize requires an available `kerf` worker binary")
+        graph_spec = _graph_to_spec_dict(graph) if graph is not None else None
+        rep = client.world_optimize(
+            self.to_kerf(),
+            targets=targets,
+            params=list(params) if isinstance(params, tuple) else params,
+            regime=regime,
+            max_iters=max_iters,
+            grad_tol=grad_tol,
+            domain=domain,
+            wrangle=wrangle,
+            graph=graph_spec,
+            usd_out=Path(usd_out).resolve() if usd_out is not None else None,
+            base_dir=self.out_dir,
+        )
+        return InverseDesignReport.from_json(rep)
+
+    def export_usd(
+        self,
+        out: str | Path,
+        *,
+        frames: int = 120,
+        seed: int = 0,
+        sequence: str = "main",
+    ) -> SimReport:
+        """Simulate this `World` for `frames` steps and bake animated OpenUSD (`.usda`) via `world.bake`."""
+        from . import _worker
+
+        out_p = Path(out).resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        client = _worker.get_worker(
+            self.out_dir,
+            locate_kerf=_find_kerf_bin,
+            match_dir=False,
+        )
+        if client is None:
+            raise RuntimeError("World.export_usd requires an available `kerf` worker binary")
+        rep = client.world_bake(
+            self.to_kerf(sequence=sequence),
+            out=out_p,
+            frames=frames,
+            seed=seed,
+            sequence=sequence,
+            base_dir=out_p.parent,
+        )
+        return SimReport.from_json(rep)
+
+    def export_dataset(
+        self,
+        out_dir: str | Path,
+        *,
+        episodes: int = 16,
+        steps_per_episode: int = 16,
+        seed: int = 0,
+        randomization: Any = None,
+        write_kpb2: bool = False,
+        render_aovs: bool = False,
+    ) -> dict[str, Any]:
+        """Export deterministic episodes from this `World` (`episodes.jsonl` + optional `.kpb2`)."""
+        out_root = Path(out_dir).resolve()
+        out_root.mkdir(parents=True, exist_ok=True)
+        jsonl_path = out_root / "episodes.jsonl"
+        n_eps = max(1, int(episodes))
+        n_steps = max(1, int(steps_per_episode))
+
+        with self.to_env(seed=seed, render_aovs=render_aovs) as env, jsonl_path.open(
+            "w", encoding="utf-8"
+        ) as fh:
+            for ep in range(n_eps):
+                ep_seed = int(seed) + ep
+                init_obs = env.reset(seed=ep_seed, randomization=randomization)
+                traj = []
+                zero_act = [0.0] * env.dof
+                for _ in range(n_steps):
+                    obs, metrics, done = env.step(zero_act)
+                    traj.append({"obs": obs, "metrics": metrics, "done": done})
+                    if done:
+                        break
+                rec = {
+                    "episode": ep,
+                    "seed": ep_seed,
+                    "initial_obs": init_obs,
+                    "steps": traj,
+                    "foley_event_count": len(env.foley_events()),
+                }
+                fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+
+        report: dict[str, Any] = {
+            "output_dir": str(out_root),
+            "episodes": n_eps,
+            "steps_per_episode": n_steps,
+            "episodes_jsonl": str(jsonl_path),
+        }
+        if write_kpb2:
+            kpb2_path = out_root / "world.kpb2"
+            proj = self.to_project()
+            report["kpb2"] = proj.pack_kpb2(kpb2_path, frames=f"0..{min(4, self._dur_frames())}", cpu=True)
+            report["kpb2_path"] = str(kpb2_path)
+        return report
 
     # -- the world anchor ----------------------------------------------------------------------
 
@@ -2601,14 +3645,27 @@ class World:
         which [`_world_of_meta`] writes as the block and [`_meta_of_world`] reads back.
 
         Two kinds of entry. What a load needs before it reads the clips (the exact frame rate
-        and length, camera base keys, retimes) is decided here directly. The rest
-        is found by loading the document with only those and comparing: whatever differs is
-        stored, and a load applies it last, on top of that same result.
+        and length, camera base keys, retimes, spatial frame, clock strata, physics system) is
+        decided here directly. The rest is found by loading the document with only those and
+        comparing: whatever differs is stored, and a load applies it last, on top of that same result.
         """
         pre: dict[str, Any] = {}
+        if self.frame == "metric_y_up":
+            pre["frame"] = "metric_y_up"
+        if self.clock_strata is not None:
+            pre["clock_strata"] = self.clock_strata.to_dict()
+        phys = self.physics
+        if phys is not None:
+            pre["physics"] = phys
         if self.camera.delta_applied:
             pre["camera_base_keys"] = [k.to_dict() for k in self.camera._base_keys]
-        doc_rate = _doc_rate(doc_text, sequence)
+        if self.objects:
+            doc_rate = _doc_rate(doc_text, sequence)
+        else:
+            try:
+                doc_rate = _doc_rate(doc_text, sequence)
+            except FileNotFoundError:
+                doc_rate = float(self.fps)
         if doc_rate != self.fps:
             pre["fps"] = float(self.fps)
         if (self._dur_frames() - 1) / self.fps != self.duration_s:
@@ -2640,6 +3697,10 @@ class World:
         }
         if objects:
             pre["objects"] = {oid: dict(rec) for oid, rec in objects.items()}
+        if not self.objects:
+            meta = dict(pre)
+            meta.pop("objects", None)
+            return meta
         # Loading the document on trial is most of what a save costs, and a save that changes
         # nothing asks for the same load again. What it loads as hangs on the text and on `pre`
         # alone: the load reads no object's file.
@@ -3224,7 +4285,25 @@ class World:
             duration = max(1, max(ends) - 1) / fps
         if "duration_s" in meta:
             duration = float(meta["duration_s"])
-        world = cls(size=parsed["size"] or (1280, 720), fps=fps, duration_s=duration, out_dir=out_dir)
+        frame = meta.get("frame") or "legacy_y_down"
+        phys = meta.get("physics")
+        world = cls(
+            size=parsed["size"] or (1280, 720),
+            fps=fps,
+            duration_s=duration,
+            out_dir=out_dir,
+            frame=frame,
+            clock_strata=meta.get("clock_strata"),
+            gravity=tuple(phys["gravity"]) if isinstance(phys, dict) and "gravity" in phys else None,
+            ground_y=phys.get("ground_y", 0.0) if isinstance(phys, dict) else 0.0,
+            substeps=phys.get("substeps") if isinstance(phys, dict) else None,
+        )
+        if isinstance(phys, dict):
+            world._has_physics = True
+            world._physics_domains = [dict(d) for d in (phys.get("domains") or ())]
+            world._physics_ports = [dict(p) for p in (phys.get("ports") or ())]
+            world._physics_sensors = [dict(s) for s in (phys.get("sensors") or ())]
+            world._physics_emitters = [dict(e) for e in (phys.get("emitters") or ())]
         base_keys = meta.get("camera_base_keys")
         if base_keys:
             world.camera = WorldCamera([CameraKey.from_dict(k) for k in base_keys], aspect=world.aspect)
@@ -4413,7 +5492,29 @@ def _warn_of_anchor(anchor: dict[str, Any] | None, base_dir: Path) -> None:
 
 
 # The heads of a sequence's world block's lines.
-_WORLD_BLOCK_HEADS = ("world", "camera", "light", "object", "key", "has", "said")
+_WORLD_BLOCK_HEADS = (
+    "world",
+    "camera",
+    "light",
+    "object",
+    "key",
+    "has",
+    "said",
+    "physics",
+    "body",
+    "fracture",
+    "cloth",
+    "tet_fem",
+    "mpm",
+    "fluid",
+    "articulation",
+    "rod",
+    "cavity",
+    "chip",
+    "port",
+    "sensor",
+    "emitter",
+)
 
 # What an anchor kept of an object, by its stash: the numbers of a material and of physics.
 _STASHED = {"material": ("roughness", "metallic", "emissive"), "physics": ("mass", "restitution", "friction")}
@@ -4507,6 +5608,12 @@ def _world_of_meta(meta: dict[str, Any]) -> dict[str, Any] | None:
     if not meta:
         return None
     world: dict[str, Any] = {}
+    if meta.get("frame") == "metric_y_up":
+        world["frame"] = "metric_y_up"
+    if meta.get("clock_strata") is not None:
+        world["clock_strata"] = dict(meta["clock_strata"])
+    if meta.get("physics") is not None:
+        world["physics"] = dict(meta["physics"])
     if "fps" in meta:
         world["fps"] = float(meta["fps"])
     if "duration_s" in meta:
@@ -4575,6 +5682,12 @@ def _meta_of_world(world: dict[str, Any] | None) -> dict[str, Any]:
     if not world:
         return {}
     meta: dict[str, Any] = {}
+    if world.get("frame") is not None:
+        meta["frame"] = _normalize_frame(str(world["frame"]))
+    if world.get("clock_strata") is not None:
+        meta["clock_strata"] = dict(world["clock_strata"])
+    if world.get("physics") is not None:
+        meta["physics"] = dict(world["physics"])
     if world.get("fps") is not None:
         meta["fps"] = float(world["fps"])
     if world.get("seconds") is not None:
@@ -4905,15 +6018,262 @@ def _clips_of_view(
                 "track_enabled": bool(track.get("enabled", True)),
             }
             clip_order.append(clip["id"])
+    world_dict = dict(chosen.get("world") or {})
+    extras = _extract_world_extras_from_lines(view, str(chosen["id"]))
+    for key, val in extras.items():
+        world_dict.setdefault(key, val)
     return {
         "rate": rate,
         "size": (int(chosen["width"]), int(chosen["height"])),
         "duration_s": float(chosen.get("duration") or 0.0),
         "clips": clips,
         "clip_order": clip_order,
-        "world": chosen.get("world") or None,
+        "world": world_dict or None,
         "legacy_anchor": chosen.get("legacyAnchor"),
     }
+
+
+def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[str, Any]:
+    """Parse `frame=`, `strata=`, and `physics` block lines for `seq_id` from `kerf check --view`'s lexed lines."""
+    extras: dict[str, Any] = {}
+    in_seq = False
+    in_world = False
+    in_physics = False
+    phys: dict[str, Any] | None = None
+
+    def _fcsv(text: str) -> list[float]:
+        return [float(p) for p in text.split(",") if p.strip()]
+
+    def _icsv(text: str) -> list[int]:
+        return [int(p) for p in text.split(",") if p.strip()]
+
+    for words in view.get("lines") or []:
+        if not words:
+            continue
+        bare = [said for key, said in words if key is None]
+        kv = {key: said for key, said in words if key is not None}
+        head = bare[0] if bare else None
+        if head == "sequence":
+            in_seq = len(bare) >= 2 and bare[1] == seq_id
+            in_world = False
+            in_physics = False
+            continue
+        if not in_seq:
+            continue
+        if head in ("track", "bus", "tempo", "warp", "marker", "link", "attach", "media", "step", "project"):
+            in_world = False
+            in_physics = False
+            continue
+        if head == "world":
+            in_world = True
+            in_physics = False
+            if "frame" in kv:
+                extras["frame"] = _normalize_frame(kv["frame"])
+            if "strata" in kv:
+                parts = _icsv(kv["strata"])
+                if len(parts) in (3, 4):
+                    cs: dict[str, Any] = {
+                        "optical_hz": parts[0],
+                        "macro_hz": parts[1],
+                        "acoustic_hz": parts[2],
+                    }
+                    if len(parts) == 4:
+                        cs["micro_hz"] = parts[3]
+                    extras["clock_strata"] = cs
+            continue
+        if not in_world:
+            continue
+        if head in ("camera", "light", "object", "key", "has", "said"):
+            in_physics = False
+            continue
+        if head == "physics":
+            in_physics = True
+            phys = {
+                "gravity": _fcsv(kv["gravity"]) if "gravity" in kv else [0.0, -9.81, 0.0],
+                "ground_y": float(kv["ground"]) if "ground" in kv else None,
+                "substeps": max(1, int(kv.get("substeps", 4))),
+                "domains": [],
+                "ports": [],
+                "sensors": [],
+                "emitters": [],
+            }
+            extras["physics"] = phys
+            continue
+        if not in_physics or phys is None or len(bare) < 2:
+            continue
+        eid = bare[1]
+        if head == "body":
+            phys["domains"].append(
+                {
+                    "kind": "body",
+                    "id": eid,
+                    "pos": _fcsv(kv.get("pos", "0,0,0")),
+                    "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
+                    "vel": _fcsv(kv.get("vel", "0,0,0")),
+                    "omega": _fcsv(kv.get("omega", "0,0,0")),
+                    "mass": float(kv.get("mass", 1.0)),
+                    "restitution": float(kv.get("restitution", 0.2)),
+                    "friction": float(kv.get("friction", 0.5)),
+                    "shape": kv.get("shape", "box:0.1,0.1,0.1"),
+                    "color": _fcsv(kv.get("color", "0.75,0.35,0.22")),
+                    "is_static": kv.get("static", "false") == "true",
+                }
+            )
+        elif head == "fracture":
+            phys["domains"].append(
+                {
+                    "kind": "fracture",
+                    "id": eid,
+                    "density": float(kv.get("density", 2400.0)),
+                    "glue": float(kv.get("glue", 50.0)),
+                    "restitution": float(kv.get("restitution", 0.2)),
+                    "friction": float(kv.get("friction", 0.5)),
+                    "graph": json.loads(kv["graph"]) if "graph" in kv else {},
+                }
+            )
+        elif head == "cloth":
+            phys["domains"].append(
+                {
+                    "kind": "cloth",
+                    "id": eid,
+                    "stretch": float(kv.get("stretch", 10.0)),
+                    "bend": float(kv.get("bend", 0.1)),
+                    "damping": float(kv.get("damping", 0.02)),
+                    "ipc": kv.get("ipc", "false") == "true",
+                    "pins": _icsv(kv["pins"]) if kv.get("pins") else [],
+                    "graph": json.loads(kv["graph"]) if "graph" in kv else {},
+                }
+            )
+        elif head == "tet_fem":
+            phys["domains"].append(
+                {
+                    "kind": "tet_fem",
+                    "id": eid,
+                    "youngs": float(kv.get("youngs", 5000.0)),
+                    "poisson": float(kv.get("poisson", 0.3)),
+                    "density": float(kv.get("density", 1000.0)),
+                    "graph": json.loads(kv["graph"]) if "graph" in kv else {},
+                }
+            )
+        elif head == "mpm":
+            entry: dict[str, Any] = {
+                "kind": "mpm",
+                "id": eid,
+                "material": kv.get("material", "liquid:300,3,0.04"),
+                "dims": _icsv(kv.get("dims", "16,16,16")),
+                "voxel": float(kv.get("voxel", 0.1)),
+                "origin": _fcsv(kv.get("origin", "0,0,0")),
+                "density": float(kv.get("density", 1000.0)),
+                "graph": json.loads(kv["graph"]) if "graph" in kv else {},
+            }
+            if "wrangle" in kv:
+                entry["wrangle"] = kv["wrangle"]
+            phys["domains"].append(entry)
+        elif head == "fluid":
+            entry = {
+                "kind": "fluid",
+                "id": eid,
+                "dims": _icsv(kv.get("dims", "16,16,16")),
+                "voxel": float(kv.get("voxel", 0.1)),
+                "origin": _fcsv(kv.get("origin", "0,0,0")),
+                "buoyancy": float(kv.get("buoyancy", 1.5)),
+                "vorticity": float(kv.get("vorticity", 0.2)),
+            }
+            if "wrangle" in kv:
+                entry["wrangle"] = kv["wrangle"]
+            phys["domains"].append(entry)
+        elif head == "articulation":
+            entry = {
+                "kind": "articulation",
+                "id": eid,
+                "pos": _fcsv(kv.get("pos", "0,0,0")),
+                "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
+                "q0": _fcsv(kv["q0"]) if kv.get("q0") else [],
+            }
+            if "urdf" in kv:
+                entry["urdf"] = kv["urdf"]
+            phys["domains"].append(entry)
+        elif head == "rod":
+            pts_raw = kv.get("points", "")
+            pts = [_fcsv(p) for p in pts_raw.split(";") if p.strip()]
+            phys["domains"].append(
+                {
+                    "kind": "rod",
+                    "id": eid,
+                    "points": pts,
+                    "radius": float(kv.get("radius", 0.01)),
+                    "density": float(kv.get("density", 1200.0)),
+                    "stretch": float(kv.get("stretch", 1e-4)),
+                    "bend": float(kv.get("bend", 1e-3)),
+                    "twist": float(kv.get("twist", 1e-3)),
+                }
+            )
+        elif head == "cavity":
+            phys["domains"].append(
+                {
+                    "kind": "cavity",
+                    "id": eid,
+                    "dims": _icsv(kv.get("dims", "8,8,8")),
+                    "voxel": float(kv.get("voxel", 0.25)),
+                    "origin": _fcsv(kv.get("origin", "0,0,0")),
+                    "c": float(kv.get("c", 343.0)),
+                    "rho": float(kv.get("rho", 1.225)),
+                }
+            )
+        elif head == "chip":
+            phys["domains"].append(
+                {
+                    "kind": "chip",
+                    "id": eid,
+                    "mask": int(kv.get("mask", 0)),
+                    "dims": _icsv(kv.get("dims", "8,8,8")),
+                    "voxel": float(kv.get("voxel", 1e-4)),
+                    "origin": _fcsv(kv.get("origin", "0,0,0")),
+                }
+            )
+        elif head == "port":
+            entry = {
+                "id": eid,
+                "a": kv.get("a", ""),
+                "b": kv.get("b", ""),
+                "kind": kv.get("kind", "mechanical"),
+                "z0": float(kv.get("z0", 1.0)),
+            }
+            if "substeps" in kv:
+                entry["substeps"] = int(kv["substeps"])
+            phys["ports"].append(entry)
+        elif head == "sensor":
+            entry = {
+                "id": eid,
+                "kind": kv.get("kind", "camera"),
+                "pos": _fcsv(kv.get("pos", "0,0,0")),
+                "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
+            }
+            if "mount" in kv:
+                entry["mount"] = kv["mount"]
+            if "size" in kv:
+                wh = _icsv(kv["size"])
+                if len(wh) == 2:
+                    entry["width"], entry["height"] = wh[0], wh[1]
+            if "fov" in kv:
+                entry["fov"] = float(kv["fov"])
+            phys["sensors"].append(entry)
+        elif head == "emitter":
+            entry = {
+                "id": eid,
+                "kind": kv.get("kind", "acoustic_source"),
+                "pos": _fcsv(kv.get("pos", "0,0,0")),
+                "vel": _fcsv(kv.get("vel", "0,0,0")),
+                "intensity": float(kv.get("intensity", 1.0)),
+            }
+            if "radius" in kv:
+                entry["radius"] = float(kv["radius"])
+            if "freq" in kv:
+                entry["freq"] = float(kv["freq"])
+            phys["emitters"].append(entry)
+    return extras
+
+
 
 
 # ---------------------------------------------------------------------------

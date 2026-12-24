@@ -26,6 +26,7 @@ use kerf_world::backend::{AvbdSurfaceConfig, GpuMpmHandle, SimGpuBackend, VbdSur
 
 use aov::{convert_mpm_material, convert_solid_to_gpu};
 pub use aov::{last_mpm_fallback_reason, MpmGpuFallbackReason};
+pub(crate) use aov::{rasterize_env_scene_aovs, shade_env_surface_aovs};
 
 #[inline]
 fn unpack_gpu_reaction(r: GpuSolidReaction) -> SolidReaction {
@@ -854,7 +855,7 @@ pub fn wgpu_sim_backend() -> Arc<dyn SimGpuBackend> {
 mod aov;
 pub(crate) use aov::LightOnGpu;
 #[cfg(test)]
-use aov::{env_norm3, pack_env_scene_tris, shade_env_surface_aovs};
+use aov::{env_norm3, pack_env_scene_tris};
 pub use aov::{wgpu_aov_render_backend, WgpuAovRenderBackend};
 
 #[cfg(test)]

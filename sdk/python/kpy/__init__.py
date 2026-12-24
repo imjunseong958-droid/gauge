@@ -1,17 +1,20 @@
 """`kpy` — Kerf Python authoring SDK for Industrial Kerf.
 
-Author timelines, procedural PBR `.glb` 3D scenes (`Scene3D`), 4D worlds (`World`),
-E-Graph-fused programmable kernels & transitions (`Kernel`, `Transition`), native
-Rust vision/camera solvers (`kpy.solve`), and Posterior v2 packets (`kpy.posterior`) in standard
-Python, compiling deterministically into canonical `.kerf` IR executed by Kerf's native
-Rust/WGPU engine.
+Author unified 4D worlds (`World`, `Collider`, `MpmMaterial`, `ClockStrata`), timelines
+(`Project`, `Sequence`), procedural PBR `.glb` 3D scenes (`Scene3D`), Houdini-style SOP/VDB
+geometry (`Geo`), closed-loop Physical AI environments (`KerfEnv`, `KerfVecEnv`), E-Graph-fused
+programmable kernels & transitions (`Kernel`, `Transition`), procedural SFX (`kpy.sfx`),
+pure-code physical-modeling music (`kpy.music`), and native Rust vision/camera solvers
+(`kpy.solve`) in standard Python, compiling deterministically into canonical `.kerf` IR
+executed by Kerf's native Rust/WGPU engine.
 """
 
 from __future__ import annotations
 
 import importlib
+from typing import Any
 
-_LAZY_SUBMODULES = frozenset({"env", "music", "posterior", "sfx", "sim", "solve"})
+_LAZY_SUBMODULES = frozenset({"env", "music", "sfx", "solve"})
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # contract
@@ -20,10 +23,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "KerfError": (".contract", "KerfError"),
     "__version__": (".contract", "__version__"),
     "engine_contract": (".contract", "engine_contract"),
-    # sfx (always-on procedural physics & transition SFX, zero external plugin exposure)
-    "AcousticEmitter": (".sfx", "AcousticEmitter"),
-    "AcousticListener": (".sfx", "AcousticListener"),
-    "AcousticWall": (".sfx", "AcousticWall"),
+    # sfx (always-on procedural timeline SFX)
     "SfxDownlifter": (".sfx", "SfxDownlifter"),
     "SfxFire": (".sfx", "SfxFire"),
     "SfxImpact": (".sfx", "SfxImpact"),
@@ -31,52 +31,15 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SfxWhoosh": (".sfx", "SfxWhoosh"),
     "SfxWind": (".sfx", "SfxWind"),
     "render_sfx": (".sfx", "render_sfx"),
-    "render_spatial_sfx": (".sfx", "render_spatial_sfx"),
-    # env (Closed-loop Physical AI Env & Headless Dataset Exporter)
-    "DiffusionGuide": (".env", "DiffusionGuide"),
+    # env (pure runtime closed-loop Physical AI environments instantiated via World.to_env / to_vec_env)
     "DomainRandomization": (".env", "DomainRandomization"),
-    "EnvAcousticEmitter": (".env", "EnvAcousticEmitter"),
-    "EnvCamera": (".env", "EnvCamera"),
-    "EnvProp": (".env", "EnvProp"),
-    "ForceTorqueSensor": (".env", "ForceTorqueSensor"),
-    "ImuSensor": (".env", "ImuSensor"),
     "KerfEnv": (".env", "KerfEnv"),
     "KerfVecEnv": (".env", "KerfVecEnv"),
-    "LidarSensor": (".env", "LidarSensor"),
-    "TactileSensor": (".env", "TactileSensor"),
     "VecShmViews": (".env", "VecShmViews"),
-    "export_dataset": (".env", "export_dataset"),
-    "stereo_camera_pair": (".env", "stereo_camera_pair"),
     # geo (Houdini-style procedural SOPs, SparseSdf VDB, Geometry Wrangle)
     "FractureConstraint": (".geo", "FractureConstraint"),
     "Geo": (".geo", "Geo"),
     "GeoReport": (".geo", "GeoReport"),
-    # sim (Houdini-style DOPs & Bi-Level Differentiable 4D Inverse Design)
-    "BreakEvent": (".sim", "BreakEvent"),
-    "CoupledSolid": (".sim", "CoupledSolid"),
-    "FluidEmitter": (".sim", "FluidEmitter"),
-    "InverseDesignReport": (".sim", "InverseDesignReport"),
-    "InversePhysics": (".sim", "InversePhysics"),
-    "IpcPlane": (".sim", "IpcPlane"),
-    "IpcSphere": (".sim", "IpcSphere"),
-    "LandmarkTarget": (".sim", "LandmarkTarget"),
-    "MpmLiquid": (".sim", "MpmLiquid"),
-    "MpmNeoHookean": (".sim", "MpmNeoHookean"),
-    "MpmSnow": (".sim", "MpmSnow"),
-    "PhsBody": (".sim", "PhsBody"),
-    "PhsPort": (".sim", "PhsPort"),
-    "ShardImpulse": (".sim", "ShardImpulse"),
-    "SimReport": (".sim", "SimReport"),
-    "VolumeRender": (".sim", "VolumeRender"),
-    "optimize_wrangle_design": (".sim", "optimize_wrangle_design"),
-    "simulate_articulation": (".sim", "simulate_articulation"),
-    "simulate_coupled": (".sim", "simulate_coupled"),
-    "simulate_fluid": (".sim", "simulate_fluid"),
-    "simulate_fracture": (".sim", "simulate_fracture"),
-    "simulate_ipc": (".sim", "simulate_ipc"),
-    "simulate_mpm": (".sim", "simulate_mpm"),
-    "simulate_port_hamiltonian": (".sim", "simulate_port_hamiltonian"),
-    "simulate_rod": (".sim", "simulate_rod"),
     # glb
     "GlbDocument": (".glb", "GlbDocument"),
     "Material": (".glb", "Material"),
@@ -122,9 +85,19 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "extract_foreground_mask": (".vision", "extract_foreground_mask"),
     "extract_instance_crop": (".vision", "extract_instance_crop"),
     "show_image": (".vision", "show_image"),
-    # world
+    # world (Layer-1 canonical 4D World + Exterior-GENERIC PhysicsSystem)
     "SE3": (".world", "SE3"),
     "CameraKey": (".world", "CameraKey"),
+    "ClockStrata": (".world", "ClockStrata"),
+    "Collider": (".world", "Collider"),
+    "InverseDesignReport": (".world", "InverseDesignReport"),
+    "MpmLiquid": (".world", "MpmLiquid"),
+    "MpmMaterial": (".world", "MpmMaterial"),
+    "MpmMetal": (".world", "MpmMetal"),
+    "MpmNeoHookean": (".world", "MpmNeoHookean"),
+    "MpmSand": (".world", "MpmSand"),
+    "MpmSnow": (".world", "MpmSnow"),
+    "SimReport": (".world", "SimReport"),
     "World": (".world", "World"),
     "WorldCamera": (".world", "WorldCamera"),
     "WorldLight": (".world", "WorldLight"),
@@ -134,49 +107,35 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 __all__ = [
     "__version__",
     "engine_contract",
-    "AcousticEmitter",
-    "AcousticListener",
-    "AcousticWall",
     "AudioKernel",
     "BLEND_MODES",
-    "BreakEvent",
     "CameraKey",
     "CLI_CONTRACT",
     "ClipRef",
+    "ClockStrata",
+    "Collider",
     "ContractMismatch",
-    "CoupledSolid",
-    "DiffusionGuide",
     "DocumentError",
     "DomainRandomization",
     "EngineUnavailable",
-    "EnvAcousticEmitter",
-    "EnvCamera",
-    "EnvProp",
-    "FluidEmitter",
-    "ForceTorqueSensor",
     "FractureConstraint",
     "Geo",
     "GeoReport",
     "GlbDocument",
-    "ImuSensor",
     "InverseDesignReport",
-    "InversePhysics",
-    "IpcPlane",
-    "IpcSphere",
     "KERNEL_DOMAINS",
     "KERNEL_OPS",
     "KerfEnv",
     "KerfVecEnv",
     "Kernel",
     "KerfError",
-    "LandmarkTarget",
-    "LidarSensor",
     "Material",
     "MpmLiquid",
+    "MpmMaterial",
+    "MpmMetal",
     "MpmNeoHookean",
+    "MpmSand",
     "MpmSnow",
-    "PhsBody",
-    "PhsPort",
     "Project",
     "ProjectedTextures",
     "SE3",
@@ -186,25 +145,8 @@ __all__ = [
     "SfxRiser",
     "SfxWhoosh",
     "SfxWind",
-    "ShardImpulse",
     "SimReport",
     "STDLIB_ALL",
-    "TactileSensor",
-    "VecShmViews",
-    "VolumeRender",
-    "export_dataset",
-    "optimize_wrangle_design",
-    "sfx",
-    "sim",
-    "simulate_articulation",
-    "simulate_coupled",
-    "simulate_fluid",
-    "simulate_fracture",
-    "simulate_ipc",
-    "simulate_mpm",
-    "simulate_port_hamiltonian",
-    "simulate_rod",
-    "stereo_camera_pair",
     "STDLIB_EFFECTS",
     "STDLIB_FX",
     "STDLIB_OPTICS",
@@ -213,6 +155,7 @@ __all__ = [
     "Scene3D",
     "Sequence",
     "Transition",
+    "VecShmViews",
     "VdtmRender",
     "World",
     "WorldCamera",
@@ -220,22 +163,19 @@ __all__ = [
     "WorldObject",
     "analyze_video_beats_and_cuts",
     "compile_check",
+    "env",
     "extract_foreground_mask",
     "extract_instance_crop",
     "gltf_to_world",
     "look",
-    "env",
     "music",
-    "posterior",
     "project_mesh_textures",
     "read_glb",
     "read_project",
     "render_sfx",
-    "render_spatial_sfx",
     "render_vdtm_view",
     "sfx",
     "show_image",
-    "sim",
     "solve",
     "tex_checker",
     "tex_concrete",
@@ -265,4 +205,3 @@ def __getattr__(name: str) -> Any:
 
 def __dir__() -> list[str]:
     return sorted(set(globals()) | set(__all__))
-

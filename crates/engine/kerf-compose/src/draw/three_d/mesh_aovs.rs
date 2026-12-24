@@ -90,7 +90,7 @@ impl Drawing {
             let aovs = frame.vis_emit_aovs(&binned, Some(&packed.canonical), &camera)?;
             frame.read_surface_aovs(&aovs)
         };
-        let pixels = (!packed.tris.is_empty())
+        let mut pixels = (!packed.tris.is_empty())
             .then(on_gpu)
             .flatten()
             .unwrap_or_else(|| {
@@ -104,6 +104,46 @@ impl Drawing {
                 let vis = zbuf::visibility(&tris, size);
                 zbuf::surface_aovs(&tris, Some(&packed.canonical), &vis, size, &camera)
             });
+        if let Some(env_arc) = sequence.env_cache.as_ref() {
+            let world_at = sequence
+                .warp
+                .as_ref()
+                .map_or(at, |w| w.eval(at).max(Time::ZERO));
+            let sample = {
+                let mut cache = env_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.sample_frame(world_at)
+            };
+            if let Some(sample) = sample {
+                let cam =
+                    physics::env_cache::resolve_env_camera(sequence, &sample, at, self.step, size);
+                let env_aovs =
+                    physics::env_cache::render_sim_env_surface_aovs(&sample, cam, size, self.gpu());
+                if packed.tris.is_empty() {
+                    pixels = env_aovs;
+                } else {
+                    let stride = zbuf::SURFACE_AOV_WORDS;
+                    let n = size.0 * size.1;
+                    for i in 0..n {
+                        let base = i * stride;
+                        let cur_tri = pixels.words[base + 12];
+                        let env_tri = env_aovs.words[base + 12];
+                        if env_tri == zbuf::VIS_EMPTY {
+                            continue;
+                        }
+                        let cur_d = f32::from_bits(pixels.words[base]);
+                        let env_d = f32::from_bits(env_aovs.words[base]);
+                        if cur_tri == zbuf::VIS_EMPTY
+                            || (env_d.is_finite() && (!cur_d.is_finite() || env_d < cur_d))
+                        {
+                            pixels.words[base..base + stride]
+                                .copy_from_slice(&env_aovs.words[base..base + stride]);
+                        }
+                    }
+                }
+            }
+        }
         crate::MeshAovs { pixels, clips }
     }
 }

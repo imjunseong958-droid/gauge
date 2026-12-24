@@ -1358,7 +1358,12 @@ impl Drawing {
                     .then_some(self.step),
                 binned: HashMap::new(),
             });
-        let mut canvas = frame.clear(w as u32, h as u32);
+        let mut canvas =
+            if let Some(env_img) = self.draw_sim_env_frame(plan, at, (w, h), Some(frame.gpu())) {
+                frame.image(&env_img)
+            } else {
+                frame.clear(w as u32, h as u32)
+            };
         let tracks = self.in_order(plan, at, scale, angle);
         let in_depth = tracks.iter().any(|track| {
             track

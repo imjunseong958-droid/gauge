@@ -12,9 +12,9 @@ use kerf_model::world::{
 };
 
 use super::{
-    ActionMode, CoupledClothSpec, CoupledFluidSpec, CoupledMpmSpec, CoupledRodSpec,
-    DiffusionMetadata, EnvAcousticEmitterSpec, EnvCameraSpec, EnvPropSpec, EnvSpec, PropShapeSpec,
-    SimEnv,
+    eval_geo_graph, sync_env_arena_snapshot, ActionMode, CoupledClothSpec, CoupledFluidSpec,
+    CoupledMpmSpec, CoupledRodSpec, DiffusionMetadata, EnvAcousticEmitterSpec, EnvCameraSpec,
+    EnvPropSpec, EnvSpec, PropShapeSpec, SensorSuiteSpec, SimEnv,
 };
 use crate::sim_graph::{
     FluidAdvectionSpec, FluidEmitterSpec, FluidTurbulenceSpec, MpmIntegratorSpec, MpmMaterialSpec,
@@ -130,6 +130,7 @@ impl EnvSpec {
         let mut initial_q = Vec::new();
         let mut props = Vec::new();
         let mut cameras = Vec::new();
+        let mut sensors = SensorSuiteSpec::default();
         let mut acoustic_emitters = Vec::new();
         let mut fluid_emitters = Vec::new();
         let mut mpm = None;
@@ -150,6 +151,7 @@ impl EnvSpec {
                 let pos = lift_pt(emitter.position);
                 match emitter.kind {
                     EmitterKind::AcousticSource => {
+                        record_foley = true;
                         acoustic_emitters.push(EnvAcousticEmitterSpec {
                             id: emitter.id.clone(),
                             position: pos,
@@ -197,10 +199,8 @@ impl EnvSpec {
                         is_static,
                         ..
                     } => {
-                        if *is_static {
-                            if let ColliderDecl::Plane { normal, offset } = *collider
-                                && normal[1].abs() > 0.85
-                            {
+                        if let ColliderDecl::Plane { normal, offset } = *collider {
+                            if *is_static && normal[1].abs() > 0.85 {
                                 ground_y = offset / normal[1];
                             }
                             continue;
@@ -220,14 +220,14 @@ impl EnvSpec {
                             } => PropShapeSpec::Box {
                                 half_extents: [outer_radius, 0.5 * height, outer_radius],
                             },
-                            ColliderDecl::Plane { .. } => continue,
+                            ColliderDecl::Plane { .. } => unreachable!(),
                         };
                         let lifted = lift_se3(*pose);
                         props.push(EnvPropSpec {
                             name: id.clone(),
                             entity_id: 1000 + idx as u32,
                             shape,
-                            mass: (*mass).max(1e-3),
+                            mass: if *is_static { 0.0 } else { (*mass).max(1e-3) },
                             initial_pos: lifted.trans,
                             color: [
                                 f64::from(color[0]),
@@ -360,14 +360,37 @@ impl EnvSpec {
                             mesh_graph = Some(graph.clone());
                         }
                         record_foley = true;
+                        let (center, half_extents) = eval_geo_graph(graph)
+                            .ok()
+                            .and_then(|res| {
+                                let pts = &res.geo.positions;
+                                if pts.is_empty() {
+                                    return None;
+                                }
+                                let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                                for &p in pts {
+                                    for a in 0..3 {
+                                        lo[a] = lo[a].min(p[a]);
+                                        hi[a] = hi[a].max(p[a]);
+                                    }
+                                }
+                                let c = [0, 1, 2].map(|a| 0.5 * (lo[a] + hi[a]));
+                                let he = [0, 1, 2].map(|a| (0.5 * (hi[a] - lo[a])).max(0.02));
+                                Some((c, he))
+                            })
+                            .unwrap_or(([0.0, ground_y + 0.5, 0.0], [0.15, 0.15, 0.15]));
+                        let vol =
+                            (8.0 * half_extents[0] * half_extents[1] * half_extents[2]).max(1e-4);
                         props.push(EnvPropSpec {
                             name: id.clone(),
                             entity_id: 1000 + idx as u32,
-                            shape: PropShapeSpec::Box {
-                                half_extents: [0.15, 0.15, 0.15],
-                            },
-                            mass: (*density * 0.027).max(0.1),
-                            initial_pos: [0.0, ground_y + 0.5, 0.0],
+                            shape: PropShapeSpec::Box { half_extents },
+                            mass: (*density * vol).max(0.1),
+                            initial_pos: [
+                                center[0],
+                                center[1].max(ground_y + half_extents[1]),
+                                center[2],
+                            ],
                             color: [0.65, 0.62, 0.58],
                             friction: *friction,
                             restitution: *restitution,
@@ -408,24 +431,96 @@ impl EnvSpec {
                 }
             }
 
+            // Resolve optional URDF joint names so mounted sensors bind to the right link index.
+            let joint_names: Vec<String> = urdf_xml
+                .as_deref()
+                .and_then(|xml| kerf_interchange::urdf::read_urdf(xml).ok())
+                .map(|r| r.skeleton.joints.into_iter().map(|j| j.name).collect())
+                .unwrap_or_default();
+            let resolve_mount_link = |mount: Option<&str>| -> Option<usize> {
+                let name = mount?;
+                joint_names
+                    .iter()
+                    .position(|jn| jn == name)
+                    .or_else(|| name.parse::<usize>().ok())
+                    .or_else(|| (!joint_names.is_empty()).then_some(joint_names.len() - 1))
+            };
+
             for sensor in &phys.sensors {
-                if sensor.kind == SensorKind::Camera {
-                    let pose = lift_se3(sensor.pose);
-                    let fwd = pose.rot.rotate_vec([0.0, 0.0, 1.0]);
-                    cameras.push(EnvCameraSpec {
-                        name: sensor.id.clone(),
-                        width: sensor.width.unwrap_or(64),
-                        height: sensor.height.unwrap_or(64),
-                        fov_y_deg: sensor.fov_y_deg.unwrap_or(50.0),
-                        eye: pose.trans,
-                        target: [
-                            pose.trans[0] + fwd[0],
-                            pose.trans[1] + fwd[1],
-                            pose.trans[2] + fwd[2],
-                        ],
-                        mount_link: None,
-                        mount_offset: Se3::IDENTITY,
-                    });
+                let pose = lift_se3(sensor.pose);
+                let mount_link = resolve_mount_link(sensor.mount_domain.as_deref());
+                match sensor.kind {
+                    SensorKind::Camera => {
+                        let fwd = pose.rot.rotate_vec([0.0, 0.0, -1.0]);
+                        cameras.push(EnvCameraSpec {
+                            name: sensor.id.clone(),
+                            width: sensor.width.unwrap_or(64),
+                            height: sensor.height.unwrap_or(64),
+                            fov_y_deg: sensor.fov_y_deg.unwrap_or(50.0),
+                            eye: pose.trans,
+                            target: [
+                                pose.trans[0] + fwd[0],
+                                pose.trans[1] + fwd[1],
+                                pose.trans[2] + fwd[2],
+                            ],
+                            mount_link,
+                            mount_offset: if mount_link.is_some() {
+                                pose
+                            } else {
+                                Se3::IDENTITY
+                            },
+                        });
+                    }
+                    SensorKind::Lidar => {
+                        sensors.lidars.push(kerf_sim::sensors::LidarSpec {
+                            name: sensor.id.clone(),
+                            mount_link,
+                            pose,
+                            h_beams: sensor.width.unwrap_or(64).max(1) as usize,
+                            v_beams: sensor.height.unwrap_or(16).max(1) as usize,
+                            h_fov_deg: sensor.fov_y_deg.unwrap_or(120.0),
+                            v_fov_deg: [-15.0, 15.0],
+                            min_range: 0.05,
+                            max_range: 20.0,
+                            range_noise_std: 0.0,
+                        });
+                    }
+                    SensorKind::ForceTorque => {
+                        sensors
+                            .force_torque
+                            .push(kerf_sim::sensors::ForceTorqueSpec {
+                                name: sensor.id.clone(),
+                                link_index: mount_link.unwrap_or(0),
+                                local_pose: pose,
+                                force_noise_std: 0.0,
+                                torque_noise_std: 0.0,
+                            });
+                    }
+                    SensorKind::Tactile => {
+                        sensors.tactile.push(kerf_sim::sensors::TactileArraySpec {
+                            name: sensor.id.clone(),
+                            link_index: mount_link.unwrap_or(0),
+                            local_pose: pose,
+                            rows: sensor.height.unwrap_or(4).max(1) as usize,
+                            cols: sensor.width.unwrap_or(4).max(1) as usize,
+                            size: [0.04, 0.04],
+                            kernel_sigma: 0.02,
+                        });
+                    }
+                    SensorKind::Imu => {
+                        sensors.imus.push(kerf_sim::sensors::ImuSpec {
+                            name: sensor.id.clone(),
+                            link_index: mount_link.unwrap_or(0),
+                            local_pose: pose,
+                            accel_noise_std: 0.0,
+                            gyro_noise_std: 0.0,
+                            accel_bias_walk: 0.0,
+                            gyro_bias_walk: 0.0,
+                        });
+                    }
+                    SensorKind::AcousticMic => {
+                        record_foley = true;
+                    }
                 }
             }
         }
@@ -477,7 +572,7 @@ impl EnvSpec {
             ambient: [0.14, 0.16, 0.20],
             goal_pos: None,
             diffusion: DiffusionMetadata::default(),
-            sensors: Default::default(),
+            sensors,
             record_foley,
             foley_material: "concrete".to_owned(),
             mpm,
@@ -491,6 +586,17 @@ impl EnvSpec {
             loop_constraints: Vec::new(),
             transport: Default::default(),
         }
+    }
+
+    /// Deterministic 64-bit FNV-1a content digest of this [`EnvSpec`] for timeline cache keying.
+    pub fn content_digest(&self) -> u64 {
+        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
     }
 }
 
@@ -507,6 +613,43 @@ impl SimEnv {
         let mut env = Self::new(spec)?;
         let _ = env.reset(seed, None)?;
         Ok(env)
+    }
+
+    /// Extract active sparse volumetric fields from coupled fluid `(density, temperature)` and
+    /// MPM continuum `density` for unified volumetric raymarching in `kerf-compose`.
+    pub fn extract_volume_fields(
+        &self,
+    ) -> (
+        Option<(kerf_geom::vdb::SparseVolume, kerf_geom::vdb::SparseVolume)>,
+        Option<kerf_geom::vdb::SparseVolume>,
+    ) {
+        let Some(mp) = self.multiphysics.as_ref() else {
+            return (None, None);
+        };
+        let fluid = mp.fluid.as_ref().and_then(|f| {
+            let (rho, temp) = f.extract_sparse_volumes(1e-3);
+            (rho.active_block_count() > 0 || temp.active_block_count() > 0).then_some((rho, temp))
+        });
+        let mpm = mp.mpm.as_ref().and_then(|m| {
+            let rho = m.extract_density_volume();
+            (rho.active_block_count() > 0).then_some(rho)
+        });
+        (fluid, mpm)
+    }
+
+    /// Snapshot this environment into a unified 6-buffer [`kerf_sim::WorldArena`].
+    pub fn arena_snapshot(&self) -> kerf_sim::WorldArena {
+        sync_env_arena_snapshot(self)
+    }
+
+    /// Effective directional light direction (after any domain randomization draw).
+    pub fn active_light_dir(&self) -> [f64; 3] {
+        self.light_dir
+    }
+
+    /// Effective directional light intensity scale (after any domain randomization draw).
+    pub fn active_light_intensity(&self) -> f64 {
+        self.light_intensity
     }
 }
 

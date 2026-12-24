@@ -234,6 +234,12 @@ impl Planned {
             None => obs_duration,
         };
         let mut events = Vec::new();
+        if let Some(env_arc) = plan.env_cache.as_ref() {
+            let mut cache = env_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            events.extend(cache.foley_events_up_to(world_duration));
+        }
         if let Some(phys_arc) = plan.physics.as_ref() {
             let mut phys = phys_arc
                 .lock()
@@ -262,9 +268,16 @@ impl Planned {
     }
 
     /// Snapshot the top sequence's unified 6-buffer OpenCL/GPU-ready [`kerf_sim::WorldArena`]
-    /// at `at` from its shared Merkle-cached [`kerf_sim::MultiphysicsTimeline`].
+    /// at `at` from its shared Layer-1 [`SimEnvTimelineCache`] (when declared) or Merkle-cached
+    /// [`kerf_sim::MultiphysicsTimeline`].
     pub(crate) fn physics_arena_at(&self, at: Time) -> Option<kerf_sim::WorldArena> {
         let sequence = self.sequences.first()?;
+        if let Some(env_arc) = sequence.env_cache.as_ref() {
+            let mut cache = env_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return cache.arena_at(at);
+        }
         let world = sequence.physics.as_ref()?;
         let shared = world
             .lock()
@@ -305,13 +318,12 @@ impl Planned {
         Option<Arc<kerf_audio::AcousticTransferProvider>>,
         Option<u64>,
     ) {
-        let mut scenes: HashMap<
-            String,
-            (
-                Arc<three_d::physics::SequenceAcousticScene>,
-                Option<kerf_model::TimeWarp>,
-            ),
-        > = HashMap::new();
+        enum AcousticBackdrop {
+            SimEnv(Arc<std::sync::Mutex<three_d::physics::env_cache::SimEnvTimelineCache>>),
+            Legacy(Arc<three_d::physics::SequenceAcousticScene>),
+        }
+        let mut scenes: HashMap<String, (AcousticBackdrop, Option<kerf_model::TimeWarp>)> =
+            HashMap::new();
         let mut hasher = DefaultHasher::new();
         let mut has_digest_material = false;
         let top_id = self
@@ -331,7 +343,19 @@ impl Planned {
                 plan.id.as_str().hash(&mut hasher);
                 format!("{w:?}").hash(&mut hasher);
             }
-            if let Some(world) = self.world_spec_of(plan) {
+            if let Some(env_arc) = plan.env_cache.as_ref() {
+                let d = env_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .digest();
+                has_digest_material = true;
+                plan.id.as_str().hash(&mut hasher);
+                d.hash(&mut hasher);
+                scenes.insert(
+                    plan.id.as_str().to_owned(),
+                    (AcousticBackdrop::SimEnv(Arc::clone(env_arc)), warp),
+                );
+            } else if let Some(world) = self.world_spec_of(plan) {
                 let shared_timeline = plan.physics.as_ref().map(|p| {
                     p.lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -344,7 +368,10 @@ impl Planned {
                 has_digest_material = true;
                 plan.id.as_str().hash(&mut hasher);
                 scene.scene_digest.hash(&mut hasher);
-                scenes.insert(plan.id.as_str().to_owned(), (scene, warp));
+                scenes.insert(
+                    plan.id.as_str().to_owned(),
+                    (AcousticBackdrop::Legacy(scene), warp),
+                );
             }
         }
 
@@ -361,7 +388,19 @@ impl Planned {
                   listener_hint: &kerf_geom::acoustics::AcousticListener| {
                 let entry = scenes.get(seq_id).or_else(|| scenes.get(&top_id));
                 match entry {
-                    Some((scene, warp)) => scene.solve_transfer(
+                    Some((AcousticBackdrop::SimEnv(env_arc), warp)) => {
+                        let mut cache = env_arc
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        cache.solve_acoustic_transfer(
+                            emitter_ref,
+                            obs_at,
+                            emitter_hint,
+                            listener_hint,
+                            warp.as_ref(),
+                        )
+                    }
+                    Some((AcousticBackdrop::Legacy(scene), warp)) => scene.solve_transfer(
                         emitter_ref,
                         obs_at,
                         emitter_hint,

@@ -27,7 +27,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Sequence
 
-from .sfx import AcousticEmitter, AcousticListener, AcousticWall, _run_audio_json
+from .sfx import _run_audio_json
 
 
 @dataclass(frozen=True)
@@ -449,17 +449,33 @@ RECIPE_NAMES: tuple[str, ...] = (
 class SpatialRoom:
     """3D BVH/ARC room stage coupling any synth render directly into physical room acoustics."""
 
-    emitter: AcousticEmitter = field(default_factory=lambda: AcousticEmitter(id="instrument", position=(0.0, 1.2, -3.0)))
-    listener: AcousticListener = field(default_factory=AcousticListener)
-    walls: Sequence[AcousticWall] = ()
+    emitter: dict[str, Any] = field(
+        default_factory=lambda: {
+            "id": "instrument",
+            "position": [0.0, 1.2, -3.0],
+            "velocity": [0.0, 0.0, 0.0],
+            "forward": [0.0, 0.0, 1.0],
+            "directivity": 0.0,
+            "gain": 1.0,
+        }
+    )
+    listener: dict[str, Any] = field(
+        default_factory=lambda: {
+            "pose": {"rot": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}, "trans": [0.0, 0.0, 2.0]},
+            "velocity": [0.0, 0.0, 0.0],
+        }
+    )
+    walls: Sequence[dict[str, Any]] = ()
     room_size: tuple[float, float, float] | None = (14.0, 6.0, 18.0)
     room_material: str = "wood"
 
     def to_spec(self) -> dict[str, Any]:
+        em = self.emitter.to_spec() if hasattr(self.emitter, "to_spec") else dict(self.emitter)
+        li = self.listener.to_spec() if hasattr(self.listener, "to_spec") else dict(self.listener)
         spec: dict[str, Any] = {
-            "emitter": self.emitter.to_spec(),
-            "listener": self.listener.to_spec(),
-            "walls": [w.to_spec() for w in self.walls],
+            "emitter": em,
+            "listener": li,
+            "walls": [w.to_spec() if hasattr(w, "to_spec") else dict(w) for w in self.walls],
             "room_material": str(self.room_material),
         }
         if self.room_size is not None:

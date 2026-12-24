@@ -1,6 +1,6 @@
 """Tests for the unified `kpy` Python SDK:
-Sequence/Project IR builders, `kpy.solve`, `kpy.posterior`, `Kernel.lut`, rich title spans,
-and atomic `World.submit()`.
+Sequence/Project IR builders, `kpy.solve`, `Project.pack_kpb2`/`inspect_kpb2`, `Kernel.lut`,
+rich title spans, and atomic `World.submit()`.
 """
 
 from __future__ import annotations
@@ -15,8 +15,15 @@ from pathlib import Path
 import kpy
 from kpy import (
     BLEND_MODES,
+    ClockStrata,
+    Collider,
     Kernel,
     Material,
+    MpmLiquid,
+    MpmMetal,
+    MpmNeoHookean,
+    MpmSand,
+    MpmSnow,
     Project,
     Scene3D,
     World,
@@ -44,10 +51,18 @@ class KpySurfaceTests(unittest.TestCase):
         self.assertIs(kpy.World, World)
         self.assertIs(kpy.Scene3D, Scene3D)
         self.assertIs(kpy.Kernel, Kernel)
+        self.assertIs(kpy.Collider, Collider)
+        self.assertIs(kpy.ClockStrata, ClockStrata)
+        for cls in (MpmLiquid, MpmNeoHookean, MpmSnow, MpmSand, MpmMetal):
+            self.assertIs(getattr(kpy, cls.__name__), cls)
         self.assertTrue(hasattr(kpy, "solve"))
         self.assertTrue(callable(kpy.solve.real2sim))
         self.assertTrue(callable(kpy.KerfEnv.real2sim))
-        self.assertTrue(hasattr(kpy, "posterior"))
+        self.assertTrue(callable(Project.pack_kpb2))
+        self.assertTrue(callable(Project.inspect_kpb2))
+        self.assertTrue(callable(Project.kpb2_contract))
+        self.assertFalse(hasattr(kpy, "posterior"))
+        self.assertFalse(hasattr(kpy, "sim"))
         self.assertEqual(len(BLEND_MODES), 27)
         self.assertIn("vivid-light", BLEND_MODES)
         self.assertIn("luminosity", BLEND_MODES)
@@ -148,7 +163,7 @@ class KpyEngineIntegrationTests(unittest.TestCase):
 
     def test_posterior_pack_and_inspect_roundtrip(self) -> None:
         kerf_bin = self._require_kerf()
-        wire = kpy.posterior.contract(kerf_bin=kerf_bin)
+        wire = Project.kpb2_contract(kerf_bin=kerf_bin)
         self.assertEqual(wire.get("posterior"), 2, wire)
         self.assertEqual(wire.get("container", {}).get("magic", {}).get("file"), "KPB2", wire)
 
@@ -160,7 +175,7 @@ class KpyEngineIntegrationTests(unittest.TestCase):
             seq.light("key", kind="point", at="0f", dur="6f", x=-1.0, y=-1.0, z=0.0, intensity=1.5)
 
             out_kpb2 = Path(tmp) / "scene.kpb2"
-            packed = proj.export_kpb2(
+            packed = proj.pack_kpb2(
                 out_kpb2,
                 frames="0..3",
                 scale=0.5,
@@ -170,7 +185,7 @@ class KpyEngineIntegrationTests(unittest.TestCase):
             )
             self.assertTrue(out_kpb2.is_file(), packed)
 
-            inspected = kpy.posterior.inspect(out_kpb2, verify=True, kerf_bin=kerf_bin)
+            inspected = Project.inspect_kpb2(out_kpb2, verify=True, kerf_bin=kerf_bin)
             self.assertEqual(inspected.get("frames"), 3, inspected)
 
     def test_solve_world_sheet_and_world_submit_atomic_cas(self) -> None:
@@ -185,7 +200,7 @@ class KpyEngineIntegrationTests(unittest.TestCase):
             seed.sequence("main")
             seed.save()
 
-            w = World(out_dir=root, fps=24, duration_s=1.0, size=(160, 90))
+            w = World(out_dir=root, fps=24, duration_s=1.0, size=(160, 90), frame="legacy_y_down")
             scene = Scene3D()
             scene.box(size=(0.6, 0.6, 0.6), mat=Material(color="#cc6633", roughness=0.4))
             hero = w.add_scene3d("hero", scene, height=0.5, pos=(0.0, 0.0, 2.0), write=False)

@@ -394,6 +394,135 @@ class WorkerClient:
     def ping(self) -> dict[str, Any]:
         return self.call("ping")
 
+    def env_create_from_world(
+        self,
+        doc: str,
+        *,
+        sequence: str | None = None,
+        name: str | None = None,
+        seed: int = 0,
+        render_aovs: bool = False,
+        action_mode: str | dict[str, Any] = "torque",
+        metres_per_frame_height: float | None = None,
+        randomization: dict[str, Any] | None = None,
+        geode: str = "auto",
+        glint: str = "off",
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "doc": str(doc),
+            "seed": int(seed),
+            "render_aovs": bool(render_aovs),
+            "action_mode": action_mode,
+            "geode": str(geode),
+            "glint": str(glint),
+        }
+        if sequence is not None:
+            params["sequence"] = str(sequence)
+        if name is not None:
+            params["name"] = str(name)
+        if metres_per_frame_height is not None:
+            params["metres_per_frame_height"] = float(metres_per_frame_height)
+        if randomization is not None:
+            params["randomization"] = dict(randomization)
+        return self.call("env.create_from_world", params)
+
+    def env_vec_create_from_world(
+        self,
+        doc: str,
+        *,
+        num_envs: int = 4,
+        sequence: str | None = None,
+        name: str | None = None,
+        seed: int = 0,
+        render_aovs: bool = False,
+        action_mode: str | dict[str, Any] = "torque",
+        metres_per_frame_height: float | None = None,
+        randomization: dict[str, Any] | None = None,
+        shm: bool = True,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "doc": str(doc),
+            "num_envs": max(1, int(num_envs)),
+            "seed": int(seed),
+            "render_aovs": bool(render_aovs),
+            "action_mode": action_mode,
+            "shm": bool(shm),
+        }
+        if sequence is not None:
+            params["sequence"] = str(sequence)
+        if name is not None:
+            params["name"] = str(name)
+        if metres_per_frame_height is not None:
+            params["metres_per_frame_height"] = float(metres_per_frame_height)
+        if randomization is not None:
+            params["randomization"] = dict(randomization)
+        return self.call("env.vec_create_from_world", params)
+
+    def world_optimize(
+        self,
+        doc: str,
+        *,
+        targets: dict[str, Any] | None = None,
+        params: Any = None,
+        regime: str = "auto",
+        max_iters: int = 40,
+        grad_tol: float = 1e-6,
+        domain: str | None = None,
+        wrangle: str | None = None,
+        graph: dict[str, Any] | None = None,
+        usd_out: str | Path | None = None,
+        base_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {
+            "doc": str(doc),
+            "targets": dict(targets) if targets is not None else {},
+            "regime": str(regime),
+            "max_iters": int(max_iters),
+            "grad_tol": float(grad_tol),
+        }
+        if params is not None:
+            req["params"] = params
+        if domain is not None:
+            req["domain"] = str(domain)
+        if wrangle is not None:
+            req["wrangle"] = str(wrangle)
+        if graph is not None:
+            req["graph"] = dict(graph)
+        if usd_out is not None:
+            req["usd_out"] = str(Path(usd_out))
+        if base_dir is not None:
+            req["base_dir"] = str(Path(base_dir).resolve())
+        return self.call("world.optimize", req)
+
+    def world_bake(
+        self,
+        doc: str,
+        *,
+        out: str | Path | None = None,
+        frames: int = 120,
+        seed: int = 0,
+        sequence: str | None = None,
+        name: str | None = None,
+        metres_per_frame_height: float | None = None,
+        base_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {
+            "doc": str(doc),
+            "frames": max(1, int(frames)),
+            "seed": int(seed),
+        }
+        if out is not None:
+            req["out"] = str(Path(out))
+        if sequence is not None:
+            req["sequence"] = str(sequence)
+        if name is not None:
+            req["name"] = str(name)
+        if metres_per_frame_height is not None:
+            req["metres_per_frame_height"] = float(metres_per_frame_height)
+        if base_dir is not None:
+            req["base_dir"] = str(Path(base_dir).resolve())
+        return self.call("world.bake", req)
+
     def close(self) -> None:
         with self._lock:
             transport, self._transport = self._transport, None

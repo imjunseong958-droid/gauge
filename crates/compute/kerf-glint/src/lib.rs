@@ -62,9 +62,11 @@ fn is_glint_disabled_env(val: &OsStr) -> bool {
     s.is_empty() || s.eq_ignore_ascii_case("off") || s == "0"
 }
 
-/// Locate an installed GLINT `.kmdl` capsule (`KERF_GLINT_KMDL`, or the first existing file in
-/// `~/.kerf/models/{glint,glint_scaled,glint_pro,glint_research,glint_nano}.kmdl` via
-/// [`kerf_paths::user_dir`]). Returns `None` when disabled (`KERF_GLINT_KMDL=off`/`0`) or absent.
+/// Locate an installed GLINT `.kmdl` capsule with precedence:
+/// 1. `KERF_GLINT_KMDL` env (`off`/`0`/empty -> `None`, else explicit path).
+/// 2. `~/.kerf/generation.json` (`models.zero_model` -> `None`; `models.glint` -> explicit path or `off`).
+/// 3. First existing file in `~/.kerf/models/{glint,glint_scaled,glint_pro,glint_research,glint_nano}.kmdl`
+///    via [`kerf_paths::user_dir`].
 pub fn resolve_default_glint_kmdl() -> Option<PathBuf> {
     if let Some(val) = std::env::var_os("KERF_GLINT_KMDL") {
         if is_glint_disabled_env(&val) {
@@ -73,7 +75,19 @@ pub fn resolve_default_glint_kmdl() -> Option<PathBuf> {
         let p = PathBuf::from(val);
         return p.is_file().then_some(p);
     }
-    kerf_paths::user_dir().and_then(|d| resolve_default_glint_kmdl_in(&d.join("models")))
+    let user_dir = kerf_paths::user_dir();
+    let local_cfg = kerf_kmdl::LocalModelsConfig::load_from_user_dir(user_dir.as_deref());
+    if local_cfg.zero_model {
+        return None;
+    }
+    if let Some(raw) = local_cfg.glint.as_deref() {
+        if is_glint_disabled_env(OsStr::new(raw)) {
+            return None;
+        }
+        let p = PathBuf::from(raw);
+        return p.is_file().then_some(p);
+    }
+    user_dir.and_then(|d| resolve_default_glint_kmdl_in(&d.join("models")))
 }
 
 /// Standalone GLINT 0003+ runtime implementing [`OpticalResidualOracle`].
@@ -180,6 +194,7 @@ impl OpticalResidualLoader for GlintLoader {
 
 fn init_default_optical_residual_with(
     env_override: Option<&OsStr>,
+    local_cfg: &kerf_kmdl::LocalModelsConfig,
     models_dir: Option<&Path>,
 ) -> Arc<dyn OpticalResidualOracle> {
     if let Some(val) = env_override {
@@ -192,6 +207,25 @@ fn init_default_optical_residual_with(
             Err(err) => {
                 eprintln!(
                     "[kerf-glint] failed to load KERF_GLINT_KMDL `{}` ({err}); falling back to ZeroModel optics",
+                    path.display()
+                );
+                return Arc::new(ZeroModelOpticalResidual);
+            }
+        }
+    }
+    if local_cfg.zero_model {
+        return Arc::new(ZeroModelOpticalResidual);
+    }
+    if let Some(raw) = local_cfg.glint.as_deref() {
+        if is_glint_disabled_env(OsStr::new(raw)) {
+            return Arc::new(ZeroModelOpticalResidual);
+        }
+        let path = Path::new(raw);
+        match GlintRuntime::load_file(path) {
+            Ok(rt) => return Arc::new(rt),
+            Err(err) => {
+                eprintln!(
+                    "[kerf-glint] failed to load generation.json models.glint `{}` ({err}); falling back to ZeroModel optics",
                     path.display()
                 );
                 return Arc::new(ZeroModelOpticalResidual);
@@ -214,12 +248,16 @@ fn init_default_optical_residual_with(
 
 /// Discover and load the default GLINT `.kmdl` capsule:
 /// 1. `KERF_GLINT_KMDL=off`/`0`/empty forces pure analytical [`ZeroModelOpticalResidual`].
-/// 2. Explicit `KERF_GLINT_KMDL=<path>` or installed capsules in `~/.kerf/models/` load GLINT.
-/// 3. Otherwise falls back cleanly to [`ZeroModelOpticalResidual`].
+/// 2. Explicit `KERF_GLINT_KMDL=<path>` overrides `~/.kerf/generation.json`.
+/// 3. `~/.kerf/generation.json` (`models.zero_model` / `models.glint`) overrides `~/.kerf/models/`.
+/// 4. Installed capsules in `~/.kerf/models/` load GLINT; otherwise falls back to
+///    [`ZeroModelOpticalResidual`].
 pub fn init_default_optical_residual() -> Arc<dyn OpticalResidualOracle> {
     let env_val = std::env::var_os("KERF_GLINT_KMDL");
-    let models_dir = kerf_paths::user_dir().map(|d| d.join("models"));
-    init_default_optical_residual_with(env_val.as_deref(), models_dir.as_deref())
+    let user_dir = kerf_paths::user_dir();
+    let local_cfg = kerf_kmdl::LocalModelsConfig::load_from_user_dir(user_dir.as_deref());
+    let models_dir = user_dir.map(|d| d.join("models"));
+    init_default_optical_residual_with(env_val.as_deref(), &local_cfg, models_dir.as_deref())
 }
 
 #[cfg(test)]
@@ -231,38 +269,57 @@ mod tests {
     fn discovery_precedence_and_zero_model_fallback() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path();
+        let default_cfg = kerf_kmdl::LocalModelsConfig::default();
 
         // 1. Empty models dir + unset env -> ZeroModelOpticalResidual.
-        let o_empty = init_default_optical_residual_with(None, Some(dir));
+        let o_empty = init_default_optical_residual_with(None, &default_cfg, Some(dir));
         assert_eq!(o_empty.descriptor().kind, OpticalBackendKind::ZeroModel);
         assert!(!o_empty.is_active());
 
         // 2. Corrupt file -> graceful ZeroModel fallback.
         let bad = dir.join("glint_research.kmdl");
         std::fs::write(&bad, b"corrupt").unwrap();
-        let o_bad = init_default_optical_residual_with(None, Some(dir));
+        let o_bad = init_default_optical_residual_with(None, &default_cfg, Some(dir));
         assert_eq!(o_bad.descriptor().kind, OpticalBackendKind::ZeroModel);
 
         // 3. Valid capsule in models_dir -> loads EmbeddedGlint.
         let cfg = GlintConfig::sized(8, 1);
         let cap = build_glint_0003_capsule("kerf.glint.test", &cfg, true, true, 7).unwrap();
         std::fs::write(&bad, cap.to_bytes().unwrap()).unwrap();
-        let o_dir = init_default_optical_residual_with(None, Some(dir));
+        let o_dir = init_default_optical_residual_with(None, &default_cfg, Some(dir));
         assert_eq!(o_dir.descriptor().kind, OpticalBackendKind::EmbeddedGlint);
         assert_eq!(o_dir.descriptor().id, "kerf.glint.test");
         assert!(o_dir.is_active());
 
-        // 4. KERF_GLINT_KMDL=off/0/"" overrides models_dir and forces ZeroModel.
-        for off in ["off", "OFF", "0", ""] {
-            let o_off = init_default_optical_residual_with(Some(OsStr::new(off)), Some(dir));
-            assert_eq!(o_off.descriptor().kind, OpticalBackendKind::ZeroModel);
-        }
+        // 4. generation.json `zero_model = true` overrides models_dir -> ZeroModel.
+        let zm_cfg = kerf_kmdl::LocalModelsConfig {
+            zero_model: true,
+            ..Default::default()
+        };
+        let o_zm = init_default_optical_residual_with(None, &zm_cfg, Some(dir));
+        assert_eq!(o_zm.descriptor().kind, OpticalBackendKind::ZeroModel);
 
-        // 5. Explicit env path overrides models_dir.
+        // 5. generation.json `models.glint` custom path overrides models_dir.
         let explicit = dir.join("custom.kmdl");
         let cap2 = build_glint_0003_capsule("kerf.glint.explicit", &cfg, false, false, 9).unwrap();
         std::fs::write(&explicit, cap2.to_bytes().unwrap()).unwrap();
-        let o_exp = init_default_optical_residual_with(Some(explicit.as_os_str()), Some(dir));
+        let gen_cfg = kerf_kmdl::LocalModelsConfig {
+            glint: Some(explicit.display().to_string()),
+            ..Default::default()
+        };
+        let o_gen = init_default_optical_residual_with(None, &gen_cfg, Some(dir));
+        assert_eq!(o_gen.descriptor().id, "kerf.glint.explicit");
+
+        // 6. KERF_GLINT_KMDL=off/0/"" overrides generation.json and models_dir -> ZeroModel.
+        for off in ["off", "OFF", "0", ""] {
+            let o_off =
+                init_default_optical_residual_with(Some(OsStr::new(off)), &gen_cfg, Some(dir));
+            assert_eq!(o_off.descriptor().kind, OpticalBackendKind::ZeroModel);
+        }
+
+        // 7. Explicit KERF_GLINT_KMDL env path overrides even `generation.json` zero_model=true.
+        let o_exp =
+            init_default_optical_residual_with(Some(explicit.as_os_str()), &zm_cfg, Some(dir));
         assert_eq!(o_exp.descriptor().id, "kerf.glint.explicit");
     }
 
@@ -308,6 +365,7 @@ mod tests {
                 height: h as u32,
                 frame_index: 0,
                 is_cut_or_seek: true,
+                base_is_beauty: false,
                 base_rgb: &base_rgb,
                 indirect_diffuse: None,
                 indirect_specular: None,
@@ -322,6 +380,7 @@ mod tests {
                 canonical_xyz: None,
                 entity_id: None,
                 footage_rgb: None,
+                footage_alpha: None,
                 precision: None,
                 anisotropy: None,
                 fixed_noise: None,

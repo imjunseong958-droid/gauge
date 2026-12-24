@@ -605,14 +605,14 @@ pub struct CameraAovFrame {
 }
 
 impl CameraAovFrame {
-    pub(super) fn has_decomposed_indirect(&self) -> bool {
+    pub fn has_decomposed_indirect(&self) -> bool {
         self.indirect_diffuse.is_some()
             || self.indirect_specular.is_some()
             || self.volume_radiance.is_some()
             || self.sss_radiance.is_some()
     }
 
-    pub(super) fn direct_radiance_slice(&self) -> &[f32] {
+    pub fn direct_radiance_slice(&self) -> &[f32] {
         if self.has_decomposed_indirect() {
             self.direct_rgb.as_deref().unwrap_or(&self.rgb)
         } else {
@@ -761,6 +761,10 @@ pub struct SimEnv {
     bvh_cache: crate::sensors_foley::StepBvhCache,
     /// Amortized `GEODE 0006` BNN deflation basis cache reused across Real2Sim and PDE solves.
     pub(crate) deflation_cache: kerf_sim::accel::AmortizedDeflationCache,
+    /// Optional per-environment `GEODE` / `ZeroModel` physics accelerator override (`None` = process default).
+    pub(crate) physics_accelerator: Option<kpb2_export::EnvPhysicsHandle>,
+    /// Optional per-environment `GLINT` optical residual mode (`None` / `"off"` = disabled).
+    pub(crate) glint_mode: Option<String>,
 }
 
 impl SimEnv {
@@ -913,6 +917,8 @@ impl SimEnv {
             fluid_field_kernels,
             bvh_cache: crate::sensors_foley::StepBvhCache::default(),
             deflation_cache: kerf_sim::accel::AmortizedDeflationCache::default(),
+            physics_accelerator: None,
+            glint_mode: None,
             spec,
             primary_articulation_id,
             base_skeleton,
@@ -1190,6 +1196,7 @@ impl SimEnv {
             world.static_colliders = static_cols;
             world.gravity = g;
 
+            let env_accel = self.effective_physics_accelerator();
             let mut step_err: Option<EngineError> = None;
             let mut cursor = frame_start_flicks;
             for sub in 0..substeps {
@@ -1225,7 +1232,7 @@ impl SimEnv {
                         );
                     }
                 }
-                match world.step_flicks(sf) {
+                match world.step_with_flicks(sf, &env_accel) {
                     Ok(rep) => {
                         self.last_momentum_residual =
                             self.last_momentum_residual.max(rep.mpm_momentum_residual);
@@ -1993,7 +2000,7 @@ impl SimEnv {
                 })
                 .collect();
 
-            frames.push(CameraAovFrame {
+            let mut frame = CameraAovFrame {
                 camera_name: cam.name.clone(),
                 width: w,
                 height: h,
@@ -2017,7 +2024,15 @@ impl SimEnv {
                 volume_radiance,
                 sss_radiance,
                 pbr,
-            });
+            };
+            if let Some(mode) = self.active_glint_mode()
+                && let Some(backend) = crate::backend::aov_render_backend()
+            {
+                backend.refine_camera_aov(mode, &mut frame).map_err(|e| {
+                    EngineError::msg(format!("GLINT camera AOV refine ({mode}): {e}"))
+                })?;
+            }
+            frames.push(frame);
         }
         Ok(frames)
     }

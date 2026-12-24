@@ -757,49 +757,27 @@ struct CanonicalRefQuery<'a> {
     max_tokens: usize,
 }
 
-/// Exact `CanonicalRefFusion` forward pass at 1/4 scale (`feat` `[C, fh, fw]`).
-fn canonical_ref_fusion_forward(
-    feat: &[f32],
-    query: &CanonicalRefQuery<'_>,
+/// Pre-encoded canonical reference token group for one `entity_id` (shared by CPU & GPU).
+pub(crate) struct EncodedRefTokenGroup {
+    pub entity_id: u32,
+    pub num_tokens: usize,
+    /// Packed `[num_tokens * 4]` (`x, y, z, valid_f32`).
+    pub ref_xyz_valid: Vec<f32>,
+    /// Packed `[num_tokens * ref_dim]`.
+    pub k_tok: Vec<f32>,
+    /// Packed `[num_tokens * feat_dim]`.
+    pub v_tok: Vec<f32>,
+}
+
+/// Encode `paired_refs` through `rf.ref_enc` + compaction + `k_proj`/`v_proj`, grouped by `entity_id`.
+pub(crate) fn encode_paired_ref_groups(
+    paired_refs: &[OpticalPairedRef],
     rf: &CanonicalRefWeights,
-) -> Vec<f32> {
-    let CanonicalRefQuery {
-        fh,
-        fw,
-        in_h,
-        in_w,
-        canonical_xyz_chw,
-        entity_id,
-        paired_refs,
-        max_tokens,
-    } = *query;
-    let Some(xyz_full) = canonical_xyz_chw.filter(|_| !paired_refs.is_empty()) else {
-        return feat.to_vec();
-    };
-    let c = rf.feat_dim;
+    max_tokens: usize,
+) -> Vec<EncodedRefTokenGroup> {
     let rd = rf.ref_dim;
-    let fhw = fh * fw;
+    let c = rf.feat_dim;
 
-    let xyz_ds = nearest_downsample_f32(xyz_full, 3, in_h, in_w, fh, fw);
-    let mut valid_q = vec![false; fhw];
-    for i in 0..fhw {
-        valid_q[i] =
-            xyz_ds[i].is_finite() && xyz_ds[fhw + i].is_finite() && xyz_ds[2 * fhw + i].is_finite();
-    }
-
-    let ent_ds: Option<Vec<u32>> = entity_id.map(|ent| {
-        let mut out = vec![0u32; fhw];
-        for oy in 0..fh {
-            let sy = (oy * in_h) / fh.max(1);
-            for ox in 0..fw {
-                let sx = (ox * in_w) / fw.max(1);
-                out[oy * fw + ox] = ent[sy * in_w + sx];
-            }
-        }
-        out
-    });
-
-    // Extract compacted tokens for each paired_ref grouped by entity_id.
     struct TokenGroup {
         xyz: Vec<[f32; 3]>,
         feat: Vec<Vec<f32>>,
@@ -815,7 +793,6 @@ fn canonical_ref_fusion_forward(
         if rhw == 0 || r.rgb.len() != rhw * 3 || r.canonical_xyz.len() != rhw * 3 {
             continue;
         }
-        // Convert HWC -> CHW & LogRadianceCodec::encode
         let mut ref_log = vec![0.0f32; 3 * rhw];
         let mut ref_xyz_chw = vec![0.0f32; 3 * rhw];
         for i in 0..rhw {
@@ -824,7 +801,6 @@ fn canonical_ref_fusion_forward(
                 ref_xyz_chw[ch * rhw + i] = r.canonical_xyz[i * 3 + ch];
             }
         }
-        // ref_enc: Conv3x3(s1, zero) -> SiLU -> Conv3x3(s2, zero) -> SiLU -> Conv3x3(s2, zero)
         let (mut fm, h0, w0) = conv2d_forward(&ref_log, rh, rw, &rf.ref_enc0, 1, false);
         for v in &mut fm {
             *v = silu(*v);
@@ -923,15 +899,7 @@ fn canonical_ref_fusion_forward(
         entry.valid.extend(chosen_valid);
     }
 
-    if by_entity.is_empty() {
-        return feat.to_vec();
-    }
-
-    let (q_map, _, _) = conv2d_forward(feat, fh, fw, &rf.q_proj, 1, false);
-    let inv_2sig2 = 0.5 / (2.0 * rf.log_sigma).exp().clamp(1e-4, 100.0);
-    let scale_qk = 1.0 / (rd as f32).sqrt();
-    let mut fused = vec![0.0f32; c * fhw];
-
+    let mut out = Vec::with_capacity(by_entity.len());
     for (eid, mut group) in by_entity {
         if group.xyz.len() > max_tokens {
             let n = group.xyz.len();
@@ -957,17 +925,82 @@ fn canonical_ref_fusion_forward(
         if m == 0 || !group.valid.iter().any(|&v| v) {
             continue;
         }
-        let k_tok: Vec<Vec<f32>> = group
-            .feat
-            .iter()
-            .map(|f| linear_forward(f, &rf.k_proj))
-            .collect();
-        let v_tok: Vec<Vec<f32>> = group
-            .feat
-            .iter()
-            .map(|f| linear_forward(f, &rf.v_proj))
-            .collect();
+        let mut ref_xyz_valid = Vec::with_capacity(m * 4);
+        let mut k_tok = Vec::with_capacity(m * rd);
+        let mut v_tok = Vec::with_capacity(m * c);
+        for t in 0..m {
+            ref_xyz_valid.push(group.xyz[t][0]);
+            ref_xyz_valid.push(group.xyz[t][1]);
+            ref_xyz_valid.push(group.xyz[t][2]);
+            ref_xyz_valid.push(if group.valid[t] { 1.0 } else { 0.0 });
+            k_tok.extend_from_slice(&linear_forward(&group.feat[t], &rf.k_proj));
+            v_tok.extend_from_slice(&linear_forward(&group.feat[t], &rf.v_proj));
+        }
+        out.push(EncodedRefTokenGroup {
+            entity_id: eid,
+            num_tokens: m,
+            ref_xyz_valid,
+            k_tok,
+            v_tok,
+        });
+    }
+    out
+}
 
+/// Exact `CanonicalRefFusion` forward pass at 1/4 scale (`feat` `[C, fh, fw]`).
+fn canonical_ref_fusion_forward(
+    feat: &[f32],
+    query: &CanonicalRefQuery<'_>,
+    rf: &CanonicalRefWeights,
+) -> Vec<f32> {
+    let CanonicalRefQuery {
+        fh,
+        fw,
+        in_h,
+        in_w,
+        canonical_xyz_chw,
+        entity_id,
+        paired_refs,
+        max_tokens,
+    } = *query;
+    let Some(xyz_full) = canonical_xyz_chw.filter(|_| !paired_refs.is_empty()) else {
+        return feat.to_vec();
+    };
+    let groups = encode_paired_ref_groups(paired_refs, rf, max_tokens);
+    if groups.is_empty() {
+        return feat.to_vec();
+    }
+    let c = rf.feat_dim;
+    let rd = rf.ref_dim;
+    let fhw = fh * fw;
+
+    let xyz_ds = nearest_downsample_f32(xyz_full, 3, in_h, in_w, fh, fw);
+    let mut valid_q = vec![false; fhw];
+    for i in 0..fhw {
+        valid_q[i] =
+            xyz_ds[i].is_finite() && xyz_ds[fhw + i].is_finite() && xyz_ds[2 * fhw + i].is_finite();
+    }
+
+    let ent_ds: Option<Vec<u32>> = entity_id.map(|ent| {
+        let mut out = vec![0u32; fhw];
+        for oy in 0..fh {
+            let sy = (oy * in_h) / fh.max(1);
+            for ox in 0..fw {
+                let sx = (ox * in_w) / fw.max(1);
+                out[oy * fw + ox] = ent[sy * in_w + sx];
+            }
+        }
+        out
+    });
+
+    let (q_map, _, _) = conv2d_forward(feat, fh, fw, &rf.q_proj, 1, false);
+    let inv_2sig2 = 0.5 / (2.0 * rf.log_sigma).exp().clamp(1e-4, 100.0);
+    let scale_qk = 1.0 / (rd as f32).sqrt();
+    let mut fused = vec![0.0f32; c * fhw];
+
+    for group in &groups {
+        let eid = group.entity_id;
+        let m = group.num_tokens;
         let mut logits = vec![0.0f32; m];
         let mut weights = vec![0.0f32; m];
         for q_idx in 0..fhw {
@@ -985,23 +1018,25 @@ fn canonical_ref_fusion_forward(
             let mut min_dist2 = 1e6f32;
             let mut max_logit = f32::NEG_INFINITY;
             for t in 0..m {
-                if !group.valid[t] {
+                let valid = group.ref_xyz_valid[t * 4 + 3] > 0.5;
+                if !valid {
                     logits[t] = -1e4;
                     if logits[t] > max_logit {
                         max_logit = logits[t];
                     }
                     continue;
                 }
-                let dx = qx - group.xyz[t][0];
-                let dy = qy - group.xyz[t][1];
-                let dz = qz - group.xyz[t][2];
+                let dx = qx - group.ref_xyz_valid[t * 4];
+                let dy = qy - group.ref_xyz_valid[t * 4 + 1];
+                let dz = qz - group.ref_xyz_valid[t * 4 + 2];
                 let d2 = dx * dx + dy * dy + dz * dz;
                 if d2 < min_dist2 {
                     min_dist2 = d2;
                 }
                 let mut qk = 0.0f32;
+                let k_off = t * rd;
                 for ch in 0..rd {
-                    qk += q_map[ch * fhw + q_idx] * k_tok[t][ch];
+                    qk += q_map[ch * fhw + q_idx] * group.k_tok[k_off + ch];
                 }
                 let l = -d2 * inv_2sig2 + qk * scale_qk;
                 logits[t] = l;
@@ -1020,8 +1055,8 @@ fn canonical_ref_fusion_forward(
             for ch in 0..c {
                 let mut acc = 0.0f32;
                 for t in 0..m {
-                    if group.valid[t] {
-                        acc += (weights[t] * inv_sum) * v_tok[t][ch];
+                    if group.ref_xyz_valid[t * 4 + 3] > 0.5 {
+                        acc += (weights[t] * inv_sum) * group.v_tok[t * c + ch];
                     }
                 }
                 fused[ch * fhw + q_idx] += geo_gate * acc;

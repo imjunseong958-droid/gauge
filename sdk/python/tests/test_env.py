@@ -42,13 +42,15 @@ class TestEnvSdk(unittest.TestCase):
         self.assertIn("sensor wrist_ft kind=force_torque", params["doc"])
         self.assertIn("emitter alarm kind=acoustic_source", params["doc"])
 
-        vec_env = w.to_vec_env(num_envs=8, seed=11, shm=True, action_mode="pd_target")
+        vec_env = w.to_vec_env(num_envs=8, seed=11, shm=True, action_mode="pd_target", geode="off", glint="auto")
         self.assertIsInstance(vec_env, kpy.KerfVecEnv)
         vparams = vec_env.build_create_params()
         self.assertEqual(vparams["num_envs"], 8)
         self.assertEqual(vparams["seed"], 11)
         self.assertTrue(vparams["shm"])
         self.assertEqual(vparams["action_mode"], "pd_target")
+        self.assertEqual(vparams["geode"], "off")
+        self.assertEqual(vparams["glint"], "auto")
 
         dr = kpy.DomainRandomization(
             mass_scale=(0.8, 1.2),
@@ -61,6 +63,82 @@ class TestEnvSdk(unittest.TestCase):
         self.assertEqual(dr_spec["light_azimuth_jitter_deg"], 30.0)
         self.assertIn("env", kpy.__all__)
         self.assertIn("direct_stl", kpy.solve.__all__)
+
+    def test_vec_env_geode_glint_params_worker_forwarding_and_meta_exposure(self) -> None:
+        from unittest import mock
+
+        from kpy import _worker
+
+        # 1. KerfVecEnv defaults match KerfEnv (`geode="auto"`, `glint="off"`).
+        default_vec = kpy.KerfVecEnv(world_doc="kerf 1\n", num_envs=2)
+        default_params = default_vec.build_create_params()
+        self.assertEqual(default_params["geode"], "auto")
+        self.assertEqual(default_params["glint"], "off")
+        self.assertIsNone(default_vec.geode_meta)
+        self.assertIsNone(default_vec.glint_meta)
+
+        # 2. Custom geode/glint values forward through WorkerClient.env_vec_create_from_world.
+        recorded: list[tuple[str, dict[str, object]]] = []
+
+        class _FakeClient:
+            def call(self, method: str, params: dict[str, object] | None = None) -> dict[str, object]:
+                recorded.append((method, dict(params or {})))
+                if method == "env.vec_create_from_world":
+                    return {
+                        "vec_id": "vec_42",
+                        "dof": 3,
+                        "geode": {"mode": "off", "backend": "zero_model"},
+                        "glint": {"mode": "custom", "path": "/tmp/custom_glint.kmdl"},
+                    }
+                if method == "env.create_from_world":
+                    return {
+                        "env_id": "env_7",
+                        "dof": 3,
+                        "obs": {"time_sec": 0.0},
+                        "geode": {"mode": "auto", "backend": "geode_nano"},
+                        "glint": {"mode": "off"},
+                    }
+                return {}
+
+        fake = _FakeClient()
+        wc = object.__new__(_worker.WorkerClient)
+        wc.call = fake.call  # type: ignore[method-assign]
+        wc.env_vec_create_from_world(
+            "kerf 1\n",
+            num_envs=4,
+            geode="off",
+            glint="/tmp/custom_glint.kmdl",
+            shm=False,
+        )
+        self.assertEqual(recorded[-1][0], "env.vec_create_from_world")
+        self.assertEqual(recorded[-1][1]["geode"], "off")
+        self.assertEqual(recorded[-1][1]["glint"], "/tmp/custom_glint.kmdl")
+        self.assertEqual(recorded[-1][1]["num_envs"], 4)
+
+        # 3. Both KerfVecEnv and KerfEnv expose resolved geode_meta and glint_meta properties.
+        with mock.patch.object(_worker, "get_worker", return_value=fake):
+            with kpy.KerfVecEnv(
+                world_doc="kerf 1\n",
+                num_envs=4,
+                shm=False,
+                geode="off",
+                glint="/tmp/custom_glint.kmdl",
+            ) as vec:
+                vec._ensure_session()
+                self.assertEqual(vec.geode_meta, {"mode": "off", "backend": "zero_model"})
+                self.assertEqual(vec.glint_meta, {"mode": "custom", "path": "/tmp/custom_glint.kmdl"})
+
+            with kpy.KerfEnv(world_doc="kerf 1\n", geode="auto", glint="off") as env:
+                env._ensure_session()
+                self.assertEqual(env.geode_meta, {"mode": "auto", "backend": "geode_nano"})
+                self.assertEqual(env.glint_meta, {"mode": "off"})
+
+    def test_sdk_pyproject_license_is_polyform_noncommercial(self) -> None:
+        import tomllib
+
+        pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        self.assertEqual(data["project"]["license"], {"text": "PolyForm-Noncommercial-1.0.0"})
 
     def test_vec_shm_views_binary_layout_and_zero_copy_memoryview(self) -> None:
         batch_size, dof = 3, 2

@@ -116,6 +116,14 @@ class KerfEnv:
     def initial_obs(self) -> dict[str, Any] | None:
         return self._initial_obs
 
+    @property
+    def geode_meta(self) -> dict[str, Any] | None:
+        return self._geode_meta
+
+    @property
+    def glint_meta(self) -> dict[str, Any] | None:
+        return self._glint_meta
+
     def __enter__(self) -> KerfEnv:
         return self
 
@@ -400,6 +408,8 @@ class KerfVecEnv:
     shm: bool = True
     render_aovs: bool = False
     action_mode: str | dict[str, Any] = "torque"
+    geode: str = "auto"
+    glint: str = "off"
     sequence: str | None = None
     name: str | None = None
     metres_per_frame_height: float | None = None
@@ -407,6 +417,8 @@ class KerfVecEnv:
     _worker_client: Any = field(default=None, init=False, repr=False)
     _vec_id: str | None = field(default=None, init=False, repr=False)
     _dof: int = field(default=0, init=False)
+    _geode_meta: dict[str, Any] | None = field(default=None, init=False, repr=False)
+    _glint_meta: dict[str, Any] | None = field(default=None, init=False, repr=False)
     _shm_views: VecShmViews | None = field(default=None, init=False, repr=False)
     _finalizer_state: list[Any] = field(
         default_factory=lambda: [None, None, None], init=False, repr=False
@@ -428,6 +440,14 @@ class KerfVecEnv:
     def dof(self) -> int:
         return self._dof
 
+    @property
+    def geode_meta(self) -> dict[str, Any] | None:
+        return self._geode_meta
+
+    @property
+    def glint_meta(self) -> dict[str, Any] | None:
+        return self._glint_meta
+
     def __enter__(self) -> KerfVecEnv:
         return self
 
@@ -442,6 +462,8 @@ class KerfVecEnv:
             "seed": int(self.seed),
             "render_aovs": bool(self.render_aovs),
             "action_mode": self.action_mode,
+            "geode": str(self.geode),
+            "glint": str(self.glint),
             "shm": bool(self.shm),
         }
         if self.sequence is not None:
@@ -476,6 +498,8 @@ class KerfVecEnv:
         self._worker_client = client
         self._vec_id = vec_id
         self._dof = int(created.get("dof", 0))
+        self._geode_meta = created.get("geode")
+        self._glint_meta = created.get("glint")
         self._finalizer_state[0] = client
         self._finalizer_state[1] = vec_id
         shm_meta = created.get("shm")

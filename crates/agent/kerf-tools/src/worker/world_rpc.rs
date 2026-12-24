@@ -196,43 +196,88 @@ fn parse_action_mode(val: Option<Value>) -> Result<Option<ActionMode>, McpError>
     Ok(Some(parsed))
 }
 
-fn parse_oracle_meta(params: &mut Map<String, Value>) -> Result<(Value, Value), McpError> {
+struct ResolvedEnvOracles {
+    physics_accelerator: std::sync::Arc<dyn kerf_sim::PhysicsAccelerator>,
+    glint_mode: Option<String>,
+    geode_meta: Value,
+    glint_meta: Value,
+}
+
+fn digest_to_hex(digest: [u8; 32]) -> String {
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn resolve_env_oracles(params: &mut Map<String, Value>) -> Result<ResolvedEnvOracles, McpError> {
     let geode_raw = params
         .remove("geode")
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_else(|| "auto".to_owned());
     let geode_mode = geode_raw.trim().to_owned();
-    if !matches!(geode_mode.to_ascii_lowercase().as_str(), "auto" | "off") {
-        let p = Path::new(&geode_mode);
-        if !p.is_file() {
-            return Err(McpError::new(
-                McpCode::InvalidArguments,
-                format!("geode `.kmdl` file not found: `{geode_mode}`"),
-            ));
-        }
-    }
+    let geode_lc = geode_mode.to_ascii_lowercase();
+    let physics_accelerator: std::sync::Arc<dyn kerf_sim::PhysicsAccelerator> =
+        match geode_lc.as_str() {
+            "off" | "0" | "none" => std::sync::Arc::new(kerf_sim::ZeroModelAccelerator),
+            "" | "auto" => kerf_sim::physics_accelerator(),
+            _ => {
+                let p = Path::new(&geode_mode);
+                if !p.is_file() {
+                    return Err(McpError::new(
+                        McpCode::InvalidArguments,
+                        format!("geode `.kmdl` file not found: `{geode_mode}`"),
+                    ));
+                }
+                kerf_sim::load_physics_accelerator_override(p).map_err(|e| {
+                    McpError::new(
+                        McpCode::InvalidArguments,
+                        format!("loading geode `.kmdl` `{geode_mode}`: {e}"),
+                    )
+                })?
+            }
+        };
 
     let glint_raw = params
         .remove("glint")
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_else(|| "off".to_owned());
-    let glint_mode = kerf_engine::OpticalMode::parse_str(&glint_raw);
-    let glint_resolved = kerf_engine::resolve_optical_residual(&glint_mode).map_err(|e| {
+    let glint_trimmed = glint_raw.trim().to_owned();
+    let glint_parsed = kerf_engine::OpticalMode::parse_str(&glint_trimmed);
+    let glint_resolved = kerf_engine::resolve_optical_residual(&glint_parsed).map_err(|e| {
         McpError::new(
             McpCode::InvalidArguments,
-            format!("resolving glint oracle `{glint_raw}`: {e}"),
+            format!("resolving glint oracle `{glint_trimmed}`: {e}"),
         )
     })?;
+    let glint_mode = if matches!(glint_parsed, kerf_engine::OpticalMode::Off) {
+        None
+    } else {
+        Some(glint_trimmed.clone())
+    };
 
+    let geode_manifest = kerf_sim::SolverManifest {
+        accelerator: physics_accelerator.descriptor(),
+        digest_hex: physics_accelerator.digest().map(digest_to_hex),
+    };
     let geode_meta = json!({
         "mode": geode_mode,
-        "manifest": kerf_engine::physics_accelerator_manifest(),
+        "manifest": geode_manifest,
+        "quantized_fp16": physics_accelerator.is_quantized(),
     });
     let glint_meta = json!({
-        "mode": glint_raw.trim(),
+        "mode": glint_trimmed,
         "oracle": glint_resolved.descriptor(),
+        "digest_hex": glint_resolved.digest().map(digest_to_hex),
     });
-    Ok((geode_meta, glint_meta))
+    Ok(ResolvedEnvOracles {
+        physics_accelerator,
+        glint_mode,
+        geode_meta,
+        glint_meta,
+    })
 }
 
 pub(super) fn handle_env_create_from_world(
@@ -254,15 +299,16 @@ pub(super) fn handle_env_create_from_world(
             )
         })?),
     };
-    let (geode_meta, glint_meta) = parse_oracle_meta(&mut params)?;
+    let oracles = resolve_env_oracles(&mut params)?;
 
     let mut spec = EnvSpec::from_world(parsed.name, &parsed.world, parsed.metres_per_frame_height);
     if let Some(mode) = action_mode {
         spec.action_mode = mode;
     }
 
-    let mut env =
-        SimEnv::new(spec).map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+    let mut env = SimEnv::new(spec)
+        .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?
+        .with_oracles(Some(oracles.physics_accelerator), oracles.glint_mode);
     let mut obs = env
         .reset(seed, rand.as_ref())
         .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
@@ -293,8 +339,8 @@ pub(super) fn handle_env_create_from_world(
         "dof": dof,
         "obs": obs,
         "sampled": sampled,
-        "geode": geode_meta,
-        "glint": glint_meta,
+        "geode": oracles.geode_meta,
+        "glint": oracles.glint_meta,
     }))
 }
 
@@ -327,6 +373,7 @@ pub(super) fn handle_env_vec_create_from_world(
             )
         })?),
     };
+    let oracles = resolve_env_oracles(&mut params)?;
 
     let mut spec = EnvSpec::from_world(parsed.name, &parsed.world, parsed.metres_per_frame_height);
     if let Some(mode) = action_mode {
@@ -334,7 +381,8 @@ pub(super) fn handle_env_vec_create_from_world(
     }
 
     let mut vec_env = VecSimEnv::new(spec, num_envs)
-        .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+        .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?
+        .with_oracles(Some(oracles.physics_accelerator), oracles.glint_mode);
     let seeds: Vec<u64> = (0..num_envs).map(|i| seed.wrapping_add(i as u64)).collect();
     let mut obs_list = vec_env
         .reset_all(&seeds, rand.as_ref())
@@ -385,6 +433,8 @@ pub(super) fn handle_env_vec_create_from_world(
         "num_envs": num_envs,
         "dof": dof,
         "obs": obs_list,
+        "geode": oracles.geode_meta,
+        "glint": oracles.glint_meta,
     });
     if let Some(shm) = shm_meta {
         out["shm"] = shm;
@@ -877,7 +927,7 @@ sequence main rate=30 size=160x90
         );
         assert_eq!(close_resp["ok"], true);
 
-        // 2. env.vec_create_from_world (with shm: true) -> close
+        // 2. env.vec_create_from_world (with shm: true, geode: "off", glint: "off") -> close
         let vec_resp = call(
             &router,
             &json!({
@@ -887,7 +937,9 @@ sequence main rate=30 size=160x90
                     "doc": SAMPLE_WORLD_DOC,
                     "num_envs": 2,
                     "seed": 3,
-                    "shm": true
+                    "shm": true,
+                    "geode": "off",
+                    "glint": "off"
                 }
             }),
         );
@@ -901,6 +953,16 @@ sequence main rate=30 size=160x90
             .to_owned();
         assert_eq!(vec_resp["result"]["batch_size"], 2);
         assert!(vec_resp["result"]["shm"]["path"].as_str().is_some());
+        assert_eq!(vec_resp["result"]["geode"]["mode"], "off");
+        assert_eq!(
+            vec_resp["result"]["geode"]["manifest"]["accelerator"]["id"],
+            "kerf.zero_model.physics"
+        );
+        assert_eq!(vec_resp["result"]["glint"]["mode"], "off");
+        assert_eq!(
+            vec_resp["result"]["glint"]["oracle"]["id"],
+            "kerf.zero_model.optical"
+        );
 
         let vclose_resp = call(
             &router,

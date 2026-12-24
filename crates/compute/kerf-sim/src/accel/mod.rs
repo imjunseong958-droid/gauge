@@ -142,6 +142,17 @@ pub struct SlotTelemetrySnapshot {
     pub last_guard_pass: bool,
 }
 
+impl Clone for SlotTelemetry {
+    fn clone(&self) -> Self {
+        let snap = self.snapshot();
+        Self {
+            calls: AtomicU64::new(snap.calls),
+            fallbacks: AtomicU64::new(snap.fallbacks),
+            last_guard_pass: AtomicBool::new(snap.last_guard_pass),
+        }
+    }
+}
+
 impl SlotTelemetry {
     pub fn record(&self, fallback_used: bool) {
         self.calls.fetch_add(1, Ordering::Relaxed);
@@ -159,6 +170,42 @@ impl SlotTelemetry {
             last_guard_pass: self.last_guard_pass.load(Ordering::Relaxed),
         }
     }
+}
+
+/// Specific Tier-1 Adelic dual-error guard violation (Open Problem #904) that triggered an
+/// automatic rollback / re-solve on pure FP64 `ZeroModel`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdelicGuardReason {
+    #[default]
+    None,
+    NonFiniteBasis,
+    GalerkinCholeskyShiftExceeded,
+    ResidualDriftExceeded,
+    RitzCertificateFailed,
+    NonConvergedResidual,
+    MoriZwanzigPassivityViolation,
+}
+
+/// Telemetry snapshot emitted by the Tier-1 Adelic dual-error guard monitoring archimedean
+/// PDE residual convergence alongside non-archimedean FP16 weight quantization and passivity drift.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AdelicGuardTelemetry {
+    /// Whether the queried accelerator stores any FP16-quantized tensors (`TensorDType::F16`).
+    pub quantized_fp16: bool,
+    /// Whether the guard rejected the learned basis / closure and fell back to FP64 `ZeroModel`.
+    pub fallback_triggered: bool,
+    /// Specific guard violation reason (`None` when learned pass succeeded or `ZeroModel` ran).
+    pub reason: AdelicGuardReason,
+    /// True FP64 residual drift $|\|b - K x\|_2 - \|r_{\text{rec}}\|_2| / (\|b\|_2 + 10^{-30})$.
+    pub residual_drift: f64,
+    /// Certified true FP64 relative residual $\|b - K x\|_2 / (\|b\|_2 + 10^{-30})$ of the returned solution.
+    pub true_rel_res: f64,
+    /// Relative Galerkin Cholesky shift applied during basis assembly (`0.0` = exact SPD).
+    pub galerkin_shift: f64,
+    /// Zero-extra-matvec Lanczos–Sturm spectral certificate from the guarded PCG solve.
+    pub ritz_cert: LanczosRitzCertificate,
+    /// Cumulative slot call / fallback counters.
+    pub slot: SlotTelemetrySnapshot,
 }
 
 /// Symmetric positive-definite (SPD) linear operator $z = P r$ usable as a Krylov preconditioner
@@ -714,6 +761,19 @@ pub trait PhysicsAccelerator: Send + Sync {
     #[inline]
     fn is_active(&self) -> bool {
         self.descriptor().kind != SolverBackendKind::ZeroModel
+    }
+
+    /// Whether this accelerator loads any FP16-quantized (`TensorDType::F16`) weight tensors,
+    /// enabling heightened Tier-1 Adelic dual-error monitoring (Open Problem #904).
+    #[inline]
+    fn is_quantized(&self) -> bool {
+        false
+    }
+
+    /// Optional latest Tier-1 Adelic dual-error guard telemetry snapshot reported by this
+    /// accelerator (`None` for pure analytical `ZeroModel`).
+    fn adelic_guard_telemetry(&self) -> Option<AdelicGuardTelemetry> {
+        None
     }
 
     /// Mode 1 (GEODE 0006): Build an amortized smoothed low-rank deflation subspace $V_s$ over a

@@ -100,6 +100,8 @@ pub struct GeodeWeights {
     pub model_id: String,
     pub version: String,
     pub digest_sha256: [u8; 32],
+    /// Whether any tensor in the source `.kmdl` archive was stored in `TensorDType::F16`.
+    pub quantized_fp16: bool,
     pub cfg: GeodeConfig,
     pub(crate) fm: Option<GeodeFmWeights>,
     pub(crate) mz: Option<GeodeMzWeights>,
@@ -161,10 +163,16 @@ impl GeodeWeights {
             ));
         }
 
+        let quantized_fp16 = m
+            .tensors
+            .iter()
+            .any(|t| t.dtype == kerf_kmdl::TensorDType::F16);
+
         Ok(Self {
             model_id: m.model_id.clone(),
             version: m.version.clone(),
             digest_sha256: capsule.digest_sha256,
+            quantized_fp16,
             cfg,
             fm,
             mz,

@@ -9,6 +9,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "kpy"
 description = "Kerf Python SDK (kpy): author, solve, and edit Kerf projects, 3D scenes, and 4D worlds."
+license = { text = "PolyForm-Noncommercial-1.0.0" }
 requires-python = ">=3.10"
 dynamic = ["version"]
 

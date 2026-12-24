@@ -438,6 +438,8 @@ class WorkerClient:
         action_mode: str | dict[str, Any] = "torque",
         metres_per_frame_height: float | None = None,
         randomization: dict[str, Any] | None = None,
+        geode: str = "auto",
+        glint: str = "off",
         shm: bool = True,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
@@ -446,6 +448,8 @@ class WorkerClient:
             "seed": int(seed),
             "render_aovs": bool(render_aovs),
             "action_mode": action_mode,
+            "geode": str(geode),
+            "glint": str(glint),
             "shm": bool(shm),
         }
         if sequence is not None:

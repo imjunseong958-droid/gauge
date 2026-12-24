@@ -95,17 +95,48 @@ struct GpuReady {
 /// `Normals`, and `Motion` all consume the exact same GPU tile grid without re-projecting,
 /// re-uploading, or re-binning meshes.
 struct MultiPassCache {
-    /// Lightweight bare clone of sequence 0's `three_d::Scene::at`, populated on the first pass.
     bare_scene: Option<three_d::Scene>,
-    /// Shared GPU bare depth scene (`0` lights/casters/meshes) reused by all guide passes.
     bare_built: Option<kerf_gpu::depth::Scene>,
-    /// Cached next-frame scenes keyed by motion step flicks (`three_d::Scene::ahead`).
     next_scenes: HashMap<i64, three_d::Scene>,
-    /// Motion step of a non-simulated `Pass::Motion` drawing in the batch so the first pass packs
-    /// `RASTER_MOTION_STRIDE = 36` once and every subsequent pass (including `Motion`) reuses it.
     motion_step: Option<Time>,
-    /// Cached GPU-resident tile-binned meshes keyed by `(ordered clip_ids, motion_step_flicks)`.
     binned: HashMap<(Vec<u32>, Option<i64>), Option<kerf_gpu::depth::BinnedMeshes>>,
+}
+
+impl MultiPassCache {
+    fn emit_optical_aovs(
+        &self,
+        frame: &mut GpuFrame<'_>,
+    ) -> Option<kerf_gpu::depth::SurfaceAovsOnGpu> {
+        if self.binned.len() != 1 {
+            return None;
+        }
+        let binned = self.binned.values().next()?.as_ref()?;
+        let sc = self.bare_scene.as_ref()?;
+        let f = |v: [f64; 3]| v.map(|x| x as f32);
+        let h = sc.camera.height.max(1.0);
+        let next = self
+            .motion_step
+            .and_then(|s| self.next_scenes.get(&s.flicks()))
+            .map(|l| {
+                let (focal, center) = l.camera_projection();
+                kerf_raster::zbuf::NextCamera {
+                    focal,
+                    center,
+                    near: l.camera_near(),
+                }
+            });
+        let cam = kerf_raster::zbuf::SurfaceCamera {
+            right: f(sc.camera.right),
+            down: f(sc.camera.down),
+            forward: f(sc.camera.forward),
+            focal: sc.camera.focal as f32,
+            center: [sc.camera.center.0 as f32, sc.camera.center.1 as f32],
+            eye: f(sc.camera.eye.map(|x| x / h)),
+            height: h as f32,
+            next,
+        };
+        frame.vis_emit_aovs(binned, None, &cam)
+    }
 }
 
 /// How the clips in depth of a sequence are seen and lit at a moment, and what they read ready.
@@ -315,74 +346,11 @@ impl Drawing {
             return None;
         }
         let mut frame = gpu.frame();
-        let mut canvas = self.gpu_draw_cached(&mut frame, 0, at, scale, None, None)?;
-        if self.pass == Pass::Motion {
-            canvas = frame.whole_or_nothing(canvas)?;
-        } else if self.pass == Pass::Picture {
-            canvas = self.refine_picture_gpu(&mut frame, canvas, at);
-        }
-        let hdr = self.hdr.as_ref().filter(|_| self.pass == Pass::Picture);
+        let canvas = self.gpu_draw_pass(&mut frame, at, scale, None)?;
         let needs_stretch_grey = matches!(output, PassOutput::Grey16 | PassOutput::Grey10)
             && self.pass == Pass::Relative;
-        let direct_grey = self.matte.is_empty() && hdr.is_none();
-        let mut gpu_was_rgba16 = false;
-        let (target, finish_mode) = match (output, hdr) {
-            (PassOutput::Rgba8, Some(out_hdr)) => {
-                let sdr = frame.hdr_output(&canvas, out_hdr, false);
-                frame.release(canvas);
-                (sdr, kerf_gpu::Finish::Eight)
-            }
-            (PassOutput::Rgba8, None) => (canvas, kerf_gpu::Finish::Eight),
-            (PassOutput::Rgba16, Some(out_hdr)) => {
-                let signal = frame.hdr_output(&canvas, out_hdr, true);
-                frame.release(canvas);
-                (signal, kerf_gpu::Finish::Signal)
-            }
-            (PassOutput::Rgba16, None) => (canvas, kerf_gpu::Finish::Sixteen),
-            (PassOutput::Grey16, _) if direct_grey => (canvas, kerf_gpu::Finish::Grey16),
-            (PassOutput::Grey10, _) if direct_grey => {
-                let mode = if needs_stretch_grey {
-                    kerf_gpu::Finish::Grey16
-                } else {
-                    kerf_gpu::Finish::Grey10
-                };
-                (canvas, mode)
-            }
-            (PassOutput::Grey16 | PassOutput::Grey10, Some(out_hdr)) => {
-                gpu_was_rgba16 = true;
-                let signal = frame.hdr_output(&canvas, out_hdr, true);
-                frame.release(canvas);
-                (signal, kerf_gpu::Finish::Signal)
-            }
-            (PassOutput::Grey16 | PassOutput::Grey10, None) => {
-                gpu_was_rgba16 = true;
-                (canvas, kerf_gpu::Finish::Sixteen)
-            }
-            (PassOutput::Yuv420p, Some(out_hdr)) => {
-                let sdr = frame.hdr_output(&canvas, out_hdr, false);
-                frame.release(canvas);
-                (
-                    sdr,
-                    kerf_gpu::Finish::Yuv420p(kerf_gpu::YuvOutput::BT709_LIMITED),
-                )
-            }
-            (PassOutput::Yuv420p, None) => (
-                canvas,
-                kerf_gpu::Finish::Yuv420p(kerf_gpu::YuvOutput::BT709_LIMITED),
-            ),
-            (PassOutput::Yuv420p10, Some(out_hdr)) => {
-                let yuv = if out_hdr.pq {
-                    kerf_gpu::YuvOutput::BT2020_PQ_LIMITED
-                } else {
-                    kerf_gpu::YuvOutput::BT2020_HLG_LIMITED
-                };
-                (canvas, kerf_gpu::Finish::Yuv420p10(yuv))
-            }
-            (PassOutput::Yuv420p10, None) => (
-                canvas,
-                kerf_gpu::Finish::Yuv420p10(kerf_gpu::YuvOutput::BT709_LIMITED),
-            ),
-        };
+        let (target, finish_mode, gpu_was_rgba16) =
+            self.finish_pass_target(&mut frame, canvas, output, needs_stretch_grey, true);
         let pending = frame.finish_async(&target, finish_mode);
         Some((
             pending,
@@ -393,6 +361,116 @@ impl Drawing {
                 gpu_was_rgba16,
             },
         ))
+    }
+
+    fn finish_pass_target(
+        &self,
+        frame: &mut GpuFrame<'static>,
+        canvas: GpuPicture,
+        output: PassOutput,
+        force_grey16: bool,
+        allow_yuv: bool,
+    ) -> (GpuPicture, kerf_gpu::Finish, bool) {
+        let hdr = self.hdr.as_ref().filter(|_| self.pass == Pass::Picture);
+        let direct_grey = self.matte.is_empty() && hdr.is_none();
+        let direct_yuv = allow_yuv || (self.matte.is_empty() && self.pass != Pass::Relative);
+        let mut was_rgba16 = false;
+        let (pic, mode) = match (output, hdr) {
+            (PassOutput::Rgba8, Some(out)) => {
+                let sdr = frame.hdr_output(&canvas, out, false);
+                frame.release(canvas);
+                (sdr, kerf_gpu::Finish::Eight)
+            }
+            (PassOutput::Rgba8, None) => (canvas, kerf_gpu::Finish::Eight),
+            (PassOutput::Rgba16, Some(out)) => {
+                let sig = frame.hdr_output(&canvas, out, true);
+                frame.release(canvas);
+                (sig, kerf_gpu::Finish::Signal)
+            }
+            (PassOutput::Rgba16, None) => (canvas, kerf_gpu::Finish::Sixteen),
+            (PassOutput::Grey16, _) if direct_grey => (canvas, kerf_gpu::Finish::Grey16),
+            (PassOutput::Grey10, _) if direct_grey => (
+                canvas,
+                if force_grey16 {
+                    kerf_gpu::Finish::Grey16
+                } else {
+                    kerf_gpu::Finish::Grey10
+                },
+            ),
+            (PassOutput::Grey16 | PassOutput::Grey10, Some(out)) => {
+                was_rgba16 = true;
+                let sig = frame.hdr_output(&canvas, out, true);
+                frame.release(canvas);
+                (sig, kerf_gpu::Finish::Signal)
+            }
+            (PassOutput::Grey16 | PassOutput::Grey10, None) => {
+                was_rgba16 = true;
+                (canvas, kerf_gpu::Finish::Sixteen)
+            }
+            (PassOutput::Yuv420p, Some(out)) => {
+                let sdr = frame.hdr_output(&canvas, out, false);
+                frame.release(canvas);
+                let m = if direct_yuv {
+                    kerf_gpu::Finish::Yuv420p(kerf_gpu::YuvOutput::BT709_LIMITED)
+                } else {
+                    kerf_gpu::Finish::Eight
+                };
+                (sdr, m)
+            }
+            (PassOutput::Yuv420p, None) => {
+                let m = if direct_yuv {
+                    kerf_gpu::Finish::Yuv420p(kerf_gpu::YuvOutput::BT709_LIMITED)
+                } else {
+                    kerf_gpu::Finish::Eight
+                };
+                (canvas, m)
+            }
+            (PassOutput::Yuv420p10, Some(out)) if direct_yuv => {
+                let yuv = if out.pq {
+                    kerf_gpu::YuvOutput::BT2020_PQ_LIMITED
+                } else {
+                    kerf_gpu::YuvOutput::BT2020_HLG_LIMITED
+                };
+                (canvas, kerf_gpu::Finish::Yuv420p10(yuv))
+            }
+            (PassOutput::Yuv420p10, None) if direct_yuv => (
+                canvas,
+                kerf_gpu::Finish::Yuv420p10(kerf_gpu::YuvOutput::BT709_LIMITED),
+            ),
+            (PassOutput::Yuv420p10, Some(out)) => {
+                let sig = frame.hdr_output(&canvas, out, true);
+                frame.release(canvas);
+                (sig, kerf_gpu::Finish::Signal)
+            }
+            (PassOutput::Yuv420p10, None) => (canvas, kerf_gpu::Finish::Sixteen),
+        };
+        (pic, mode, was_rgba16)
+    }
+
+    fn gpu_draw_pass(
+        &self,
+        frame: &mut GpuFrame<'static>,
+        at: Time,
+        scale: f64,
+        multi: Option<&mut MultiPassCache>,
+    ) -> Option<GpuPicture> {
+        let use_opt = self.pass == Pass::Picture && self.optical_oracle.is_active();
+        let mut local = (multi.is_none() && use_opt).then(|| MultiPassCache {
+            bare_scene: None,
+            bare_built: None,
+            next_scenes: HashMap::new(),
+            motion_step: Some(self.step),
+            binned: HashMap::new(),
+        });
+        let mut cache = multi.or(local.as_mut());
+        let mut canvas = self.gpu_draw_cached(frame, 0, at, scale, None, cache.as_deref_mut())?;
+        if self.pass == Pass::Motion {
+            canvas = frame.whole_or_nothing(canvas)?;
+        } else if use_opt {
+            let aovs = cache.and_then(|c| c.emit_optical_aovs(frame));
+            canvas = self.refine_picture_gpu(frame, canvas, at, scale, aovs.as_ref());
+        }
+        Some(canvas)
     }
 
     fn gpu_frame_as(
@@ -411,12 +489,7 @@ impl Drawing {
             return None;
         }
         let mut frame = gpu.frame();
-        let mut canvas = self.gpu_draw_cached(&mut frame, 0, at, scale, None, None)?;
-        if self.pass == Pass::Motion {
-            canvas = frame.whole_or_nothing(canvas)?;
-        } else if self.pass == Pass::Picture {
-            canvas = self.refine_picture_gpu(&mut frame, canvas, at);
-        }
+        let canvas = self.gpu_draw_pass(&mut frame, at, scale, None)?;
         let rgba = finish(frame, &canvas)?;
         Some(Frame {
             width: w as u32,
@@ -597,104 +670,13 @@ impl Drawing {
         for &i in &primary {
             let drawing = drawings[i];
             let fmt = outputs[i];
-            let Some(mut canvas) =
-                drawing.gpu_draw_cached(&mut frame, 0, at, scale, None, Some(&mut cache))
+            let Some(canvas) = drawing.gpu_draw_pass(&mut frame, at, scale, Some(&mut cache))
             else {
                 return results;
             };
-            if drawing.pass == Pass::Motion {
-                let Some(cleaned) = frame.whole_or_nothing(canvas) else {
-                    return results;
-                };
-                canvas = cleaned;
-            } else if drawing.pass == Pass::Picture {
-                canvas = drawing.refine_picture_gpu(&mut frame, canvas, at);
-            }
-            let hdr = drawing
-                .hdr
-                .as_ref()
-                .filter(|_| drawing.pass == Pass::Picture);
-            let direct_grey = drawing.matte.is_empty() && hdr.is_none();
-            let (out_pic, finish_mode) = match (fmt, hdr) {
-                (PassOutput::Rgba8, Some(output)) => {
-                    let sdr = frame.hdr_output(&canvas, output, false);
-                    frame.release(canvas);
-                    (sdr, kerf_gpu::Finish::Eight)
-                }
-                (PassOutput::Rgba8, None) => (canvas, kerf_gpu::Finish::Eight),
-                (PassOutput::Rgba16, Some(output)) => {
-                    let signal = frame.hdr_output(&canvas, output, true);
-                    frame.release(canvas);
-                    (signal, kerf_gpu::Finish::Signal)
-                }
-                (PassOutput::Rgba16, None) => (canvas, kerf_gpu::Finish::Sixteen),
-                (PassOutput::Grey16, _) if direct_grey => (canvas, kerf_gpu::Finish::Grey16),
-                (PassOutput::Grey10, _) if direct_grey => {
-                    let mode =
-                        if drawing.pass == Pass::Relative || has_derived_consumer.contains(&i) {
-                            kerf_gpu::Finish::Grey16
-                        } else {
-                            kerf_gpu::Finish::Grey10
-                        };
-                    (canvas, mode)
-                }
-                (PassOutput::Grey16 | PassOutput::Grey10, Some(output)) => {
-                    let signal = frame.hdr_output(&canvas, output, true);
-                    frame.release(canvas);
-                    (signal, kerf_gpu::Finish::Signal)
-                }
-                (PassOutput::Grey16 | PassOutput::Grey10, None) => {
-                    (canvas, kerf_gpu::Finish::Sixteen)
-                }
-                (PassOutput::Yuv420p, Some(output))
-                    if drawing.matte.is_empty() && drawing.pass != Pass::Relative =>
-                {
-                    let sdr = frame.hdr_output(&canvas, output, false);
-                    frame.release(canvas);
-                    (
-                        sdr,
-                        kerf_gpu::Finish::Yuv420p(kerf_gpu::YuvOutput::BT709_LIMITED),
-                    )
-                }
-                (PassOutput::Yuv420p, None)
-                    if drawing.matte.is_empty() && drawing.pass != Pass::Relative =>
-                {
-                    (
-                        canvas,
-                        kerf_gpu::Finish::Yuv420p(kerf_gpu::YuvOutput::BT709_LIMITED),
-                    )
-                }
-                (PassOutput::Yuv420p, Some(output)) => {
-                    let sdr = frame.hdr_output(&canvas, output, false);
-                    frame.release(canvas);
-                    (sdr, kerf_gpu::Finish::Eight)
-                }
-                (PassOutput::Yuv420p, None) => (canvas, kerf_gpu::Finish::Eight),
-                (PassOutput::Yuv420p10, Some(output))
-                    if drawing.matte.is_empty() && drawing.pass != Pass::Relative =>
-                {
-                    let yuv = if output.pq {
-                        kerf_gpu::YuvOutput::BT2020_PQ_LIMITED
-                    } else {
-                        kerf_gpu::YuvOutput::BT2020_HLG_LIMITED
-                    };
-                    (canvas, kerf_gpu::Finish::Yuv420p10(yuv))
-                }
-                (PassOutput::Yuv420p10, None)
-                    if drawing.matte.is_empty() && drawing.pass != Pass::Relative =>
-                {
-                    (
-                        canvas,
-                        kerf_gpu::Finish::Yuv420p10(kerf_gpu::YuvOutput::BT709_LIMITED),
-                    )
-                }
-                (PassOutput::Yuv420p10, Some(output)) => {
-                    let signal = frame.hdr_output(&canvas, output, true);
-                    frame.release(canvas);
-                    (signal, kerf_gpu::Finish::Signal)
-                }
-                (PassOutput::Yuv420p10, None) => (canvas, kerf_gpu::Finish::Sixteen),
-            };
+            let force_grey16 = drawing.pass == Pass::Relative || has_derived_consumer.contains(&i);
+            let (out_pic, finish_mode, _) =
+                drawing.finish_pass_target(&mut frame, canvas, fmt, force_grey16, false);
             // Encode finish + copy to staging and immediately release `out_pic` back into
             // `frame.working` so peak VRAM stays bounded to a single frame's textures.
             queued.push((i, finish_mode, frame.queue_finish(out_pic, finish_mode)));

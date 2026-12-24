@@ -36,7 +36,10 @@ pub use skew_gmres::*;
 use kerf_geom::dec::CsrMatrix;
 use serde::{Deserialize, Serialize};
 
-use super::{apply_spd_guarded, PhysicsAccelerator, SimSolveError, SimSolveResult, SpdOperator};
+use super::{
+    apply_spd_guarded, AdelicGuardReason, AdelicGuardTelemetry, PhysicsAccelerator, SimSolveError,
+    SimSolveResult, SlotTelemetry, SlotTelemetrySnapshot, SpdOperator,
+};
 
 /// Canonical 8-Axiom bitmask (synced byte-for-byte with `geode/spec.py` & `kerf-geode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -313,6 +316,40 @@ pub(super) fn factor_spd_cholesky(a: &[f64], r: usize) -> Option<Vec<f64>> {
     Some(l)
 }
 
+/// Maximum relative diagonal shift permitted when factoring the FP64 Galerkin matrix
+/// $E = V_s^\top \tilde{K} V_s$ (Open Problem #904 Tier-1 Adelic guard). Any basis requiring a
+/// larger shift is rejected to pure FP64 `ZeroModel`.
+pub const MAX_GALERKIN_CHOLESKY_SHIFT: f64 = 1e-9;
+
+/// Factor the FP64 Galerkin matrix `e_mat` (`rank x rank`), returning `(L, shift)` if Cholesky
+/// succeeds with relative diagonal shift `<= MAX_GALERKIN_CHOLESKY_SHIFT`, else `None`.
+pub fn factor_galerkin_spd_cholesky(e_mat: &[f64], rank: usize) -> Option<(Vec<f64>, f64)> {
+    if rank == 0 {
+        return Some((Vec::new(), 0.0));
+    }
+    if e_mat.len() != rank * rank || !e_mat.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    if let Some(l) = factor_spd_cholesky(e_mat, rank) {
+        return Some((l, 0.0));
+    }
+    let trace_scale = (0..rank)
+        .map(|i| e_mat[i * rank + i].abs())
+        .sum::<f64>()
+        .max(1.0)
+        / (rank as f64);
+    let mut reg = e_mat.to_vec();
+    for shift in [1e-12, MAX_GALERKIN_CHOLESKY_SHIFT] {
+        for i in 0..rank {
+            reg[i * rank + i] = e_mat[i * rank + i] + shift * trace_scale;
+        }
+        if let Some(l) = factor_spd_cholesky(&reg, rank) {
+            return Some((l, shift));
+        }
+    }
+    None
+}
+
 /// Smoothed low-rank deflation subspace $V_s = (I - \omega \tilde{K})^{\nu_s} [V_{\text{null}}, V_\theta]$
 /// with cached $\tilde{K} V_s$ and pre-factorized FP64 Galerkin Cholesky factor $E = L L^\top$.
 #[derive(Clone, Debug)]
@@ -336,6 +373,11 @@ impl DeflationBasis {
         v_smoothed: &[f64],
         rank: usize,
     ) -> SimSolveResult<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+        if !v_smoothed.iter().all(|v| v.is_finite()) {
+            return Err(SimSolveError::Backend(
+                "non-finite basis vectors in Galerkin assembly".to_owned(),
+            ));
+        }
         let (n, mut kv_buf) = (op.n, vec![0.0f64; op.n]);
         let mut k_v_smoothed = Vec::with_capacity(rank * n);
         for c in 0..rank {
@@ -345,6 +387,10 @@ impl DeflationBasis {
             for (kvi, &f) in kv_buf.iter_mut().zip(&op.free_mask) {
                 if !f {
                     *kvi = 0.0;
+                } else if !kvi.is_finite() {
+                    return Err(SimSolveError::Backend(
+                        "non-finite K_tilde * V product in Galerkin assembly".to_owned(),
+                    ));
                 }
             }
             k_v_smoothed.extend_from_slice(&kv_buf);
@@ -353,38 +399,83 @@ impl DeflationBasis {
         for i in 0..rank {
             let vi = &v_smoothed[i * n..(i + 1) * n];
             for j in i..rank {
-                let val = vi
+                let val: f64 = vi
                     .iter()
                     .zip(&k_v_smoothed[j * n..(j + 1) * n])
                     .map(|(&a, &b)| a * b)
                     .sum();
+                if !val.is_finite() {
+                    return Err(SimSolveError::Backend(
+                        "non-finite Galerkin matrix entry".to_owned(),
+                    ));
+                }
                 e_mat[i * rank + j] = val;
                 e_mat[j * rank + i] = val;
             }
-            e_mat[i * rank + i] = e_mat[i * rank + i].max(1e-12);
         }
-        let e_chol = if rank == 0 {
-            Vec::new()
-        } else {
-            factor_spd_cholesky(&e_mat, rank).unwrap_or_else(|| {
-                let mut reg = e_mat.clone();
-                let trace_scale = (0..rank)
-                    .map(|i| reg[i * rank + i].abs())
-                    .sum::<f64>()
-                    .max(1.0)
-                    / (rank as f64);
-                for shift in [1e-12, 1e-9, 1e-6, 1e-3] {
-                    for i in 0..rank {
-                        reg[i * rank + i] = e_mat[i * rank + i] + shift * trace_scale;
-                    }
-                    if let Some(l) = factor_spd_cholesky(&reg, rank) {
-                        return l;
-                    }
-                }
-                Vec::new()
-            })
-        };
+        let (e_chol, _shift) = factor_galerkin_spd_cholesky(&e_mat, rank).ok_or_else(|| {
+            SimSolveError::Backend(
+                "Galerkin Cholesky factorization requires shift > 1e-9; rejecting to ZeroModel"
+                    .to_owned(),
+            )
+        })?;
         Ok((k_v_smoothed, e_mat, e_chol))
+    }
+
+    /// Validate that this [`DeflationBasis`] is finite, dimension-consistent, Galerkin-consistent,
+    /// and strictly SPD with Cholesky shift `<= MAX_GALERKIN_CHOLESKY_SHIFT` (`1e-9`).
+    pub fn validate_galerkin_spd(&self) -> Result<f64, AdelicGuardReason> {
+        let (n, r) = (self.n, self.rank);
+        if n == 0
+            || r == 0
+            || self.v_smoothed.len() != r * n
+            || self.k_v_smoothed.len() != r * n
+            || self.e_mat.len() != r * r
+            || self.e_chol.len() != r * r
+        {
+            return Err(AdelicGuardReason::NonFiniteBasis);
+        }
+        if !self.v_smoothed.iter().all(|v| v.is_finite())
+            || !self.k_v_smoothed.iter().all(|v| v.is_finite())
+            || !self.e_mat.iter().all(|v| v.is_finite())
+            || !self.e_chol.iter().all(|v| v.is_finite())
+        {
+            return Err(AdelicGuardReason::NonFiniteBasis);
+        }
+        // Verify Galerkin entries E[i,j] == V_i^T (K V_j) and SPD Cholesky shift <= 1e-9.
+        let mut trace_scale = 0.0f64;
+        for i in 0..r {
+            let vi = &self.v_smoothed[i * n..(i + 1) * n];
+            let diag = self.e_mat[i * r + i];
+            if !(diag > 1e-18 && self.e_chol[i * r + i] > 1e-18) {
+                return Err(AdelicGuardReason::GalerkinCholeskyShiftExceeded);
+            }
+            trace_scale += diag.abs();
+            for j in i..r {
+                let kvj = &self.k_v_smoothed[j * n..(j + 1) * n];
+                let dot: f64 = vi.iter().zip(kvj).map(|(&a, &b)| a * b).sum();
+                let e_ij = self.e_mat[i * r + j];
+                let e_ji = self.e_mat[j * r + i];
+                let scale = dot.abs().max(e_ij.abs()).max(1.0);
+                if (e_ij - e_ji).abs() > 1e-6 * scale || (e_ij - dot).abs() > 1e-5 * scale {
+                    return Err(AdelicGuardReason::GalerkinCholeskyShiftExceeded);
+                }
+            }
+        }
+        let (_, shift) = factor_galerkin_spd_cholesky(&self.e_mat, r)
+            .ok_or(AdelicGuardReason::GalerkinCholeskyShiftExceeded)?;
+        let tol_chol = 1e-7 * (trace_scale / (r as f64)).max(1.0);
+        for i in 0..r {
+            for j in 0..=i {
+                let llt: f64 = (0..=j)
+                    .map(|k| self.e_chol[i * r + k] * self.e_chol[j * r + k])
+                    .sum();
+                if (llt - self.e_mat[i * r + j]).abs() > tol_chol {
+                    return Err(AdelicGuardReason::GalerkinCholeskyShiftExceeded);
+                }
+            }
+        }
+        Ok(shift)
     }
 
     /// Build a smoothed, orthonormalized [`DeflationBasis`] from deterministic near-nullspace
@@ -397,6 +488,18 @@ impl DeflationBasis {
         omega: f64,
     ) -> SimSolveResult<Self> {
         let n = op.n;
+        for col in raw_cols {
+            if col.len() == n
+                && col
+                    .iter()
+                    .zip(&op.free_mask)
+                    .any(|(&x, &f)| f && !x.is_finite())
+            {
+                return Err(SimSolveError::Backend(
+                    "non-finite learned deflation column; rejecting to ZeroModel".to_owned(),
+                ));
+            }
+        }
         let mut lam_max = 1.0f64;
         for r in 0..n {
             if !op.free_mask[r] {
@@ -813,7 +916,8 @@ impl SpdOperator for OwnedBnnDeflatedOperator {
 }
 
 /// Amortized cache reusing one `GEODE 0006` [`DeflationBasis`] across multiple forward timesteps,
-/// Newton/contact solves, and reverse-mode IFT adjoint solves ($K^\top \lambda = g$).
+/// Newton/contact solves, and reverse-mode IFT adjoint solves ($K^\top \lambda = g$), with built-in
+/// Tier-1 Adelic dual-error guard telemetry (Open Problem #904).
 #[derive(Clone, Debug)]
 pub struct AmortizedDeflationCache {
     basis: Option<DeflationBasis>,
@@ -821,6 +925,10 @@ pub struct AmortizedDeflationCache {
     material_hash: u64,
     cumulative_drift: f64,
     custom_drift_tol: bool,
+    basis_from_learned: bool,
+    last_galerkin_shift: f64,
+    telemetry: SlotTelemetry,
+    last_adelic_guard: AdelicGuardTelemetry,
     pub drift_tol: f64,
     pub builds: usize,
     pub hits: usize,
@@ -835,6 +943,10 @@ impl Default for AmortizedDeflationCache {
             material_hash: 0,
             cumulative_drift: 0.0,
             custom_drift_tol: false,
+            basis_from_learned: false,
+            last_galerkin_shift: 0.0,
+            telemetry: SlotTelemetry::default(),
+            last_adelic_guard: AdelicGuardTelemetry::default(),
             drift_tol: 0.15,
             builds: 0,
             hits: 0,
@@ -855,16 +967,77 @@ impl AmortizedDeflationCache {
     pub fn invalidate(&mut self) {
         self.basis = None;
         self.cumulative_drift = 0.0;
+        self.basis_from_learned = false;
+        self.last_galerkin_shift = 0.0;
     }
 
     pub fn cached_basis(&self) -> Option<&DeflationBasis> {
         self.basis.as_ref()
     }
 
+    /// Whether the currently cached basis was produced by an active learned accelerator
+    /// (as opposed to pure analytical FP64 `ZeroModel` near-nullspace columns).
+    #[inline]
+    pub fn basis_from_learned(&self) -> bool {
+        self.basis.is_some() && self.basis_from_learned
+    }
+
+    /// Relative Galerkin Cholesky shift recorded when the current basis was validated.
+    #[inline]
+    pub fn last_galerkin_shift(&self) -> f64 {
+        self.last_galerkin_shift
+    }
+
+    /// Cumulative slot-level call & fallback counters for this deflation cache.
+    #[inline]
+    pub fn telemetry(&self) -> SlotTelemetrySnapshot {
+        self.telemetry.snapshot()
+    }
+
+    /// Latest Tier-1 Adelic dual-error guard snapshot recorded on this cache.
+    #[inline]
+    pub fn last_adelic_guard(&self) -> AdelicGuardTelemetry {
+        self.last_adelic_guard
+    }
+
+    /// Record a Tier-1 Adelic guard outcome (incrementing `SlotTelemetry` and snapshotting telemetry).
+    pub fn record_adelic_outcome(&mut self, mut outcome: AdelicGuardTelemetry) {
+        self.telemetry.record(outcome.fallback_triggered);
+        outcome.slot = self.telemetry.snapshot();
+        self.last_adelic_guard = outcome;
+    }
+
+    /// Attach the certified pure-FP64 `ZeroModel` recovery residual & certificate after a
+    /// pre-solve basis rejection inside [`Self::get_or_build`].
+    pub fn update_last_adelic_recovery(
+        &mut self,
+        true_rel_res: f64,
+        residual_drift: f64,
+        ritz_cert: LanczosRitzCertificate,
+    ) {
+        self.last_adelic_guard.true_rel_res = true_rel_res;
+        self.last_adelic_guard.residual_drift = residual_drift;
+        self.last_adelic_guard.ritz_cert = ritz_cert;
+        self.last_adelic_guard.slot = self.telemetry.snapshot();
+    }
+
+    fn build_zero_model_basis(
+        op: &DimensionlessOperatorSpec,
+        v_null: &[Vec<f64>],
+    ) -> Option<DeflationBasis> {
+        if v_null.is_empty() {
+            return None;
+        }
+        DeflationBasis::from_raw_columns(op, &[], v_null, 1, 2.0 / 3.0)
+            .ok()
+            .filter(|b| b.rank > 0)
+    }
+
     /// Return the cached [`DeflationBasis`] if `op` has matching topology and relative subspace
     /// drift below tolerance — re-projecting $\tilde{K}_t V_s$, $E_t$, and its Cholesky factor
     /// whenever `material_hash` changes within tolerance — otherwise query
-    /// `accel.build_deflation_basis(op)` (or build a deterministic `v_null` basis if non-empty).
+    /// `accel.build_deflation_basis(op)` with Tier-1 Adelic Galerkin/FP16 validation,
+    /// falling back to a deterministic FP64 `ZeroModel` `v_null` basis on any violation.
     pub fn get_or_build(
         &mut self,
         op: &DimensionlessOperatorSpec,
@@ -890,23 +1063,79 @@ impl AmortizedDeflationCache {
             if drift.is_finite()
                 && self.cumulative_drift + drift <= eff_tol
                 && b.reproject(op).is_ok()
+                && let Ok(shift) = b.validate_galerkin_spd()
             {
                 (self.material_hash, self.cumulative_drift) =
                     (op.material_hash, self.cumulative_drift + drift);
+                self.last_galerkin_shift = shift;
                 (self.hits, self.reprojections) = (self.hits + 1, self.reprojections + 1);
                 return self.basis.as_ref();
             }
         }
+
+        let mut from_learned = false;
+        let mut galerkin_shift = 0.0f64;
         let built = match accel.build_deflation_basis(op, v_null) {
-            Some(Ok(b)) if b.rank > 0 => Some(b),
-            _ if !v_null.is_empty() => {
-                DeflationBasis::from_raw_columns(op, &[], v_null, 1, 2.0 / 3.0)
-                    .ok()
-                    .filter(|b| b.rank > 0)
+            Some(Ok(b)) if b.rank > 0 => match b.validate_galerkin_spd() {
+                Ok(shift) => {
+                    from_learned = accel.is_active();
+                    galerkin_shift = shift;
+                    Some(b)
+                }
+                Err(reason) => {
+                    self.record_adelic_outcome(AdelicGuardTelemetry {
+                        quantized_fp16: accel.is_quantized(),
+                        fallback_triggered: true,
+                        reason,
+                        galerkin_shift: if reason
+                            == AdelicGuardReason::GalerkinCholeskyShiftExceeded
+                        {
+                            f64::INFINITY
+                        } else {
+                            0.0
+                        },
+                        ..AdelicGuardTelemetry::default()
+                    });
+                    Self::build_zero_model_basis(op, v_null)
+                }
+            },
+            Some(Ok(_)) => {
+                // Learned accelerator returned an empty/zero-rank basis -> fallback to ZeroModel.
+                if accel.is_active() {
+                    self.record_adelic_outcome(AdelicGuardTelemetry {
+                        quantized_fp16: accel.is_quantized(),
+                        fallback_triggered: true,
+                        reason: AdelicGuardReason::NonFiniteBasis,
+                        ..AdelicGuardTelemetry::default()
+                    });
+                }
+                Self::build_zero_model_basis(op, v_null)
             }
-            _ => None,
+            Some(Err(err)) => {
+                let msg = err.to_string().to_ascii_lowercase();
+                let reason = if msg.contains("non-finite") || msg.contains("nan") {
+                    AdelicGuardReason::NonFiniteBasis
+                } else {
+                    AdelicGuardReason::GalerkinCholeskyShiftExceeded
+                };
+                self.record_adelic_outcome(AdelicGuardTelemetry {
+                    quantized_fp16: accel.is_quantized(),
+                    fallback_triggered: true,
+                    reason,
+                    galerkin_shift: if reason == AdelicGuardReason::GalerkinCholeskyShiftExceeded {
+                        f64::INFINITY
+                    } else {
+                        0.0
+                    },
+                    ..AdelicGuardTelemetry::default()
+                });
+                Self::build_zero_model_basis(op, v_null)
+            }
+            None => Self::build_zero_model_basis(op, v_null),
         };
         (self.cumulative_drift, self.basis) = (0.0, built);
+        self.basis_from_learned = from_learned;
+        self.last_galerkin_shift = galerkin_shift;
         if self.basis.is_some() {
             (self.topology_hash, self.material_hash) = (op.topology_hash, op.material_hash);
             self.builds += 1;
@@ -920,9 +1149,220 @@ impl AmortizedDeflationCache {
         self.topology_hash = op.topology_hash;
         self.material_hash = op.material_hash;
         self.cumulative_drift = 0.0;
+        self.basis_from_learned = false;
+        self.last_galerkin_shift = 0.0;
         self.builds += 1;
         self.basis = Some(basis);
     }
+}
+
+/// Evaluate the Tier-1 Adelic dual-error PCG guard (Open Problem #904): checks finiteness,
+/// true FP64 residual drift $\epsilon_{\text{drift}} \le \max(10\cdot\text{tol}, 10^{-7})$,
+/// zero-matvec [`LanczosRitzCertificate`] validity, and target residual convergence.
+pub fn check_adelic_pcg_guard(
+    true_rel_res: f64,
+    rel_res_rec: f64,
+    cert: &LanczosRitzCertificate,
+    tol: f64,
+    u_all_finite: bool,
+) -> Result<f64, AdelicGuardReason> {
+    if !u_all_finite || !true_rel_res.is_finite() || !rel_res_rec.is_finite() {
+        return Err(AdelicGuardReason::NonFiniteBasis);
+    }
+    let residual_drift = (true_rel_res - rel_res_rec).abs();
+    let drift_tol = (10.0 * tol).max(1e-7);
+    if !residual_drift.is_finite() || residual_drift > drift_tol {
+        return Err(AdelicGuardReason::ResidualDriftExceeded);
+    }
+    if cert.iters > 0 {
+        let bad_spectrum = !(cert.lambda_min_est.is_finite() && cert.lambda_min_est > 0.0)
+            || !cert.cond_est.is_finite();
+        let bad_unconverged_ritz = true_rel_res > tol
+            && (cert.cond_est > 1e8 || cert.min_eig_residual_bound > 0.5 * cert.lambda_min_est);
+        if bad_spectrum || bad_unconverged_ritz {
+            return Err(AdelicGuardReason::RitzCertificateFailed);
+        }
+    }
+    if true_rel_res > tol {
+        return Err(AdelicGuardReason::NonConvergedResidual);
+    }
+    Ok(residual_drift)
+}
+
+fn true_free_rel_residual(
+    k_mat: &CsrMatrix,
+    eff_rhs: &[f64],
+    u: &[f64],
+    free_mask: &[bool],
+    b_norm: f64,
+) -> f64 {
+    let n = k_mat.n_rows;
+    let mut ku = vec![0.0f64; n];
+    if k_mat.apply(u, &mut ku).is_err() {
+        return f64::INFINITY;
+    }
+    let mut r_sq = 0.0f64;
+    for i in 0..n {
+        if free_mask.get(i).copied().unwrap_or(true) {
+            let ri = eff_rhs[i] - ku[i];
+            if !ri.is_finite() {
+                return f64::INFINITY;
+            }
+            r_sq += ri * ri;
+        }
+    }
+    let r_norm = r_sq.sqrt();
+    if b_norm <= 1e-18 {
+        r_norm
+    } else {
+        r_norm / (b_norm + 1e-30)
+    }
+}
+
+/// Run certified PCG (`solve_csr_pcg_certified`, zero extra matvecs during iteration) with the
+/// amortized `GEODE 0006` deflation basis and Tier-1 Adelic dual-error guard (Open Problem #904).
+///
+/// On ANY FP16 residual drift, Galerkin instability, Ritz certification failure, or non-convergence
+/// under a learned basis, automatically invalidates the learned basis, logs a [`SlotTelemetry`]
+/// fallback + [`AdelicGuardTelemetry`], and cleanly re-solves on pure FP64 `ZeroModel`
+/// (`v_null` + `local_precond`).
+pub fn solve_csr_pcg_adelic_guarded(
+    k_mat: &CsrMatrix,
+    eff_rhs: &[f64],
+    u_out: &mut [f64],
+    spec: &DimensionlessOperatorSpec,
+    accel: &dyn PhysicsAccelerator,
+    cache: &mut AmortizedDeflationCache,
+    opts: (&[Vec<f64>], Option<&dyn SpdOperator>, f64, usize),
+) -> SimSolveResult<(usize, f64)> {
+    let (v_null, local_precond, tol, max_iters) = opts;
+    let free_mask = &spec.free_mask;
+    let b_norm = eff_rhs
+        .iter()
+        .zip(free_mask)
+        .filter_map(|(&bi, &f)| f.then_some(bi * bi))
+        .sum::<f64>()
+        .sqrt();
+
+    let prev_fallbacks = cache.telemetry().fallbacks;
+    let basis_opt = cache.get_or_build(spec, accel, v_null).cloned();
+    let build_rejected = cache.telemetry().fallbacks > prev_fallbacks;
+    let used_learned = cache.basis_from_learned();
+    let galerkin_shift = cache.last_galerkin_shift();
+    let quantized_fp16 = accel.is_quantized();
+
+    let primary = if let Some(ref basis) = basis_opt {
+        let bnn = BnnDeflatedOperator::new(spec, basis, local_precond, true);
+        solve_csr_pcg_certified(
+            k_mat,
+            eff_rhs,
+            u_out,
+            Some(&bnn),
+            Some(free_mask),
+            tol,
+            max_iters,
+        )
+    } else {
+        solve_csr_pcg_certified(
+            k_mat,
+            eff_rhs,
+            u_out,
+            local_precond,
+            Some(free_mask),
+            tol,
+            max_iters,
+        )
+    };
+
+    let (iters, rel_res_rec, cert, true_rel_res, guard_res) = match primary {
+        Ok((it, rr, cert)) => {
+            let all_fin = u_out.iter().all(|v| v.is_finite());
+            let tr = if all_fin {
+                true_free_rel_residual(k_mat, eff_rhs, u_out, free_mask, b_norm)
+            } else {
+                f64::INFINITY
+            };
+            let gr = check_adelic_pcg_guard(tr, rr, &cert, tol, all_fin);
+            (it, rr, cert, tr, gr)
+        }
+        Err(err) if used_learned => {
+            let cert = LanczosRitzCertificate::default();
+            let _ = err;
+            (
+                0,
+                f64::INFINITY,
+                cert,
+                f64::INFINITY,
+                Err(AdelicGuardReason::NonFiniteBasis),
+            )
+        }
+        Err(err) => return Err(err),
+    };
+
+    if used_learned && let Err(reason) = guard_res {
+        let drift = if true_rel_res.is_finite() && rel_res_rec.is_finite() {
+            (true_rel_res - rel_res_rec).abs()
+        } else {
+            f64::INFINITY
+        };
+        cache.invalidate();
+        u_out.fill(0.0);
+        let zm_basis = AmortizedDeflationCache::build_zero_model_basis(spec, v_null);
+        let (fb_iters, _fb_rec, fb_cert) = if let Some(ref b) = zm_basis {
+            let bnn = BnnDeflatedOperator::new(spec, b, local_precond, true);
+            solve_csr_pcg_certified(
+                k_mat,
+                eff_rhs,
+                u_out,
+                Some(&bnn),
+                Some(free_mask),
+                tol,
+                max_iters,
+            )?
+        } else {
+            solve_csr_pcg_certified(
+                k_mat,
+                eff_rhs,
+                u_out,
+                local_precond,
+                Some(free_mask),
+                tol,
+                max_iters,
+            )?
+        };
+        let fb_true_res = true_free_rel_residual(k_mat, eff_rhs, u_out, free_mask, b_norm);
+        cache.record_adelic_outcome(AdelicGuardTelemetry {
+            quantized_fp16,
+            fallback_triggered: true,
+            reason,
+            residual_drift: drift,
+            true_rel_res: fb_true_res,
+            galerkin_shift,
+            ritz_cert: if cert.iters > 0 { cert } else { fb_cert },
+            slot: SlotTelemetrySnapshot::default(),
+        });
+        return Ok((fb_iters, fb_true_res));
+    }
+
+    let drift = match guard_res {
+        Ok(d) => d,
+        Err(_) => (true_rel_res - rel_res_rec).abs(),
+    };
+    if build_rejected {
+        cache.update_last_adelic_recovery(true_rel_res, drift, cert);
+    } else {
+        cache.record_adelic_outcome(AdelicGuardTelemetry {
+            quantized_fp16,
+            fallback_triggered: false,
+            reason: AdelicGuardReason::None,
+            residual_drift: drift,
+            true_rel_res,
+            galerkin_shift,
+            ritz_cert: cert,
+            slot: SlotTelemetrySnapshot::default(),
+        });
+    }
+    Ok((iters, true_rel_res))
 }
 
 #[cfg(test)]
@@ -1133,5 +1573,318 @@ mod tests {
         assert_eq!(cache.builds, 1);
         assert_eq!(cache.hits, 1);
         assert_eq!(cache.reprojections, 1);
+    }
+
+    #[test]
+    fn gate7_adelic_guard_rejects_fp16_corruption_galerkin_instability_and_ritz_failure() {
+        use crate::accel::{SolverBackendKind, SolverDescriptor};
+        use crate::port_hamiltonian::{AmortizedSolveCtx, GenericLinearProblem};
+
+        let c = CellComplex::from_grid_2d(8, 8, 1.0, 1.0).expect("grid");
+        let n = c.n0;
+        let mut hs = HodgeStar::unit(&c);
+        for (ei, &[u, _]) in c.edge_nodes.iter().enumerate() {
+            hs.star1[ei] = if (u as usize % 8) < 4 { 200.0 } else { 1.0 };
+        }
+        let mut free = vec![true; n];
+        let mut pin = vec![0.0; n];
+        for i in 0..8 {
+            free[i] = false;
+            pin[i] = 1.0;
+        }
+        let k = c.assemble_laplacian_0(&hs.star1, Some(&pin)).expect("K");
+        let pos: Vec<[f32; 3]> = c
+            .node_pos
+            .iter()
+            .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+            .collect();
+        let prob = GenericLinearProblem {
+            k_mat: k.clone(),
+            free_mask: free.clone(),
+            node_pos: pos,
+            cochain_grade: 0,
+            axiom_mask: AxiomMask::POISSON,
+        };
+        let rhs: Vec<f64> = (0..n)
+            .map(|i| {
+                if free[i] {
+                    1.0 + 0.3 * (i as f64).sin()
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let v_null = vec![vec![1.0; n]];
+        let tol = 1e-10;
+
+        // 1. Galerkin Cholesky shift > 1e-9 must be rejected immediately.
+        let near_singular = [1.0, 1.0, 1.0, 1.0 - 1e-5];
+        assert!(
+            factor_galerkin_spd_cholesky(&near_singular, 2).is_none(),
+            "indefinite/shift>1e-9 Galerkin matrix must be rejected"
+        );
+        let exact_spd = [2.0, 0.5, 0.5, 2.0];
+        let (_, shift0) = factor_galerkin_spd_cholesky(&exact_spd, 2).expect("exact SPD");
+        assert_eq!(shift0, 0.0);
+
+        // 2. Direct check_adelic_pcg_guard triggers on FP16 residual drift & bad Ritz spectra.
+        let good_cert = LanczosRitzCertificate {
+            lambda_min_est: 0.5,
+            lambda_max_est: 20.0,
+            cond_est: 40.0,
+            min_eig_residual_bound: 1e-6,
+            iters: 10,
+        };
+        assert!(check_adelic_pcg_guard(1e-11, 1e-11, &good_cert, tol, true).is_ok());
+        assert_eq!(
+            check_adelic_pcg_guard(1e-5, 1e-11, &good_cert, tol, true),
+            Err(AdelicGuardReason::ResidualDriftExceeded)
+        );
+        let bad_ritz = LanczosRitzCertificate {
+            lambda_min_est: -1e-4,
+            lambda_max_est: 10.0,
+            cond_est: f64::INFINITY,
+            min_eig_residual_bound: 1.0,
+            iters: 12,
+        };
+        assert_eq!(
+            check_adelic_pcg_guard(1e-11, 1e-11, &bad_ritz, tol, true),
+            Err(AdelicGuardReason::RitzCertificateFailed)
+        );
+        let bad_unconverged_ritz = LanczosRitzCertificate {
+            lambda_min_est: 1e-6,
+            lambda_max_est: 1e4,
+            cond_est: 1e10,
+            min_eig_residual_bound: 1e-5,
+            iters: 25,
+        };
+        assert_eq!(
+            check_adelic_pcg_guard(1e-4, 1e-4, &bad_unconverged_ritz, tol, true),
+            Err(AdelicGuardReason::RitzCertificateFailed)
+        );
+
+        // 3. Adversarial FP16-quantized accelerator returning NaN basis, forged Cholesky, and
+        //    singular/shift>1e-9 Galerkin matrix must auto-fallback to FP64 ZeroModel with < tol!
+        #[derive(Clone, Copy)]
+        enum CorruptMode {
+            NanColumns,
+            ForgedCholesky,
+            ShiftExceeded,
+            ZeroRank,
+        }
+        struct CorruptFp16Geode(CorruptMode);
+        impl PhysicsAccelerator for CorruptFp16Geode {
+            fn descriptor(&self) -> SolverDescriptor {
+                SolverDescriptor {
+                    id: "test.fp16.corrupt".to_owned(),
+                    name: "Corrupt FP16 GEODE".to_owned(),
+                    kind: SolverBackendKind::EmbeddedAccelerator,
+                    deterministic: true,
+                    version: "0006".to_owned(),
+                }
+            }
+            fn is_quantized(&self) -> bool {
+                true
+            }
+            fn build_deflation_basis(
+                &self,
+                op: &DimensionlessOperatorSpec,
+                _v_null: &[Vec<f64>],
+            ) -> Option<SimSolveResult<DeflationBasis>> {
+                match self.0 {
+                    CorruptMode::NanColumns => {
+                        let mut bad = vec![1.0; op.n];
+                        bad[op.n / 2] = f64::NAN;
+                        Some(DeflationBasis::from_raw_columns(op, &[bad], &[], 1, 0.5))
+                    }
+                    CorruptMode::ForgedCholesky => Some(Ok(DeflationBasis {
+                        n: op.n,
+                        rank: 1,
+                        v_smoothed: vec![1.0; op.n],
+                        k_v_smoothed: vec![-1.0; op.n],
+                        e_mat: vec![-1.0],
+                        e_chol: vec![1.0],
+                        operator_hash: op.material_hash,
+                    })),
+                    CorruptMode::ShiftExceeded => {
+                        // Two identical columns produce rank-1 singular Galerkin E requiring huge shift.
+                        let mut v = vec![0.0; op.n];
+                        for i in 0..op.n {
+                            if op.free_mask[i] {
+                                v[i] = 1.0;
+                            }
+                        }
+                        let mut kv = vec![0.0; op.n];
+                        let _ = op.k_tilde.apply(&v, &mut kv);
+                        for (kvi, &f) in kv.iter_mut().zip(&op.free_mask) {
+                            if !f {
+                                *kvi = 0.0;
+                            }
+                        }
+                        let dot: f64 = v.iter().zip(&kv).map(|(&a, &b)| a * b).sum();
+                        let v2 = [v.clone(), v].concat();
+                        let kv2 = [kv.clone(), kv].concat();
+                        Some(Ok(DeflationBasis {
+                            n: op.n,
+                            rank: 2,
+                            v_smoothed: v2,
+                            k_v_smoothed: kv2,
+                            e_mat: vec![dot, dot, dot, dot - 1e-4 * dot],
+                            e_chol: vec![dot.sqrt(), 0.0, dot.sqrt(), 1.0],
+                            operator_hash: op.material_hash,
+                        }))
+                    }
+                    CorruptMode::ZeroRank => Some(Ok(DeflationBasis {
+                        n: op.n,
+                        rank: 0,
+                        v_smoothed: Vec::new(),
+                        k_v_smoothed: Vec::new(),
+                        e_mat: Vec::new(),
+                        e_chol: Vec::new(),
+                        operator_hash: op.material_hash,
+                    })),
+                }
+            }
+        }
+
+        for (mode, expected_reason) in [
+            (CorruptMode::NanColumns, AdelicGuardReason::NonFiniteBasis),
+            (
+                CorruptMode::ForgedCholesky,
+                AdelicGuardReason::GalerkinCholeskyShiftExceeded,
+            ),
+            (
+                CorruptMode::ShiftExceeded,
+                AdelicGuardReason::GalerkinCholeskyShiftExceeded,
+            ),
+            (CorruptMode::ZeroRank, AdelicGuardReason::NonFiniteBasis),
+        ] {
+            let accel = CorruptFp16Geode(mode);
+            let mut cache = AmortizedDeflationCache::default();
+            let mut u = vec![0.0; n];
+            let mut ctx = AmortizedSolveCtx {
+                accel: &accel,
+                cache: &mut cache,
+                v_null: &v_null,
+                local_precond: None,
+                tol,
+                max_iters: 400,
+            };
+            let (iters, rel_res) = prob
+                .solve_amortized(&rhs, &mut u, &mut ctx)
+                .expect("ZeroModel recovery must succeed");
+            assert!(
+                iters > 0 && rel_res <= tol && u.iter().all(|v| v.is_finite()),
+                "recovered FP64 ZeroModel solve must achieve < tol: rel_res={rel_res}"
+            );
+            let guard = cache.last_adelic_guard();
+            assert!(guard.quantized_fp16);
+            assert!(guard.fallback_triggered);
+            assert_eq!(guard.reason, expected_reason);
+            assert!(guard.true_rel_res <= tol);
+            assert_eq!(cache.telemetry().fallbacks, 1);
+            assert!(!cache.basis_from_learned());
+        }
+
+        // 4. Adversarial learned basis that passes Galerkin build yet breaks PCG convergence
+        //    (poisoned k_v_smoothed with extreme mismatch 1e-12 vs actual K_tilde) must trigger
+        //    post-PCG Adelic fallback, invalidate the learned basis, log SlotTelemetry fallback,
+        //    and cleanly re-solve to < tol on pure FP64 ZeroModel!
+        struct PoisonedPostSolveGeode;
+        impl PhysicsAccelerator for PoisonedPostSolveGeode {
+            fn descriptor(&self) -> SolverDescriptor {
+                SolverDescriptor {
+                    id: "test.fp16.post_poison".to_owned(),
+                    name: "Post-Solve Poisoned FP16 GEODE".to_owned(),
+                    kind: SolverBackendKind::EmbeddedAccelerator,
+                    deterministic: true,
+                    version: "0006".to_owned(),
+                }
+            }
+            fn is_quantized(&self) -> bool {
+                true
+            }
+            fn build_deflation_basis(
+                &self,
+                op: &DimensionlessOperatorSpec,
+                _v_null: &[Vec<f64>],
+            ) -> Option<SimSolveResult<DeflationBasis>> {
+                // Self-consistent Galerkin basis using an adversarial wrong operator scale
+                // (k_v_smoothed = 1e-17 * v_smoothed != op.k_tilde * v_smoothed): validate_galerkin_spd
+                // accepts (v, kv, E=1e-17, L=3.16e-9), while BnnDeflatedOperator injects 1e17 along v,
+                // causing FP64 residual drift / spectral blowup so the post-PCG Adelic guard triggers!
+                let mut v = vec![0.0; op.n];
+                for i in 0..op.n {
+                    if op.free_mask[i] {
+                        v[i] = if i % 2 == 0 { 1.0 } else { -1.0 };
+                    }
+                }
+                let nrm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+                for x in &mut v {
+                    *x /= nrm;
+                }
+                let e_val = 1e-17f64;
+                let kv: Vec<f64> = v.iter().map(|&x| e_val * x).collect();
+                Some(Ok(DeflationBasis {
+                    n: op.n,
+                    rank: 1,
+                    v_smoothed: v,
+                    k_v_smoothed: kv,
+                    e_mat: vec![e_val],
+                    e_chol: vec![e_val.sqrt()],
+                    operator_hash: op.material_hash,
+                }))
+            }
+        }
+        let poisoned = PoisonedPostSolveGeode;
+        let mut cache = AmortizedDeflationCache::default();
+        let mut u = vec![0.0; n];
+        let mut ctx = AmortizedSolveCtx {
+            accel: &poisoned,
+            cache: &mut cache,
+            v_null: &v_null,
+            local_precond: None,
+            tol,
+            max_iters: 400,
+        };
+        let (iters, rel_res) = prob
+            .solve_amortized(&rhs, &mut u, &mut ctx)
+            .expect("post-solve Adelic fallback must recover cleanly");
+        assert!(
+            iters > 0 && rel_res <= tol && u.iter().all(|v| v.is_finite()),
+            "post-solve FP64 ZeroModel recovery must converge < tol: rel_res={rel_res}"
+        );
+        let guard = cache.last_adelic_guard();
+        assert!(guard.quantized_fp16);
+        assert!(
+            guard.fallback_triggered,
+            "poisoned basis causing PCG instability must trigger post-PCG Adelic fallback: {guard:?}"
+        );
+        assert!(
+            matches!(
+                guard.reason,
+                AdelicGuardReason::ResidualDriftExceeded
+                    | AdelicGuardReason::RitzCertificateFailed
+                    | AdelicGuardReason::NonConvergedResidual
+            ),
+            "unexpected fallback reason: {:?}",
+            guard.reason
+        );
+        assert!(
+            cache.cached_basis().is_none() && !cache.basis_from_learned(),
+            "learned basis must be invalidated after post-PCG Adelic fallback"
+        );
+        assert_eq!(cache.telemetry().fallbacks, 1);
+        // Verify true residual independently against K u = rhs on free DOFs.
+        let mut ku = vec![0.0; n];
+        k.apply(&u, &mut ku).unwrap();
+        let b_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let r_true = (0..n)
+            .filter(|&i| free[i])
+            .map(|i| (rhs[i] - ku[i]).powi(2))
+            .sum::<f64>()
+            .sqrt()
+            / b_norm;
+        assert!(r_true <= tol, "independent FP64 residual check: {r_true}");
     }
 }

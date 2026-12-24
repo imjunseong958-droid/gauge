@@ -4352,6 +4352,8 @@ class World:
         shm: bool = True,
         render_aovs: bool = False,
         action_mode: str | dict[str, Any] = "torque",
+        geode: str = "auto",
+        glint: str = "off",
         sequence: str = "main",
         metres_per_frame_height: float | None = None,
     ) -> Any:
@@ -4365,6 +4367,8 @@ class World:
             shm=bool(shm),
             render_aovs=bool(render_aovs),
             action_mode=action_mode,
+            geode=str(geode),
+            glint=str(glint),
             sequence=sequence,
             metres_per_frame_height=metres_per_frame_height,
             project_dir=self.out_dir,

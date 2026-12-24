@@ -23,11 +23,11 @@ pub use generated::{
 pub use sgs::GeodeMzState;
 pub use weights::{build_geode_0006_capsule, parse_geode_version, GeodeWeights};
 
-use kerf_kmdl::ModelCapsule;
+use kerf_kmdl::{LocalModelsConfig, ModelCapsule};
 use kerf_sim::accel::{
-    AxiomMask, DeflationBasis, DimensionlessOperatorSpec, MoriZwanzigClosureReport,
-    PhysicsAccelerator, PhysicsAcceleratorLoader, SimSolveResult, SolverBackendKind,
-    SolverDescriptor, SubgridClosureState, ZeroModelAccelerator,
+    AdelicGuardTelemetry, AxiomMask, DeflationBasis, DimensionlessOperatorSpec,
+    MoriZwanzigClosureReport, PhysicsAccelerator, PhysicsAcceleratorLoader, SimSolveResult,
+    SolverBackendKind, SolverDescriptor, SubgridClosureState, ZeroModelAccelerator,
 };
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -38,7 +38,7 @@ use std::sync::Arc;
 /// Contains trained `fm.*` (Transolver-3 multi-head deflation) and `mz.*` (Mori–Zwanzig graph
 /// passive GENERIC closure) weights with zero legacy 0004 Sheaf weights. Activated automatically
 /// by [`init_default_physics_accelerator`] whenever no external capsule is configured via
-/// `KERF_GEODE_KMDL` or `~/.kerf/models/`, unless explicitly disabled (`KERF_GEODE_KMDL=off`/`0`).
+/// `KERF_GEODE_KMDL`, `~/.kerf/generation.json`, or `~/.kerf/models/`, unless explicitly disabled.
 pub const EMBEDDED_GEODE_NANO_KMDL: &[u8] = include_bytes!("../models/geode_nano.kmdl");
 
 /// Parse and SHA-256-verify the built-in GEODE 0006 Nano [`ModelCapsule`].
@@ -63,19 +63,43 @@ pub fn resolve_default_geode_kmdl_in(models_dir: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Locate an installed GEODE `.kmdl` capsule (`KERF_GEODE_KMDL`, or the first existing file in
-/// `~/.kerf/models/{geode,geode_pro,geode_core,geode_spd_core,geode_nano}.kmdl` via
-/// [`kerf_paths::user_dir`]). Returns `None` when disabled (`KERF_GEODE_KMDL=off`/`0`) or absent.
-pub fn resolve_default_geode_kmdl() -> Option<PathBuf> {
-    if let Some(val) = std::env::var_os("KERF_GEODE_KMDL") {
-        let s = val.to_string_lossy();
-        if s.is_empty() || s.eq_ignore_ascii_case("off") || s == "0" {
+fn resolve_default_geode_kmdl_with(
+    env_override: Option<&OsStr>,
+    local_models: &LocalModelsConfig,
+    models_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(val) = env_override {
+        if is_geode_disabled_env(val) {
             return None;
         }
         let p = PathBuf::from(val);
         return p.is_file().then_some(p);
     }
-    kerf_paths::user_dir().and_then(|d| resolve_default_geode_kmdl_in(&d.join("models")))
+    if local_models.zero_model {
+        return None;
+    }
+    if let Some(ref custom) = local_models.geode {
+        if is_geode_disabled_env(OsStr::new(custom)) {
+            return None;
+        }
+        let p = PathBuf::from(custom);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    models_dir.and_then(resolve_default_geode_kmdl_in)
+}
+
+/// Locate an installed GEODE `.kmdl` capsule honoring precedence:
+/// `KERF_GEODE_KMDL` env > `~/.kerf/generation.json` (`models.zero_model` / `models.geode`) >
+/// `~/.kerf/models/{geode,geode_pro,geode_core,geode_spd_core,geode_nano}.kmdl` via
+/// [`kerf_paths::user_dir`]. Returns `None` when disabled or absent.
+pub fn resolve_default_geode_kmdl() -> Option<PathBuf> {
+    let env_val = std::env::var_os("KERF_GEODE_KMDL");
+    let user_dir = kerf_paths::user_dir();
+    let local_models = LocalModelsConfig::load_from_user_dir(user_dir.as_deref());
+    let models_dir = user_dir.map(|d| d.join("models"));
+    resolve_default_geode_kmdl_with(env_val.as_deref(), &local_models, models_dir.as_deref())
 }
 
 /// Standalone pure GEODE 0006 runtime implementing [`kerf_sim::accel::PhysicsAccelerator`].
@@ -149,6 +173,17 @@ impl PhysicsAccelerator for GeodeRuntime {
 
     fn digest(&self) -> Option<[u8; 32]> {
         Some(self.weights.digest_sha256)
+    }
+
+    fn is_quantized(&self) -> bool {
+        self.weights.quantized_fp16
+    }
+
+    fn adelic_guard_telemetry(&self) -> Option<AdelicGuardTelemetry> {
+        Some(AdelicGuardTelemetry {
+            quantized_fp16: self.weights.quantized_fp16,
+            ..AdelicGuardTelemetry::default()
+        })
     }
 
     fn build_deflation_basis(
@@ -230,6 +265,7 @@ fn is_geode_disabled_env(val: &OsStr) -> bool {
 
 fn init_default_physics_accelerator_with(
     env_override: Option<&OsStr>,
+    local_models: &LocalModelsConfig,
     models_dir: Option<&Path>,
 ) -> Arc<dyn PhysicsAccelerator> {
     if let Some(val) = env_override {
@@ -246,14 +282,34 @@ fn init_default_physics_accelerator_with(
                 );
             }
         }
-    } else if let Some(path) = models_dir.and_then(resolve_default_geode_kmdl_in) {
-        match GeodeRuntime::load_file(&path) {
-            Ok(rt) => return Arc::new(rt),
-            Err(err) => {
-                eprintln!(
-                    "[kerf-geode] failed to load GEODE {GEODE_MODEL_VERSION} capsule `{}` ({err}); falling back to embedded GEODE {GEODE_MODEL_VERSION} Nano",
-                    path.display()
-                );
+    } else {
+        if local_models.zero_model {
+            return Arc::new(ZeroModelAccelerator);
+        }
+        if let Some(ref custom) = local_models.geode {
+            if is_geode_disabled_env(OsStr::new(custom)) {
+                return Arc::new(ZeroModelAccelerator);
+            }
+            let path = Path::new(custom);
+            match GeodeRuntime::load_file(path) {
+                Ok(rt) => return Arc::new(rt),
+                Err(err) => {
+                    eprintln!(
+                        "[kerf-geode] failed to load generation.json models.geode `{}` ({err}); falling back to default GEODE discovery",
+                        path.display()
+                    );
+                }
+            }
+        }
+        if let Some(path) = models_dir.and_then(resolve_default_geode_kmdl_in) {
+            match GeodeRuntime::load_file(&path) {
+                Ok(rt) => return Arc::new(rt),
+                Err(err) => {
+                    eprintln!(
+                        "[kerf-geode] failed to load GEODE {GEODE_MODEL_VERSION} capsule `{}` ({err}); falling back to embedded GEODE {GEODE_MODEL_VERSION} Nano",
+                        path.display()
+                    );
+                }
             }
         }
     }
@@ -268,16 +324,19 @@ fn init_default_physics_accelerator_with(
     }
 }
 
-/// Discover and load the default GEODE 0006 `.kmdl` capsule:
-/// 1. `KERF_GEODE_KMDL=off`/`0`/empty forces pure analytical [`ZeroModelAccelerator`].
-/// 2. Explicit `KERF_GEODE_KMDL=<path>` or installed external capsules in `~/.kerf/models/`
-///    override the built-in weights.
-/// 3. Otherwise loads the built-in pure GEODE 0006 Nano capsule ([`EMBEDDED_GEODE_NANO_KMDL`]),
-///    falling back cleanly to [`ZeroModelAccelerator`] if validation ever fails.
+/// Discover and load the default GEODE 0006 `.kmdl` capsule honoring strict precedence:
+/// 1. Explicit `KERF_GEODE_KMDL` env (`off`/`0`/empty forces [`ZeroModelAccelerator`], path loads override).
+/// 2. `~/.kerf/generation.json` (or `KERF_GENERATION` override): `models.zero_model = true` forces
+///    [`ZeroModelAccelerator`]; `models.geode = "<path>"` loads a custom `.kmdl` capsule.
+/// 3. Installed external capsules in `~/.kerf/models/`.
+/// 4. Built-in pure GEODE 0006 Nano capsule ([`EMBEDDED_GEODE_NANO_KMDL`]), falling back cleanly
+///    to [`ZeroModelAccelerator`] if validation ever fails.
 pub fn init_default_physics_accelerator() -> Arc<dyn PhysicsAccelerator> {
     let env_val = std::env::var_os("KERF_GEODE_KMDL");
-    let models_dir = kerf_paths::user_dir().map(|d| d.join("models"));
-    init_default_physics_accelerator_with(env_val.as_deref(), models_dir.as_deref())
+    let user_dir = kerf_paths::user_dir();
+    let local_models = LocalModelsConfig::load_from_user_dir(user_dir.as_deref());
+    let models_dir = user_dir.map(|d| d.join("models"));
+    init_default_physics_accelerator_with(env_val.as_deref(), &local_models, models_dir.as_deref())
 }
 
 #[cfg(test)]
@@ -314,9 +373,10 @@ mod tests {
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path();
+        let default_cfg = LocalModelsConfig::default();
 
-        // 1. Empty models dir + unset env -> activates embedded GEODE 0006 Nano.
-        let acc_default = init_default_physics_accelerator_with(None, Some(dir));
+        // 1. Empty models dir + unset env + default generation.json -> embedded GEODE 0006 Nano.
+        let acc_default = init_default_physics_accelerator_with(None, &default_cfg, Some(dir));
         assert_eq!(
             acc_default.descriptor().kind,
             SolverBackendKind::EmbeddedAccelerator
@@ -325,14 +385,18 @@ mod tests {
 
         // 2. KERF_GEODE_KMDL=off / 0 / "" -> forces pure analytical ZeroModel fallback.
         for off in ["off", "OFF", "0", ""] {
-            let acc_off = init_default_physics_accelerator_with(Some(OsStr::new(off)), Some(dir));
+            let acc_off = init_default_physics_accelerator_with(
+                Some(OsStr::new(off)),
+                &default_cfg,
+                Some(dir),
+            );
             assert_eq!(acc_off.descriptor().kind, SolverBackendKind::ZeroModel);
         }
 
         // 3. Corrupt capsule in models_dir -> falls back gracefully to embedded Nano.
         let bad_core = dir.join("geode_core.kmdl");
         std::fs::write(&bad_core, b"corrupt").unwrap();
-        let acc_fallback = init_default_physics_accelerator_with(None, Some(dir));
+        let acc_fallback = init_default_physics_accelerator_with(None, &default_cfg, Some(dir));
         assert_eq!(acc_fallback.descriptor().id, "kerf.geode.nano");
 
         // 4. Valid higher-capacity 0006 capsule in models_dir -> overrides embedded Nano.
@@ -345,10 +409,55 @@ mod tests {
         )
         .expect("medium 0006 capsule");
         std::fs::write(&bad_core, med_cap.to_bytes().expect("bytes")).unwrap();
-        let acc_core = init_default_physics_accelerator_with(None, Some(dir));
+        let acc_core = init_default_physics_accelerator_with(None, &default_cfg, Some(dir));
         assert_eq!(acc_core.descriptor().id, "kerf.geode.medium");
+        assert!(
+            acc_core.is_quantized(),
+            "FP16 capsule must set is_quantized=true"
+        );
 
-        // 5. Explicit env override takes precedence over models_dir.
+        // 5. generation.json zero_model=true overrides models_dir discovery & embedded Nano!
+        let zm_cfg = LocalModelsConfig {
+            geode: Some(bad_core.display().to_string()),
+            glint: None,
+            zero_model: true,
+        };
+        let acc_zm = init_default_physics_accelerator_with(None, &zm_cfg, Some(dir));
+        assert_eq!(acc_zm.descriptor().kind, SolverBackendKind::ZeroModel);
+        assert_eq!(
+            resolve_default_geode_kmdl_with(None, &zm_cfg, Some(dir)),
+            None
+        );
+
+        // 6. generation.json custom models.geode overrides ~/.kerf/models/* discovery.
+        let custom_path = dir.join("custom_from_gen.kmdl");
+        let custom_cap = build_geode_0006_capsule(
+            "kerf.geode.gen_custom",
+            Some(GeodeFMConfig::small()),
+            Some(MoriZwanzigConfig::default_closure()),
+            false,
+            77,
+        )
+        .expect("custom FP32 0006 capsule");
+        std::fs::write(&custom_path, custom_cap.to_bytes().expect("bytes")).unwrap();
+        let custom_cfg = LocalModelsConfig {
+            geode: Some(custom_path.display().to_string()),
+            glint: None,
+            zero_model: false,
+        };
+        let acc_gen_custom = init_default_physics_accelerator_with(None, &custom_cfg, Some(dir));
+        assert_eq!(acc_gen_custom.descriptor().id, "kerf.geode.gen_custom");
+        assert!(
+            !acc_gen_custom.is_quantized(),
+            "FP32 capsule must set is_quantized=false"
+        );
+        assert_eq!(
+            resolve_default_geode_kmdl_with(None, &custom_cfg, Some(dir)),
+            Some(custom_path.clone())
+        );
+
+        // 7. Explicit KERF_GEODE_KMDL env override wins over BOTH generation.json zero_model=true
+        //    and custom generation.json models.geode AND models_dir!
         let explicit_path = dir.join("custom_large.kmdl");
         let large_cap = build_geode_0006_capsule(
             "kerf.geode.large",
@@ -359,9 +468,18 @@ mod tests {
         )
         .expect("large 0006 capsule");
         std::fs::write(&explicit_path, large_cap.to_bytes().expect("bytes")).unwrap();
-        let acc_explicit =
-            init_default_physics_accelerator_with(Some(explicit_path.as_os_str()), Some(dir));
-        assert_eq!(acc_explicit.descriptor().id, "kerf.geode.large");
+        let acc_explicit_over_zm = init_default_physics_accelerator_with(
+            Some(explicit_path.as_os_str()),
+            &zm_cfg,
+            Some(dir),
+        );
+        assert_eq!(acc_explicit_over_zm.descriptor().id, "kerf.geode.large");
+        let acc_explicit_over_custom = init_default_physics_accelerator_with(
+            Some(explicit_path.as_os_str()),
+            &custom_cfg,
+            Some(dir),
+        );
+        assert_eq!(acc_explicit_over_custom.descriptor().id, "kerf.geode.large");
     }
 
     #[test]
@@ -442,5 +560,67 @@ mod tests {
                 .expect("mz");
             assert!(rep.verify_passivity(1e-9));
         }
+    }
+
+    #[test]
+    fn gate7_fp16_geode_capsule_reports_quantized_and_passes_adelic_certified_solve() {
+        use kerf_sim::port_hamiltonian::{AmortizedSolveCtx, GenericLinearProblem};
+
+        let cap_f16 = build_geode_0006_capsule(
+            "kerf.geode.0006.fp16",
+            Some(GeodeFMConfig::small()),
+            Some(MoriZwanzigConfig::default_closure()),
+            true,
+            123,
+        )
+        .expect("fp16 capsule");
+        let rt_f16 = GeodeRuntime::from_capsule(Arc::new(cap_f16)).expect("fp16 runtime");
+        assert!(rt_f16.weights().quantized_fp16);
+        assert!(rt_f16.is_quantized());
+        assert!(rt_f16
+            .adelic_guard_telemetry()
+            .is_some_and(|t| t.quantized_fp16));
+
+        let n = 20usize;
+        let mut triplets = Vec::new();
+        let mut pos = Vec::with_capacity(n);
+        for i in 0..n {
+            let diag = if i == 0 || i + 1 == n { 2.5 } else { 2.05 };
+            triplets.push((i, i, diag));
+            if i + 1 < n {
+                triplets.push((i, i + 1, -1.0));
+                triplets.push((i + 1, i, -1.0));
+            }
+            pos.push([i as f32 / (n as f32), 0.0, 0.0]);
+        }
+        let k = CsrMatrix::from_triplets(n, n, &triplets).unwrap();
+        let prob = GenericLinearProblem {
+            k_mat: k,
+            free_mask: vec![true; n],
+            node_pos: pos,
+            cochain_grade: 0,
+            axiom_mask: AxiomMask::POISSON,
+        };
+        let rhs: Vec<f64> = (0..n).map(|i| 1.0 + 0.5 * (i as f64).sin()).collect();
+        let mut u = vec![0.0; n];
+        let v_null = vec![vec![1.0; n]];
+        let mut cache = AmortizedDeflationCache::default();
+        let mut ctx = AmortizedSolveCtx {
+            accel: &rt_f16,
+            cache: &mut cache,
+            v_null: &v_null,
+            local_precond: None,
+            tol: 1e-10,
+            max_iters: 200,
+        };
+        let (iters, rel_res) = prob
+            .solve_amortized(&rhs, &mut u, &mut ctx)
+            .expect("FP16 GEODE certified solve");
+        assert!(iters > 0 && rel_res <= 1e-10 && u.iter().all(|v| v.is_finite()));
+        let guard = cache.last_adelic_guard();
+        assert!(guard.quantized_fp16);
+        assert!(!guard.fallback_triggered);
+        assert!(guard.true_rel_res <= 1e-10);
+        assert!(guard.ritz_cert.lambda_min_est > 0.0 && guard.ritz_cert.cond_est.is_finite());
     }
 }

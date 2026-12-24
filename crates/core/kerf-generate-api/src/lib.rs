@@ -75,7 +75,7 @@ pub mod reads {
     }
 }
 
-/// The SHA-256 of a file's bytes, in lowercase hex: how a server is told of a file.
+/// The SHA-256 of a file's bytes, in lowercase hex, for content-addressed local packets and `.kmdl` capsules.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Sha256(String);
 
@@ -292,7 +292,7 @@ pub struct ModelSpec {
     pub seconds: Option<f64>,
     /// What it has a use for of what a line hands it ([`reads`]): none is a model that takes
     /// a prompt alone. A name this Kerf does not hand ([`ModelSpec::unknown_reads`]) is kept
-    /// as said and never handed, so a model a later server adds is still listed.
+    /// as said and never handed, so a model a later local provider adds is still listed.
     pub reads: Option<Vec<String>>,
     /// The other names a `generate` line can set for it, each with the value it has when the
     /// line does not.

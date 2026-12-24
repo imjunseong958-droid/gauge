@@ -254,6 +254,211 @@ pub struct CoupledTetFemSpec {
     pub pinned_vertices: Vec<usize>,
 }
 
+/// Persistent DEC Chip / EM / Thermal / Thermo-Elastic cochain field substrate (`CochainFieldSolver`).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CoupledChipSpec {
+    #[serde(default = "default_chip_dims")]
+    pub dims: [usize; 3],
+    #[serde(default = "default_chip_voxel")]
+    pub voxel_size: f64,
+    #[serde(default)]
+    pub origin: [f64; 3],
+    /// Bitmask of `kerf_sim::AxiomMask` (`0` resolves to `CHIP_PDE = POISSON | DIFFUSION | ELASTICITY`).
+    #[serde(default)]
+    pub axiom_mask: u16,
+    /// Optional persistent nodal current injection (Amperes at node 0) for Poisson/Joule heating.
+    #[serde(default)]
+    pub drive_current_a: f64,
+    /// Optional persistent edge current drive (Amperes on first interior edges) for Maxwell curl-curl.
+    #[serde(default)]
+    pub drive_edge_current_a: f64,
+}
+
+fn default_chip_dims() -> [usize; 3] {
+    [6, 6, 1]
+}
+fn default_chip_voxel() -> f64 {
+    1.0e-3
+}
+
+/// 3D solid-carved volumetric DEC acoustic cavity (`CoupledAcousticCavity`) substrate.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CoupledAcousticCavitySpec {
+    #[serde(default = "default_cavity_dims")]
+    pub dims: [usize; 3],
+    #[serde(default = "default_cavity_voxel")]
+    pub voxel_size: f64,
+    #[serde(default)]
+    pub origin: [f64; 3],
+    #[serde(default = "default_speed_of_sound")]
+    pub speed_of_sound: f64,
+    #[serde(default = "default_air_density")]
+    pub air_density: f64,
+}
+
+fn default_cavity_dims() -> [usize; 3] {
+    [5, 4, 5]
+}
+fn default_cavity_voxel() -> f64 {
+    0.4
+}
+fn default_speed_of_sound() -> f64 {
+    343.0
+}
+fn default_air_density() -> f64 {
+    1.225
+}
+
+pub(crate) fn serialize_clock_strata<S: serde::Serializer>(
+    v: &kerf_model::world::MultirateClockStrata,
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Wire {
+        optical_hz: u32,
+        macro_hz: u32,
+        acoustic_hz: u32,
+        micro_hz: Option<u32>,
+    }
+    Wire {
+        optical_hz: v.optical_hz,
+        macro_hz: v.macro_hz,
+        acoustic_hz: v.acoustic_hz,
+        micro_hz: v.micro_hz,
+    }
+    .serialize(s)
+}
+
+pub(crate) fn deserialize_clock_strata<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<kerf_model::world::MultirateClockStrata, D::Error> {
+    #[derive(Deserialize)]
+    struct Wire {
+        optical_hz: u32,
+        macro_hz: u32,
+        acoustic_hz: u32,
+        #[serde(default)]
+        micro_hz: Option<u32>,
+    }
+    let w = Wire::deserialize(d)?;
+    Ok(kerf_model::world::MultirateClockStrata {
+        optical_hz: w.optical_hz,
+        macro_hz: w.macro_hz,
+        acoustic_hz: w.acoustic_hz,
+        micro_hz: w.micro_hz,
+    })
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DiracKindWire {
+    Mechanical,
+    VibroAcoustic,
+    FluidStructure,
+    ElectroThermoElastic,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DiracPortWire {
+    id: String,
+    endpoint_a: String,
+    endpoint_b: String,
+    kind: DiracKindWire,
+    z0_impedance: f64,
+    #[serde(default)]
+    multirate_substeps: Option<u32>,
+}
+
+pub(crate) fn serialize_dirac_ports<S: serde::Serializer>(
+    ports: &[kerf_model::world::DiracPortDecl],
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    use kerf_model::world::DiracCouplingKind as K;
+    let ws: Vec<DiracPortWire> = ports
+        .iter()
+        .map(|p| DiracPortWire {
+            id: p.id.clone(),
+            endpoint_a: p.endpoint_a.clone(),
+            endpoint_b: p.endpoint_b.clone(),
+            kind: match p.kind {
+                K::Mechanical => DiracKindWire::Mechanical,
+                K::VibroAcoustic => DiracKindWire::VibroAcoustic,
+                K::FluidStructure => DiracKindWire::FluidStructure,
+                K::ElectroThermoElastic => DiracKindWire::ElectroThermoElastic,
+            },
+            z0_impedance: p.z0_impedance,
+            multirate_substeps: p.multirate_substeps,
+        })
+        .collect();
+    ws.serialize(s)
+}
+
+pub(crate) fn deserialize_dirac_ports<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<kerf_model::world::DiracPortDecl>, D::Error> {
+    use kerf_model::world::DiracCouplingKind as K;
+    let ws = Vec::<DiracPortWire>::deserialize(d)?;
+    Ok(ws
+        .into_iter()
+        .map(|w| kerf_model::world::DiracPortDecl {
+            id: w.id,
+            endpoint_a: w.endpoint_a,
+            endpoint_b: w.endpoint_b,
+            kind: match w.kind {
+                DiracKindWire::Mechanical => K::Mechanical,
+                DiracKindWire::VibroAcoustic => K::VibroAcoustic,
+                DiracKindWire::FluidStructure => K::FluidStructure,
+                DiracKindWire::ElectroThermoElastic => K::ElectroThermoElastic,
+            },
+            z0_impedance: w.z0_impedance,
+            multirate_substeps: w.multirate_substeps,
+        })
+        .collect())
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Wave2Telemetry {
+    pub chip_peak_temp_k: Option<f64>,
+    pub chip_joule_heat_w: f64,
+    pub chip_maxwell_residual: f64,
+    pub multirate_audit_count: usize,
+    pub multirate_max_balance_residual: f64,
+    pub multirate_all_passive: bool,
+    pub etg_island_count: usize,
+}
+
+impl Wave2Telemetry {
+    pub fn reset(&mut self) {
+        *self = Self {
+            multirate_all_passive: true,
+            ..Self::default()
+        };
+    }
+
+    pub fn record_report(&mut self, rep: &kerf_sim::CouplingStepReport) {
+        for cm in &rep.chip_metrics {
+            self.chip_peak_temp_k = Some(
+                self.chip_peak_temp_k
+                    .map_or(cm.peak_temp_k, |prev| prev.max(cm.peak_temp_k)),
+            );
+            self.chip_joule_heat_w = self.chip_joule_heat_w.max(cm.joule_heat_w);
+            self.chip_maxwell_residual = self.chip_maxwell_residual.max(cm.maxwell_residual);
+        }
+        for audit in &rep.multirate_audits {
+            self.multirate_audit_count += 1;
+            self.multirate_max_balance_residual = self
+                .multirate_max_balance_residual
+                .max(audit.balance_residual);
+        }
+        for clamp in &rep.passivity_clamps {
+            self.multirate_all_passive &= clamp.is_passive;
+        }
+        if let Some(ref plan) = rep.etg_plan {
+            self.etg_island_count = plan.islands.len();
+        }
+    }
+}
+
 fn default_reinit_interval() -> usize {
     4
 }
@@ -474,6 +679,8 @@ pub(crate) struct Continua<'a> {
     pub(crate) rods: &'a [NamedDomain<CoupledRodSpec>],
     pub(crate) fractures: &'a [NamedDomain<CoupledFractureSpec>],
     pub(crate) tet_fems: &'a [NamedDomain<CoupledTetFemSpec>],
+    pub(crate) chip_fields: &'a [NamedDomain<CoupledChipSpec>],
+    pub(crate) acoustic_cavities: &'a [NamedDomain<CoupledAcousticCavitySpec>],
 }
 
 impl Continua<'_> {
@@ -484,6 +691,8 @@ impl Continua<'_> {
             && self.rods.is_empty()
             && self.fractures.is_empty()
             && self.tet_fems.is_empty()
+            && self.chip_fields.is_empty()
+            && self.acoustic_cavities.is_empty()
     }
 
     /// Instantiates every continuum, slender body, volumetric FEM solid, and Voronoi fracture
@@ -749,6 +958,59 @@ impl Continua<'_> {
                 .collect();
             out.fracture_shard_meshes.push(local_shards);
             world.fractures.push(NamedDomain::new(&frac_named.id, fw));
+        }
+
+        for chip_named in self.chip_fields {
+            let cs = &chip_named.domain;
+            let cfg = kerf_sim::CochainFieldConfig {
+                dims: cs.dims,
+                voxel_size: cs.voxel_size,
+                origin: cs.origin,
+                axiom_mask: kerf_sim::AxiomMask(cs.axiom_mask),
+                ..kerf_sim::CochainFieldConfig::default()
+            };
+            let mut solver = kerf_sim::CochainFieldSolver::new(cfg).map_err(|e| {
+                EngineError::msg(format!(
+                    "initializing {whose} chip_field `{}`: {e}",
+                    chip_named.id
+                ))
+            })?;
+            if cs.drive_current_a.is_finite() && cs.drive_current_a != 0.0 {
+                solver.set_drive_current(0, cs.drive_current_a);
+            }
+            if cs.drive_edge_current_a.is_finite() && cs.drive_edge_current_a != 0.0 {
+                for ei in 0..solver.edge_count().min(4) {
+                    let sign = if ei % 2 == 0 { 1.0 } else { -0.5 };
+                    solver.set_drive_edge_current(ei, sign * cs.drive_edge_current_a);
+                }
+            }
+            world
+                .chip_fields
+                .push(NamedDomain::new(&chip_named.id, solver));
+        }
+
+        if !self.acoustic_cavities.is_empty() {
+            let solids = world.build_dynamic_solids();
+            for cav_named in self.acoustic_cavities {
+                let cv = &cav_named.domain;
+                let cavity = kerf_sim::CoupledAcousticCavity::new(
+                    cv.dims,
+                    cv.voxel_size,
+                    cv.origin,
+                    cv.speed_of_sound,
+                    cv.air_density,
+                    &solids,
+                )
+                .map_err(|e| {
+                    EngineError::msg(format!(
+                        "initializing {whose} acoustic_cavity `{}`: {e}",
+                        cav_named.id
+                    ))
+                })?;
+                world
+                    .acoustic_cavities
+                    .push(NamedDomain::new(&cav_named.id, cavity));
+            }
         }
 
         Ok(out)

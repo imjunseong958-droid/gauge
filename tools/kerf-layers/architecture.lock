@@ -1083,6 +1083,7 @@ module crates/compute/kerf-raster/src/zbuf.rs pub
 module crates/compute/kerf-scopes/src/lib.rs
 module crates/compute/kerf-sim/src/accel/deflation/contact_patch.rs
 module crates/compute/kerf-sim/src/accel/deflation/dirac_schur.rs
+module crates/compute/kerf-sim/src/accel/deflation/etg_partition.rs
 module crates/compute/kerf-sim/src/accel/deflation/mod.rs
 module crates/compute/kerf-sim/src/accel/deflation/ritz.rs
 module crates/compute/kerf-sim/src/accel/deflation/skew_gmres.rs
@@ -1132,6 +1133,7 @@ module crates/compute/kerf-sim/src/avoid.rs pub
 module crates/compute/kerf-sim/src/cache.rs pub
 module crates/compute/kerf-sim/src/corot.rs
 module crates/compute/kerf-sim/src/coupling.rs pub
+module crates/compute/kerf-sim/src/coupling/ports.rs
 module crates/compute/kerf-sim/src/diff_rollout/contact_saltation.rs
 module crates/compute/kerf-sim/src/diff_rollout/mod.rs
 module crates/compute/kerf-sim/src/diff_rollout/nilsas.rs

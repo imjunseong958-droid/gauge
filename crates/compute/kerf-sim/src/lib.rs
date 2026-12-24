@@ -41,33 +41,42 @@ mod tet;
 pub mod world;
 
 pub use accel::{
-    apply_spd_guarded, cayley_admittance_to_redheffer, default_physics_optimizer,
-    load_physics_accelerator_override, physics_accelerator, physics_accelerator_digest,
-    physics_accelerator_manifest, redheffer_slab_2port, redheffer_star_merge_2port,
-    redheffer_to_cayley_admittance, register_physics_accelerator,
+    admittance_to_scattering, allocate_deflation_ranks, allocate_deflation_ranks_with_eta,
+    apply_spd_guarded, cayley_admittance_block_2port, cayley_admittance_to_redheffer,
+    default_physics_optimizer, load_physics_accelerator_override, physics_accelerator,
+    physics_accelerator_digest, physics_accelerator_manifest, power_wave_exchange,
+    power_waves_to_effort_flow, redheffer_slab_2port, redheffer_star_merge_2port,
+    redheffer_star_product, redheffer_to_cayley_admittance, register_physics_accelerator,
     register_physics_accelerator_loader, rigid_body_nullspace_3dof, rigid_body_nullspace_6dof,
-    solve_csr_pcg, solve_fgmres_dsa, solve_implicit_adjoint, solve_implicit_adjoint_preconditioned,
-    solve_mesh_sss, solve_multiroom_acoustic_diffusion, solve_multiroom_acoustic_laplace_decay,
+    scattering_to_admittance, should_grow_rank_from_ritz, solve_csr_pcg, solve_fgmres_dsa,
+    solve_implicit_adjoint, solve_implicit_adjoint_preconditioned, solve_mesh_sss,
+    solve_multiroom_acoustic_diffusion, solve_multiroom_acoustic_laplace_decay,
     solve_preconditioned_minres, solve_radiative_adjoint_ift, solve_scene_transfer,
     solve_spd_scalar_pcg, solve_tet_sss, solve_volumetric_rc_dsa,
     solve_volumetric_rc_dsa_adjoint_ift, solve_volumetric_rc_dsa_clumped,
-    solve_volumetric_rc_dsa_grid, solve_volumetric_rc_redheffer_single_shot,
+    solve_volumetric_rc_dsa_grid, solve_volumetric_rc_redheffer_single_shot, spectral_diversity_1d,
     verify_metriplectic_closure_passivity, AcousticDiffusionConfig, AcousticDiffusionResult,
     AcousticLaplaceDecayConfig, AcousticLaplaceDecayResult, AcousticRoomGrid, AdjointConfig,
     AdjointSolution, AmortizedDeflationCache, AxiomMask, BnnDeflatedOperator,
-    BnnSaddlePreconditioner, CayleyDiracPort, ClosureMetrics, CoupledRoomModel, DeflationBasis,
-    DimensionlessOperatorSpec, DsaPrecondMode, FgmresDsaResult, GeometricFilter,
-    GraphTopologyOwned, GraphTopologyRef, LbfgsPhysicsOptimizer, LinearGridPreconditioner,
-    LinearGridSpec, MeshSssConfig, MeshSssResult, MinresConfig, MinresSolution,
-    MoriZwanzigClosureReport, NoopGeometricFilter, OptimizeConfig, OptimizeOutcome,
-    OwnedBnnDeflatedOperator, PhysicsAccelerator, PhysicsAcceleratorLoader, PhysicsCouplingKind,
-    PhysicsEdge, PhysicsGraph, PhysicsNodeKind, PhysicsOptimizer, PreconditionedVariationalDriver,
+    BnnSaddlePreconditioner, CayleyDiracPort, ClosureMetrics, CoupledRoomModel, CouplingHyperedge,
+    DeflationBasis, DimensionlessOperatorSpec, DomainSpectralSignature, DsaPrecondMode,
+    EtgIslandPartitioner, EtgPartitionPlan, FgmresDsaResult, GeometricFilter, GraphTopologyOwned,
+    GraphTopologyRef, LbfgsPhysicsOptimizer, LinearGridPreconditioner, LinearGridSpec,
+    MeshSssConfig, MeshSssResult, MinresConfig, MinresSolution, MoriZwanzigClosureReport,
+    NoopGeometricFilter, OptimizeConfig, OptimizeOutcome, OwnedBnnDeflatedOperator,
+    PhysicsAccelerator, PhysicsAcceleratorLoader, PhysicsCouplingKind, PhysicsEdge, PhysicsGraph,
+    PhysicsNodeKind, PhysicsOptimizer, PortScatteringMatrix, PreconditionedVariationalDriver,
     RadiativeAdjointResult, SaddlePreconditioner, ScalarPcgResult, ScalarSpdPreconditioner,
     SceneTransferSolver, SimSolveError, SimSolveResult, SlotTelemetry, SlotTelemetrySnapshot,
     SolveContext, SolverBackendKind, SolverDescriptor, SolverManifest, SparseSpdScalarSystem,
-    SpdOperator, SubgridClosureReport, SubgridClosureState, VariationalDriverMode,
+    SpdOperator, SpectralIsland, SubgridClosureReport, SubgridClosureState, VariationalDriverMode,
     VariationalEnergy, VariationalState, VolumetricRcAdjointResult, VolumetricRcDsaConfig,
     VolumetricRcDsaResult, ZeroModelAccelerator,
+};
+pub use acoustics::{
+    clamp_spurious_port_waves, clamp_spurious_port_waves_with_temp,
+    compile_3d_cavity_modes_with_medium, ClockStratum, CoupledAcousticCavity,
+    FlicksMultirateScheduler, PassivityClampReport, StratumClock, StratumEvent, StratumTickCounts,
 };
 pub use arena::{
     ArenaDispatchSummary, ArenaEventKind, ArenaHeader, ArenaImpulseEvent, ArenaSolverDomain,
@@ -86,8 +95,9 @@ pub use cache::{
     SurfaceStepDrive, SurfaceTimeline, SurfaceVbdHook, WorldTimeline,
 };
 pub use coupling::{
-    couple_cloth_with_solids, couple_rod_with_solids, step_rigid_bodies_xpbd, CoupledClothDomain,
-    CoupledFluidDomain, CoupledMultiphysicsWorld, CouplingStepReport, DynamicSolid, NamedDomain,
+    couple_cloth_with_solids, couple_rod_with_solids, step_rigid_bodies_xpbd,
+    AcousticCavityStepMetrics, CoupledClothDomain, CoupledFluidDomain, CoupledMultiphysicsWorld,
+    CouplingStepReport, DiracDomainRef, DynamicSolid, NamedDomain, ResolvedDiracPort,
     SolidGeometry, SolidOwner, SolidReaction, SolidSample,
 };
 pub use diff_rollout::{
@@ -125,11 +135,11 @@ pub use mpm::{MpmConfig, MpmIntegrator, MpmMaterial, MpmParticle, MpmSolver, Mpm
 pub use obstacle::SurfaceObstacle;
 pub use port_hamiltonian::{
     run_coupled_chip_pde, AmortizedSolveCtx, AtomCochainField, AtomDiracPort, AtomPortLaw,
-    AtomPortLawKind, AtomStorage, AtomWaveLine, ChipMultiphysicsReport, ContactAlSsnConfig,
-    ContactAlSsnSolution, CoupledPhsWorld, CouplingPort, EnergyBalanceReport, EnergyEntropyAudit,
-    GenericLinearProblem, HodgeAuxPreconditioner, MatrixFreeContactAlSsn, MonolithicFsiReport,
-    MultirateClock, MultirateDiracPort, MultirateEnergyAudit, PhsRigidBody, PortEndpoint,
-    PortImpedance,
+    AtomPortLawKind, AtomStorage, AtomWaveLine, ChipMultiphysicsReport, ChipStepMetrics,
+    CochainFieldConfig, CochainFieldSolver, ContactAlSsnConfig, ContactAlSsnSolution,
+    CoupledPhsWorld, CouplingPort, EnergyBalanceReport, EnergyEntropyAudit, GenericLinearProblem,
+    HodgeAuxPreconditioner, MatrixFreeContactAlSsn, MonolithicFsiReport, MultirateClock,
+    MultirateDiracPort, MultirateEnergyAudit, PhsRigidBody, PortEndpoint, PortImpedance,
 };
 pub use rod::{CosseratRod, CosseratRodConfig};
 pub use sensors::{

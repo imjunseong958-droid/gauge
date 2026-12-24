@@ -261,19 +261,23 @@ impl SparseSpdScalarSystem {
                                 None => redheffer_star_merge_2port(su, sv),
                             };
                             let p = redheffer_to_cayley_admittance(suv.0, suv.1, suv.2);
-                            let (ml, mr, w) = (
-                                port_area * p.y_l.max(0.0),
-                                port_area * p.y_r.max(0.0),
-                                port_area * p.g_e.max(0.0),
-                            );
-                            mass[u] += ml;
-                            mass[v] += mr;
-                            diag[u] += ml;
-                            diag[v] += mr;
+                            let w = port_area * p.g_e.max(0.0);
                             if w > 1e-18 {
+                                // Preserve exact 2x2 SPD block [[y_L + g_e, -g_e], [-g_e, y_R + g_e]]
+                                // without blind clamping on asymmetric absorption (y_L < 0 is valid!).
+                                let (ml, mr) = (port_area * p.y_l, port_area * p.y_r);
+                                mass[u] += ml;
+                                mass[v] += mr;
                                 edges.push((u as u32, v as u32, w, h as f32, dir));
-                                diag[u] += w;
-                                diag[v] += w;
+                                diag[u] += ml + w;
+                                diag[v] += mr + w;
+                            } else {
+                                let (ml, mr) =
+                                    (port_area * p.y_l.max(0.0), port_area * p.y_r.max(0.0));
+                                mass[u] += ml;
+                                mass[v] += mr;
+                                diag[u] += ml;
+                                diag[v] += mr;
                             }
                         } else {
                             add_bnd(u, &mut mass, &mut ext, &mut diag);
@@ -328,6 +332,42 @@ pub struct CayleyDiracPort {
     pub g_e: f64,
 }
 
+impl CayleyDiracPort {
+    /// Assemble the exact $2 \times 2$ admittance matrix
+    /// $\tilde{Y} = \begin{pmatrix} y_L + g_e & -g_e \\ -g_e & y_R + g_e \end{pmatrix}$.
+    ///
+    /// Remains strictly SPD whenever $\|S\|_2 < 1$, even under strongly asymmetric absorption
+    /// ($a_L \neq a_R$) where `y_l < 0` or `y_r < 0`.
+    #[inline]
+    pub fn to_spd_block(self) -> [[f64; 2]; 2] {
+        [
+            [self.y_l + self.g_e, -self.g_e],
+            [-self.g_e, self.y_r + self.g_e],
+        ]
+    }
+
+    /// Recover `(y_l, y_r, g_e)` from a symmetric $2 \times 2$ admittance matrix.
+    #[inline]
+    pub fn from_spd_block(y: [[f64; 2]; 2]) -> Self {
+        let g_e = -0.5 * (y[0][1] + y[1][0]);
+        Self {
+            y_l: y[0][0] - g_e,
+            y_r: y[1][1] - g_e,
+            g_e,
+        }
+    }
+
+    /// True iff the full $2 \times 2$ symmetric admittance block is positive semidefinite
+    /// ($\tilde{Y}_{11} \ge -\text{tol}$, $\tilde{Y}_{22} \ge -\text{tol}$,
+    /// $\det(\tilde{Y}) \ge -\text{tol}$).
+    #[inline]
+    pub fn is_passive(self, tol: f64) -> bool {
+        let b = self.to_spd_block();
+        let det = b[0][0] * b[1][1] - b[0][1] * b[1][0];
+        b[0][0] >= -tol && b[1][1] >= -tol && det >= -tol
+    }
+}
+
 /// Exact symmetric 2-stream radiative slab scattering `(r, t)` across optical depth `dtau`.
 #[inline]
 pub fn redheffer_slab_2port(dtau: f64, albedo: f64) -> (f64, f64) {
@@ -362,7 +402,7 @@ pub fn redheffer_star_merge_2port(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f6
 }
 
 /// Exact Cayley transform $Y = (I - S)(I + S)^{-1}$ lowering a reciprocal 2-port `(r_L, r_R, t)`
-/// to its SPD $\Pi$-network admittance `(y_L, y_R, g_e)`.
+/// to its admittance `(y_L, y_R, g_e)` without clamping asymmetric shunts.
 #[inline]
 pub fn redheffer_to_cayley_admittance(r_l: f64, r_r: f64, t: f64) -> CayleyDiracPort {
     let delta = ((1.0 + r_l) * (1.0 + r_r) - t * t).max(1e-15);
@@ -376,6 +416,13 @@ pub fn redheffer_to_cayley_admittance(r_l: f64, r_r: f64, t: f64) -> CayleyDirac
     }
 }
 
+/// Exact full $2 \times 2$ SPD admittance block $\tilde{Y} = (I - S)(I + S)^{-1}$ for a
+/// reciprocal 2-port `(r_L, r_R, t)` (safe even when `y_l < 0` on asymmetric absorption).
+#[inline]
+pub fn cayley_admittance_block_2port(r_l: f64, r_r: f64, t: f64) -> [[f64; 2]; 2] {
+    redheffer_to_cayley_admittance(r_l, r_r, t).to_spd_block()
+}
+
 /// Exact inverse Cayley transform $S = (I - Y)(I + Y)^{-1}$ lifting a [`CayleyDiracPort`] back to
 /// its reciprocal 2-port scattering `(r_L, r_R, t)`.
 #[inline]
@@ -387,6 +434,371 @@ pub fn cayley_admittance_to_redheffer(port: CayleyDiracPort) -> (f64, f64, f64) 
         ((1.0 - y22) * (1.0 + y11) + ge * ge) / delta,
         2.0 * ge / delta,
     )
+}
+
+/// Dense $m \times m$ power-normalized scattering or admittance matrix bridging Redheffer
+/// star-product composition $S_A \star S_B$ with Cayley–Dirac admittance / Schur complements.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortScatteringMatrix {
+    pub n: usize,
+    pub data: Vec<f64>,
+}
+
+impl PortScatteringMatrix {
+    pub fn zeros(n: usize) -> Self {
+        Self {
+            n,
+            data: vec![0.0; n * n],
+        }
+    }
+
+    pub fn identity(n: usize) -> Self {
+        let mut m = Self::zeros(n);
+        for i in 0..n {
+            m.data[i * n + i] = 1.0;
+        }
+        m
+    }
+
+    pub fn from_row_major(n: usize, data: Vec<f64>) -> super::SimSolveResult<Self> {
+        if n == 0 || data.len() != n * n {
+            return Err(super::SimSolveError::InvalidInput(
+                "PortScatteringMatrix requires n >= 1 and data.len() == n * n".to_owned(),
+            ));
+        }
+        Ok(Self { n, data })
+    }
+
+    pub fn from_reciprocal_2port(r_l: f64, r_r: f64, t: f64) -> Self {
+        Self {
+            n: 2,
+            data: vec![r_l, t, t, r_r],
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, r: usize, c: usize) -> f64 {
+        self.data[r * self.n + c]
+    }
+
+    #[inline]
+    pub fn set(&mut self, r: usize, c: usize, val: f64) {
+        self.data[r * self.n + c] = val;
+    }
+
+    pub fn transpose(&self) -> Self {
+        let mut out = Self::zeros(self.n);
+        for r in 0..self.n {
+            for c in 0..self.n {
+                out.set(c, r, self.get(r, c));
+            }
+        }
+        out
+    }
+
+    pub fn mul(&self, other: &Self) -> super::SimSolveResult<Self> {
+        if self.n != other.n {
+            return Err(super::SimSolveError::InvalidInput(
+                "PortScatteringMatrix::mul dimension mismatch".to_owned(),
+            ));
+        }
+        let n = self.n;
+        let mut out = Self::zeros(n);
+        for i in 0..n {
+            for k in 0..n {
+                let aik = self.get(i, k);
+                for j in 0..n {
+                    out.data[i * n + j] += aik * other.get(k, j);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn apply(&self, x: &[f64]) -> Vec<f64> {
+        let mut y = vec![0.0; self.n];
+        for (i, out) in y.iter_mut().enumerate() {
+            let mut sum = 0.0;
+            for (j, &xj) in x.iter().enumerate().take(self.n) {
+                sum += self.get(i, j) * xj;
+            }
+            *out = sum;
+        }
+        y
+    }
+
+    /// True iff $\|S\|_2 \le 1 + \text{tol}$ (equivalently $I - S^\top S \succeq -\text{tol} I$).
+    pub fn is_passive(&self, tol: f64) -> bool {
+        let n = self.n;
+        let mut gram = vec![0.0; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let mut dot = 0.0;
+                for k in 0..n {
+                    dot += self.get(k, i) * self.get(k, j);
+                }
+                gram[i * n + j] = if i == j { 1.0 - dot } else { -dot };
+            }
+        }
+        let (evals, _) = kerf_geom::linalg::symmetric_eigen(&gram, n);
+        evals.into_iter().all(|lam| lam >= -tol)
+    }
+
+    /// True iff the symmetric part $\frac{1}{2}(Y + Y^\top) \succeq -\text{tol} I$.
+    pub fn is_admittance_passive(&self, tol: f64) -> bool {
+        let n = self.n;
+        let mut sym = vec![0.0; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                sym[i * n + j] = 0.5 * (self.get(i, j) + self.get(j, i));
+            }
+        }
+        let (evals, _) = kerf_geom::linalg::symmetric_eigen(&sym, n);
+        evals.into_iter().all(|lam| lam >= -tol)
+    }
+
+    /// True iff $\|S^\top S - I\|_F \le \text{tol}$ (lossless orthogonal Dirac scattering).
+    pub fn is_orthogonal(&self, tol: f64) -> bool {
+        let n = self.n;
+        let mut err2 = 0.0;
+        for i in 0..n {
+            for j in 0..n {
+                let mut dot = 0.0;
+                for k in 0..n {
+                    dot += self.get(k, i) * self.get(k, j);
+                }
+                let target = if i == j { 1.0 } else { 0.0 };
+                let d = dot - target;
+                err2 += d * d;
+            }
+        }
+        err2.sqrt() <= tol
+    }
+}
+
+fn invert_dense_matrix(a: &[f64], n: usize) -> super::SimSolveResult<Vec<f64>> {
+    let mut aug = vec![0.0; n * 2 * n];
+    for i in 0..n {
+        for j in 0..n {
+            aug[i * 2 * n + j] = a[i * n + j];
+        }
+        aug[i * 2 * n + n + i] = 1.0;
+    }
+    for col in 0..n {
+        let mut pivot_row = col;
+        let mut pivot_abs = aug[col * 2 * n + col].abs();
+        for r in (col + 1)..n {
+            let v = aug[r * 2 * n + col].abs();
+            if v > pivot_abs {
+                pivot_abs = v;
+                pivot_row = r;
+            }
+        }
+        if !pivot_abs.is_finite() || pivot_abs < 1e-13 {
+            return Err(super::SimSolveError::ConvergenceFailed(
+                "singular matrix in Cayley/Redheffer inversion".to_owned(),
+            ));
+        }
+        if pivot_row != col {
+            for k in 0..(2 * n) {
+                aug.swap(col * 2 * n + k, pivot_row * 2 * n + k);
+            }
+        }
+        let inv_p = 1.0 / aug[col * 2 * n + col];
+        for k in 0..(2 * n) {
+            aug[col * 2 * n + k] *= inv_p;
+        }
+        for r in 0..n {
+            if r == col {
+                continue;
+            }
+            let f = aug[r * 2 * n + col];
+            if f != 0.0 {
+                for k in 0..(2 * n) {
+                    aug[r * 2 * n + k] -= f * aug[col * 2 * n + k];
+                }
+            }
+        }
+    }
+    let mut inv = vec![0.0; n * n];
+    for i in 0..n {
+        for j in 0..n {
+            inv[i * n + j] = aug[i * 2 * n + n + j];
+        }
+    }
+    Ok(inv)
+}
+
+/// Power-normalized effort/flow `(e, f)` -> incident/reflected scattering waves `(a, b)` using
+/// diagonal port impedance `z0` ($\tilde{e} = Z_0^{-1/2} e$, $\tilde{f} = Z_0^{1/2} f$,
+/// $a = (\tilde{e} + \tilde{f})/\sqrt{2}$, $b = (\tilde{e} - \tilde{f})/\sqrt{2}$).
+///
+/// Conserves exact instantaneous power: $e^\top f = \frac{1}{2}(\|a\|_2^2 - \|b\|_2^2)$.
+pub fn power_wave_exchange(e: &[f64], f: &[f64], z0: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let n = e.len().min(f.len()).min(z0.len());
+    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+    let mut a = Vec::with_capacity(n);
+    let mut b = Vec::with_capacity(n);
+    for i in 0..n {
+        let sqrt_z = z0[i].max(1e-18).sqrt();
+        let e_tilde = e[i] / sqrt_z;
+        let f_tilde = f[i] * sqrt_z;
+        a.push((e_tilde + f_tilde) * inv_sqrt2);
+        b.push((e_tilde - f_tilde) * inv_sqrt2);
+    }
+    (a, b)
+}
+
+/// Exact inverse of [`power_wave_exchange`]: power waves `(a, b)` -> physical `(e, f)`.
+pub fn power_waves_to_effort_flow(a: &[f64], b: &[f64], z0: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let n = a.len().min(b.len()).min(z0.len());
+    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+    let mut e = Vec::with_capacity(n);
+    let mut f = Vec::with_capacity(n);
+    for i in 0..n {
+        let sqrt_z = z0[i].max(1e-18).sqrt();
+        let e_tilde = (a[i] + b[i]) * inv_sqrt2;
+        let f_tilde = (a[i] - b[i]) * inv_sqrt2;
+        e.push(e_tilde * sqrt_z);
+        f.push(f_tilde / sqrt_z);
+    }
+    (e, f)
+}
+
+/// Exact $m \times m$ matrix Cayley involution $\tilde{Y} = (I - S)(I + S)^{-1}$ (`-1 \notin \sigma(S)`).
+pub fn scattering_to_admittance(
+    s: &PortScatteringMatrix,
+) -> super::SimSolveResult<PortScatteringMatrix> {
+    let n = s.n;
+    let mut i_minus_s = PortScatteringMatrix::zeros(n);
+    let mut i_plus_s = vec![0.0; n * n];
+    for i in 0..n {
+        for j in 0..n {
+            let sij = s.get(i, j);
+            let eye = if i == j { 1.0 } else { 0.0 };
+            i_minus_s.set(i, j, eye - sij);
+            i_plus_s[i * n + j] = eye + sij;
+        }
+    }
+    let inv = PortScatteringMatrix::from_row_major(n, invert_dense_matrix(&i_plus_s, n)?)?;
+    i_minus_s.mul(&inv)
+}
+
+/// Exact $m \times m$ matrix inverse Cayley involution $S = (I - \tilde{Y})(I + \tilde{Y})^{-1}$.
+pub fn admittance_to_scattering(
+    y_tilde: &PortScatteringMatrix,
+) -> super::SimSolveResult<PortScatteringMatrix> {
+    // Cayley is an exact involution: (I - Y)(I + Y)^{-1} has the identical formula as (I - S)(I + S)^{-1}.
+    scattering_to_admittance(y_tilde)
+}
+
+fn mat_mul_rect(a: &[f64], ar: usize, ac: usize, b: &[f64], bc: usize) -> Vec<f64> {
+    let mut out = vec![0.0; ar * bc];
+    for i in 0..ar {
+        for k in 0..ac {
+            let aik = a[i * ac + k];
+            for j in 0..bc {
+                out[i * bc + j] += aik * b[k * bc + j];
+            }
+        }
+    }
+    out
+}
+
+fn extract_block(
+    m: &PortScatteringMatrix,
+    r0: usize,
+    rows: usize,
+    c0: usize,
+    cols: usize,
+) -> Vec<f64> {
+    let mut out = vec![0.0; rows * cols];
+    for i in 0..rows {
+        for j in 0..cols {
+            out[i * cols + j] = m.get(r0 + i, c0 + j);
+        }
+    }
+    out
+}
+
+/// Exact general matrix Redheffer Star-Product $S_A \star S_B$ across an internal interface of
+/// dimension `k` where $S_A \in \mathbb{R}^{(n_1+k)\times(n_1+k)}$ and
+/// $S_B \in \mathbb{R}^{(k+n_2)\times(k+n_2)}$, yielding $S_{A\star B} \in \mathbb{R}^{(n_1+n_2)\times(n_1+n_2)}$.
+///
+/// Exact isomorphism with Schur complement:
+/// $\mathcal{C}(S_A \star S_B) = \operatorname{Schur}(\tilde{Y}_A \oplus_{\text{iface}} \tilde{Y}_B)$.
+pub fn redheffer_star_product(
+    sa: &PortScatteringMatrix,
+    sb: &PortScatteringMatrix,
+    k: usize,
+) -> super::SimSolveResult<PortScatteringMatrix> {
+    if k == 0 || k >= sa.n || k >= sb.n {
+        return Err(super::SimSolveError::InvalidInput(
+            "redheffer_star_product requires 0 < k < min(sa.n, sb.n)".to_owned(),
+        ));
+    }
+    let n1 = sa.n - k;
+    let n2 = sb.n - k;
+    let a11 = extract_block(sa, 0, n1, 0, n1);
+    let a12 = extract_block(sa, 0, n1, n1, k);
+    let a21 = extract_block(sa, n1, k, 0, n1);
+    let a22 = extract_block(sa, n1, k, n1, k);
+
+    let b11 = extract_block(sb, 0, k, 0, k);
+    let b12 = extract_block(sb, 0, k, k, n2);
+    let b21 = extract_block(sb, k, n2, 0, k);
+    let b22 = extract_block(sb, k, n2, k, n2);
+
+    // D1 = (I_k - A22 * B11)^{-1}, D2 = (I_k - B11 * A22)^{-1}
+    let a22_b11 = mat_mul_rect(&a22, k, k, &b11, k);
+    let b11_a22 = mat_mul_rect(&b11, k, k, &a22, k);
+    let mut m1 = vec![0.0; k * k];
+    let mut m2 = vec![0.0; k * k];
+    for i in 0..k {
+        for j in 0..k {
+            let eye = if i == j { 1.0 } else { 0.0 };
+            m1[i * k + j] = eye - a22_b11[i * k + j];
+            m2[i * k + j] = eye - b11_a22[i * k + j];
+        }
+    }
+    let d1 = invert_dense_matrix(&m1, k)?;
+    let d2 = invert_dense_matrix(&m2, k)?;
+
+    // S11 = A11 + A12 * B11 * D1 * A21
+    let a12_b11 = mat_mul_rect(&a12, n1, k, &b11, k);
+    let d1_a21 = mat_mul_rect(&d1, k, k, &a21, n1);
+    let s11_add = mat_mul_rect(&a12_b11, n1, k, &d1_a21, n1);
+
+    // S12 = A12 * D2 * B12
+    let a12_d2 = mat_mul_rect(&a12, n1, k, &d2, k);
+    let s12 = mat_mul_rect(&a12_d2, n1, k, &b12, n2);
+
+    // S21 = B21 * D1 * A21
+    let s21 = mat_mul_rect(&b21, n2, k, &d1_a21, n1);
+
+    // S22 = B22 + B21 * A22 * D2 * B12
+    let b21_a22 = mat_mul_rect(&b21, n2, k, &a22, k);
+    let d2_b12 = mat_mul_rect(&d2, k, k, &b12, n2);
+    let s22_add = mat_mul_rect(&b21_a22, n2, k, &d2_b12, n2);
+
+    let mut out = PortScatteringMatrix::zeros(n1 + n2);
+    for i in 0..n1 {
+        for j in 0..n1 {
+            out.set(i, j, a11[i * n1 + j] + s11_add[i * n1 + j]);
+        }
+        for j in 0..n2 {
+            out.set(i, n1 + j, s12[i * n2 + j]);
+        }
+    }
+    for i in 0..n2 {
+        for j in 0..n1 {
+            out.set(n1 + i, j, s21[i * n1 + j]);
+        }
+        for j in 0..n2 {
+            out.set(n1 + i, n1 + j, b22[i * n2 + j] + s22_add[i * n2 + j]);
+        }
+    }
+    Ok(out)
 }
 
 enum ScalarPrecondBackend {
@@ -1041,6 +1453,144 @@ mod tests {
                 assert!(
                     (x - right).abs() < 1e-6 * most,
                     "{wrong:?}: {x} for {right}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cayley_redheffer_passivity_orthogonality_asymmetric_spd_and_schur_identity() {
+        // 1. Power-wave exchange conserves e^T f = 0.5 * (||a||^2 - ||b||^2) and round-trips exactly.
+        let e = [1.5, -0.8, 2.3];
+        let f = [0.4, 1.2, -0.5];
+        let z0 = [2.0, 0.5, 4.0];
+        let (a, b) = power_wave_exchange(&e, &f, &z0);
+        let p_ef: f64 = e.iter().zip(&f).map(|(&ei, &fi)| ei * fi).sum();
+        let p_ab =
+            0.5 * (a.iter().map(|v| v * v).sum::<f64>() - b.iter().map(|v| v * v).sum::<f64>());
+        assert!(
+            (p_ef - p_ab).abs() < 1e-13,
+            "power wave exchange must conserve power: {p_ef} vs {p_ab}"
+        );
+        let (e_back, f_back) = power_waves_to_effort_flow(&a, &b, &z0);
+        for i in 0..3 {
+            assert!((e[i] - e_back[i]).abs() < 1e-13);
+            assert!((f[i] - f_back[i]).abs() < 1e-13);
+        }
+
+        // 2. Strongly asymmetric absorption (a_L = 0, a_R = 0.6): y_l < 0 is VALID and full 2x2 Y is SPD!
+        let (r_l, r_r, t) = (0.4, 0.0, 0.6); // a_L = 0.0, a_R = 0.4 -> y_l < 0!
+        let port = redheffer_to_cayley_admittance(r_l, r_r, t);
+        assert!(
+            port.y_l < 0.0,
+            "asymmetric absorption test case must produce negative shunt y_l={}",
+            port.y_l
+        );
+        assert!(
+            port.is_passive(1e-12),
+            "full 2x2 admittance block must remain strictly SPD without clamping!"
+        );
+        let s2 = PortScatteringMatrix::from_reciprocal_2port(r_l, r_r, t);
+        assert!(s2.is_passive(1e-12));
+        let y2 = scattering_to_admittance(&s2).unwrap();
+        assert!(y2.is_admittance_passive(1e-12));
+        let block = cayley_admittance_block_2port(r_l, r_r, t);
+        for (r, row) in block.iter().enumerate() {
+            for (c, &val) in row.iter().enumerate() {
+                assert!((y2.get(r, c) - val).abs() < 1e-12);
+            }
+        }
+        let s2_back = admittance_to_scattering(&y2).unwrap();
+        for i in 0..4 {
+            assert!((s2.data[i] - s2_back.data[i]).abs() < 1e-12);
+        }
+
+        // 3. Lossless skew-symmetric Dirac admittance (Y^T = -Y) -> orthogonal scattering S^T S = I!
+        let y_skew = PortScatteringMatrix::from_row_major(
+            3,
+            vec![0.0, 1.2, -0.7, -1.2, 0.0, 0.5, 0.7, -0.5, 0.0],
+        )
+        .unwrap();
+        assert!(y_skew.is_admittance_passive(1e-12));
+        let s_orth = admittance_to_scattering(&y_skew).unwrap();
+        assert!(
+            s_orth.is_orthogonal(1e-12),
+            "skew-Dirac admittance must map to orthogonal scattering S^T S = I"
+        );
+        let prod_id = s_orth.transpose().mul(&s_orth).unwrap();
+        let eye3 = PortScatteringMatrix::identity(3);
+        for i in 0..9 {
+            assert!((prod_id.data[i] - eye3.data[i]).abs() < 1e-12);
+        }
+        let v_out = s_orth.apply(&[1.0, -2.0, 0.5]);
+        let n_in = 1.0 + 4.0 + 0.25;
+        let n_out: f64 = v_out.iter().map(|v| v * v).sum();
+        assert!((n_in - n_out).abs() < 1e-12);
+        assert!(s_orth.is_passive(1e-12));
+
+        // 4. Exact multi-port Redheffer Star-Product <-> Schur Complement identity:
+        //    C(S_A ★ S_B) == Schur(Y_A ⊕_iface Y_B) for general 4x4 matrices across k=2 interface!
+        let make_passive_y = |diag: [f64; 4], off: f64| {
+            let mut m = PortScatteringMatrix::zeros(4);
+            for (i, &d) in diag.iter().enumerate() {
+                m.set(i, i, d);
+            }
+            for i in 0..3 {
+                m.set(i, i + 1, off);
+                m.set(i + 1, i, off);
+            }
+            m.set(0, 3, -0.15 * off);
+            m.set(3, 0, -0.15 * off);
+            m
+        };
+        let ya = make_passive_y([1.4, 1.1, 1.6, 1.3], -0.25);
+        let yb = make_passive_y([1.2, 1.5, 1.0, 1.7], -0.20);
+        let sa = admittance_to_scattering(&ya).unwrap();
+        let sb = admittance_to_scattering(&yb).unwrap();
+        assert!(sa.is_passive(1e-12) && sb.is_passive(1e-12));
+
+        // Left-hand side: C(S_A ★ S_B)
+        let s_star = redheffer_star_product(&sa, &sb, 2).unwrap();
+        assert!(s_star.is_passive(1e-12));
+        let y_from_star = scattering_to_admittance(&s_star).unwrap();
+
+        // Right-hand side: Schur complement of interface block (Y_A22 + Y_B11) in Y_A ⊕_iface Y_B
+        // Outer ports are [A_1 (2), B_2 (2)], internal interface is I (2):
+        // Y_eff = [[Y_A11, 0], [0, Y_B22]] - [[Y_A12], [Y_B21]] (Y_A22 + Y_B11)^{-1} [Y_A21, Y_B12]
+        let mut y_ii = vec![0.0; 4];
+        for i in 0..2 {
+            for j in 0..2 {
+                y_ii[i * 2 + j] = ya.get(2 + i, 2 + j) + yb.get(i, j);
+            }
+        }
+        let y_ii_inv = invert_dense_matrix(&y_ii, 2).unwrap();
+        let mut y_oi = vec![0.0; 4 * 2];
+        let mut y_io = vec![0.0; 2 * 4];
+        for i in 0..2 {
+            for j in 0..2 {
+                y_oi[i * 2 + j] = ya.get(i, 2 + j);
+                y_oi[(2 + i) * 2 + j] = yb.get(2 + i, j);
+                y_io[j * 4 + i] = ya.get(2 + j, i);
+                y_io[j * 4 + (2 + i)] = yb.get(j, 2 + i);
+            }
+        }
+        let tmp = mat_mul_rect(&y_oi, 4, 2, &y_ii_inv, 2);
+        let schur_sub = mat_mul_rect(&tmp, 4, 2, &y_io, 4);
+        let mut y_schur = PortScatteringMatrix::zeros(4);
+        for i in 0..2 {
+            for j in 0..2 {
+                y_schur.set(i, j, ya.get(i, j));
+                y_schur.set(2 + i, 2 + j, yb.get(2 + i, 2 + j));
+            }
+        }
+        for i in 0..4 {
+            for j in 0..4 {
+                let v = y_schur.get(i, j) - schur_sub[i * 4 + j];
+                y_schur.set(i, j, v);
+                assert!(
+                    (y_from_star.get(i, j) - v).abs() < 1e-11,
+                    "Redheffer <-> Schur mismatch at ({i},{j}): star={} schur={v}",
+                    y_from_star.get(i, j)
                 );
             }
         }

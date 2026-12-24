@@ -78,8 +78,10 @@ pub use foley::{
 };
 pub use modal::{AiryChannel, ModalField, PseudospectralQav};
 pub use multirate::{
-    MultirateClock, MultirateDiracBridge, MultirateDiracPort, MultirateEnergyAudit,
-    MultirateStepReport,
+    clamp_spurious_port_waves, clamp_spurious_port_waves_with_temp, ClockStratum,
+    FlicksMultirateScheduler, MultirateClock, MultirateDiracBridge, MultirateDiracPort,
+    MultirateEnergyAudit, MultirateStepReport, PassivityClampReport, StratumClock, StratumEvent,
+    StratumTickCounts, DEFAULT_AMBIENT_TEMP_K,
 };
 pub use oracle::{
     AcousticFrame, AcousticFrameRequest, AtomicSpatialAudioOracle, AudioBackendKind, AudioContext,
@@ -96,7 +98,8 @@ pub use recipes::{
     opto_la2a_chain_spec, power_rail_sag_dual_voice_spec, pultec_eq_spec,
 };
 pub use room::{
-    compile_3d_cavity_modes, CavityModalData, HybridRoomAcoustics, VoxelRoomGrid, VoxelWallMesh,
+    compile_3d_cavity_modes, compile_3d_cavity_modes_with_medium, CavityModalData,
+    CoupledAcousticCavity, HybridRoomAcoustics, VoxelRoomGrid, VoxelWallMesh,
 };
 pub use runtime::{render_atomic_graph, CompiledAtomicGraph};
 pub use spatial_transfer::{AcousticTransferNode, SpatialStage, SpatialTransferConfig};

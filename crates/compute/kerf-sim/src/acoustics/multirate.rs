@@ -12,12 +12,16 @@
 
 use kerf_geom::dec::CsrMatrix;
 use kerf_model::time::FLICKS_PER_SECOND;
+use kerf_model::world::MultirateClockStrata;
 use kerf_model::Time;
 
 use super::atoms::{Port, PortLaw, PortLawKind, Storage};
 use super::compiler::AtomicNetwork;
 use super::AUDIO_RATE;
 use crate::port_hamiltonian::{AtomDiracPort, PortImpedance};
+
+/// Default ambient thermodynamic reservoir temperature (K) used for entropy-production audits.
+pub const DEFAULT_AMBIENT_TEMP_K: f64 = 298.15;
 
 /// Exact integer-flicks multirate clock (`FLICKS_PER_SECOND = 705_600_000`).
 ///
@@ -418,6 +422,647 @@ impl MultirateDiracPort {
     }
 }
 
+impl MultirateEnergyAudit {
+    /// Compute signed spurious excess energy for this macro step:
+    /// $$\delta E_{\text{spur}} = (E^{n+1} - E^n) + \mathcal{D}_n - W_{\text{ext},n}.$$
+    ///
+    /// Uses `d_e_mech + d_e_acoust + d_e_port` (exact total energy delta including outer kicks),
+    /// falling back to `h_after - h_before` only when all three component deltas and external work
+    /// are identically zero while `h_after != h_before` (e.g. synthetic Hamiltonian-only audits).
+    #[inline]
+    pub fn spurious_energy(&self) -> f64 {
+        let delta_components = self.d_e_mech + self.d_e_acoust + self.d_e_port;
+        let delta_e = if delta_components == 0.0
+            && self.external_work == 0.0
+            && self.h_after != self.h_before
+        {
+            self.h_after - self.h_before
+        } else {
+            delta_components
+        };
+        delta_e + self.dissipated - self.external_work
+    }
+}
+
+/// Ordered clock stratum tiers within [`FlicksMultirateScheduler`].
+///
+/// Ordered finest-to-coarsest (`Micro < Acoustic < Macro < Optical`) so simultaneous tick
+/// timestamps always dispatch inner fast strata before outer slow strata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ClockStratum {
+    Micro = 0,
+    Acoustic = 1,
+    Macro = 2,
+    Optical = 3,
+}
+
+/// Exact zero-drift Flicks clock for one rate stratum.
+///
+/// Uses the exact integer `FLICKS_PER_SECOND / rate_hz` fast path whenever `rate_hz` divides
+/// `FLICKS_PER_SECOND` (`705_600_000`), and falls back to an exact `i128` rational accumulator
+/// `next_tick_flicks(k) = ((k as i128) * F as i128) / (rate_hz as i128)` with exact rational
+/// `dt_sec = 1.0 / rate_hz` when `F % rate_hz != 0` (such as `1_000_000 Hz`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StratumClock {
+    pub stratum: ClockStratum,
+    pub rate_hz: u32,
+    /// Exact integer flicks per tick when `FLICKS_PER_SECOND % rate_hz == 0`; `None` on the
+    /// `i128` rational accumulator path.
+    pub exact_dt_flicks: Option<i64>,
+    /// Number of ticks emitted so far (next emitted tick has 1-based index `tick_count + 1`).
+    pub tick_count: u64,
+}
+
+impl StratumClock {
+    /// Construct a clock for `stratum` running at `rate_hz > 0`.
+    pub fn new(stratum: ClockStratum, rate_hz: u32) -> Result<Self, String> {
+        if rate_hz == 0 {
+            return Err(format!("StratumClock({stratum:?}) rate_hz must be > 0"));
+        }
+        let exact_dt_flicks = MultirateClockStrata::exact_flicks_per_step(rate_hz);
+        Ok(Self {
+            stratum,
+            rate_hz,
+            exact_dt_flicks,
+            tick_count: 0,
+        })
+    }
+
+    /// Whether `rate_hz` divides `FLICKS_PER_SECOND` exactly (integer fast path).
+    #[inline]
+    pub const fn is_exact_divisor(&self) -> bool {
+        self.exact_dt_flicks.is_some()
+    }
+
+    /// Exact Flicks timestamp for 1-based tick index `k` with zero cumulative drift.
+    #[inline]
+    pub const fn next_tick_flicks(&self, k: u64) -> i64 {
+        if let Some(dt) = self.exact_dt_flicks {
+            let prod = (k as i128) * (dt as i128);
+            if prod > i64::MAX as i128 {
+                i64::MAX
+            } else {
+                prod as i64
+            }
+        } else {
+            let num = (k as i128) * (FLICKS_PER_SECOND as i128);
+            let q = num / (self.rate_hz as i128);
+            if q > i64::MAX as i128 {
+                i64::MAX
+            } else {
+                q as i64
+            }
+        }
+    }
+
+    /// Exact fractional flick remainder `(rem_num, rate_hz)` for tick `k` (`(0, rate_hz)` on the
+    /// exact divisor fast path).
+    #[inline]
+    pub const fn tick_remainder(&self, k: u64) -> (i64, u32) {
+        if self.exact_dt_flicks.is_some() {
+            (0, self.rate_hz)
+        } else {
+            let num = (k as i128) * (FLICKS_PER_SECOND as i128);
+            let rem = (num % (self.rate_hz as i128)) as i64;
+            (rem, self.rate_hz)
+        }
+    }
+
+    /// Exact nominal step duration in seconds (`1.0 / rate_hz`).
+    #[inline]
+    pub fn dt_sec(&self) -> f64 {
+        1.0 / f64::from(self.rate_hz)
+    }
+
+    /// Exact physical time of tick `k` in seconds (`k / rate_hz`).
+    #[inline]
+    pub fn exact_seconds(&self, k: u64) -> f64 {
+        (k as f64) / f64::from(self.rate_hz)
+    }
+
+    #[inline]
+    pub const fn next_tick_index(&self) -> u64 {
+        self.tick_count.saturating_add(1)
+    }
+}
+
+/// One scheduled multirate event emitted by [`FlicksMultirateScheduler`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StratumEvent {
+    pub stratum: ClockStratum,
+    pub tick_index: u64,
+    pub flicks: i64,
+    pub dt_sec: f64,
+}
+
+/// Per-stratum tick counts returned in $O(1)$ time by
+/// [`FlicksMultirateScheduler::advance_to_flicks_summary`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StratumTickCounts {
+    pub micro: u64,
+    pub acoustic: u64,
+    pub macro_ticks: u64,
+    pub optical: u64,
+}
+
+impl StratumEvent {
+    #[inline]
+    pub const fn time(&self) -> Time {
+        Time::from_flicks(self.flicks)
+    }
+}
+
+#[inline]
+fn cmp_rational_tick(
+    k_a: u64,
+    r_a: u32,
+    s_a: ClockStratum,
+    k_b: u64,
+    r_b: u32,
+    s_b: ClockStratum,
+) -> std::cmp::Ordering {
+    let lhs = u128::from(k_a) * u128::from(r_b);
+    let rhs = u128::from(k_b) * u128::from(r_a);
+    lhs.cmp(&rhs).then_with(|| s_a.cmp(&s_b))
+}
+
+#[inline]
+fn tick_leq_rational(k: u64, r: u32, target_num: u128, target_den: u128) -> bool {
+    u128::from(k) * target_den <= target_num * u128::from(r)
+}
+
+/// Flicks-anchored multirate event scheduler driving `Micro` (Chip/EM) -> `Acoustic`
+/// (`MultirateDiracPort` + `HybridRoomAcoustics`) -> `Macro` (mechanics/continuum/ports) ->
+/// `Optical` (frame boundary) with zero phase drift across both exact Flicks divisors and
+/// non-divisor rates (such as `1_000_000 Hz`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlicksMultirateScheduler {
+    pub strata: MultirateClockStrata,
+    pub optical: StratumClock,
+    pub macro_clock: StratumClock,
+    pub acoustic: StratumClock,
+    pub micro: Option<StratumClock>,
+    pub current_flicks: i64,
+}
+
+impl Default for FlicksMultirateScheduler {
+    fn default() -> Self {
+        Self::from_strata(MultirateClockStrata::default())
+            .expect("default MultirateClockStrata is valid")
+    }
+}
+
+impl FlicksMultirateScheduler {
+    /// Construct a scheduler from a declarative [`MultirateClockStrata`].
+    pub fn from_strata(strata: MultirateClockStrata) -> Result<Self, String> {
+        if !strata.is_valid() {
+            return Err(format!(
+                "MultirateClockStrata rates must all be positive: {strata:?}"
+            ));
+        }
+        let optical = StratumClock::new(ClockStratum::Optical, strata.optical_hz)?;
+        let macro_clock = StratumClock::new(ClockStratum::Macro, strata.macro_hz)?;
+        let acoustic = StratumClock::new(ClockStratum::Acoustic, strata.acoustic_hz)?;
+        let micro = match strata.micro_hz {
+            Some(hz) => Some(StratumClock::new(ClockStratum::Micro, hz)?),
+            None => None,
+        };
+        Ok(Self {
+            strata,
+            optical,
+            macro_clock,
+            acoustic,
+            micro,
+            current_flicks: 0,
+        })
+    }
+
+    /// Compute exact zero-drift Flicks timestamp for 1-based tick `k` at `rate_hz`:
+    /// - Fast path (`FLICKS_PER_SECOND % rate_hz == 0`): exact integer `k * (F / rate_hz)`.
+    /// - Rational accumulator (`FLICKS_PER_SECOND % rate_hz != 0`): `((k as i128) * F) / rate_hz`.
+    #[inline]
+    pub const fn next_tick_flicks(rate_hz: u32, tick_index: u64) -> i64 {
+        if rate_hz == 0 {
+            return 0;
+        }
+        let r = rate_hz as i64;
+        if FLICKS_PER_SECOND % r == 0 {
+            let dt = FLICKS_PER_SECOND / r;
+            let prod = (tick_index as i128) * (dt as i128);
+            if prod > i64::MAX as i128 {
+                i64::MAX
+            } else {
+                prod as i64
+            }
+        } else {
+            let num = (tick_index as i128) * (FLICKS_PER_SECOND as i128);
+            let q = num / (rate_hz as i128);
+            if q > i64::MAX as i128 {
+                i64::MAX
+            } else {
+                q as i64
+            }
+        }
+    }
+
+    /// Whether all active strata divide `FLICKS_PER_SECOND` and form a nested ultrametric
+    /// divisibility chain `optical_hz | macro_hz | acoustic_hz` (and `acoustic_hz | micro_hz`
+    /// when `micro_hz` is enabled).
+    #[inline]
+    pub const fn is_ultrametric_divisor_chain(&self) -> bool {
+        let base_exact = self.optical.is_exact_divisor()
+            && self.macro_clock.is_exact_divisor()
+            && self.acoustic.is_exact_divisor()
+            && self.strata.macro_hz.is_multiple_of(self.strata.optical_hz)
+            && self.strata.acoustic_hz.is_multiple_of(self.strata.macro_hz);
+        match self.micro {
+            Some(m) => {
+                base_exact
+                    && m.is_exact_divisor()
+                    && m.rate_hz.is_multiple_of(self.strata.acoustic_hz)
+            }
+            None => base_exact,
+        }
+    }
+
+    #[inline]
+    pub const fn current_time(&self) -> Time {
+        Time::from_flicks(self.current_flicks)
+    }
+
+    /// Reset all stratum tick counters and `current_flicks` back to zero.
+    pub fn reset(&mut self) {
+        self.optical.tick_count = 0;
+        self.macro_clock.tick_count = 0;
+        self.acoustic.tick_count = 0;
+        if let Some(m) = self.micro.as_mut() {
+            m.tick_count = 0;
+        }
+        self.current_flicks = 0;
+    }
+
+    /// Peek at the next chronologically earliest [`StratumEvent`] without advancing state.
+    pub fn peek_next(&self) -> StratumEvent {
+        let s = self.select_earliest_stratum();
+        let clk = self.stratum_clock(s);
+        let k = clk.next_tick_index();
+        StratumEvent {
+            stratum: s,
+            tick_index: k,
+            flicks: clk.next_tick_flicks(k),
+            dt_sec: clk.dt_sec(),
+        }
+    }
+
+    /// Pop and advance the next chronologically earliest [`StratumEvent`].
+    pub fn next_event(&mut self) -> StratumEvent {
+        let s = self.select_earliest_stratum();
+        let clk = self.stratum_clock_mut(s);
+        clk.tick_count = clk.tick_count.saturating_add(1);
+        let k = clk.tick_count;
+        let flicks = clk.next_tick_flicks(k);
+        let dt_sec = clk.dt_sec();
+        self.current_flicks = self.current_flicks.max(flicks);
+        StratumEvent {
+            stratum: s,
+            tick_index: k,
+            flicks,
+            dt_sec,
+        }
+    }
+
+    /// Stream all ordered [`StratumEvent`]s up to and including the next optical frame boundary
+    /// `(optical.tick_count + 1) / optical_hz` with zero phase drift.
+    pub fn for_each_event_in_optical_frame<F: FnMut(StratumEvent)>(&mut self, mut f: F) {
+        let k_opt = self.optical.next_tick_index();
+        let target_flicks = self.optical.next_tick_flicks(k_opt);
+        self.for_each_event_until_rational(
+            u128::from(k_opt),
+            u128::from(self.optical.rate_hz),
+            target_flicks,
+            &mut f,
+        );
+    }
+
+    /// Emit all ordered [`StratumEvent`]s across one optical frame.
+    pub fn advance_optical_frame(&mut self) -> Vec<StratumEvent> {
+        let mut events = Vec::new();
+        self.for_each_event_in_optical_frame(|ev| events.push(ev));
+        events
+    }
+
+    /// Emit all ordered [`StratumEvent`]s up to and including the next macro mechanics tick
+    /// `(macro_clock.tick_count + 1) / macro_hz` (plus any coincident `Optical` tick).
+    pub fn advance_macro_step(&mut self) -> Vec<StratumEvent> {
+        let k_macro = self.macro_clock.next_tick_index();
+        let target_flicks = self.macro_clock.next_tick_flicks(k_macro);
+        let mut events = Vec::new();
+        self.for_each_event_until_rational(
+            u128::from(k_macro),
+            u128::from(self.macro_clock.rate_hz),
+            target_flicks,
+            &mut |ev| events.push(ev),
+        );
+        events
+    }
+
+    /// Stream all ordered [`StratumEvent`]s whose exact rational timestamp `k / rate_hz` is
+    /// `<= target_flicks / FLICKS_PER_SECOND`, advancing `current_flicks` to at least `target_flicks`.
+    pub fn for_each_event_until_flicks<F: FnMut(StratumEvent)>(
+        &mut self,
+        target_flicks: i64,
+        mut f: F,
+    ) {
+        if target_flicks < 0 || target_flicks < self.current_flicks {
+            return;
+        }
+        self.for_each_event_until_rational(
+            target_flicks as u128,
+            FLICKS_PER_SECOND as u128,
+            target_flicks,
+            &mut f,
+        );
+    }
+
+    /// Emit all ordered [`StratumEvent`]s up to `target_flicks`.
+    pub fn step_to_flicks(&mut self, target_flicks: i64) -> Vec<StratumEvent> {
+        let mut events = Vec::new();
+        self.for_each_event_until_flicks(target_flicks, |ev| events.push(ev));
+        events
+    }
+
+    /// Emit all ordered [`StratumEvent`]s across an arbitrary Flicks window
+    /// `(current_flicks, current_flicks + delta_flicks]`.
+    pub fn advance_window_flicks(&mut self, delta_flicks: i64) -> Vec<StratumEvent> {
+        if delta_flicks <= 0 {
+            return Vec::new();
+        }
+        let target = self.current_flicks.saturating_add(delta_flicks);
+        self.step_to_flicks(target)
+    }
+
+    /// Closed-form $O(1)$ tick-count advancement to `target_flicks`, updating every stratum's
+    /// `tick_count` via exact `u128` rational arithmetic (`k_new = floor(target * rate / F)`)
+    /// identically to [`Self::for_each_event_until_flicks`] without looping over MHz/GHz ticks.
+    pub fn advance_to_flicks_summary(&mut self, target_flicks: i64) -> StratumTickCounts {
+        if target_flicks < 0 || target_flicks < self.current_flicks {
+            return StratumTickCounts::default();
+        }
+        let advance_clock = |clk: &mut StratumClock| -> u64 {
+            let k_new = (((target_flicks as u128) * u128::from(clk.rate_hz))
+                / (FLICKS_PER_SECOND as u128)) as u64;
+            let delta = k_new.saturating_sub(clk.tick_count);
+            if k_new > clk.tick_count {
+                clk.tick_count = k_new;
+            }
+            delta
+        };
+        let counts = StratumTickCounts {
+            micro: self.micro.as_mut().map_or(0, advance_clock),
+            acoustic: advance_clock(&mut self.acoustic),
+            macro_ticks: advance_clock(&mut self.macro_clock),
+            optical: advance_clock(&mut self.optical),
+        };
+        self.current_flicks = self.current_flicks.max(target_flicks);
+        counts
+    }
+
+    fn for_each_event_until_rational<F: FnMut(StratumEvent)>(
+        &mut self,
+        target_num: u128,
+        target_den: u128,
+        target_flicks: i64,
+        f: &mut F,
+    ) {
+        loop {
+            let s = self.select_earliest_stratum();
+            let clk = self.stratum_clock(s);
+            let k = clk.next_tick_index();
+            if !tick_leq_rational(k, clk.rate_hz, target_num, target_den) {
+                break;
+            }
+            let ev = self.next_event();
+            f(ev);
+        }
+        self.current_flicks = self.current_flicks.max(target_flicks);
+    }
+
+    fn select_earliest_stratum(&self) -> ClockStratum {
+        let mut best_s = ClockStratum::Optical;
+        let mut best_k = self.optical.next_tick_index();
+        let mut best_r = self.optical.rate_hz;
+
+        for clk in [
+            Some(&self.macro_clock),
+            Some(&self.acoustic),
+            self.micro.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let k = clk.next_tick_index();
+            if cmp_rational_tick(k, clk.rate_hz, clk.stratum, best_k, best_r, best_s).is_lt() {
+                best_s = clk.stratum;
+                best_k = k;
+                best_r = clk.rate_hz;
+            }
+        }
+        best_s
+    }
+
+    fn stratum_clock(&self, stratum: ClockStratum) -> &StratumClock {
+        match stratum {
+            ClockStratum::Optical => &self.optical,
+            ClockStratum::Macro => &self.macro_clock,
+            ClockStratum::Acoustic => &self.acoustic,
+            ClockStratum::Micro => self
+                .micro
+                .as_ref()
+                .expect("ClockStratum::Micro selected without micro clock"),
+        }
+    }
+
+    fn stratum_clock_mut(&mut self, stratum: ClockStratum) -> &mut StratumClock {
+        match stratum {
+            ClockStratum::Optical => &mut self.optical,
+            ClockStratum::Macro => &mut self.macro_clock,
+            ClockStratum::Acoustic => &mut self.acoustic,
+            ClockStratum::Micro => self
+                .micro
+                .as_mut()
+                .expect("ClockStratum::Micro selected without micro clock"),
+        }
+    }
+}
+
+/// Report from Hannaford–Ryu Time-Domain Passivity Observer scattering-wave clamping.
+///
+/// **Epistemic / Open Problem #902 Note:** Lean 4 is not installed in this environment.
+/// This time-domain passivity controller is a principled approximation for Open Problem #902
+/// (nonsmooth asynchronous multirate passivity): it guarantees unconditional discrete passivity
+/// on nonsmooth/extrapolated ticks whenever outgoing wave energy covers $\delta E_{\text{spur}}$,
+/// at the cost of bounded artificial dissipation $\delta E_{\text{clamped}}$.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PassivityClampReport {
+    /// Raw spurious excess energy $\delta E_{\text{spur}} = (E^{n+1} - E^n) + \mathcal{D}_n - W_{\text{ext},n}$ (J).
+    pub spurious_energy: f64,
+    /// Whether scattering-wave attenuation was triggered ($\delta E_{\text{spur}} > \varepsilon_{\text{tol}}$).
+    pub clamped: bool,
+    /// Attenuation factor $\gamma_n \in [0, 1]$ applied as $b_k \leftarrow \gamma_n b_k$.
+    pub gamma: f64,
+    /// Total outgoing scattering-wave energy $\frac{1}{2}\Delta t_m \sum_k \|b_k\|_2^2$ before clamping (J).
+    pub outgoing_energy_before: f64,
+    /// Total outgoing scattering-wave energy $\frac{1}{2}\Delta t_m \sum_k \|\gamma_n b_k\|_2^2$ after clamping (J).
+    pub outgoing_energy_after: f64,
+    /// Passive energy removed from outgoing scattering waves $\delta E_{\text{clamped}} \ge 0$ (J).
+    pub clamped_energy: f64,
+    /// Residual unclamped spurious energy $\max(0, \delta E_{\text{spur}} - \delta E_{\text{clamped}})$ (J).
+    pub residual_spurious_energy: f64,
+    /// Post-clamp energy balance $(\Delta E - \delta E_{\text{clamped}}) + \mathcal{D}_n - W_{\text{ext},n}$ (J).
+    pub post_clamp_balance: f64,
+    /// Total non-negative dissipation $\mathcal{D}' = \mathcal{D}_n + \delta E_{\text{clamped}} \ge 0$ (J).
+    pub post_clamp_dissipation: f64,
+    /// Non-negative entropy production $\Delta S' = (\mathcal{D}_n + \delta E_{\text{clamped}}) / T_{\text{amb}} \ge 0$ (J/K).
+    pub post_clamp_entropy_production: f64,
+    /// `true` iff post-clamp passivity and non-negative entropy production hold within tolerance.
+    pub is_passive: bool,
+}
+
+/// Hannaford–Ryu Time-Domain Passivity Observer scattering-wave clamp:
+/// computes $\delta E_{\text{spur}} = (E^{n+1} - E^n) + \mathcal{D}_n - W_{\text{ext},n}$; if
+/// $\delta E_{\text{spur}} > \varepsilon_{\text{tol}}$, attenuates outgoing scattering waves
+/// $b_k \leftarrow \gamma_n b_k$ with
+/// $$\gamma_n = \sqrt{\max\!\left(0,\; 1 - \frac{2\,\delta E_{\text{spur}}}{\Delta t_m \sum_k \|b_k\|_2^2 + 10^{-30}}\right)} \in [0, 1],$$
+/// guaranteeing unconditional passivity $\Delta E' + \mathcal{D}_n \le W_{\text{ext}}$ (whenever
+/// outgoing wave energy covers $\delta E_{\text{spur}}$) and non-negative entropy production
+/// $\Delta S' = (\mathcal{D}_n + \delta E_{\text{clamped}}) / T_{\text{amb}} \ge 0$.
+pub fn clamp_spurious_port_waves(
+    audit: &MultirateEnergyAudit,
+    outgoing_waves: &mut [f64],
+    dt_macro: f64,
+    energy_tol: f64,
+) -> PassivityClampReport {
+    let ambient_temp_k = if audit.dissipated.is_finite()
+        && audit.dissipated > 1e-18
+        && audit.min_entropy_production.is_finite()
+        && audit.min_entropy_production > 1e-18
+    {
+        (audit.dissipated / audit.min_entropy_production).max(1e-6)
+    } else {
+        DEFAULT_AMBIENT_TEMP_K
+    };
+    clamp_spurious_port_waves_with_temp(audit, outgoing_waves, dt_macro, energy_tol, ambient_temp_k)
+}
+
+/// Same as [`clamp_spurious_port_waves`] with an explicit ambient reservoir temperature `ambient_temp_k` (K).
+pub fn clamp_spurious_port_waves_with_temp(
+    audit: &MultirateEnergyAudit,
+    outgoing_waves: &mut [f64],
+    dt_macro: f64,
+    energy_tol: f64,
+    ambient_temp_k: f64,
+) -> PassivityClampReport {
+    let tol = if energy_tol.is_finite() && energy_tol >= 0.0 {
+        energy_tol
+    } else {
+        0.0
+    };
+    let dt = if dt_macro.is_finite() && dt_macro > 0.0 {
+        dt_macro
+    } else {
+        0.0
+    };
+    let t_amb = if ambient_temp_k.is_finite() && ambient_temp_k > 1e-6 {
+        ambient_temp_k
+    } else {
+        DEFAULT_AMBIENT_TEMP_K
+    };
+
+    let spurious_energy = audit.spurious_energy();
+    let base_diss = if audit.dissipated.is_finite() {
+        audit.dissipated.max(0.0)
+    } else {
+        0.0
+    };
+    let wave_norm_sq: f64 = outgoing_waves
+        .iter()
+        .map(|&b| if b.is_finite() { b * b } else { 0.0 })
+        .sum();
+    let outgoing_energy_before = 0.5 * dt * wave_norm_sq;
+
+    if !spurious_energy.is_finite() {
+        for b in outgoing_waves.iter_mut() {
+            *b = 0.0;
+        }
+        let post_diss = base_diss + outgoing_energy_before;
+        return PassivityClampReport {
+            spurious_energy,
+            clamped: true,
+            gamma: 0.0,
+            outgoing_energy_before,
+            outgoing_energy_after: 0.0,
+            clamped_energy: outgoing_energy_before,
+            residual_spurious_energy: f64::INFINITY,
+            post_clamp_balance: f64::INFINITY,
+            post_clamp_dissipation: post_diss,
+            post_clamp_entropy_production: post_diss / t_amb,
+            is_passive: false,
+        };
+    }
+
+    if spurious_energy <= tol {
+        let entropy = base_diss / t_amb;
+        return PassivityClampReport {
+            spurious_energy,
+            clamped: false,
+            gamma: 1.0,
+            outgoing_energy_before,
+            outgoing_energy_after: outgoing_energy_before,
+            clamped_energy: 0.0,
+            residual_spurious_energy: 0.0,
+            post_clamp_balance: spurious_energy,
+            post_clamp_dissipation: base_diss,
+            post_clamp_entropy_production: entropy,
+            is_passive: entropy >= 0.0,
+        };
+    }
+
+    let denom = dt * wave_norm_sq + 1e-30;
+    let gamma = (1.0 - (2.0 * spurious_energy) / denom)
+        .max(0.0)
+        .sqrt()
+        .clamp(0.0, 1.0);
+    for b in outgoing_waves.iter_mut() {
+        *b = if b.is_finite() { *b * gamma } else { 0.0 };
+    }
+
+    let wave_norm_sq_after: f64 = outgoing_waves.iter().map(|&b| b * b).sum();
+    let outgoing_energy_after = 0.5 * dt * wave_norm_sq_after;
+    let clamped_energy = (outgoing_energy_before - outgoing_energy_after).max(0.0);
+    let post_clamp_balance = spurious_energy - clamped_energy;
+    let residual_spurious_energy = post_clamp_balance.max(0.0);
+    let post_clamp_dissipation = base_diss + clamped_energy;
+    let post_clamp_entropy_production = post_clamp_dissipation / t_amb;
+    let passivity_eps = tol.max(1e-14 * spurious_energy.abs());
+    let is_passive = post_clamp_balance <= passivity_eps
+        && residual_spurious_energy <= passivity_eps
+        && post_clamp_entropy_production >= 0.0;
+
+    PassivityClampReport {
+        spurious_energy,
+        clamped: true,
+        gamma,
+        outgoing_energy_before,
+        outgoing_energy_after,
+        clamped_energy,
+        residual_spurious_energy,
+        post_clamp_balance,
+        post_clamp_dissipation,
+        post_clamp_entropy_production,
+        is_passive,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,5 +1155,295 @@ mod tests {
             total_s > 0.0,
             "dissipative port must produce positive entropy"
         );
+    }
+
+    #[test]
+    fn flicks_scheduler_exact_divisor_chain_60_240_48k_960k() {
+        let strata = MultirateClockStrata {
+            optical_hz: 60,
+            macro_hz: 240,
+            acoustic_hz: 48_000,
+            micro_hz: Some(960_000),
+        };
+        let mut sched = FlicksMultirateScheduler::from_strata(strata).expect("valid strata");
+        assert!(sched.is_ultrametric_divisor_chain());
+        assert_eq!(sched.optical.exact_dt_flicks, Some(11_760_000));
+        assert_eq!(sched.macro_clock.exact_dt_flicks, Some(2_940_000));
+        assert_eq!(sched.acoustic.exact_dt_flicks, Some(14_700));
+        assert_eq!(sched.micro.unwrap().exact_dt_flicks, Some(735));
+
+        let events = sched.advance_optical_frame();
+        assert_eq!(sched.current_flicks, 11_760_000);
+        // 16_000 micro + 800 acoustic + 4 macro + 1 optical = 16_805 events.
+        assert_eq!(events.len(), 16_805);
+
+        let mut counts = [0usize; 4];
+        let mut prev_flicks = 0i64;
+        for ev in &events {
+            assert!(
+                ev.flicks >= prev_flicks,
+                "events must be non-decreasing in flicks: {} < {}",
+                ev.flicks,
+                prev_flicks
+            );
+            prev_flicks = ev.flicks;
+            counts[ev.stratum as usize] += 1;
+        }
+        assert_eq!(counts[ClockStratum::Micro as usize], 16_000);
+        assert_eq!(counts[ClockStratum::Acoustic as usize], 800);
+        assert_eq!(counts[ClockStratum::Macro as usize], 4);
+        assert_eq!(counts[ClockStratum::Optical as usize], 1);
+
+        // Final 4 events at exact frame boundary 11_760_000 must dispatch Micro -> Acoustic -> Macro -> Optical.
+        let tail = &events[events.len() - 4..];
+        assert_eq!(
+            tail.iter()
+                .map(|e| (e.stratum, e.flicks))
+                .collect::<Vec<_>>(),
+            vec![
+                (ClockStratum::Micro, 11_760_000),
+                (ClockStratum::Acoustic, 11_760_000),
+                (ClockStratum::Macro, 11_760_000),
+                (ClockStratum::Optical, 11_760_000),
+            ]
+        );
+
+        // Algebraic composition check: 4 macro steps match 1 optical frame event-for-event.
+        let mut sched_macro = FlicksMultirateScheduler::from_strata(strata).expect("valid strata");
+        let mut by_macro = Vec::new();
+        for _ in 0..4 {
+            by_macro.extend(sched_macro.advance_macro_step());
+        }
+        assert_eq!(by_macro, events);
+
+        // Advance 59 more frames (60 total = exactly 1.0 second = FLICKS_PER_SECOND, 0 flick drift).
+        for _ in 0..59 {
+            sched.for_each_event_in_optical_frame(|_| {});
+        }
+        assert_eq!(sched.current_flicks, FLICKS_PER_SECOND);
+        assert_eq!(sched.optical.tick_count, 60);
+        assert_eq!(sched.macro_clock.tick_count, 240);
+        assert_eq!(sched.acoustic.tick_count, 48_000);
+        assert_eq!(sched.micro.unwrap().tick_count, 960_000);
+    }
+
+    #[test]
+    fn flicks_scheduler_non_divisor_1mhz_zero_cumulative_drift_over_10000_ticks() {
+        // 1_000_000 Hz does NOT divide FLICKS_PER_SECOND (705_600_000 / 1_000_000 = 705.6).
+        assert_ne!(FLICKS_PER_SECOND % 1_000_000, 0);
+        let strata = MultirateClockStrata {
+            optical_hz: 60,
+            macro_hz: 240,
+            acoustic_hz: 48_000,
+            micro_hz: Some(1_000_000),
+        };
+        let mut sched = FlicksMultirateScheduler::from_strata(strata).expect("valid 1 MHz strata");
+        assert!(!sched.is_ultrametric_divisor_chain());
+        let micro_clk = sched.micro.expect("micro clock");
+        assert!(!micro_clk.is_exact_divisor());
+        assert_eq!(micro_clk.exact_dt_flicks, None);
+        assert!((micro_clk.dt_sec() - 1e-6).abs() < 1e-18);
+
+        // Advance exactly 10 ms = 7_056_000 flicks (10_000 micro ticks at 1 MHz).
+        let target_10ms = FLICKS_PER_SECOND / 100;
+        assert_eq!(target_10ms, 7_056_000);
+        let events = sched.step_to_flicks(target_10ms);
+
+        let micro_events: Vec<StratumEvent> = events
+            .iter()
+            .copied()
+            .filter(|e| e.stratum == ClockStratum::Micro)
+            .collect();
+        assert_eq!(micro_events.len(), 10_000);
+
+        // Every single tick k has exact zero-drift rational floor ((k * F) / 1_000_000),
+        // bounded within [0, 1) flick of exact continuous time (k * 705.6), never drifting!
+        for ev in &micro_events {
+            let expected = FlicksMultirateScheduler::next_tick_flicks(1_000_000, ev.tick_index);
+            assert_eq!(ev.flicks, expected);
+            assert!((ev.dt_sec - 1e-6).abs() < 1e-18);
+            let exact_f = (ev.tick_index as f64) * (FLICKS_PER_SECOND as f64) / 1_000_000.0;
+            let err = exact_f - (ev.flicks as f64);
+            assert!(
+                (-1e-9..1.0).contains(&err),
+                "quantization drift out of [0, 1) flick at tick {}: err={err}",
+                ev.tick_index
+            );
+        }
+
+        // At tick 10_000: exact 7_056_000 flicks (0.000000 flick cumulative drift; naive integer
+        // dt=705 would have drifted by 6_000 flicks!).
+        let last_micro = micro_events.last().copied().unwrap();
+        assert_eq!(last_micro.tick_index, 10_000);
+        assert_eq!(last_micro.flicks, 7_056_000);
+        assert_eq!(micro_clk.tick_remainder(10_000), (0, 1_000_000));
+        // Coincident 48 kHz tick at 10 ms (480 / 48_000 = 0.01 s = 7_056_000 flicks): Micro precedes Acoustic.
+        assert_eq!(sched.acoustic.tick_count, 480);
+        let tail = &events[events.len() - 2..];
+        assert_eq!(tail[0].stratum, ClockStratum::Micro);
+        assert_eq!(tail[0].flicks, 7_056_000);
+        assert_eq!(tail[1].stratum, ClockStratum::Acoustic);
+        assert_eq!(tail[1].flicks, 7_056_000);
+
+        // Over 3 optical frames (3 / 60 = 0.05 s = 35_280_000 flicks): exactly 50_000 micro ticks, zero drift.
+        sched.reset();
+        let mut total_micro = 0u64;
+        for _ in 0..3 {
+            sched.for_each_event_in_optical_frame(|ev| {
+                if ev.stratum == ClockStratum::Micro {
+                    total_micro += 1;
+                }
+            });
+        }
+        assert_eq!(total_micro, 50_000);
+        assert_eq!(sched.current_flicks, 35_280_000);
+        assert_eq!(sched.micro.unwrap().next_tick_flicks(50_000), 35_280_000);
+    }
+
+    #[test]
+    fn passivity_clamp_preserves_smooth_steps_and_enforces_unconditional_passivity_on_nonsmooth_spikes(
+    ) {
+        // 1. Smooth lossless step from live MultirateDiracPort: balance < 1e-10, clamp stays inactive.
+        let mut net = AtomicNetwork::new(2, 1);
+        net.add_modal(ModalField::new(
+            vec![1600.0, 3100.0],
+            vec![0.0, 0.0],
+            Vec::new(),
+            vec![(Port::grounded(1), vec![1.0, 0.6])],
+            vec![1.0, 1.0],
+        ));
+        let mut port = MultirateDiracPort::attach_with_clock(
+            net,
+            1,
+            0.3,
+            6.0e3,
+            0.0,
+            MultirateClock::mech_240_audio_48k(),
+        )
+        .expect("smooth multirate port");
+        port.set_macro_state(0.0, 1.8);
+        let mut audio = vec![0.0f32; 200];
+        let smooth_audit = port.step_macro(0.25, &mut audio);
+        assert!(smooth_audit.balance_residual < 1e-10);
+
+        let dt_macro = port.clock.dt_macro_sec();
+        let mut smooth_waves = [12.0, -8.5, 4.25];
+        let smooth_before = smooth_waves;
+        let smooth_rep =
+            clamp_spurious_port_waves(&smooth_audit, &mut smooth_waves, dt_macro, 1e-10);
+        assert!(!smooth_rep.clamped);
+        assert_eq!(smooth_rep.gamma, 1.0);
+        assert_eq!(smooth_waves, smooth_before);
+        assert_eq!(smooth_rep.clamped_energy, 0.0);
+        assert!(smooth_rep.is_passive);
+        assert!(smooth_rep.post_clamp_entropy_production >= 0.0);
+
+        // 2. Nonsmooth contact/fracture tick with positive spurious energy spike (+0.05 J):
+        // outgoing scattering waves are attenuated by exact gamma_n in [0, 1] so passivity holds.
+        let nonsmooth_audit = MultirateEnergyAudit {
+            h_before: 1.0,
+            h_after: 1.04,
+            d_e_mech: 0.06,
+            d_e_acoust: -0.01,
+            d_e_port: 0.0,
+            dissipated: 0.01,
+            external_work: 0.01, // spurious = (0.06 - 0.01 + 0.0) + 0.01 - 0.01 = +0.05 J!
+            balance_residual: 0.05,
+            z0_power_residual: 0.0,
+            energy_rel_drift: 0.04,
+            min_entropy_production: 0.01 / 300.0,
+            macro_pos: 0.0,
+            macro_vel: 1.0,
+            recoil_impulse: 0.0,
+            macro_time: Time::from_flicks(2_940_000),
+        };
+        assert!((nonsmooth_audit.spurious_energy() - 0.05).abs() < 1e-15);
+
+        // Outgoing wave energy = 0.5 * (1/240) * (10^2 + 10^2) = 0.416666... J > 0.05 J.
+        let mut waves = [10.0, -10.0];
+        let rep = clamp_spurious_port_waves(&nonsmooth_audit, &mut waves, dt_macro, 1e-10);
+        assert!(rep.clamped);
+        assert!(rep.gamma > 0.0 && rep.gamma < 1.0);
+        let expected_gamma = (1.0 - (2.0 * 0.05) / (dt_macro * 200.0 + 1e-30)).sqrt();
+        assert!((rep.gamma - expected_gamma).abs() < 1e-14);
+        assert!((rep.clamped_energy - 0.05).abs() < 1e-14);
+        assert!(rep.post_clamp_balance <= 1e-12);
+        assert!(rep.residual_spurious_energy <= 1e-12);
+        assert!(rep.is_passive);
+        assert!((rep.post_clamp_dissipation - 0.06).abs() < 1e-14);
+        // Ambient temp recovered from audit (0.01 / (0.01/300) = 300 K): dS' = 0.06 / 300 = 2e-4 J/K.
+        assert!((rep.post_clamp_entropy_production - 0.06 / 300.0).abs() < 1e-14);
+        assert!(rep.post_clamp_entropy_production > 0.0);
+
+        // 3. Extreme spike exceeding total outgoing wave energy: saturates cleanly at gamma = 0.
+        let mut weak_waves = [1.0, 1.0]; // E_out = 0.5 * (1/240) * 2 = 1/240 J < 0.05 J
+        let sat_rep = clamp_spurious_port_waves(&nonsmooth_audit, &mut weak_waves, dt_macro, 1e-10);
+        assert!(sat_rep.clamped);
+        assert_eq!(sat_rep.gamma, 0.0);
+        assert_eq!(weak_waves, [0.0, 0.0]);
+        assert_eq!(sat_rep.outgoing_energy_after, 0.0);
+        assert!((sat_rep.clamped_energy - dt_macro).abs() < 1e-15);
+        assert!(sat_rep.residual_spurious_energy > 0.0);
+        assert!(!sat_rep.is_passive);
+        assert!(sat_rep.post_clamp_entropy_production > 0.0);
+
+        // 4. Multi-step nonsmooth rollout: cumulative post-clamp energy balance stays <= 0 (unconditional passivity).
+        let mut cum_post_balance = 0.0;
+        let mut cum_entropy = 0.0;
+        for step in 0..20 {
+            let spike = 0.01 * ((step % 4 + 1) as f64);
+            let step_audit = MultirateEnergyAudit {
+                d_e_mech: spike,
+                d_e_acoust: 0.0,
+                d_e_port: 0.0,
+                dissipated: 0.005,
+                external_work: 0.005,
+                ..nonsmooth_audit
+            };
+            let mut b = [15.0, -12.0, 8.0];
+            let r = clamp_spurious_port_waves(&step_audit, &mut b, dt_macro, 1e-12);
+            assert!(r.clamped && r.is_passive);
+            cum_post_balance += r.post_clamp_balance;
+            cum_entropy += r.post_clamp_entropy_production;
+        }
+        assert!(cum_post_balance <= 1e-11);
+        assert!(cum_entropy > 0.0);
+    }
+
+    #[test]
+    fn flicks_scheduler_window_composition_peek_and_validation() {
+        let invalid = MultirateClockStrata {
+            optical_hz: 0,
+            macro_hz: 240,
+            acoustic_hz: 48_000,
+            micro_hz: None,
+        };
+        assert!(FlicksMultirateScheduler::from_strata(invalid).is_err());
+
+        let strata = MultirateClockStrata::default();
+        let mut sched_split = FlicksMultirateScheduler::from_strata(strata).unwrap();
+        let mut sched_whole = FlicksMultirateScheduler::from_strata(strata).unwrap();
+
+        let peeked = sched_split.peek_next();
+        let first = sched_split.next_event();
+        assert_eq!(peeked, first);
+        assert_eq!(first.stratum, ClockStratum::Acoustic);
+        assert_eq!(first.tick_index, 1);
+        assert_eq!(first.flicks, 14_700);
+        assert_eq!(first.time(), Time::from_flicks(14_700));
+        assert_eq!(sched_split.current_time(), Time::from_flicks(14_700));
+        assert!((sched_split.acoustic.exact_seconds(48_000) - 1.0).abs() < 1e-15);
+        sched_split.reset();
+
+        // Arbitrary Flicks window additivity: window(a) + window(b) == window(a + b).
+        let w1 = 1_500_000i64;
+        let w2 = 4_380_000i64;
+        let mut split_events = sched_split.advance_window_flicks(w1);
+        split_events.extend(sched_split.advance_window_flicks(w2));
+        let whole_events = sched_whole.advance_window_flicks(w1 + w2);
+        assert_eq!(split_events, whole_events);
+        assert_eq!(sched_split.current_flicks, w1 + w2);
+        assert_eq!(sched_whole.current_flicks, w1 + w2);
+        assert_eq!(sched_whole.current_time(), Time::from_flicks(w1 + w2));
     }
 }

@@ -12,27 +12,157 @@ use kerf_geom::sop::{seed_box, seed_sphere};
 use kerf_interchange::urdf::read_urdf;
 use kerf_media::error::{EngineError, Result};
 use kerf_model::world::{
-    ColliderDecl, DiracCouplingKind, EmitterKind, FluidAdvectionDecl, FluidTurbulenceDecl,
-    MpmIntegratorDecl, MpmMaterialDecl, PhysicsDomainSpec, SensorKind, SpatialFrame, World,
+    ColliderDecl, DiracCouplingKind, DiracPortDecl, EmitterKind, FluidAdvectionDecl,
+    FluidTurbulenceDecl, MpmIntegratorDecl, MpmMaterialDecl, MultirateClockStrata,
+    PhysicsDomainSpec, SensorKind, SpatialFrame, World,
 };
 use kerf_sim::articulation::{ArticulationConfig, ArticulationState};
-use kerf_sim::coupling::NamedDomain;
+use kerf_sim::coupling::{CoupledMultiphysicsWorld, NamedDomain};
 use kerf_sim::mpm::MpmMaterial;
 use serde::{Deserialize, Serialize};
 
 use super::{
     add3, cross3, default_ambient, default_fps, default_gravity, default_ground_y,
     default_light_color, default_light_dir, default_max_steps, default_substeps, eval_geo_graph,
-    mul3, normalize_or, sub3, sync_env_arena_snapshot, ActionMode, CoupledClothSpec,
-    CoupledFluidSpec, CoupledFractureSpec, CoupledMpmSpec, CoupledRodSpec, CoupledTetFemSpec,
-    DiffusionMetadata, EnvAcousticEmitterSpec, EnvCameraSpec, EnvPropSpec, EnvSpec,
-    LoopConstraintSpec, PropShapeSpec, SceneMeshSoup, SensorSuiteSpec, SimEnv,
+    mul3, normalize_or, sub3, sync_env_arena_snapshot, ActionMode, CoupledAcousticCavitySpec,
+    CoupledChipSpec, CoupledClothSpec, CoupledFluidSpec, CoupledFractureSpec, CoupledMpmSpec,
+    CoupledRodSpec, CoupledTetFemSpec, DiffusionMetadata, EnvAcousticEmitterSpec, EnvCameraSpec,
+    EnvPropSpec, EnvSpec, LoopConstraintSpec, MultiphysicsSummary, PropShapeSpec, SceneMeshSoup,
+    SensorSuiteSpec, SimEnv,
 };
 use crate::geo_graph::GeoGraphSpec;
 use crate::sim_graph::{
-    seed_capsule_mesh, seed_cup_mesh, FluidAdvectionSpec, FluidEmitterSpec, FluidTurbulenceSpec,
-    MpmIntegratorSpec, MpmMaterialSpec,
+    deserialize_clock_strata, deserialize_dirac_ports, seed_capsule_mesh, seed_cup_mesh,
+    substep_flicks, Continua, FluidAdvectionSpec, FluidEmitterSpec, FluidTurbulenceSpec,
+    MpmIntegratorSpec, MpmMaterialSpec, Wave2Telemetry,
 };
+
+pub(super) fn summarize_multiphysics(
+    world: &CoupledMultiphysicsWorld,
+    last_momentum_residual: f64,
+    current_flicks: i64,
+    tel: &Wave2Telemetry,
+) -> MultiphysicsSummary {
+    let mut mpm_particle_count = 0usize;
+    let mut com_sum = [0.0f64; 3];
+    for mpm_named in &world.mpms {
+        let n = mpm_named.domain.particles().len();
+        if n > 0 {
+            let st = mpm_named.domain.stats(0);
+            mpm_particle_count += st.particle_count;
+            for k in 0..3 {
+                com_sum[k] += st.center_of_mass[k] * st.particle_count as f64;
+            }
+        }
+    }
+    let mpm_center_of_mass =
+        (mpm_particle_count > 0).then(|| com_sum.map(|v| v / mpm_particle_count as f64));
+    let fluid_active_blocks = world
+        .fluids
+        .iter()
+        .map(|f| {
+            f.domain
+                .grid
+                .extract_sparse_volumes(1e-3)
+                .0
+                .active_block_count()
+        })
+        .sum();
+    let rod_tip_positions = world
+        .rods
+        .iter()
+        .filter_map(|r| r.domain.positions.last().copied())
+        .collect();
+    let chip_peak_temp_k = tel.chip_peak_temp_k.or_else(|| {
+        world.chip_fields.iter().fold(None, |acc: Option<f64>, c| {
+            let t = c
+                .domain
+                .temperature_field()
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            t.is_finite()
+                .then(|| acc.map_or(t, |prev| prev.max(t)))
+                .or(acc)
+        })
+    });
+    let etg_island_count = if tel.etg_island_count > 0 {
+        tel.etg_island_count
+    } else {
+        world.etg_plan().0.islands.len()
+    };
+    MultiphysicsSummary {
+        mpm_particle_count,
+        mpm_center_of_mass,
+        fluid_active_blocks,
+        rod_tip_positions,
+        last_momentum_residual,
+        current_flicks,
+        chip_peak_temp_k,
+        chip_joule_heat_w: tel.chip_joule_heat_w,
+        chip_maxwell_residual: tel.chip_maxwell_residual,
+        acoustic_cavity_count: world.acoustic_cavities.len(),
+        multirate_audit_count: tel.multirate_audit_count,
+        multirate_max_balance_residual: tel.multirate_max_balance_residual,
+        multirate_all_passive: tel.multirate_all_passive,
+        etg_island_count,
+    }
+}
+
+pub(super) fn init_multiphysics_world(env: &mut SimEnv) -> Result<()> {
+    let continua = Continua {
+        mpms: &env.spec.mpms,
+        fluids: &env.spec.fluids,
+        cloths: &env.spec.cloths,
+        rods: &env.spec.rods,
+        fractures: &env.spec.fractures,
+        tet_fems: &env.spec.tet_fems,
+        chip_fields: &env.spec.chip_fields,
+        acoustic_cavities: &env.spec.acoustic_cavities,
+    };
+    if continua.is_empty() && env.spec.dirac_ports.is_empty() {
+        env.multiphysics = None;
+        env.fracture_shard_meshes.clear();
+        env.prev_fracture_break_counts.clear();
+        return Ok(());
+    }
+    let mut world = CoupledMultiphysicsWorld {
+        gravity: env.spec.gravity,
+        static_colliders: env.build_static_colliders(),
+        ..CoupledMultiphysicsWorld::default()
+    };
+    world
+        .set_clock_strata(env.spec.clock_strata)
+        .map_err(|e| EngineError::msg(format!("invalid env clock_strata: {e}")))?;
+    world.articulations.push(NamedDomain::new(
+        env.primary_articulation_id.clone(),
+        env.articulation.clone(),
+    ));
+    world
+        .articulations
+        .extend(env.extra_articulations.iter().cloned());
+    world.rigid_bodies = env.props.clone();
+    world.rigid_body_ids = env.spec.props.iter().map(|p| p.name.clone()).collect();
+
+    let fps = if env.spec.fps.is_finite() && env.spec.fps > 0.0 {
+        env.spec.fps
+    } else {
+        24.0
+    };
+    let step_flicks = substep_flicks(fps, env.spec.substeps.max(1));
+    let built = continua.put_into(&mut world, step_flicks, "env")?;
+    for decl in &env.spec.dirac_ports {
+        world
+            .attach_dirac_port(decl)
+            .map_err(|e| EngineError::msg(format!("attaching env Dirac port: {e}")))?;
+    }
+    world.articulations.clear();
+    world.rigid_bodies.clear();
+    env.fracture_shard_meshes = built.fracture_shard_meshes;
+    env.prev_fracture_break_counts = vec![0; world.fractures.len()];
+    env.multiphysics = Some(world);
+    Ok(())
+}
 
 /// Declarative articulated robot specification participating in [`EnvSpec::articulations`].
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -176,6 +306,14 @@ pub(super) struct EnvSpecWire {
     pub fractures: Vec<NamedDomain<CoupledFractureSpec>>,
     #[serde(default)]
     pub tet_fems: Vec<NamedDomain<CoupledTetFemSpec>>,
+    #[serde(default)]
+    pub chip_fields: Vec<NamedDomain<CoupledChipSpec>>,
+    #[serde(default)]
+    pub acoustic_cavities: Vec<NamedDomain<CoupledAcousticCavitySpec>>,
+    #[serde(default, deserialize_with = "deserialize_dirac_ports")]
+    pub dirac_ports: Vec<DiracPortDecl>,
+    #[serde(default, deserialize_with = "deserialize_clock_strata")]
+    pub clock_strata: MultirateClockStrata,
     // Legacy single-domain JSON fallbacks merged into canonical `Vec<NamedDomain<T>>` lists.
     #[serde(default)]
     pub mpm: Option<CoupledMpmSpec>,
@@ -264,6 +402,10 @@ impl From<EnvSpecWire> for EnvSpec {
             rods,
             fractures: w.fractures,
             tet_fems: w.tet_fems,
+            chip_fields: w.chip_fields,
+            acoustic_cavities: w.acoustic_cavities,
+            dirac_ports: w.dirac_ports,
+            clock_strata: w.clock_strata,
             field_wrangle: w.field_wrangle,
             field_params: w.field_params,
             acoustic_emitters: w.acoustic_emitters,
@@ -838,6 +980,10 @@ impl EnvSpec {
         let mut rods: Vec<NamedDomain<CoupledRodSpec>> = Vec::new();
         let mut fractures: Vec<NamedDomain<CoupledFractureSpec>> = Vec::new();
         let mut tet_fems: Vec<NamedDomain<CoupledTetFemSpec>> = Vec::new();
+        let mut chip_fields: Vec<NamedDomain<CoupledChipSpec>> = Vec::new();
+        let mut acoustic_cavities: Vec<NamedDomain<CoupledAcousticCavitySpec>> = Vec::new();
+        let mut dirac_ports: Vec<DiracPortDecl> = Vec::new();
+        let clock_strata = world.clock_strata.as_deref().copied().unwrap_or_default();
         let field_wrangle = None;
         let mut record_foley = false;
 
@@ -848,6 +994,7 @@ impl EnvSpec {
                 ground_y = gy;
             }
             substeps = phys.substeps.max(1) as usize;
+            dirac_ports = phys.ports.clone();
 
             for emitter in &phys.emitters {
                 let pos = lift_pt(emitter.position);
@@ -1174,11 +1321,51 @@ impl EnvSpec {
                             },
                         ));
                     }
-                    PhysicsDomainSpec::AcousticCavity { .. } => {
+                    PhysicsDomainSpec::AcousticCavity {
+                        id,
+                        dims,
+                        voxel_size,
+                        origin,
+                        speed_of_sound,
+                        air_density,
+                    } => {
                         record_foley = true;
+                        acoustic_cavities.push(NamedDomain::new(
+                            id.clone(),
+                            CoupledAcousticCavitySpec {
+                                dims: *dims,
+                                voxel_size: *voxel_size,
+                                origin: lift_pt(*origin),
+                                speed_of_sound: *speed_of_sound,
+                                air_density: *air_density,
+                            },
+                        ));
                     }
-                    PhysicsDomainSpec::ChipCochainField { .. } => {
-                        // Layer-1 Cochain field declarations are materialized by `kerf-sim` PDE pipelines.
+                    PhysicsDomainSpec::ChipCochainField {
+                        id,
+                        axiom_mask,
+                        dims,
+                        voxel_size,
+                        origin,
+                    } => {
+                        let resolved_mask = if *axiom_mask == 0 {
+                            kerf_sim::AxiomMask::CHIP_PDE.0
+                        } else {
+                            *axiom_mask
+                        };
+                        let has_maxwell = (resolved_mask & kerf_sim::AxiomMask::MAXWELL.0) != 0;
+                        let has_poisson = (resolved_mask & kerf_sim::AxiomMask::POISSON.0) != 0;
+                        chip_fields.push(NamedDomain::new(
+                            id.clone(),
+                            CoupledChipSpec {
+                                dims: *dims,
+                                voxel_size: *voxel_size,
+                                origin: lift_pt(*origin),
+                                axiom_mask: *axiom_mask,
+                                drive_current_a: if has_poisson { 1.0 } else { 0.0 },
+                                drive_edge_current_a: if has_maxwell { 5.0 } else { 0.0 },
+                            },
+                        ));
                     }
                 }
             }
@@ -1398,6 +1585,10 @@ impl EnvSpec {
             rods,
             fractures,
             tet_fems,
+            chip_fields,
+            acoustic_cavities,
+            dirac_ports,
+            clock_strata,
             field_wrangle,
             field_params: [0.0; 8],
             acoustic_emitters,
@@ -2388,6 +2579,426 @@ mod tests {
         assert!(
             !env.foley_events().is_empty(),
             "2nd articulation ground contact must emit synchronized foley events"
+        );
+    }
+
+    #[test]
+    fn wave2_chip_acoustics_all_four_dirac_ports_flicks_1mhz_and_etg_islands() {
+        use kerf_model::world::DiracPortDecl;
+
+        let sheet_g = GeoGraphSpec {
+            nodes: vec![
+                GeoNode {
+                    id: "g".to_owned(),
+                    op: GeoOp::SeedGrid {
+                        width: 0.4,
+                        depth: 0.4,
+                        rows: 2,
+                        cols: 2,
+                    },
+                },
+                GeoNode {
+                    id: "x".to_owned(),
+                    op: GeoOp::Transform {
+                        input: "g".to_owned(),
+                        translate: [0.0, 0.9, 0.0],
+                        rotate_deg: [0.0; 3],
+                        scale: [1.0; 3],
+                    },
+                },
+            ],
+            output: "x".to_owned(),
+        };
+        let box_g = GeoGraphSpec {
+            nodes: vec![
+                GeoNode {
+                    id: "b".to_owned(),
+                    op: GeoOp::SeedBox {
+                        size: [0.25, 0.25, 0.25],
+                        divs: [1, 1, 1],
+                    },
+                },
+                GeoNode {
+                    id: "x".to_owned(),
+                    op: GeoOp::Transform {
+                        input: "b".to_owned(),
+                        translate: [0.4, 0.5, 0.0],
+                        rotate_deg: [0.0; 3],
+                        scale: [1.0; 3],
+                    },
+                },
+            ],
+            output: "x".to_owned(),
+        };
+
+        let mut world = World::metric_y_up();
+        world.fps = Some(60.0);
+        world.clock_strata = Some(Box::new(MultirateClockStrata {
+            optical_hz: 60,
+            macro_hz: 240,
+            acoustic_hz: 48_000,
+            micro_hz: Some(1_000_000), // Non-divisor of 705_600_000 Flicks!
+        }));
+        world.physics = Some(Box::new(PhysicsSystem {
+            gravity: [0.0, -9.81, 0.0],
+            ground_y: Some(0.0),
+            substeps: 4, // 60 * 4 = 240 Hz macro
+            domains: vec![
+                // Dynamic striker ball moving inside the acoustic cavity
+                PhysicsDomainSpec::RigidBody {
+                    id: "striker".to_owned(),
+                    pose: Se3::from_translation([0.0, 0.8, 0.0]),
+                    linear_vel: [0.0, -2.5, 0.0],
+                    angular_vel: [0.0; 3],
+                    mass: 1.5,
+                    restitution: 0.4,
+                    friction: 0.4,
+                    collider: ColliderDecl::Box {
+                        half_extents: [0.45, 0.45, 0.45],
+                    },
+                    color: [0.8, 0.3, 0.2],
+                    is_static: false,
+                },
+                PhysicsDomainSpec::Cloth {
+                    id: "drape".to_owned(),
+                    graph: sheet_g,
+                    stretch_stiffness: 40.0,
+                    bending_stiffness: 0.2,
+                    damping: 0.02,
+                    use_ipc: false,
+                    pinned_vertices: vec![0],
+                    area_density: Some(0.5),
+                    contact_margin: Some(0.01),
+                    self_collision: false,
+                },
+                PhysicsDomainSpec::Fluid {
+                    id: "plume".to_owned(),
+                    dims: [6, 6, 6],
+                    voxel_size: 0.15,
+                    origin: [-0.45, 0.0, -0.45],
+                    buoyancy_beta: 1.5,
+                    vorticity_confinement: 0.2,
+                    field_wrangle: None,
+                    advection: FluidAdvectionDecl::MacCormack,
+                    turbulence: FluidTurbulenceDecl::LegacyVorticity,
+                    open_top: true,
+                    use_mgpcg: true,
+                    density_dissipation: None,
+                    temperature_cooling: None,
+                },
+                PhysicsDomainSpec::TetFem {
+                    id: "heatsink".to_owned(),
+                    graph: box_g,
+                    youngs_modulus: 5000.0,
+                    poisson_ratio: 0.3,
+                    density: 1200.0,
+                    damping: Some(0.03),
+                    pinned_vertices: vec![0],
+                },
+                // 2D Poisson+Diffusion+Elasticity chip (axiom_mask=0 -> CHIP_PDE)
+                PhysicsDomainSpec::ChipCochainField {
+                    id: "die_2d".to_owned(),
+                    axiom_mask: 0,
+                    dims: [5, 5, 1],
+                    voxel_size: 1.0e-3,
+                    origin: [0.0, 0.2, 0.0],
+                },
+                // 3D Maxwell+Diffusion+Elasticity chip (d2 B == 0, HodgeAuxPreconditioner)
+                PhysicsDomainSpec::ChipCochainField {
+                    id: "inductor_3d".to_owned(),
+                    axiom_mask: kerf_sim::AxiomMask::MAXWELL
+                        .union(kerf_sim::AxiomMask::DIFFUSION)
+                        .union(kerf_sim::AxiomMask::ELASTICITY)
+                        .0,
+                    dims: [4, 4, 3],
+                    voxel_size: 2.0e-3,
+                    origin: [0.1, 0.2, 0.0],
+                },
+                // Custom-medium AcousticCavity (c = 686 m/s = 2x air!) carved by `striker` box!
+                PhysicsDomainSpec::AcousticCavity {
+                    id: "helium_room".to_owned(),
+                    dims: [5, 4, 5],
+                    voxel_size: 0.45,
+                    origin: [-1.125, 0.0, -1.125],
+                    speed_of_sound: 686.0,
+                    air_density: 0.25,
+                },
+            ],
+            ports: vec![
+                DiracPortDecl {
+                    id: "p_mech".to_owned(),
+                    endpoint_a: "striker".to_owned(),
+                    endpoint_b: "drape".to_owned(),
+                    kind: DiracCouplingKind::Mechanical,
+                    z0_impedance: 12.0,
+                    multirate_substeps: None,
+                },
+                DiracPortDecl {
+                    id: "p_fsi".to_owned(),
+                    endpoint_a: "plume".to_owned(),
+                    endpoint_b: "striker".to_owned(),
+                    kind: DiracCouplingKind::FluidStructure,
+                    z0_impedance: 8.0,
+                    multirate_substeps: None,
+                },
+                DiracPortDecl {
+                    id: "p_ete".to_owned(),
+                    endpoint_a: "die_2d".to_owned(),
+                    endpoint_b: "heatsink".to_owned(),
+                    kind: DiracCouplingKind::ElectroThermoElastic,
+                    z0_impedance: 5.0,
+                    multirate_substeps: None,
+                },
+                DiracPortDecl {
+                    id: "p_vibro".to_owned(),
+                    endpoint_a: "striker".to_owned(),
+                    endpoint_b: "helium_room".to_owned(),
+                    kind: DiracCouplingKind::VibroAcoustic,
+                    z0_impedance: 15.0,
+                    multirate_substeps: Some(200),
+                },
+            ],
+            ..Default::default()
+        }));
+
+        let mut env = SimEnv::from_world("wave2_e2e", &world, 1.0, 0).expect("Wave 2 SimEnv");
+        assert_eq!(env.spec.clock_strata.micro_hz, Some(1_000_000));
+        assert_eq!(env.spec.dirac_ports.len(), 4);
+
+        // Verify custom medium + solid carving inside CoupledAcousticCavity!
+        {
+            let mp = env.multiphysics.as_ref().expect("multiphysics active");
+            assert_eq!(mp.chip_fields.len(), 2);
+            assert_eq!(mp.acoustic_cavities.len(), 1);
+            assert_eq!(mp.dirac_ports.len(), 4);
+            let cav = &mp.acoustic_cavities[0].domain;
+            assert!((cav.speed_of_sound - 686.0).abs() < 1e-6);
+            assert!((cav.air_density - 0.25).abs() < 1e-6);
+            assert!(
+                cav.air_cell_count() < 5 * 4 * 5,
+                "striker box inside cavity must carve air cells: {}",
+                cav.air_cell_count()
+            );
+        }
+
+        let res = env.step(&EnvAction::default()).expect("Wave 2 step 1");
+        assert!(res.obs.current_flicks > 0);
+        let summary = res.obs.multiphysics.as_ref().expect("multiphysics summary");
+        assert_eq!(summary.current_flicks, res.obs.current_flicks);
+        assert_eq!(summary.acoustic_cavity_count, 1);
+        assert!(
+            summary.chip_peak_temp_k.unwrap_or(0.0) > 298.15,
+            "Poisson+Maxwell Joule heating must warm chip die: {:?}",
+            summary.chip_peak_temp_k
+        );
+        assert!(summary.chip_joule_heat_w > 0.0);
+        assert!(summary.chip_maxwell_residual < 1e-9);
+        assert!(
+            summary.multirate_audit_count >= 4,
+            "VibroAcoustic port must emit per-substep MultirateEnergyAudits: {}",
+            summary.multirate_audit_count
+        );
+        assert!(summary.multirate_all_passive);
+        assert!(
+            summary.etg_island_count >= 3,
+            "ETG partitioner must separate MHz chip, 48 kHz cavity, and 240 Hz mechanics into >=3 islands, got {}",
+            summary.etg_island_count
+        );
+
+        // Verify 3D Maxwell chip preserves exact d2 B2 == 0 and HodgeAuxPreconditioner!
+        {
+            let mp = env.multiphysics.as_ref().unwrap();
+            let ind = &mp.chip_fields[1].domain;
+            assert!(ind.hodge_precond.is_some());
+            assert!(
+                ind.last_metrics.max_div_b < 1e-12,
+                "3D Maxwell chip must satisfy d2 B == 0: {}",
+                ind.last_metrics.max_div_b
+            );
+        }
+
+        // Verify VibroAcoustic excitation rendered non-silent stereo audio out of the 3D cavity!
+        let audio = env.render_acoustic_cavity_audio([0.5, 0.8, 0.5], 512);
+        assert_eq!(audio.len(), 1024);
+        let peak = audio.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
+        assert!(
+            peak.is_finite() && peak > 1e-5,
+            "VibroAcoustic-excited 3D cavity must render audible stereo audio, peak={peak}"
+        );
+    }
+
+    #[test]
+    fn dirac_port_with_unknown_endpoint_id_returns_explicit_error() {
+        use kerf_model::world::DiracPortDecl;
+
+        let mut world = World::metric_y_up();
+        world.physics = Some(Box::new(PhysicsSystem {
+            domains: vec![PhysicsDomainSpec::RigidBody {
+                id: "box_a".to_owned(),
+                pose: Se3::from_translation([0.0, 0.5, 0.0]),
+                linear_vel: [0.0; 3],
+                angular_vel: [0.0; 3],
+                mass: 1.0,
+                restitution: 0.2,
+                friction: 0.5,
+                collider: ColliderDecl::Box {
+                    half_extents: [0.1; 3],
+                },
+                color: [0.7; 3],
+                is_static: false,
+            }],
+            ports: vec![DiracPortDecl {
+                id: "broken_port".to_owned(),
+                endpoint_a: "box_a".to_owned(),
+                endpoint_b: "nonexistent_domain".to_owned(),
+                kind: DiracCouplingKind::Mechanical,
+                z0_impedance: 10.0,
+                multirate_substeps: None,
+            }],
+            ..Default::default()
+        }));
+
+        let err = SimEnv::from_world("bad_port", &world, 1.0, 0)
+            .expect_err("unknown Dirac port endpoint must return an explicit error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("broken_port") && msg.contains("nonexistent_domain"),
+            "error must name port and missing endpoint, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn wave2_flicks_50mhz_o1_speed_and_660hz_zero_drift() {
+        // 1a. 50 MHz micro_hz with 4x4x1 chip must finish 1/60s frame in O(1) (< 200ms even debug).
+        let mut world_50m = World::metric_y_up();
+        world_50m.fps = Some(60.0);
+        world_50m.clock_strata = Some(Box::new(MultirateClockStrata {
+            optical_hz: 60,
+            macro_hz: 240,
+            acoustic_hz: 48_000,
+            micro_hz: Some(50_000_000),
+        }));
+        world_50m.physics = Some(Box::new(PhysicsSystem {
+            substeps: 4,
+            domains: vec![PhysicsDomainSpec::ChipCochainField {
+                id: "fast_chip".to_owned(),
+                axiom_mask: 0,
+                dims: [4, 4, 1],
+                voxel_size: 1.0e-3,
+                origin: [0.0; 3],
+            }],
+            ..Default::default()
+        }));
+        let mut env_50m = SimEnv::from_world("fast_50mhz", &world_50m, 1.0, 0).unwrap();
+        let t0 = std::time::Instant::now();
+        let res = env_50m.step(&EnvAction::default()).unwrap();
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(
+            elapsed_ms < 250,
+            "50 MHz micro_hz must advance in O(1) without busy-spinning: took {elapsed_ms} ms"
+        );
+        assert_eq!(res.obs.current_flicks, 705_600_000 / 60);
+
+        // 1b. 60 frames at 60 fps with substeps=11 (660 Hz) must land on EXACT 705_600_000 flicks!
+        let mut world_660 = World::metric_y_up();
+        world_660.fps = Some(60.0);
+        world_660.clock_strata = Some(Box::new(MultirateClockStrata {
+            optical_hz: 60,
+            macro_hz: 660,
+            acoustic_hz: 48_000,
+            micro_hz: None,
+        }));
+        world_660.physics = Some(Box::new(PhysicsSystem {
+            substeps: 11,
+            domains: vec![PhysicsDomainSpec::ChipCochainField {
+                id: "clk_chip".to_owned(),
+                axiom_mask: kerf_sim::AxiomMask::DIFFUSION.0,
+                dims: [3, 3, 1],
+                voxel_size: 1.0e-3,
+                origin: [0.0; 3],
+            }],
+            ..Default::default()
+        }));
+        let mut env_660 = SimEnv::from_world("exact_660hz", &world_660, 2.0, 0).unwrap();
+        for _ in 0..60 {
+            let _ = env_660.step(&EnvAction::default()).unwrap();
+        }
+        assert_eq!(
+            env_660.current_flicks, 705_600_000,
+            "60 frames at 60 fps / 660 Hz must accumulate EXACT 1.0s with 0 flick drift"
+        );
+        assert!((env_660.time_sec - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn wave2_render_spatial_audio_reads_latest_cavity_tail_not_stale_step1() {
+        use kerf_model::world::DiracPortDecl;
+
+        let mut world = World::metric_y_up();
+        world.fps = Some(60.0);
+        world.physics = Some(Box::new(PhysicsSystem {
+            gravity: [0.0; 3],
+            ground_y: Some(-5.0),
+            substeps: 1,
+            domains: vec![
+                PhysicsDomainSpec::RigidBody {
+                    id: "quiet_striker".to_owned(),
+                    pose: Se3::from_translation([0.0, 0.8, 0.0]),
+                    linear_vel: [0.0; 3],
+                    angular_vel: [0.0; 3],
+                    mass: 2.0,
+                    restitution: 0.2,
+                    friction: 0.4,
+                    collider: ColliderDecl::Sphere { radius: 0.1 },
+                    color: [0.8, 0.3, 0.2],
+                    is_static: false,
+                },
+                PhysicsDomainSpec::AcousticCavity {
+                    id: "hall".to_owned(),
+                    dims: [5, 4, 5],
+                    voxel_size: 0.45,
+                    origin: [-1.125, 0.0, -1.125],
+                    speed_of_sound: 343.0,
+                    air_density: 1.225,
+                },
+            ],
+            ports: vec![DiracPortDecl {
+                id: "va_port".to_owned(),
+                endpoint_a: "quiet_striker".to_owned(),
+                endpoint_b: "hall".to_owned(),
+                kind: DiracCouplingKind::VibroAcoustic,
+                z0_impedance: 15.0,
+                multirate_substeps: Some(200),
+            }],
+            ..Default::default()
+        }));
+
+        let mut env = SimEnv::from_world("delayed_impact", &world, 1.0, 0).unwrap();
+        let _ = env.step(&EnvAction::default()).unwrap();
+        let frame_step1 = env.render_spatial_audio(0, 48_000, 512, None).unwrap();
+        let peak_step1 = frame_step1
+            .interleaved_f32
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0f32, f32::max);
+
+        for _ in 2..=9 {
+            let _ = env.step(&EnvAction::default()).unwrap();
+        }
+        // Delayed impact at Step 10: strike the rigid body so VibroAcoustic excites the cavity!
+        env.props[0].twist.v = [0.0, -4.0, 0.0];
+        let _ = env.step(&EnvAction::default()).unwrap();
+        let frame_step10 = env.render_spatial_audio(0, 48_000, 512, None).unwrap();
+        let peak_step10 = frame_step10
+            .interleaved_f32
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0f32, f32::max);
+        assert!(
+            peak_step10 > peak_step1 + 1e-4,
+            "render_spatial_audio must reflect fresh Step-10 impact from ring tail, not stale Step 1: step1={peak_step1}, step10={peak_step10}"
         );
     }
 }

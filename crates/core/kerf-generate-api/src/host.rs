@@ -23,7 +23,7 @@ pub enum GenerateError {
     Json(#[from] serde_json::Error),
     /// No model by this name is set up in the person's providers file.
     #[error(
-        "no model `{name}` is set up: {} {}. A model is reached by a provider named there under \"providers\": a server, `{{\"<name>\": {{\"url\": \"https://…\"}}}}`, or a program, `{{\"{}\": {{\"run\": [\"<program>\", \"{{request}}\"]}}}}`{}",
+        "no model `{name}` is set up: {} {}. A model is reached by a local command provider named there under \"providers\", `{{\"{}\": {{\"run\": [\"<program>\", \"{{request}}\"]}}}}` (embedded render and physics models run locally from `.kmdl` capsules under `~/.kerf/models/`){}",
         .file.display(),
         names_said(.have),
         .name.rsplit('/').next().unwrap_or_default(),
@@ -78,9 +78,9 @@ pub struct Generation<'a> {
     pub cancellation: &'a CancellationToken,
 }
 
-/// What reaches the models a person has set up: a server, a program on their computer. The
-/// engine asks it which models there are and asks it for a step's file, and knows nothing of
-/// how either is done.
+/// What reaches the models a person has set up: a local program on their computer (`run`) or
+/// local `.kmdl` capsules. The engine asks it which models there are and asks it for a step's
+/// file, and knows nothing of how either is done.
 pub trait Generator {
     /// The models it reaches, each with what it takes, as they are known now.
     fn catalog(&self) -> &Catalog;
@@ -111,7 +111,7 @@ pub struct CatalogModel {
     pub name: String,
     /// What it takes, where that is said.
     pub spec: Option<ModelSpec>,
-    /// What reaches it, as a plan says it: a program and its arguments, or a server.
+    /// What reaches it, as a plan says it: a local program and its arguments (`run`).
     pub by: String,
 }
 
@@ -176,5 +176,27 @@ impl Catalog {
         } else {
             model.name.clone()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_model_error_guides_local_run_and_kmdl_without_http_url_advice() {
+        let err = GenerateError::NoModel {
+            name: "previs".to_owned(),
+            file: PathBuf::from("/tmp/generation.json"),
+            have: Vec::new(),
+            note: None,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("\"run\""), "expected local run hint: {msg}");
+        assert!(msg.contains(".kmdl"), "expected local .kmdl hint: {msg}");
+        assert!(
+            !msg.contains("\"url\"") && !msg.contains("https://"),
+            "legacy HTTP server url advice must be removed: {msg}"
+        );
     }
 }

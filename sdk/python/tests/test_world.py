@@ -4600,6 +4600,39 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 w.annotate("arm", "port", value=1.0, origin="bogus")
 
+    def test_wave5_world_to_vec_env_geode_glint_and_license(self) -> None:
+        """Wave 5C: `World.to_vec_env(geode=, glint=)` forwards oracle overrides to `KerfVecEnv`."""
+        import tomllib
+
+        with tempfile.TemporaryDirectory(prefix="kerf_w5_vec_") as td:
+            w = World(size=(320, 180), fps=30.0, duration_s=1.0, out_dir=Path(td))
+            with mock.patch.object(World, "to_kerf", return_value="kerf 1\n"):
+                vec_default = w.to_vec_env(num_envs=2)
+                self.assertEqual(vec_default.geode, "auto")
+                self.assertEqual(vec_default.glint, "off")
+                p_def = vec_default.build_create_params()
+                self.assertEqual(p_def["geode"], "auto")
+                self.assertEqual(p_def["glint"], "off")
+
+                vec_custom = w.to_vec_env(
+                    num_envs=4,
+                    seed=9,
+                    shm=False,
+                    geode="/tmp/geode_0006.kmdl",
+                    glint="auto",
+                )
+                self.assertEqual(vec_custom.geode, "/tmp/geode_0006.kmdl")
+                self.assertEqual(vec_custom.glint, "auto")
+                p_custom = vec_custom.build_create_params()
+                self.assertEqual(p_custom["geode"], "/tmp/geode_0006.kmdl")
+                self.assertEqual(p_custom["glint"], "auto")
+                self.assertEqual(p_custom["num_envs"], 4)
+                self.assertFalse(p_custom["shm"])
+
+        pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        self.assertEqual(data["project"]["license"], {"text": "PolyForm-Noncommercial-1.0.0"})
+
 
 if __name__ == "__main__":
     unittest.main()

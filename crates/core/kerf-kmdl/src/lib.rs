@@ -33,7 +33,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 /// Binary magic header for `.kmdl` v2 archives.
@@ -669,6 +670,95 @@ impl ModelCapsuleBuilder {
     }
 }
 
+/// Local embedded `.kmdl` model preferences read from `~/.kerf/generation.json` (`"models"` key).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalModelsConfig {
+    /// Optional custom path override to a local GEODE `.kmdl` physics accelerator capsule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geode: Option<String>,
+    /// Optional custom path override to a local GLINT `.kmdl` optical residual capsule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glint: Option<String>,
+    /// When true, prefer pure analytical ZeroModel (bypassing local learned `.kmdl` capsules).
+    #[serde(default)]
+    pub zero_model: bool,
+}
+
+impl LocalModelsConfig {
+    fn normalized(self) -> Self {
+        Self {
+            geode: self
+                .geode
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty()),
+            glint: self
+                .glint
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty()),
+            zero_model: self.zero_model,
+        }
+    }
+
+    /// Parse only the `"models"` key of a `generation.json` JSON object, trimming whitespace and
+    /// normalizing empty strings to `None`. Sibling keys (such as `"providers"`) are ignored.
+    pub fn parse_generation_json(text: &str) -> Result<Self, String> {
+        let root: serde_json::Value = serde_json::from_str(text)
+            .map_err(|err| format!("generation.json is not valid JSON: {err}"))?;
+        let obj = root
+            .as_object()
+            .ok_or_else(|| "generation.json root must be a JSON object".to_owned())?;
+        match obj.get("models") {
+            None | Some(serde_json::Value::Null) => Ok(Self::default()),
+            Some(val) => serde_json::from_value::<Self>(val.clone())
+                .map(Self::normalized)
+                .map_err(|err| format!("invalid `models` section in generation.json: {err}")),
+        }
+    }
+
+    /// Read [`LocalModelsConfig`] from `path`. Missing files return [`Self::default()`];
+    /// unreadable or malformed files log a warning and return [`Self::default()`].
+    pub fn load_from_path(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match Self::parse_generation_json(&text) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    eprintln!("[kerf-kmdl] ignoring {}: {err}", path.display());
+                    Self::default()
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(err) => {
+                eprintln!("[kerf-kmdl] cannot read {}: {err}", path.display());
+                Self::default()
+            }
+        }
+    }
+
+    /// Resolve `generation.json` honoring `KERF_GENERATION` (if set and non-empty), else
+    /// `user_dir.join("generation.json")`. Callers pass `kerf_paths::user_dir().as_deref()` so
+    /// `kerf-kmdl` retains zero workspace crate dependencies and never reads `$HOME` directly.
+    pub fn load_from_user_dir(user_dir: Option<&Path>) -> Self {
+        let env_gen = std::env::var_os("KERF_GENERATION");
+        Self::load_from_user_dir_with(env_gen.as_deref(), user_dir)
+    }
+
+    /// Pure testable variant of [`Self::load_from_user_dir`] taking explicit `KERF_GENERATION`
+    /// and `user_dir` inputs without reading process environment variables.
+    pub fn load_from_user_dir_with(
+        env_generation: Option<&OsStr>,
+        user_dir: Option<&Path>,
+    ) -> Self {
+        let path = env_generation
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| user_dir.map(|dir| dir.join("generation.json")));
+        match path {
+            Some(p) => Self::load_from_path(&p),
+            None => Self::default(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,5 +805,67 @@ mod tests {
         )
         .expect("family+architecture manifest matching geode/kmdl.py");
         assert_eq!(both_keys.family, "geode");
+    }
+
+    #[test]
+    fn local_models_config_parses_models_key_and_honors_env_override() {
+        let parsed = LocalModelsConfig::parse_generation_json(
+            r#"{
+                "providers": {"previs": {"run": ["echo", "hi"]}},
+                "models": {"geode": "  /tmp/custom_geode.kmdl ", "glint": "   ", "zero_model": true}
+            }"#,
+        )
+        .expect("valid generation.json");
+        assert_eq!(
+            parsed,
+            LocalModelsConfig {
+                geode: Some("/tmp/custom_geode.kmdl".to_owned()),
+                glint: None,
+                zero_model: true,
+            }
+        );
+
+        let absent = LocalModelsConfig::parse_generation_json(r#"{"providers": {}}"#)
+            .expect("missing models key defaults");
+        assert_eq!(absent, LocalModelsConfig::default());
+
+        let base =
+            std::env::temp_dir().join(format!("kerf_kmdl_gen_cfg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let user_gen = base.join("generation.json");
+        std::fs::write(
+            &user_gen,
+            r#"{"models": {"geode": "/user/geode.kmdl", "glint": "/user/glint.kmdl", "zero_model": false}}"#,
+        )
+        .unwrap();
+        let env_gen = base.join("override.json");
+        std::fs::write(
+            &env_gen,
+            r#"{"models": {"geode": "/env/geode.kmdl", "zero_model": true}}"#,
+        )
+        .unwrap();
+
+        // Empty env falls back to user_dir/generation.json.
+        let from_user =
+            LocalModelsConfig::load_from_user_dir_with(Some(OsStr::new("")), Some(&base));
+        assert_eq!(from_user.geode.as_deref(), Some("/user/geode.kmdl"));
+        assert_eq!(from_user.glint.as_deref(), Some("/user/glint.kmdl"));
+        assert!(!from_user.zero_model);
+
+        // Explicit KERF_GENERATION wins over user_dir/generation.json.
+        let from_env =
+            LocalModelsConfig::load_from_user_dir_with(Some(env_gen.as_os_str()), Some(&base));
+        assert_eq!(from_env.geode.as_deref(), Some("/env/geode.kmdl"));
+        assert_eq!(from_env.glint, None);
+        assert!(from_env.zero_model);
+
+        // Explicit nonexistent KERF_GENERATION does NOT leak user_dir/generation.json.
+        let missing = base.join("does_not_exist.json");
+        let from_missing =
+            LocalModelsConfig::load_from_user_dir_with(Some(missing.as_os_str()), Some(&base));
+        assert_eq!(from_missing, LocalModelsConfig::default());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

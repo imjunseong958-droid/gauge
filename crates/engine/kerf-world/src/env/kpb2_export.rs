@@ -626,6 +626,120 @@ pub fn export_dataset_batch(
     })
 }
 
+/// Clone+Debug wrapper around a per-environment [`kerf_sim::accel::PhysicsAccelerator`] override.
+#[derive(Clone)]
+pub(crate) struct EnvPhysicsHandle(
+    pub(crate) std::sync::Arc<dyn kerf_sim::accel::PhysicsAccelerator>,
+);
+
+impl std::fmt::Debug for EnvPhysicsHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("EnvPhysicsHandle")
+            .field(&self.0.descriptor().id)
+            .finish()
+    }
+}
+
+fn normalize_glint_mode(mode: Option<String>) -> Option<String> {
+    mode.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+impl SimEnv {
+    /// Builder injecting per-environment GEODE physics accelerator and GLINT optical residual mode
+    /// overrides without mutating process-wide defaults.
+    pub fn with_oracles(
+        mut self,
+        physics_accelerator: Option<std::sync::Arc<dyn kerf_sim::accel::PhysicsAccelerator>>,
+        glint_mode: Option<String>,
+    ) -> Self {
+        self.set_oracles(physics_accelerator, glint_mode);
+        self
+    }
+
+    /// Update per-environment GEODE physics accelerator and GLINT optical residual mode overrides
+    /// (`None` physics = process default; `None` / `"off"` glint = disabled). Invalidates this
+    /// environment's deflation cache so bases from a prior oracle are never reused.
+    pub fn set_oracles(
+        &mut self,
+        physics_accelerator: Option<std::sync::Arc<dyn kerf_sim::accel::PhysicsAccelerator>>,
+        glint_mode: Option<String>,
+    ) {
+        self.physics_accelerator = physics_accelerator.map(EnvPhysicsHandle);
+        self.glint_mode = normalize_glint_mode(glint_mode);
+        self.deflation_cache.invalidate();
+    }
+
+    /// Resolve the active [`kerf_sim::accel::PhysicsAccelerator`] for this environment (per-env
+    /// override when set, otherwise the process-wide default).
+    pub fn effective_physics_accelerator(
+        &self,
+    ) -> std::sync::Arc<dyn kerf_sim::accel::PhysicsAccelerator> {
+        self.physics_accelerator
+            .as_ref()
+            .map(|h| std::sync::Arc::clone(&h.0))
+            .unwrap_or_else(kerf_sim::accel::physics_accelerator)
+    }
+
+    /// Raw per-environment GLINT optical residual mode string, if configured.
+    pub fn glint_mode(&self) -> Option<&str> {
+        self.glint_mode.as_deref()
+    }
+
+    /// Active GLINT optical residual mode string when GLINT is enabled (not `None`/`"off"`/`"0"`/`"none"`).
+    pub(crate) fn active_glint_mode(&self) -> Option<&str> {
+        let mode = self.glint_mode.as_deref()?.trim();
+        if mode.is_empty()
+            || mode.eq_ignore_ascii_case("off")
+            || mode == "0"
+            || mode.eq_ignore_ascii_case("none")
+        {
+            None
+        } else {
+            Some(mode)
+        }
+    }
+}
+
+impl super::VecSimEnv {
+    /// Builder injecting per-environment GEODE physics accelerator and GLINT optical residual mode
+    /// overrides onto every sub-environment in this vectorized batch.
+    pub fn with_oracles(
+        mut self,
+        physics_accelerator: Option<std::sync::Arc<dyn kerf_sim::accel::PhysicsAccelerator>>,
+        glint_mode: Option<String>,
+    ) -> Self {
+        self.set_oracles(physics_accelerator, glint_mode);
+        self
+    }
+
+    /// Update per-environment GEODE physics accelerator and GLINT optical residual mode overrides
+    /// across all sub-environments in this vectorized batch.
+    pub fn set_oracles(
+        &mut self,
+        physics_accelerator: Option<std::sync::Arc<dyn kerf_sim::accel::PhysicsAccelerator>>,
+        glint_mode: Option<String>,
+    ) {
+        for env in self.envs_mut() {
+            env.set_oracles(physics_accelerator.clone(), glint_mode.clone());
+        }
+    }
+
+    /// Active [`kerf_sim::accel::PhysicsAccelerator`] shared by this vectorized batch.
+    pub fn effective_physics_accelerator(
+        &self,
+    ) -> std::sync::Arc<dyn kerf_sim::accel::PhysicsAccelerator> {
+        self.envs()
+            .first()
+            .map(SimEnv::effective_physics_accelerator)
+            .unwrap_or_else(kerf_sim::accel::physics_accelerator)
+    }
+
+    /// Raw per-batch GLINT optical residual mode string, if configured.
+    pub fn glint_mode(&self) -> Option<&str> {
+        self.envs().first().and_then(SimEnv::glint_mode)
+    }
+}
+
 /// Real2Sim Physics-Metric Dual Woodbury posterior update hook for `kerf-world`: inverts physical
 /// sensor observations (`ObservationOperator`) onto a ZeroModel [`kerf_sim::GenericLinearProblem`]
 /// using the active process-wide [`kerf_sim::accel::physics_accelerator`] (`GEODE 0006` or
@@ -640,13 +754,14 @@ pub fn run_real2sim_woodbury_update(
     cfg: kerf_sim::sensors::PhysicsWoodburyConfig,
 ) -> Result<kerf_sim::sensors::PhysicsWoodburyResult> {
     let mut cache = kerf_sim::accel::AmortizedDeflationCache::default();
+    let accel = kerf_sim::accel::physics_accelerator();
     run_real2sim_woodbury_with_cache(
         pde,
         (f_nominal, u_nominal),
         obs_op,
         y_obs,
         None,
-        &mut cache,
+        (accel.as_ref(), &mut cache),
         cfg,
     )
 }
@@ -657,13 +772,16 @@ fn run_real2sim_woodbury_with_cache(
     obs_op: &dyn kerf_sim::sensors::ObservationOperator,
     y_obs: &[f64],
     prior_diag_w: Option<&[f64]>,
-    cache: &mut kerf_sim::accel::AmortizedDeflationCache,
+    solver: (
+        &dyn kerf_sim::accel::PhysicsAccelerator,
+        &mut kerf_sim::accel::AmortizedDeflationCache,
+    ),
     cfg: kerf_sim::sensors::PhysicsWoodburyConfig,
 ) -> Result<kerf_sim::sensors::PhysicsWoodburyResult> {
-    let accel = kerf_sim::accel::physics_accelerator();
+    let (accel, cache) = solver;
     let v_null = vec![vec![1.0; pde.k_mat.n_rows]];
     let mut ctx = kerf_sim::port_hamiltonian::AmortizedSolveCtx {
-        accel: accel.as_ref(),
+        accel,
         cache,
         v_null: &v_null,
         local_precond: None,
@@ -684,19 +802,19 @@ fn run_real2sim_woodbury_with_cache(
 
 fn run_real2sim_json_with_cache(
     spec: &serde_json::Value,
+    accel: &dyn kerf_sim::accel::PhysicsAccelerator,
     cache: &mut kerf_sim::accel::AmortizedDeflationCache,
 ) -> Result<serde_json::Value> {
     let req: kerf_sim::sensors::Real2SimSpec = serde_json::from_value(spec.clone())
         .map_err(|e| EngineError::msg(format!("invalid real2sim spec: {e}")))?;
-    let accel = kerf_sim::accel::physics_accelerator();
-    let out = kerf_sim::sensors::run_real2sim_spec(&req, accel.as_ref(), cache)
+    let out = kerf_sim::sensors::run_real2sim_spec(&req, accel, cache)
         .map_err(|e| EngineError::msg(format!("Real2Sim solve failed: {e}")))?;
     serde_json::to_value(&out).map_err(|e| EngineError::msg(e.to_string()))
 }
 
 impl SimEnv {
     /// Run a ZeroModel Real2Sim Physics-Metric Dual Woodbury posterior update directly on this
-    /// [`SimEnv`], amortizing `self.deflation_cache` across episodes and consecutive frames.
+    /// [`SimEnv`], amortizing `self.deflation_cache` and honoring this environment's GEODE override.
     pub fn run_real2sim_woodbury_update(
         &mut self,
         pde: &kerf_sim::port_hamiltonian::GenericLinearProblem,
@@ -706,19 +824,20 @@ impl SimEnv {
         prior_diag_w: Option<&[f64]>,
         cfg: kerf_sim::sensors::PhysicsWoodburyConfig,
     ) -> Result<kerf_sim::sensors::PhysicsWoodburyResult> {
+        let accel = self.effective_physics_accelerator();
         run_real2sim_woodbury_with_cache(
             pde,
             nominal,
             obs_op,
             y_obs,
             prior_diag_w,
-            &mut self.deflation_cache,
+            (accel.as_ref(), &mut self.deflation_cache),
             cfg,
         )
     }
 
     /// Run nonlinear IFT Gauss–Newton material conductivity inversion on this [`SimEnv`],
-    /// amortizing `self.deflation_cache` across Gauss–Newton iterations.
+    /// amortizing `self.deflation_cache` and honoring this environment's GEODE override.
     pub fn invert_material_conductivity(
         &mut self,
         complex: &kerf_geom::dec::CellComplex,
@@ -728,7 +847,7 @@ impl SimEnv {
         data: (&[f64], &[f64], &[f64]),
         cfg: kerf_sim::sensors::MaterialInversionConfig,
     ) -> Result<kerf_sim::sensors::MaterialInversionResult> {
-        let accel = kerf_sim::accel::physics_accelerator();
+        let accel = self.effective_physics_accelerator();
         let v_null = vec![vec![1.0; complex.n0]];
         let mut ctx = kerf_sim::port_hamiltonian::AmortizedSolveCtx {
             accel: accel.as_ref(),
@@ -745,15 +864,17 @@ impl SimEnv {
     }
 
     /// Execute a declarative JSON Real2Sim request (`mode: "source" | "conductivity"`) reusing
-    /// this [`SimEnv`]'s resident `deflation_cache` (`env.real2sim`).
+    /// this [`SimEnv`]'s resident `deflation_cache` and per-env GEODE override (`env.real2sim`).
     pub fn run_real2sim_json(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value> {
-        run_real2sim_json_with_cache(spec, &mut self.deflation_cache)
+        let accel = self.effective_physics_accelerator();
+        run_real2sim_json_with_cache(spec, accel.as_ref(), &mut self.deflation_cache)
     }
 
     /// Execute a standalone declarative JSON Real2Sim request (`kerf scene`, `op: "real2sim"`).
     pub fn run_standalone_real2sim_json(spec: &serde_json::Value) -> Result<serde_json::Value> {
         let mut cache = kerf_sim::accel::AmortizedDeflationCache::default();
-        run_real2sim_json_with_cache(spec, &mut cache)
+        let accel = kerf_sim::accel::physics_accelerator();
+        run_real2sim_json_with_cache(spec, accel.as_ref(), &mut cache)
     }
 }
 
@@ -912,5 +1033,138 @@ mod tests {
         }))
         .expect("standalone real2sim conductivity JSON");
         assert!(json_cond["pde_rel_residual"].as_f64().unwrap() < 1e-10);
+    }
+
+    #[test]
+    fn gate5_per_env_geode_and_glint_oracles_are_isolated_across_sim_and_vec_envs() {
+        use kerf_sim::accel::{
+            DeflationBasis, DimensionlessOperatorSpec, PhysicsAccelerator, SimSolveResult,
+            SolverBackendKind, SolverDescriptor, ZeroModelAccelerator,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct SpyGeodeAccel {
+            id: &'static str,
+            calls: AtomicUsize,
+        }
+        impl PhysicsAccelerator for SpyGeodeAccel {
+            fn descriptor(&self) -> SolverDescriptor {
+                SolverDescriptor {
+                    id: self.id.to_owned(),
+                    name: self.id.to_owned(),
+                    kind: SolverBackendKind::EmbeddedAccelerator,
+                    deterministic: true,
+                    version: "0006".to_owned(),
+                }
+            }
+            fn build_deflation_basis(
+                &self,
+                op: &DimensionlessOperatorSpec,
+                v_null: &[Vec<f64>],
+            ) -> Option<SimSolveResult<DeflationBasis>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let mode: Vec<f64> = (0..op.n).map(|i| ((i as f64) * 0.25).sin()).collect();
+                Some(DeflationBasis::from_raw_columns(
+                    op,
+                    &[mode],
+                    v_null,
+                    1,
+                    0.5,
+                ))
+            }
+        }
+
+        let spec = EnvSpec::from_world(
+            "oracle_isolation",
+            &kerf_model::world::World::default(),
+            1.0,
+        );
+
+        let spy = Arc::new(SpyGeodeAccel {
+            id: "test.spy.geode.env_a",
+            calls: AtomicUsize::new(0),
+        });
+        let zm: Arc<dyn PhysicsAccelerator> = Arc::new(ZeroModelAccelerator);
+
+        let mut env_a = SimEnv::new(spec.clone()).expect("env_a").with_oracles(
+            Some(Arc::clone(&spy) as Arc<dyn PhysicsAccelerator>),
+            Some("auto".to_owned()),
+        );
+        let mut env_b = SimEnv::new(spec.clone())
+            .expect("env_b")
+            .with_oracles(Some(Arc::clone(&zm)), Some("off".to_owned()));
+
+        assert_eq!(
+            env_a.effective_physics_accelerator().descriptor().id,
+            "test.spy.geode.env_a"
+        );
+        assert_eq!(
+            env_b.effective_physics_accelerator().descriptor().id,
+            "kerf.zero_model.physics"
+        );
+        assert_eq!(env_a.glint_mode(), Some("auto"));
+        assert_eq!(env_a.active_glint_mode(), Some("auto"));
+        assert_eq!(env_b.glint_mode(), Some("off"));
+        assert_eq!(env_b.active_glint_mode(), None);
+
+        // Build small PDE problem and confirm env_b uses ZeroModel (0 spy calls) while env_a uses Spy!
+        let (nx, ny) = (6usize, 6usize);
+        let complex = CellComplex::from_grid_2d(nx, ny, 0.2, 0.2).unwrap();
+        let n = complex.n0;
+        let hs = HodgeStar::unit(&complex);
+        let k_mat = complex
+            .assemble_laplacian_0(&hs.star1, Some(&vec![0.25; n]))
+            .unwrap();
+        let pde = GenericLinearProblem {
+            k_mat,
+            free_mask: vec![true; n],
+            node_pos: complex
+                .node_pos
+                .iter()
+                .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+                .collect(),
+            cochain_grade: 0,
+            axiom_mask: AxiomMask::DIFFUSION,
+        };
+        let obs = GridDownsampleOperator::new(nx, ny, 2, ObservationModality::IrThermography);
+        let f_nom = vec![0.5; n];
+        let u_nom = vec![0.0; n];
+        let y_obs = vec![0.2; obs.obs_dim()];
+        let cfg = PhysicsWoodburyConfig::default();
+
+        let _ = env_b
+            .run_real2sim_woodbury_update(&pde, (&f_nom, &u_nom), &obs, &y_obs, None, cfg.clone())
+            .expect("env_b real2sim");
+        assert_eq!(
+            spy.calls.load(Ordering::SeqCst),
+            0,
+            "env_b (ZeroModel) must not invoke env_a's custom GEODE accelerator"
+        );
+
+        let _ = env_a
+            .run_real2sim_woodbury_update(&pde, (&f_nom, &u_nom), &obs, &y_obs, None, cfg)
+            .expect("env_a real2sim");
+        assert!(
+            spy.calls.load(Ordering::SeqCst) >= 1,
+            "env_a must invoke its injected per-env GEODE accelerator"
+        );
+
+        // VecSimEnv propagates per-batch oracles to every sub-environment cleanly.
+        let vec_env = crate::env::VecSimEnv::new(spec, 3)
+            .expect("vec_env")
+            .with_oracles(Some(zm), Some("/tmp/custom_glint.kmdl".to_owned()));
+        assert_eq!(
+            vec_env.effective_physics_accelerator().descriptor().kind,
+            SolverBackendKind::ZeroModel
+        );
+        assert_eq!(vec_env.glint_mode(), Some("/tmp/custom_glint.kmdl"));
+        for sub in vec_env.envs() {
+            assert_eq!(
+                sub.effective_physics_accelerator().descriptor().kind,
+                SolverBackendKind::ZeroModel
+            );
+            assert_eq!(sub.active_glint_mode(), Some("/tmp/custom_glint.kmdl"));
+        }
     }
 }

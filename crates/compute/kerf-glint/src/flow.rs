@@ -21,10 +21,10 @@ use kerf_gpu::optical::{
 use std::sync::Arc;
 
 /// Deterministic SplitMix64 Box-Muller normal generator for reproducible noise draws.
-struct NormalRng(u64);
+pub(crate) struct NormalRng(u64);
 
 impl NormalRng {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self(seed.wrapping_add(0x9e37_79b9_7f4a_7c15))
     }
 
@@ -41,7 +41,7 @@ impl NormalRng {
         ((bits as f64) + 0.5) / ((1u64 << 53) as f64)
     }
 
-    fn fill_normal(&mut self, len: usize) -> Vec<f32> {
+    pub(crate) fn fill_normal(&mut self, len: usize) -> Vec<f32> {
         let mut out = Vec::with_capacity(len);
         while out.len() < len {
             let u1 = self.next_u01().clamp(1e-12, 1.0 - 1e-12);
@@ -116,6 +116,7 @@ pub struct OdeSampleOutput {
     pub nfe: u32,
     pub pcg_iters: u32,
     pub observed_pixels_locked: u64,
+    pub guard_fallback: bool,
 }
 
 /// Exact CPU implementation of `GlintFlowMatcher.sample_ode` over planar CHW tensors.
@@ -296,15 +297,111 @@ pub fn sample_ode_chw_cpu(
     }
 
     let mut out_rgb = LogRadianceCodec::decode_slice(&x);
-    for v in &mut out_rgb {
-        *v = v.max(0.0);
+    let mut non_finite_or_neg = false;
+    let mut sum_out = 0.0f64;
+    let mut sum_init = 0.0f64;
+    let mut max_init = 0.0f32;
+    for k in 0..n3 {
+        let li = clean_finite(l_init_chw[k], 0.0, 1e4, 0.0).max(0.0);
+        sum_init += f64::from(li);
+        if li > max_init {
+            max_init = li;
+        }
+        if !x[k].is_finite() || !out_rgb[k].is_finite() {
+            non_finite_or_neg = true;
+        } else {
+            out_rgb[k] = out_rgb[k].max(0.0);
+            sum_out += f64::from(out_rgb[k]);
+        }
     }
+
+    // Spec E Tier-2 GLINT Adelic / Radiometric Runtime Guard:
+    // (1) non-finite/negative radiance; (2) hard_lock violation > 1e-6*(1 + ||L_init||_inf);
+    // (3) Fisher-exposure observation residual > 5e-2 post-GN retract;
+    // (4) radiometric blow-up mean(L_out) > 16 * max(mean(L_init), 1e-2).
+    let mut hard_lock_viol = false;
+    let hl_tol = 1e-6f32 * (1.0 + max_init);
     let mut locked_count = 0u64;
-    for i in 0..hw {
-        if gates.hard_lock[i] {
+    for (i, &locked) in gates.hard_lock.iter().enumerate().take(hw) {
+        if locked {
             locked_count += 1;
             for ch in 0..3 {
-                out_rgb[ch * hw + i] = l_init_chw[ch * hw + i].max(0.0);
+                let idx = ch * hw + i;
+                let li = clean_finite(l_init_chw[idx], 0.0, 1e4, 0.0).max(0.0);
+                if (out_rgb[idx] - li).abs() > hl_tol {
+                    hard_lock_viol = true;
+                }
+            }
+        }
+    }
+
+    let mut obs_resid_viol = false;
+    if !non_finite_or_neg
+        && let Some(y_obs) = y_obs_linear_chw
+        && gates.has_sub_nyquist
+        && let Some(ew) = gates.ewa_weights.as_deref()
+    {
+        let any_retract = (0..hw).any(|i| gates.hard_obs[i] && gates.sub_nyquist[i]);
+        if any_retract {
+            let y_clean: Vec<f32> = y_obs
+                .iter()
+                .map(|&v| clean_finite(v, 0.0, 1e4, 0.0).max(0.0))
+                .collect();
+            let y_low = if opts.y_obs_already_filtered {
+                y_clean
+            } else {
+                projector.apply_ewa(&y_clean, ew, 3, h, w)
+            };
+            let l_out_low = projector.apply_ewa(&out_rgb, ew, 3, h, w);
+            let l_init_abs: Vec<f32> = l_init_chw
+                .iter()
+                .map(|&v| clean_finite(v, 0.0, 1e4, 0.0).abs())
+                .collect();
+            let l_init_low = projector.apply_ewa(&l_init_abs, ew, 3, h, w);
+            let mut sq_sum = 0.0f64;
+            let mut cnt = 0u64;
+            for i in 0..hw {
+                if gates.hard_obs[i] && gates.sub_nyquist[i] {
+                    for ch in 0..3 {
+                        let idx = ch * hw + i;
+                        let s_obs = 1.0f64 / (1.0 + f64::from(l_init_low[idx].abs()));
+                        let d = s_obs * (f64::from(l_out_low[idx]) - f64::from(y_low[idx]));
+                        if d.is_finite() {
+                            sq_sum += d * d;
+                            cnt += 1;
+                        } else {
+                            obs_resid_viol = true;
+                        }
+                    }
+                }
+            }
+            if cnt > 0 {
+                let rms = (sq_sum / (cnt as f64)).sqrt();
+                if !rms.is_finite() || rms > 5e-2 {
+                    obs_resid_viol = true;
+                }
+            }
+        }
+    }
+
+    let mean_out = sum_out / (n3.max(1) as f64);
+    let mean_init = sum_init / (n3.max(1) as f64);
+    let blowup_viol = !mean_out.is_finite() || mean_out > 16.0 * mean_init.max(1e-2);
+    let guard_fallback = non_finite_or_neg || hard_lock_viol || obs_resid_viol || blowup_viol;
+
+    if guard_fallback {
+        out_rgb = l_init_chw
+            .iter()
+            .map(|&v| clean_finite(v, 0.0, 1e4, 0.0).max(0.0))
+            .collect();
+        mem_out.fill(0.0);
+    } else {
+        for (i, &locked) in gates.hard_lock.iter().enumerate().take(hw) {
+            if locked {
+                for ch in 0..3 {
+                    out_rgb[ch * hw + i] =
+                        clean_finite(l_init_chw[ch * hw + i], 0.0, 1e4, 0.0).max(0.0);
+                }
             }
         }
     }
@@ -316,6 +413,7 @@ pub fn sample_ode_chw_cpu(
         nfe: nfe_count,
         pcg_iters: total_pcg_iters,
         observed_pixels_locked: locked_count,
+        guard_fallback,
     }
 }
 
@@ -326,9 +424,12 @@ pub struct GlintSession {
     projector: MetricNyquistProjector,
     spec: OpticalSessionSpec,
     gpu_pipes: Option<Arc<GlintGpuPipelines>>,
+    cached_refs_gpu: Option<gpu::CachedGpuPairedRefs>,
+    refs_gpu_initialized: bool,
     prev_mem_cpu: Option<(u32, u32, Vec<f32>)>,
     prev_noise_cpu: Option<(u32, u32, Vec<f32>)>,
     prev_mem_gpu: Option<(u32, u32, wgpu::Buffer)>,
+    prev_noise_gpu: Option<(u32, u32, wgpu::Buffer)>,
 }
 
 impl GlintSession {
@@ -343,9 +444,12 @@ impl GlintSession {
             projector,
             spec,
             gpu_pipes,
+            cached_refs_gpu: None,
+            refs_gpu_initialized: false,
             prev_mem_cpu: None,
             prev_noise_cpu: None,
             prev_mem_gpu: None,
+            prev_noise_gpu: None,
         }
     }
 }
@@ -358,15 +462,32 @@ impl OpticalResidualSession for GlintSession {
         frame: &OpticalFrameGpuInputs<'_>,
         out_hdr: &wgpu::TextureView,
     ) -> OpticalResult<OpticalFrameStats> {
+        let pipes = match &self.gpu_pipes {
+            Some(p) => Arc::clone(p),
+            None => {
+                let built = Arc::new(
+                    GlintGpuPipelines::build(gpu, &self.weights).map_err(OpticalError::Backend)?,
+                );
+                self.gpu_pipes = Some(Arc::clone(&built));
+                built
+            }
+        };
+        if !self.refs_gpu_initialized {
+            self.cached_refs_gpu =
+                gpu::CachedGpuPairedRefs::build(gpu, &self.weights, &self.spec.paired_refs);
+            self.refs_gpu_initialized = true;
+        }
         gpu::refine_gpu(
-            gpu::GpuRefineCtx {
-                weights: &self.weights,
-                spec: &self.spec,
-                gpu_pipes: &mut self.gpu_pipes,
-                prev_mem_gpu: &mut self.prev_mem_gpu,
-            },
             gpu,
             encoder,
+            &pipes,
+            gpu::GpuSessionState {
+                weights: &self.weights,
+                spec: &self.spec,
+                prev_mem_gpu: &mut self.prev_mem_gpu,
+                prev_noise_gpu: &mut self.prev_noise_gpu,
+                cached_refs: self.cached_refs_gpu.as_ref(),
+            },
             frame,
             out_hdr,
         )
@@ -427,9 +548,9 @@ impl OpticalResidualSession for GlintSession {
                 volume_chw: ivol_chw.as_deref(),
                 sss_chw: isss_chw.as_deref(),
                 footage_chw: footage_chw.as_deref(),
-                footage_alpha: None,
+                footage_alpha: frame.footage_alpha,
                 mode: self.spec.mode,
-                direct_is_beauty: false,
+                direct_is_beauty: frame.base_is_beauty,
             },
             &gates,
         );
@@ -452,7 +573,9 @@ impl OpticalResidualSession for GlintSession {
                     let dark = l_init_chw[i] == 0.0
                         && l_init_chw[hw + i] == 0.0
                         && l_init_chw[2 * hw + i] == 0.0;
-                    let unobs = gates.prec[i] <= 0.0 && footage_chw.is_none();
+                    let filmed =
+                        footage_chw.is_some() && frame.footage_alpha.is_none_or(|fa| fa[i] > 0.0);
+                    let unobs = gates.prec[i] <= 0.0 && !filmed;
                     nmask[i] = no_surf && dark && unobs;
                 }
             }
@@ -537,11 +660,37 @@ impl OpticalResidualSession for GlintSession {
                     nfe: 0,
                     used_gpu: false,
                     zero_model_passthrough: true,
+                    guard_fallback: false,
                     pcg_iters: 0,
                     observed_pixels_locked: gates.hard_lock.iter().filter(|&&b| b).count() as u64,
                 },
             });
         }
+
+        // In harmonize mode (mode == 3), observed target includes added indirect light
+        // (matching Python `baseline.observed_with_light`).
+        let y_obs_harmonized: Option<Vec<f32>> = footage_chw.as_ref().map(|foot| {
+            let mut y = foot.clone();
+            if self.spec.mode == 3 {
+                for pass in [
+                    idiff_chw.as_deref(),
+                    ispec_chw.as_deref(),
+                    ivol_chw.as_deref(),
+                    isss_chw.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    for (dst, &v) in y.iter_mut().zip(pass.iter()) {
+                        *dst += clean_finite(v, 0.0, 1e4, -1e4);
+                    }
+                }
+                for v in &mut y {
+                    *v = v.max(0.0);
+                }
+            }
+            y
+        });
 
         let res = sample_ode_chw_cpu(
             &self.weights,
@@ -554,7 +703,7 @@ impl OpticalResidualSession for GlintSession {
                 canonical_xyz_chw: canon_chw.as_deref(),
                 entity_id: frame.entity_id,
                 paired_refs: &self.spec.paired_refs,
-                y_obs_linear_chw: footage_chw.as_deref(),
+                y_obs_linear_chw: y_obs_harmonized.as_deref(),
             },
             OdeSampleOptions {
                 mode_id: self.spec.mode as usize,
@@ -562,15 +711,19 @@ impl OpticalResidualSession for GlintSession {
                 noise_scale,
                 retract_steps: self.weights.cfg.gn_retract_steps,
                 y_obs_already_filtered: false,
-                direct_is_beauty: false,
+                direct_is_beauty: frame.base_is_beauty,
                 fixed_noise_chw: frame.fixed_noise.or(lagged_noise.as_deref()),
                 seed: frame_seed,
             },
         );
 
-        self.prev_mem_cpu = Some((frame.width, frame.height, res.next_mem_chw));
-        if let Some(rn) = res.used_raw_noise_chw {
-            self.prev_noise_cpu = Some((frame.width, frame.height, rn));
+        if res.guard_fallback {
+            self.reset_temporal_state();
+        } else {
+            self.prev_mem_cpu = Some((frame.width, frame.height, res.next_mem_chw));
+            if let Some(rn) = res.used_raw_noise_chw {
+                self.prev_noise_cpu = Some((frame.width, frame.height, rn));
+            }
         }
 
         Ok(OpticalFrameCpuOutput {
@@ -580,7 +733,8 @@ impl OpticalResidualSession for GlintSession {
             stats: OpticalFrameStats {
                 nfe: res.nfe,
                 used_gpu: false,
-                zero_model_passthrough: false,
+                zero_model_passthrough: res.guard_fallback,
+                guard_fallback: res.guard_fallback,
                 pcg_iters: res.pcg_iters,
                 observed_pixels_locked: res.observed_pixels_locked,
             },
@@ -591,5 +745,6 @@ impl OpticalResidualSession for GlintSession {
         self.prev_mem_cpu = None;
         self.prev_noise_cpu = None;
         self.prev_mem_gpu = None;
+        self.prev_noise_gpu = None;
     }
 }

@@ -31,7 +31,7 @@ pub enum EngineError {
     /// No model by this name is set up in the file the person sets models up in, `file`, where
     /// the models of `have` are: said with how one is, and with `note` where there is one.
     #[error(
-        "no model `{name}` is set up: {} {}. A model is reached by a provider named there under \"providers\": a server, `{{\"<name>\": {{\"url\": \"https://…\"}}}}`, or a program, `{{\"{}\": {{\"run\": [\"<program>\", \"{{request}}\"]}}}}`{}",
+        "no model `{name}` is set up: {} {}. A model is reached by a local command provider named there under \"providers\", `{{\"{}\": {{\"run\": [\"<program>\", \"{{request}}\"]}}}}` (embedded render and physics models run locally from `.kmdl` capsules under `~/.kerf/models/`){}",
         .file.display(),
         names_said(.have),
         // A program is one model by its provider's name, which holds no `/`.

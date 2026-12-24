@@ -273,6 +273,68 @@ impl kerf_world::backend::AovRenderBackend for WgpuAovRenderBackend {
         let (surface_aovs, packed_to_src) = rasterize_env_scene_aovs(req, Some(gpu));
         Some(shade_env_surface_aovs(req, &surface_aovs, &packed_to_src))
     }
+
+    fn refine_camera_aov(
+        &self,
+        glint_mode: &str,
+        frame: &mut kerf_world::env::CameraAovFrame,
+    ) -> Result<(), String> {
+        let mode = kerf_gpu::optical::OpticalMode::parse_str(glint_mode);
+        if mode.is_off() {
+            return Ok(());
+        }
+        let oracle = kerf_gpu::optical::resolve_optical_residual(&mode)?;
+        if !oracle.is_active() {
+            return Ok(());
+        }
+        let (w, h) = (frame.width, frame.height);
+        let n_px = (w as usize) * (h as usize);
+        if n_px == 0 || frame.rgb.len() != n_px * 3 {
+            return Ok(());
+        }
+        let spec = kerf_gpu::optical::OpticalSessionSpec {
+            width: w,
+            height: h,
+            ..Default::default()
+        };
+        let mut session = oracle
+            .open_session(kerf_gpu::shared(), &spec)
+            .map_err(|e| e.to_string())?;
+        let base_is_beauty = frame.direct_rgb.is_none() || !frame.has_decomposed_indirect();
+        let inputs = kerf_gpu::optical::OpticalFrameCpuInputs {
+            width: w,
+            height: h,
+            frame_index: 0,
+            is_cut_or_seek: true,
+            base_is_beauty,
+            base_rgb: frame.direct_radiance_slice(),
+            indirect_diffuse: frame.indirect_diffuse.as_deref(),
+            indirect_specular: frame.indirect_specular.as_deref(),
+            volume_radiance: frame.volume_radiance.as_deref(),
+            sss_radiance: frame.sss_radiance.as_deref(),
+            albedo: None,
+            normals_cam: (frame.normals_cam.len() == n_px * 3)
+                .then_some(frame.normals_cam.as_slice()),
+            depth: (frame.depth.len() == n_px).then_some(frame.depth.as_slice()),
+            pbr: frame.pbr.as_deref(),
+            motion_bwd: (frame.motion_bwd.len() == n_px * 2).then_some(frame.motion_bwd.as_slice()),
+            disocclusion: None,
+            canonical_xyz: (frame.canonical_xyz.len() == n_px * 3)
+                .then_some(frame.canonical_xyz.as_slice()),
+            entity_id: (frame.entity_id.len() == n_px).then_some(frame.entity_id.as_slice()),
+            footage_rgb: None,
+            footage_alpha: None,
+            precision: None,
+            anisotropy: None,
+            fixed_noise: None,
+            nfe_override: None,
+        };
+        let out = session.refine_cpu(&inputs).map_err(|e| e.to_string())?;
+        if out.hdr_rgb.len() == n_px * 3 {
+            frame.rgb = out.hdr_rgb;
+        }
+        Ok(())
+    }
 }
 
 /// Rasterize a Metric Y-Up [`kerf_world::backend::MeshAovSceneRequest`] into lossless

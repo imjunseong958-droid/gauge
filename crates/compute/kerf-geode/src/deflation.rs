@@ -748,8 +748,9 @@ pub(crate) fn eval_fm_warm_start_cpu(
     Some(Ok(u0))
 }
 
-/// Evaluate Transolver-3 tiled Physics-Token forward pass on `op` and build a smoothed,
-/// orthonormalized [`DeflationBasis`] with deterministic near-nullspace injection `v_null`.
+/// Evaluate Transolver-3 tiled Physics-Token forward pass on `op`, lift raw $V_\theta$ columns
+/// to FP64 with strict finiteness validation, and build a smoothed, orthonormalized
+/// [`DeflationBasis`] with deterministic near-nullspace injection `v_null`.
 pub(crate) fn build_fm_deflation_basis_cpu(
     fm: &GeodeFmWeights,
     op: &DimensionlessOperatorSpec,
@@ -757,6 +758,15 @@ pub(crate) fn build_fm_deflation_basis_cpu(
 ) -> SimSolveResult<DeflationBasis> {
     let feats_12 = op.extract_node_features_12();
     let raw_cols = forward_fm_raw_cpu(fm, &feats_12, op.n, op.axiom_mask);
+    if raw_cols
+        .iter()
+        .any(|col| col.iter().any(|v| !v.is_finite()))
+    {
+        return Err(kerf_sim::accel::SimSolveError::Backend(
+            "GEODE FM basis contains non-finite entries after FP64 lift; rejecting to ZeroModel"
+                .to_owned(),
+        ));
+    }
     DeflationBasis::from_raw_columns(
         op,
         &raw_cols,

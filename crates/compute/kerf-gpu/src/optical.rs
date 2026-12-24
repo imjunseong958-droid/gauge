@@ -10,6 +10,7 @@
 //!   is installed, [`ZeroModelOpticalResidual`] provides a deterministic zero-overhead identity
 //!   pass-through.
 
+pub use kerf_raster::zbuf::SurfaceCamera;
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::fmt;
@@ -183,6 +184,10 @@ pub struct OpticalFrameGpuInputs<'a> {
     pub height: u32,
     pub frame_index: u64,
     pub is_cut_or_seek: bool,
+    /// When `true`, `base_radiance` already contains combined direct + indirect beauty radiance
+    /// (e.g. `kerf-compose` beauty canvas) so decomposed indirect passes condition the network
+    /// without being double-counted into `L_init`.
+    pub base_is_beauty: bool,
     /// Premultiplied linear-light RGBA32Float working texture from `kerf-compose`.
     pub base_radiance: &'a wgpu::TextureView,
     /// Optional GPU decomposed radiance & surface AOV textures (`Rgba32Float`).
@@ -196,8 +201,23 @@ pub struct OpticalFrameGpuInputs<'a> {
     pub normals: Option<&'a wgpu::TextureView>,
     pub motion_bwd: Option<&'a wgpu::TextureView>,
     pub ids: Option<&'a wgpu::TextureView>,
+    /// Optional GPU observation / conditioning views (`Rgba32Float`):
+    /// `footage_rgb` (RGB linear radiance), `footage_alpha` (R coverage in `[0, 1]`),
+    /// `precision` (R observation precision $\Lambda$), `anisotropy` (RGB `[Gxx, Gxy, Gyy]`),
+    /// `disocclusion` (R in `[0, 1]`), and `canonical_xyz` (RGB rest-pose coordinates, `NaN` where invalid).
+    pub footage_rgb: Option<&'a wgpu::TextureView>,
+    pub footage_alpha: Option<&'a wgpu::TextureView>,
+    pub precision: Option<&'a wgpu::TextureView>,
+    pub anisotropy: Option<&'a wgpu::TextureView>,
+    pub disocclusion: Option<&'a wgpu::TextureView>,
+    pub canonical_xyz: Option<&'a wgpu::TextureView>,
+    /// Optional per-pixel entity IDs `[height * width]` when `surface_aovs` is absent.
+    pub entity_id: Option<&'a [u32]>,
     /// Optional GPU-resident banded visibility AOVs emitted by [`crate::Frame::vis_emit_aovs`].
     pub surface_aovs: Option<&'a crate::depth::SurfaceAovsOnGpu>,
+    /// Optional pre-generated unit Gaussian noise `[3 * height * width]` (CHW layout) for
+    /// deterministic parity testing.
+    pub fixed_noise: Option<&'a [f32]>,
     /// Optional per-frame NFE override (`1..=4`).
     pub nfe_override: Option<u32>,
 }
@@ -209,6 +229,9 @@ pub struct OpticalFrameCpuInputs<'a> {
     pub height: u32,
     pub frame_index: u64,
     pub is_cut_or_seek: bool,
+    /// When `true`, `base_rgb` already contains combined direct + indirect beauty radiance so
+    /// decomposed indirect passes condition the network without double-counting into `L_init`.
+    pub base_is_beauty: bool,
     /// Linear HDR RGB `[height * width * 3]` (direct or combined base radiance).
     pub base_rgb: &'a [f32],
     /// Optional decomposed linear RGB passes `[height * width * 3]` each.
@@ -230,9 +253,11 @@ pub struct OpticalFrameCpuInputs<'a> {
     /// Canonical rest-pose coordinates `[height * width * 3]` and entity IDs `[height * width]`.
     pub canonical_xyz: Option<&'a [f32]>,
     pub entity_id: Option<&'a [u32]>,
-    /// Observed footage RGB `[height * width * 3]`, observation precision `[height * width]`,
-    /// and Pullback Metric anisotropy `[Gxx, Gxy, Gyy]` `[height * width * 3]`.
+    /// Observed footage RGB `[height * width * 3]`, optional footage alpha `[height * width]`,
+    /// observation precision `[height * width]`, and Pullback Metric anisotropy `[Gxx, Gxy, Gyy]`
+    /// `[height * width * 3]`.
     pub footage_rgb: Option<&'a [f32]>,
+    pub footage_alpha: Option<&'a [f32]>,
     pub precision: Option<&'a [f32]>,
     pub anisotropy: Option<&'a [f32]>,
     /// Optional pre-generated unit Gaussian noise `[3 * height * width]` (CHW layout) for
@@ -248,6 +273,7 @@ pub struct OpticalFrameStats {
     pub nfe: u32,
     pub used_gpu: bool,
     pub zero_model_passthrough: bool,
+    pub guard_fallback: bool,
     pub pcg_iters: u32,
     pub observed_pixels_locked: u64,
 }
@@ -376,6 +402,7 @@ impl OpticalResidualSession for ZeroModelOpticalSession {
             nfe: 0,
             used_gpu: true,
             zero_model_passthrough: true,
+            guard_fallback: false,
             pcg_iters: 0,
             observed_pixels_locked: 0,
         })
@@ -402,6 +429,7 @@ impl OpticalResidualSession for ZeroModelOpticalSession {
                 nfe: 0,
                 used_gpu: false,
                 zero_model_passthrough: true,
+                guard_fallback: false,
                 pcg_iters: 0,
                 observed_pixels_locked: 0,
             },

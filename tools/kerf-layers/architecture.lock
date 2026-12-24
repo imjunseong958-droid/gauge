@@ -785,6 +785,7 @@ edge kerf-solve unheard -> transcription
 edge kerf-solve world_frames -> camera_track
 edge kerf-solve world_segment -> camera_track
 edge kerf-solve world_segment -> interior_flow
+edge kerf-world backend -> env
 edge kerf-world backend -> transport
 edge kerf-world backend -> volume
 edge kerf-world env -> backend
@@ -1025,7 +1026,10 @@ module crates/compute/kerf-geode/src/sgs.rs
 module crates/compute/kerf-geode/src/sgs/mori_zwanzig.rs
 module crates/compute/kerf-geode/src/weights.rs
 module crates/compute/kerf-glint/src/flow.rs
-module crates/compute/kerf-glint/src/flow/gpu.rs
+module crates/compute/kerf-glint/src/flow/gpu/cond.rs
+module crates/compute/kerf-glint/src/flow/gpu/mod.rs
+module crates/compute/kerf-glint/src/flow/gpu/nyquist.rs
+module crates/compute/kerf-glint/src/flow/gpu/refs.rs
 module crates/compute/kerf-glint/src/generated/mod.rs
 module crates/compute/kerf-glint/src/generated/schema.rs
 module crates/compute/kerf-glint/src/lib.rs
@@ -1367,6 +1371,7 @@ module crates/engine/kerf-compose/src/draw/ids.rs
 module crates/engine/kerf-compose/src/draw/kernel.rs lines=1670
 module crates/engine/kerf-compose/src/draw/kernel/transition.rs
 module crates/engine/kerf-compose/src/draw/output.rs
+module crates/engine/kerf-compose/src/draw/output/optical.rs
 module crates/engine/kerf-compose/src/draw/plan.rs
 module crates/engine/kerf-compose/src/draw/ready.rs
 module crates/engine/kerf-compose/src/draw/share.rs

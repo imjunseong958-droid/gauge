@@ -1,4 +1,52 @@
-// GLINT 1/4x CanonicalRefFusion (3D Euclidean RBF + Feature Cross-Attention).
+// GLINT 1/4x CanonicalRefFusion (Nearest-Neighbor Query Downsampler + 3D Euclidean RBF + Feature Cross-Attention).
+
+struct DownsampleQueryParams {
+    in_w: u32,
+    in_h: u32,
+    fw: u32,
+    fh: u32,
+    target_eid: u32,
+    has_entity_id: u32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> dqp: DownsampleQueryParams;
+@group(0) @binding(1) var<storage, read> full_xyz: array<f32>;
+@group(0) @binding(2) var<storage, read> full_ent: array<u32>;
+@group(0) @binding(3) var<storage, read_write> ds_xyz: array<f32>;
+@group(0) @binding(4) var<storage, read_write> ds_mask: array<u32>;
+
+fn is_fin_ref(v: f32) -> bool {
+    return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn downsample_canon_query(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= dqp.fw || gid.y >= dqp.fh) {
+        return;
+    }
+    let hw_in = dqp.in_w * dqp.in_h;
+    let fhw = dqp.fw * dqp.fh;
+    let dst = gid.y * dqp.fw + gid.x;
+    let sy = (gid.y * dqp.in_h) / max(dqp.fh, 1u);
+    let sx = (gid.x * dqp.in_w) / max(dqp.fw, 1u);
+    let src = sy * dqp.in_w + sx;
+
+    let x = full_xyz[src];
+    let y = full_xyz[hw_in + src];
+    let z = full_xyz[2u * hw_in + src];
+    let fin = is_fin_ref(x) && is_fin_ref(y) && is_fin_ref(z);
+    ds_xyz[dst] = select(0.0, x, fin);
+    ds_xyz[fhw + dst] = select(0.0, y, fin);
+    ds_xyz[2u * fhw + dst] = select(0.0, z, fin);
+
+    var ent_ok = true;
+    if (dqp.has_entity_id != 0u && dqp.target_eid > 0u) {
+        ent_ok = full_ent[src] == dqp.target_eid;
+    }
+    ds_mask[dst] = select(0u, 1u, fin && ent_ok);
+}
 
 struct RefParams {
     fh: u32,
@@ -8,7 +56,7 @@ struct RefParams {
     num_tokens: u32,
     inv_2sig2: f32,
     scale_qk: f32,
-    _pad: u32,
+    accumulate: u32,
 };
 
 @group(0) @binding(0) var<uniform> rp: RefParams;
@@ -28,8 +76,10 @@ fn canonical_ref_attend(@builtin(global_invocation_id) gid: vec3<u32>) {
     let fhw = rp.fh * rp.fw;
     let q_idx = gid.y * rp.fw + gid.x;
     if (q_mask[q_idx] == 0u || rp.num_tokens == 0u) {
-        for (var ch: u32 = 0u; ch < rp.feat_dim; ch = ch + 1u) {
-            fused_out[ch * fhw + q_idx] = 0.0;
+        if (rp.accumulate == 0u) {
+            for (var ch: u32 = 0u; ch < rp.feat_dim; ch = ch + 1u) {
+                fused_out[ch * fhw + q_idx] = 0.0;
+            }
         }
         return;
     }
@@ -96,6 +146,12 @@ fn canonical_ref_attend(@builtin(global_invocation_id) gid: vec3<u32>) {
                 acc = acc + w * v_tok[t * rp.feat_dim + ch];
             }
         }
-        fused_out[ch * fhw + q_idx] = geo_gate * acc;
+        let val = geo_gate * acc;
+        let out_idx = ch * fhw + q_idx;
+        if (rp.accumulate != 0u) {
+            fused_out[out_idx] = fused_out[out_idx] + val;
+        } else {
+            fused_out[out_idx] = val;
+        }
     }
 }

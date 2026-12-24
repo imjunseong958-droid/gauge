@@ -15,8 +15,8 @@ use kerf_geom::dec::{CellComplex, CochainGrade, CsrMatrix, HodgeStar};
 use super::atoms::{AtomCochainField, AtomDiracPort, AtomPortLaw, AtomPortLawKind, AtomStorage};
 use super::hodge::HodgeAuxPreconditioner;
 use crate::accel::{
-    assemble_spd_port_hamiltonian, solve_csr_pcg, solve_csr_pcg_certified, AmortizedDeflationCache,
-    AxiomMask, BnnDeflatedOperator, DeflationBasis, DimensionlessOperatorSpec, DiracSchurConfig,
+    assemble_spd_port_hamiltonian, solve_csr_pcg_certified, AmortizedDeflationCache, AxiomMask,
+    BnnDeflatedOperator, DeflationBasis, DimensionlessOperatorSpec, DiracSchurConfig,
     LanczosRitzCertificate, OwnedBnnDeflatedOperator, PhysicsAccelerator, SimSolveError,
     SimSolveResult, SkewDiracGmresResult, SkewDiracSolveConfig, SpdOperator, SubsystemDeflation,
 };
@@ -121,32 +121,15 @@ impl GenericLinearProblem {
         }
 
         let spec = self.to_dimensionless_spec()?;
-        let basis_opt = ctx
-            .cache
-            .get_or_build(&spec, ctx.accel, ctx.v_null)
-            .cloned();
-        let (iters, rel_res) = if let Some(ref basis) = basis_opt {
-            let bnn = BnnDeflatedOperator::new(&spec, basis, ctx.local_precond, true);
-            solve_csr_pcg(
-                &self.k_mat,
-                &eff_rhs,
-                u_out,
-                Some(&bnn),
-                Some(&self.free_mask),
-                ctx.tol,
-                ctx.max_iters,
-            )?
-        } else {
-            solve_csr_pcg(
-                &self.k_mat,
-                &eff_rhs,
-                u_out,
-                ctx.local_precond,
-                Some(&self.free_mask),
-                ctx.tol,
-                ctx.max_iters,
-            )?
-        };
+        let (iters, rel_res) = crate::accel::solve_csr_pcg_adelic_guarded(
+            &self.k_mat,
+            &eff_rhs,
+            u_out,
+            &spec,
+            ctx.accel,
+            ctx.cache,
+            (ctx.v_null, ctx.local_precond, ctx.tol, ctx.max_iters),
+        )?;
         for i in 0..n {
             if !self.free_mask[i] {
                 u_out[i] = u_pin[i];

@@ -230,6 +230,8 @@ pub struct UsdMesh {
     pub geo: GeoTable,
     pub subdivision_scheme: SubdivisionScheme,
     pub transform: UsdTransform,
+    /// Optional per-frame deforming vertex positions (`point3f[] points.timeSamples`).
+    pub points_time_samples: Vec<(f64, Vec<[f64; 3]>)>,
     /// Optional SdfPath to a `UsdShadeMaterial`, e.g. `"/World/Materials/Concrete"`.
     pub material_binding: Option<String>,
     /// Optional per-`prim_group` material bindings emitted on each `UsdGeomSubset`.
@@ -244,6 +246,7 @@ impl UsdMesh {
             geo,
             subdivision_scheme: SubdivisionScheme::None,
             transform: UsdTransform::Identity,
+            points_time_samples: Vec::new(),
             material_binding: None,
             subset_material_bindings: BTreeMap::new(),
         }
@@ -257,6 +260,8 @@ pub struct UsdCurves {
     pub geo: GeoTable,
     pub default_width: f64,
     pub transform: UsdTransform,
+    /// Optional per-frame deforming curve vertex positions (`point3f[] points.timeSamples`).
+    pub points_time_samples: Vec<(f64, Vec<[f64; 3]>)>,
     pub material_binding: Option<String>,
 }
 
@@ -267,6 +272,7 @@ impl UsdCurves {
             geo,
             default_width: 0.01,
             transform: UsdTransform::Identity,
+            points_time_samples: Vec::new(),
             material_binding: None,
         }
     }
@@ -937,6 +943,7 @@ fn write_mesh(out: &mut String, mesh: &UsdMesh, depth: usize) {
     out.push_str("point3f[] points = ");
     write_vec3_array(out, &geo.positions);
     out.push('\n');
+    write_points_time_samples(out, &mesh.points_time_samples, depth + 1);
 
     write_indent(out, depth + 1);
     let _ = writeln!(
@@ -1140,6 +1147,25 @@ fn write_mesh(out: &mut String, mesh: &UsdMesh, depth: usize) {
     out.push_str("}\n");
 }
 
+fn write_points_time_samples(out: &mut String, samples: &[(f64, Vec<[f64; 3]>)], depth: usize) {
+    if samples.is_empty() {
+        return;
+    }
+    write_indent(out, depth);
+    out.push_str("point3f[] points.timeSamples = {\n");
+    for (idx, (t, pts)) in samples.iter().enumerate() {
+        write_indent(out, depth + 1);
+        let _ = write!(out, "{}: ", fmt_f64(*t));
+        write_vec3_array(out, pts);
+        if idx + 1 < samples.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    write_indent(out, depth);
+    out.push_str("}\n");
+}
+
 fn write_curves(out: &mut String, curves: &UsdCurves, depth: usize) {
     let name = sanitize_ident(&curves.name);
     let geo = &curves.geo;
@@ -1224,6 +1250,7 @@ fn write_curves(out: &mut String, curves: &UsdCurves, depth: usize) {
     out.push_str("point3f[] points = ");
     write_vec3_array(out, &curve_points);
     out.push('\n');
+    write_points_time_samples(out, &curves.points_time_samples, depth + 1);
     write_indent(out, depth + 1);
     out.push_str("float[] widths = ");
     write_f64_array(out, &curve_widths);
@@ -1867,6 +1894,10 @@ fn parse_mesh_block(body: &str) -> Result<GeoTable, InterchangeError> {
                 pending_details.push((name, v));
             }
             pos += val_start + val_end_rel + meta_consumed;
+        } else if val_rest.starts_with('{') {
+            let rb = find_matching_delim(val_rest.as_bytes(), 0, b'{', b'}')
+                .ok_or_else(|| err_invalid(format!("unterminated block for `{attr_tok}`")))?;
+            pos += val_start + rb + 1;
         } else {
             let _ = line;
             pos += line_end.saturating_add(1);
@@ -1959,6 +1990,8 @@ pub struct UsdAnimatedMesh {
     pub geo: GeoTable,
     /// Ordered `(frame_time_code, row_vector_matrix4d)` keyframes (empty when static).
     pub time_samples: Vec<(f64, [[f64; 4]; 4])>,
+    /// Ordered `(frame_time_code, vertex_positions)` keyframes from `points.timeSamples`.
+    pub points_time_samples: Vec<(f64, Vec<[f64; 3]>)>,
 }
 
 /// Parsed `.usda` stage carrying stage frame rate and all static/animated meshes.
@@ -2097,12 +2130,20 @@ fn walk_usda_blocks(
                 } else {
                     own
                 };
+                let points_time_samples = match extract_brace_field(inner, "points.timeSamples") {
+                    Some(block) => parse_tuple_time_samples::<3>(block)?,
+                    None => Vec::new(),
+                };
                 out.push(UsdAnimatedMesh {
                     name: prim_name,
                     geo,
                     time_samples,
+                    points_time_samples,
                 });
-            } else if header.starts_with("def Xform ") || header.starts_with("def Scope ") {
+            } else if header.starts_with("def Xform ")
+                || header.starts_with("def Scope ")
+                || header.starts_with("def SkelRoot ")
+            {
                 let own = extract_block_time_samples(inner)?;
                 let next_samples = if own.is_empty() { inherited } else { &own };
                 walk_usda_blocks(inner, next_samples, out)?;
@@ -2531,5 +2572,45 @@ mod skel_tests {
         assert_eq!(rebuilt.joints.len(), 2);
         assert_eq!(rebuilt.joints[1].parent, Some(0));
         assert!((rebuilt.joints[1].rest_local.trans[1] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn usd_mesh_and_curves_points_time_samples_round_trip() {
+        let mut geo = GeoTable::new();
+        geo.add_point([0.0, 0.0, 0.0]).unwrap();
+        geo.add_point([1.0, 0.0, 0.0]).unwrap();
+        geo.add_point([0.0, 1.0, 0.0]).unwrap();
+        geo.add_polygon(&[0, 1, 2]).unwrap();
+        let mut mesh = UsdMesh::from_geo("DeformingCloth", geo.clone());
+        mesh.points_time_samples = vec![
+            (0.0, vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            (1.0, vec![[0.0, 0.1, 0.0], [1.0, 0.2, 0.0], [0.0, 1.3, 0.0]]),
+        ];
+
+        let mut rod_geo = GeoTable::new();
+        rod_geo.add_point([0.0, 0.0, 0.0]).unwrap();
+        rod_geo.add_point([0.0, 1.0, 0.0]).unwrap();
+        rod_geo.add_polyline(&[0, 1], false).unwrap();
+        let mut curves = UsdCurves::from_geo("DeformingRod", rod_geo);
+        curves.points_time_samples = vec![
+            (0.0, vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            (1.0, vec![[0.0, 0.0, 0.0], [0.25, 0.95, 0.0]]),
+        ];
+
+        let mut stage = UsdStage::new("World");
+        stage.fps = 60.0;
+        stage.children.push(UsdPrim::Mesh(mesh));
+        stage.children.push(UsdPrim::Curves(curves));
+
+        let text = write_usda(&stage);
+        assert!(text.contains("point3f[] points.timeSamples = {"));
+        assert!(text.contains("def BasisCurves \"DeformingRod\""));
+
+        let parsed = read_usda_animated(&text).unwrap();
+        assert_eq!(parsed.meshes.len(), 1);
+        assert_eq!(parsed.meshes[0].name, "DeformingCloth");
+        assert_eq!(parsed.meshes[0].geo.point_count(), 3);
+        assert_eq!(parsed.meshes[0].points_time_samples.len(), 2);
+        assert!((parsed.meshes[0].points_time_samples[1].1[2][1] - 1.3).abs() < 1e-6);
     }
 }

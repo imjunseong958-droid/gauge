@@ -36,6 +36,7 @@ _RELEVANT_ENV_KEYS = (
     "KERF_AGENT_RUN_SCRIPTS",
     "KERF_GENERATION",
     "KERF_GPU",
+    "KERF_PROJECT_DIR",
     "KERF_RUNTIME_DIR",
     "KERF_SECRETS",
     "KERFD_BIN",
@@ -527,6 +528,84 @@ class WorkerClient:
             req["base_dir"] = str(Path(base_dir).resolve())
         return self.call("world.bake", req)
 
+    def world_export_dataset(
+        self,
+        doc: str,
+        *,
+        out_dir: str | Path,
+        episodes: int = 16,
+        steps_per_episode: int = 16,
+        seed: int = 0,
+        sequence: str | None = None,
+        name: str | None = None,
+        metres_per_frame_height: float | None = None,
+        randomization: dict[str, Any] | None = None,
+        policy: dict[str, Any] | None = None,
+        write_exr: bool = False,
+        write_kpb2: bool = False,
+        write_foley_wav: bool = True,
+        geode: str = "auto",
+        glint: str = "off",
+        base_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {
+            "doc": str(doc),
+            "out_dir": str(Path(out_dir)),
+            "episodes": max(1, int(episodes)),
+            "steps_per_episode": max(1, int(steps_per_episode)),
+            "seed": int(seed),
+            "write_exr": bool(write_exr),
+            "write_kpb2": bool(write_kpb2),
+            "write_foley_wav": bool(write_foley_wav),
+            "geode": str(geode),
+            "glint": str(glint),
+        }
+        if sequence is not None:
+            req["sequence"] = str(sequence)
+        if name is not None:
+            req["name"] = str(name)
+        if metres_per_frame_height is not None:
+            req["metres_per_frame_height"] = float(metres_per_frame_height)
+        if randomization is not None:
+            req["randomization"] = dict(randomization)
+        if policy is not None:
+            req["policy"] = dict(policy)
+        if base_dir is not None:
+            req["base_dir"] = str(Path(base_dir).resolve())
+        return self.call("world.export_dataset", req)
+
+    def cli_exec(
+        self,
+        args: list[str],
+        *,
+        cwd: str | None = None,
+        stdin: str | None = None,
+    ) -> dict[str, Any]:
+        """Run a direct `kerf` CLI invocation in-process inside the single persistent worker."""
+        params: dict[str, Any] = {
+            "args": [str(a) for a in args],
+            "cwd": str(cwd) if cwd is not None else os.getcwd(),
+        }
+        if stdin is not None:
+            params["stdin"] = stdin
+        try:
+            return self.call("cli.exec", params)
+        except KerfError as exc:
+            # Older endpoints / external `kerf-mcp` socket servers may not expose `cli.exec`.
+            if exc.code in ("METHOD_NOT_FOUND", "UNKNOWN_METHOD"):
+                return {"unsupported": True}
+            raise
+
+    @property
+    def pid(self) -> int | None:
+        """OS PID of the running worker subprocess (or remote PID returned by `ping`)."""
+        if self._remote_pid is not None:
+            return self._remote_pid
+        transport = self._transport
+        if isinstance(transport, _StdioTransport) and transport._proc is not None:
+            return transport._proc.pid
+        return None
+
     def close(self) -> None:
         with self._lock:
             transport, self._transport = self._transport, None
@@ -613,13 +692,20 @@ class _WorkerRegistry:
             mtime = os.stat(exe).st_mtime_ns
         except OSError:
             mtime = 0
-        key = (target_dir, exe, mtime, kerfd_bin or "", _env_fingerprint())
+        env_fp = _env_fingerprint()
+        key = (target_dir, exe, mtime, kerfd_bin or "", env_fp)
 
         stale: list[WorkerClient] = []
         with self._lock:
             existing = self._stdio.get(key)
             if existing is not None:
                 return existing
+            if not match_dir:
+                # Reuse any already-registered stdio worker sharing the exact binary + env
+                # so `Project`, `World`, `Scene3D`, and `KerfEnv` share one single process.
+                for other_key, other_client in self._stdio.items():
+                    if other_key[1:] == key[1:]:
+                        return other_client
             # Evict stale workers for the same (project_dir, exe) whose env/binary changed.
             for other_key in [
                 k for k in self._stdio if k[0] == target_dir and k[1] == exe and k != key

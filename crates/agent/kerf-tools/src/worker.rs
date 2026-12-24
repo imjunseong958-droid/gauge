@@ -91,6 +91,7 @@ const CAPABILITIES: &[&str] = &[
     "env.vec_close",
     "world.optimize",
     "world.bake",
+    "world.export_dataset",
     "kerfd",
     "shutdown",
 ];
@@ -1010,6 +1011,7 @@ fn handle_method(
         }
         "world.optimize" => world_rpc::handle_world_optimize(router, params),
         "world.bake" => world_rpc::handle_world_bake(router, params),
+        "world.export_dataset" => world_rpc::handle_world_export_dataset(router, params),
         other => Err(McpError::new(
             McpCode::UnknownTool,
             format!(

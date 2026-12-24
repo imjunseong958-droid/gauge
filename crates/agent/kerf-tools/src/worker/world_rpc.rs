@@ -1,20 +1,19 @@
 //! Layer-1 `World` -> persistent worker RPC handlers:
 //! - `env.create_from_world`: lower `.kerf` `World` directly into a resident `SimEnv`
 //! - `env.vec_create_from_world`: lower `.kerf` `World` directly into a resident `VecSimEnv` (+ optional SHM)
-//! - `world.optimize`: run bi-level differentiable 4D inverse design on the warm worker
-//! - `world.bake`: step a `.kerf` `World` for `N` frames and export an animated OpenUSD `.usda` stage
+//! - `world.optimize`: run bi-level differentiable 4D inverse design + `ControlAnnotation`/acoustic adjoint optimization
+//! - `world.bake`: step a `.kerf` `World` for `N` frames and export an animated all-domain OpenUSD `.usda` stage
+//! - `world.export_dataset`: run Rayon-parallel headless batch rollouts with Flicks auto-annotations & `.kpb2`
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use kerf_engine::world::env::{
-    prop_shape_mesh, ActionMode, CameraAovFrame, DomainRandomizationSpec, EnvAction, EnvSpec,
-    SimEnv, VecSimEnv,
+    bake_sim_env_to_usd, export_dataset_batch_with_oracles, ActionMode, BatchPolicySpec,
+    CameraAovFrame, DatasetExportRequest, DomainRandomizationSpec, EnvSpec, SimEnv, VecSimEnv,
 };
-use kerf_engine::world::scene_glb::{run_scene_request, SceneRequest};
-use kerf_geom::sop::seed_box;
-use kerf_interchange::usd::{
-    sanitize_ident, write_usda, UpAxis, UsdMaterial, UsdMesh, UsdPrim, UsdStage, UsdTransform,
+use kerf_engine::world::scene_glb::{
+    run_control_annotation_optimize, run_scene_request, ControlAnnotationOptimizeRequest,
+    SceneRequest,
 };
 use kerf_model::world::{PhysicsDomainSpec, SpatialFrame, World};
 use kerf_model::Catalog;
@@ -194,6 +193,18 @@ fn parse_action_mode(val: Option<Value>) -> Result<Option<ActionMode>, McpError>
         )
     })?;
     Ok(Some(parsed))
+}
+
+fn parse_randomization(val: Option<Value>) -> Result<Option<DomainRandomizationSpec>, McpError> {
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v).map(Some).map_err(|e| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                format!("invalid randomization spec: {e}"),
+            )
+        }),
+    }
 }
 
 struct ResolvedEnvOracles {
@@ -601,18 +612,68 @@ pub(super) fn handle_world_optimize(
         req_obj.insert("usd_out".into(), json!(out));
     }
 
+    let mut control_report: Option<Value> = None;
+    let mut has_geom_target = params.contains_key("graph") || params.contains_key("wrangle");
     if let Some(tmap) = targets.as_object() {
+        let control_obj = tmap
+            .get("acoustic")
+            .or_else(|| tmap.get("control"))
+            .or_else(|| tmap.get("control_annotations"))
+            .and_then(Value::as_object);
+        let has_top_acoustic =
+            tmap.contains_key("target_waveform") || tmap.contains_key("target_spectrum");
+        if control_obj.is_some() || has_top_acoustic {
+            let src = control_obj.unwrap_or(tmap);
+            let mut cobj = src.clone();
+            cobj.entry("name".to_owned())
+                .or_insert_with(|| json!(parsed.name));
+            if let Some(ref dom) = domain_id {
+                cobj.entry("domain".to_owned())
+                    .or_insert_with(|| json!(dom));
+            }
+            cobj.entry("max_iters".to_owned())
+                .or_insert_with(|| json!(max_iters));
+            cobj.entry("grad_tol".to_owned())
+                .or_insert_with(|| json!(grad_tol));
+            cobj.entry("regularization".to_owned())
+                .or_insert_with(|| json!(regularization));
+            let ctrl_req: ControlAnnotationOptimizeRequest =
+                serde_json::from_value(Value::Object(cobj)).map_err(|e| {
+                    McpError::new(
+                        McpCode::InvalidArguments,
+                        format!("building control annotation optimize request: {e}"),
+                    )
+                })?;
+            let annotations = parsed
+                .world
+                .physics
+                .as_deref()
+                .map(|p| p.annotations.as_slice())
+                .unwrap_or(&[]);
+            let rep = run_control_annotation_optimize(annotations, &ctrl_req)
+                .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+            control_report = Some(serde_json::to_value(&rep).map_err(|e| {
+                McpError::new(
+                    McpCode::HandlerFailed,
+                    format!("serializing control optimize report: {e}"),
+                )
+            })?);
+        }
+
         if let Some(c) = tmap.get("target_centroid").or_else(|| tmap.get("centroid")) {
             req_obj.insert("target_centroid".into(), c.clone());
+            has_geom_target = true;
         }
         if let Some(r) = tmap
             .get("target_rms_extent")
             .or_else(|| tmap.get("rms_extent"))
         {
             req_obj.insert("target_rms_extent".into(), r.clone());
+            has_geom_target = true;
         }
         if let Some(lm) = tmap.get("landmarks") {
             req_obj.insert("landmarks".into(), lm.clone());
+            has_geom_target = true;
         }
         let mut phys_obj = tmap
             .get("physics")
@@ -623,7 +684,7 @@ pub(super) fn handle_world_optimize(
             || tmap.contains_key("anchor_stiffness")
             || tmap.contains_key("rollout_steps")
             || tmap.contains_key("contact_plane_y")
-            || parsed.world.physics.is_some();
+            || (parsed.world.physics.is_some() && (has_geom_target || control_report.is_none()));
         if has_phys_keys {
             if let Some(phys) = parsed.world.physics.as_deref() {
                 phys_obj
@@ -649,6 +710,7 @@ pub(super) fn handle_world_optimize(
             ] {
                 if let Some(v) = tmap.get(k) {
                     phys_obj.insert(k.to_owned(), v.clone());
+                    has_geom_target = true;
                 }
             }
             let regime_variant = match regime.trim().to_ascii_lowercase().as_str() {
@@ -664,6 +726,10 @@ pub(super) fn handle_world_optimize(
         }
     }
 
+    if !has_geom_target && let Some(ctrl_val) = control_report {
+        return Ok(ctrl_val);
+    }
+
     let scene_req: SceneRequest = serde_json::from_value(Value::Object(req_obj)).map_err(|e| {
         McpError::new(
             McpCode::InvalidArguments,
@@ -674,15 +740,26 @@ pub(super) fn handle_world_optimize(
     check_worker_write_paths(router, "world.optimize.out", &outputs)?;
     let raw = run_scene_request(&scene_req, &base_dir)
         .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
-    serde_json::from_str(&raw).map_err(|e| {
+    let mut report: Value = serde_json::from_str(&raw).map_err(|e| {
         McpError::new(
             McpCode::HandlerFailed,
             format!("parsing inverse_design report JSON: {e}"),
         )
-    })
+    })?;
+    if let Some(ctrl_val) = control_report
+        && let Some(obj) = report.as_object_mut()
+    {
+        obj.insert("used_acoustic_adjoint".to_owned(), json!(true));
+        if let Some(anns) = ctrl_val.get("optimized_annotations") {
+            obj.insert("optimized_annotations".to_owned(), anns.clone());
+        }
+        if let Some(ids) = ctrl_val.get("optimized_annotation_ids") {
+            obj.insert("optimized_annotation_ids".to_owned(), ids.clone());
+        }
+        obj.insert("control_optimization".to_owned(), ctrl_val);
+    }
+    Ok(report)
 }
-
-type MatrixTrack = Vec<(f64, [[f64; 4]; 4])>;
 
 pub(super) fn handle_world_bake(
     router: &KerfMcpRouter,
@@ -715,144 +792,202 @@ pub(super) fn handle_world_bake(
         &parsed.world,
         parsed.metres_per_frame_height,
     );
-    let fps = spec.fps.max(1.0);
-    let mut env =
-        SimEnv::new(spec).map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
-    let initial_obs = env
-        .reset(seed, None)
+    let report = bake_sim_env_to_usd(spec, frames, seed, resolved_out.as_deref())
         .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+    serde_json::to_value(&report).map_err(|e| {
+        McpError::new(
+            McpCode::HandlerFailed,
+            format!("serializing world_bake report: {e}"),
+        )
+    })
+}
 
-    let prop_count = env.props.len();
-    let link_count = initial_obs.link_poses.len();
-    let mut prop_samples: Vec<MatrixTrack> = vec![Vec::with_capacity(frames + 1); prop_count];
-    let mut link_samples: Vec<MatrixTrack> = vec![Vec::with_capacity(frames + 1); link_count];
-
-    let record_frame = |frame_idx: usize,
-                        env: &SimEnv,
-                        obs: &kerf_engine::world::env::EnvObservation,
-                        prop_samples: &mut [MatrixTrack],
-                        link_samples: &mut [MatrixTrack]| {
-        let tc = frame_idx as f64;
-        for (i, body) in env.props.iter().enumerate() {
-            if let Some(track) = prop_samples.get_mut(i) {
-                let q = body.pose.rot;
-                let mat = UsdTransform::matrix_from_se3(body.pose.trans, [q.x, q.y, q.z, q.w]);
-                track.push((tc, mat));
+fn check_dataset_output_dir(router: &KerfMcpRouter, out_dir: &Path) -> Result<(), McpError> {
+    if std::env::var_os(crate::ACTING_AS).is_some() {
+        return check_worker_write_paths(
+            router,
+            "world.export_dataset.out_dir",
+            std::slice::from_ref(&out_dir.to_path_buf()),
+        );
+    }
+    let resolved = kerf_paths::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
+    if resolved.join("project.kerf").is_file() {
+        return Err(McpError::new(
+            McpCode::InvalidArguments,
+            format!(
+                "`world.export_dataset.out_dir` cannot target a Kerf project root directly: {}",
+                resolved.display()
+            ),
+        ));
+    }
+    for anc in resolved.ancestors() {
+        if anc.join("project.kerf").is_file()
+            && let Ok(rel) = resolved.strip_prefix(anc)
+        {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if rel_str == ".kerf"
+                || (rel_str.starts_with(".kerf/") && !rel_str.starts_with(".kerf/cache/"))
+                || rel_str == "project.kerf"
+            {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    format!(
+                        "`world.export_dataset.out_dir` cannot write inside protected project path `{rel_str}`"
+                    ),
+                ));
             }
         }
-        for (i, lp) in obs.link_poses.iter().enumerate() {
-            if let Some(track) = link_samples.get_mut(i) {
-                let q = lp.quat_wxyz;
-                let mat = UsdTransform::matrix_from_se3(lp.pos, [q[1], q[2], q[3], q[0]]);
-                track.push((tc, mat));
-            }
-        }
-    };
-
-    record_frame(0, &env, &initial_obs, &mut prop_samples, &mut link_samples);
-
-    let mut min_y = f64::INFINITY;
-    let mut max_speed = 0.0f64;
-    let zero_action = EnvAction {
-        values: vec![0.0; env.articulation.q.len()],
-    };
-    for f in 1..=frames {
-        let step_res = env
-            .step(&zero_action)
-            .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
-        let obs = step_res.obs;
-        record_frame(f, &env, &obs, &mut prop_samples, &mut link_samples);
-        for body in &env.props {
-            min_y = min_y.min(body.pose.trans[1]);
-            let v = body.twist.v;
-            let spd = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-            max_speed = max_speed.max(spd);
-        }
-        for lp in &obs.link_poses {
-            min_y = min_y.min(lp.pos[1]);
-        }
     }
-    if !min_y.is_finite() {
-        min_y = 0.0;
-    }
+    Ok(())
+}
 
-    let mut stage = UsdStage::new(sanitize_ident(&parsed.name));
-    stage.up_axis = UpAxis::Y;
-    stage.meters_per_unit = 1.0;
-    stage.fps = fps;
-    stage.start_frame = Some(0.0);
-    stage.end_frame = Some(frames as f64);
-
-    for (idx, (prop_spec, samples)) in env.spec.props.iter().zip(prop_samples).enumerate() {
-        let geo = prop_shape_mesh(prop_spec.shape)
-            .map_err(|e| McpError::new(McpCode::HandlerFailed, format!("bake mesh: {e}")))?;
-
-        let mat_name = format!("Mat_{idx}_{}", sanitize_ident(&prop_spec.name));
-        let c = prop_spec.color;
-        stage.materials.push(UsdMaterial {
-            name: mat_name.clone(),
-            diffuse_color: c,
-            roughness: 0.45,
-            metallic: 0.0,
-            opacity: 1.0,
-            emissive_color: None,
-            ior: 1.5,
-        });
-        let mut mesh = UsdMesh::from_geo(sanitize_ident(&prop_spec.name), geo);
-        mesh.transform = UsdTransform::TimeSampledMatrices(samples);
-        mesh.material_binding = Some(stage.material_path(&mat_name));
-        stage.children.push(UsdPrim::Mesh(mesh));
-    }
-
-    for (idx, samples) in link_samples.into_iter().enumerate() {
-        let geo = seed_box([0.08, 0.08, 0.08], [1, 1, 1])
-            .map_err(|e| McpError::new(McpCode::HandlerFailed, format!("bake link mesh: {e}")))?;
-        let mut mesh = UsdMesh::from_geo(format!("Link_{idx}"), geo);
-        mesh.transform = UsdTransform::TimeSampledMatrices(samples);
-        stage.children.push(UsdPrim::Mesh(mesh));
-    }
-
-    let mut usd_bytes = 0usize;
-    let usd_out_str = if let Some(ref target) = resolved_out {
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                McpError::new(
-                    McpCode::HandlerFailed,
-                    format!("creating output directory {}: {e}", parent.display()),
-                )
-            })?;
-        }
-        let usda = write_usda(&stage);
-        usd_bytes = usda.len();
-        fs::write(target, usda).map_err(|e| {
+pub(super) fn handle_world_export_dataset(
+    router: &KerfMcpRouter,
+    mut params: Map<String, Value>,
+) -> Result<Value, McpError> {
+    let base_dir = params
+        .remove("baseDir")
+        .or_else(|| params.remove("base_dir"))
+        .and_then(|v| v.as_str().map(PathBuf::from))
+        .unwrap_or_else(|| router.directory().to_path_buf());
+    let parsed = parse_world_from_params(&mut params)?;
+    let out_dir = params
+        .remove("out_dir")
+        .or_else(|| params.remove("output_dir"))
+        .and_then(|v| v.as_str().map(PathBuf::from))
+        .ok_or_else(|| {
             McpError::new(
-                McpCode::HandlerFailed,
-                format!("writing USD bake {}: {e}", target.display()),
+                McpCode::InvalidArguments,
+                "world.export_dataset requires `out_dir`",
             )
         })?;
-        Some(target.to_string_lossy().into_owned())
+    let resolved_out = if out_dir.is_absolute() {
+        out_dir
     } else {
-        None
+        base_dir.join(out_dir)
     };
+    check_dataset_output_dir(router, &resolved_out)?;
 
-    let final_positions: Vec<[f64; 3]> = env.props.iter().map(|b| b.pose.trans).collect();
-    Ok(json!({
-        "solver": "world_bake",
-        "frames": frames,
-        "fps": fps,
-        "piece_count": prop_count + link_count,
-        "min_y": min_y,
-        "max_speed": max_speed,
-        "final_positions": final_positions,
-        "usd_out": usd_out_str,
-        "usd_bytes": usd_bytes,
-        "gpu_accelerated": false,
-        "foley_event_count": env.foley_events().len(),
-    }))
+    let episodes = params
+        .remove("episodes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(16)
+        .clamp(1, 10_000) as usize;
+    let steps_per_episode = params
+        .remove("steps_per_episode")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(16)
+        .clamp(1, 10_000) as usize;
+    let base_seed = params
+        .remove("seed")
+        .or_else(|| params.remove("base_seed"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let write_exr = params
+        .remove("write_exr")
+        .or_else(|| params.remove("render_aovs"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let write_kpb2 = params
+        .remove("write_kpb2")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let write_foley_wav = params
+        .remove("write_foley_wav")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let randomization = parse_randomization(params.remove("randomization"))?.unwrap_or_default();
+    let policy: BatchPolicySpec = match params.remove("policy") {
+        None | Some(Value::Null) => BatchPolicySpec::Zero,
+        Some(v) => serde_json::from_value(v).map_err(|e| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                format!("parsing `policy` for world.export_dataset: {e}"),
+            )
+        })?,
+    };
+    let oracles = resolve_env_oracles(&mut params)?;
+
+    let mut spec = EnvSpec::from_world(
+        parsed.name.clone(),
+        &parsed.world,
+        parsed.metres_per_frame_height,
+    );
+    spec.max_steps = steps_per_episode;
+    if write_kpb2 && spec.cameras.is_empty() {
+        // Ensure at least one default camera exists when `.kpb2` export is requested.
+        spec.cameras.push(kerf_engine::world::env::EnvCameraSpec {
+            name: "main_cam".to_owned(),
+            width: 64,
+            height: 36,
+            fov_y_deg: 45.0,
+            eye: [0.0, 1.5, 4.0],
+            target: [0.0, 0.5, 0.0],
+            mount_articulation: 0,
+            mount_link: None,
+            mount_offset: Default::default(),
+        });
+    }
+
+    let req = DatasetExportRequest {
+        env: spec,
+        randomization,
+        episodes,
+        steps_per_episode,
+        base_seed,
+        policy,
+        output_dir: resolved_out,
+        write_exr,
+        write_kpb2,
+        write_foley_wav,
+        holdout: None,
+    };
+    let report = export_dataset_batch_with_oracles(
+        &req,
+        &base_dir,
+        Some(oracles.physics_accelerator),
+        oracles.glint_mode,
+    )
+    .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+    let mut val = serde_json::to_value(&report).map_err(|e| {
+        McpError::new(
+            McpCode::HandlerFailed,
+            format!("serializing dataset export report: {e}"),
+        )
+    })?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("steps_per_episode".to_owned(), json!(steps_per_episode));
+        obj.insert(
+            "episodes_jsonl".to_owned(),
+            json!(report.episodes_meta_path.to_string_lossy()),
+        );
+        obj.insert(
+            "annotations_jsonl".to_owned(),
+            json!(report.annotations_meta_path.to_string_lossy()),
+        );
+        let all_kpb2: Vec<String> = report
+            .summaries
+            .iter()
+            .flat_map(|s| {
+                s.kpb2_paths
+                    .iter()
+                    .map(|rel| report.output_dir.join(rel).to_string_lossy().into_owned())
+            })
+            .collect();
+        if let Some(first) = all_kpb2.first() {
+            obj.insert("kpb2_path".to_owned(), json!(first));
+        }
+        obj.insert("kpb2_paths".to_owned(), json!(all_kpb2));
+        obj.insert("geode".to_owned(), oracles.geode_meta);
+        obj.insert("glint".to_owned(), oracles.glint_meta);
+    }
+    Ok(val)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::worker::{dispatch_json_line, WorkerConfig};
     use tempfile::TempDir;
@@ -1012,5 +1147,95 @@ sequence main rate=30 size=160x90
         assert!(usd_out.is_file());
         let text = fs::read_to_string(&usd_out).expect("read usda");
         assert!(text.contains("xformOp:transform.timeSamples"));
+        assert_eq!(bake_resp["result"]["domains_baked"]["rigids"], 1);
+
+        // 5. world.optimize -> ControlAnnotation + SymplecticModalAdjoint
+        let doc_with_ann = format!(
+            "{SAMPLE_WORLD_DOC}      annotate bow_opt domain=cello port=bow_contact t=0 dur=705600000 value=\"{{\\\"kind\\\":\\\"curve\\\",\\\"data\\\":[[0,[0.05,0.05]],[705600000,[0.05,0.05]]]}}\"\n"
+        );
+        let target_wave: Vec<f64> = (0..24)
+            .map(|n| {
+                let s = n as f64 / 23.0;
+                1e-4 * s * s
+            })
+            .collect();
+        let opt_ctrl = call(
+            &router,
+            &json!({
+                "id": 8,
+                "method": "world.optimize",
+                "params": {
+                    "doc": doc_with_ann,
+                    "domain": "cello",
+                    "targets": {
+                        "acoustic": {
+                            "port": "bow_contact",
+                            "modal_omega": [320.0, 740.0],
+                            "modal_sigma": [8.0, 14.0],
+                            "target_waveform": target_wave,
+                            "steps": 24,
+                            "sample_rate_hz": 48000.0
+                        }
+                    },
+                    "max_iters": 40
+                }
+            }),
+        );
+        assert_eq!(
+            opt_ctrl["ok"], true,
+            "world.optimize acoustic failed: {opt_ctrl}"
+        );
+        assert_eq!(opt_ctrl["result"]["used_acoustic_adjoint"], true);
+        assert!(
+            opt_ctrl["result"]["final_loss"].as_f64().unwrap()
+                < opt_ctrl["result"]["initial_loss"].as_f64().unwrap() * 1e-3,
+            "expected acoustic adjoint descent: {opt_ctrl}"
+        );
+        assert_eq!(
+            opt_ctrl["result"]["optimized_annotations"]
+                .as_array()
+                .map(|a| a.len()),
+            Some(1)
+        );
+
+        // 6. world.export_dataset -> Rayon-parallel batch + meta/annotations.jsonl + timestamp_flicks
+        let ds_dir = tmp.path().join("dataset_batch");
+        let ds_resp = call(
+            &router,
+            &json!({
+                "id": 9,
+                "method": "world.export_dataset",
+                "params": {
+                    "doc": doc_with_ann,
+                    "out_dir": ds_dir.to_string_lossy(),
+                    "episodes": 2,
+                    "steps_per_episode": 3,
+                    "seed": 7,
+                    "write_kpb2": false,
+                    "write_exr": false,
+                    "geode": "off",
+                    "glint": "off"
+                }
+            }),
+        );
+        assert_eq!(
+            ds_resp["ok"], true,
+            "world.export_dataset failed: {ds_resp}"
+        );
+        assert_eq!(ds_resp["result"]["episodes"], 2);
+        assert!(ds_dir.join("meta/episodes.jsonl").is_file());
+        assert!(ds_dir.join("meta/annotations.jsonl").is_file());
+        assert!(ds_dir.join("meta/annotations_schema.json").is_file());
+        let traj0 = fs::read_to_string(ds_dir.join("data/episode_000000.jsonl")).expect("traj0");
+        assert!(
+            traj0.contains("\"timestamp_flicks\""),
+            "expected timestamp_flicks in trajectory JSONL: {traj0}"
+        );
+        let ann_meta =
+            fs::read_to_string(ds_dir.join("meta/annotations.jsonl")).expect("annotations.jsonl");
+        assert!(
+            ann_meta.contains("\"bow_opt\""),
+            "expected user annotation in meta/annotations.jsonl: {ann_meta}"
+        );
     }
 }

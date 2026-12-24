@@ -2191,6 +2191,7 @@ class SimReport:
     usd_bytes: int = 0
     gpu_accelerated: bool = False
     foley_event_count: int = 0
+    domains_baked: dict[str, int] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -2200,6 +2201,12 @@ class SimReport:
             (float(p[0]), float(p[1]), float(p[2]))
             for p in (data.get("final_positions") or ())
             if len(p) == 3
+        )
+        raw_domains = data.get("domains_baked")
+        domains_baked = (
+            {str(k): int(v) for k, v in raw_domains.items()}
+            if isinstance(raw_domains, dict)
+            else {}
         )
         return cls(
             solver=str(data.get("solver", "world_bake")),
@@ -2213,6 +2220,7 @@ class SimReport:
             usd_bytes=int(data.get("usd_bytes", 0)),
             gpu_accelerated=bool(data.get("gpu_accelerated", False)),
             foley_event_count=int(data.get("foley_event_count", 0)),
+            domains_baked=domains_baked,
             raw=dict(data),
         )
 
@@ -2235,6 +2243,10 @@ class InverseDesignReport:
     saltation_events_applied: int = 0
     used_nilsas: bool = False
     nilsas_regime_used: str | None = None
+    used_acoustic_adjoint: bool = False
+    optimized_annotation_ids: tuple[str, ...] = ()
+    optimized_annotations: tuple[dict[str, Any], ...] = ()
+    control_optimization: dict[str, Any] | None = None
     final_centroid: tuple[float, float, float] = (0.0, 0.0, 0.0)
     final_rms_extent: tuple[float, float, float] = (0.0, 0.0, 0.0)
     usd_out: Path | None = None
@@ -2246,6 +2258,12 @@ class InverseDesignReport:
         c = data.get("final_centroid") or (0.0, 0.0, 0.0)
         e = data.get("final_rms_extent") or (0.0, 0.0, 0.0)
         usd_raw = data.get("usd_out")
+        ctrl_opt = data.get("control_optimization")
+        opt_anns = tuple(
+            dict(a)
+            for a in (data.get("optimized_annotations") or ())
+            if isinstance(a, dict)
+        )
         return cls(
             name=str(data.get("name", "inverse_design")),
             point_count=int(data.get("point_count", 0)),
@@ -2261,6 +2279,10 @@ class InverseDesignReport:
             saltation_events_applied=int(data.get("saltation_events_applied", 0)),
             used_nilsas=bool(data.get("used_nilsas", False)),
             nilsas_regime_used=str(data["nilsas_regime_used"]) if data.get("nilsas_regime_used") is not None else None,
+            used_acoustic_adjoint=bool(data.get("used_acoustic_adjoint", False)),
+            optimized_annotation_ids=tuple(str(s) for s in (data.get("optimized_annotation_ids") or ())),
+            optimized_annotations=opt_anns,
+            control_optimization=dict(ctrl_opt) if isinstance(ctrl_opt, dict) else None,
             final_centroid=(float(c[0]), float(c[1]), float(c[2])),
             final_rms_extent=(float(e[0]), float(e[1]), float(e[2])),
             usd_out=Path(usd_raw) if usd_raw else None,
@@ -4451,50 +4473,64 @@ class World:
         steps_per_episode: int = 16,
         seed: int = 0,
         randomization: Any = None,
+        policy: dict[str, Any] | None = None,
         write_kpb2: bool = False,
         render_aovs: bool = False,
+        write_exr: bool | None = None,
+        write_foley_wav: bool = True,
+        geode: str = "auto",
+        glint: str = "off",
+        sequence: str = "main",
     ) -> dict[str, Any]:
-        """Export deterministic episodes from this `World` (`episodes.jsonl` + optional `.kpb2`)."""
+        """Export deterministic episodes in parallel via Rust Rayon (`world.export_dataset` RPC).
+
+        Writes `meta/episodes.jsonl`, unified Flicks `meta/annotations.jsonl` +
+        `meta/annotations_schema.json`, per-episode `data/episode_*.jsonl` with
+        `timestamp_flicks`, and optional `.kpb2` / EXR / Foley WAV artifacts.
+        """
+        from . import _worker
+
         out_root = Path(out_dir).resolve()
         out_root.mkdir(parents=True, exist_ok=True)
-        jsonl_path = out_root / "episodes.jsonl"
         n_eps = max(1, int(episodes))
         n_steps = max(1, int(steps_per_episode))
 
-        with self.to_env(seed=seed, render_aovs=render_aovs) as env, jsonl_path.open(
-            "w", encoding="utf-8"
-        ) as fh:
-            for ep in range(n_eps):
-                ep_seed = int(seed) + ep
-                init_obs = env.reset(seed=ep_seed, randomization=randomization)
-                traj = []
-                zero_act = [0.0] * env.dof
-                for _ in range(n_steps):
-                    obs, metrics, done = env.step(zero_act)
-                    traj.append({"obs": obs, "metrics": metrics, "done": done})
-                    if done:
-                        break
-                rec = {
-                    "episode": ep,
-                    "seed": ep_seed,
-                    "initial_obs": init_obs,
-                    "steps": traj,
-                    "foley_event_count": len(env.foley_events()),
-                }
-                fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        rand_payload: dict[str, Any] | None = None
+        if randomization is not None:
+            if hasattr(randomization, "to_dict"):
+                rand_payload = randomization.to_dict()
+            elif isinstance(randomization, dict):
+                rand_payload = dict(randomization)
+            else:
+                raise TypeError(
+                    f"randomization must be a DomainRandomization or dict, got {type(randomization).__name__}"
+                )
 
-        report: dict[str, Any] = {
-            "output_dir": str(out_root),
-            "episodes": n_eps,
-            "steps_per_episode": n_steps,
-            "episodes_jsonl": str(jsonl_path),
-        }
-        if write_kpb2:
-            kpb2_path = out_root / "world.kpb2"
-            proj = self.to_project()
-            report["kpb2"] = proj.pack_kpb2(kpb2_path, frames=f"0..{min(4, self._dur_frames())}", cpu=True)
-            report["kpb2_path"] = str(kpb2_path)
-        return report
+        client = _worker.get_worker(
+            self.out_dir,
+            locate_kerf=_find_kerf_bin,
+            match_dir=False,
+        )
+        if client is None:
+            raise RuntimeError("World.export_dataset requires an available `kerf` worker binary")
+
+        eff_write_exr = bool(render_aovs) if write_exr is None else bool(write_exr)
+        return client.world_export_dataset(
+            self.to_kerf(sequence=sequence),
+            out_dir=out_root,
+            episodes=n_eps,
+            steps_per_episode=n_steps,
+            seed=int(seed),
+            sequence=sequence,
+            randomization=rand_payload,
+            policy=policy,
+            write_exr=eff_write_exr,
+            write_kpb2=bool(write_kpb2),
+            write_foley_wav=bool(write_foley_wav),
+            geode=str(geode),
+            glint=str(glint),
+            base_dir=out_root,
+        )
 
     # -- the world anchor ----------------------------------------------------------------------
 

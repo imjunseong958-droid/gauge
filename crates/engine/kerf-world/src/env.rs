@@ -17,9 +17,10 @@ mod kpb2_export;
 pub use from_world::{prop_shape_mesh, EnvArticulationSpec, PlaneColliderSpec};
 pub use holdout::EpisodeHoldoutSpec;
 pub use kpb2_export::{
-    encode_episode_kpb2, encode_episode_kpb2_with_holdout, export_dataset_batch,
-    run_real2sim_woodbury_update, BatchPolicySpec, DatasetExportReport, DatasetExportRequest,
-    EpisodeExportSummary,
+    bake_sim_env_to_usd, encode_episode_kpb2, encode_episode_kpb2_with_holdout,
+    export_dataset_batch, export_dataset_batch_with_oracles, run_real2sim_woodbury_update,
+    BatchPolicySpec, DatasetExportReport, DatasetExportRequest, EpisodeExportSummary,
+    WorldBakeDomainCounts, WorldBakeReport,
 };
 
 use kerf_color::Gamut;

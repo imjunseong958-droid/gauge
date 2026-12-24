@@ -500,7 +500,10 @@ impl Continua<'_> {
         for mpm_named in self.mpms {
             let ms = &mpm_named.domain;
             let eval = eval_geo_graph(&ms.graph).map_err(|e| {
-                EngineError::msg(format!("evaluating {whose} mpm `{}` geo: {e}", mpm_named.id))
+                EngineError::msg(format!(
+                    "evaluating {whose} mpm `{}` geo: {e}",
+                    mpm_named.id
+                ))
             })?;
             let mut mcfg = MpmConfig {
                 dims: ms.dims,

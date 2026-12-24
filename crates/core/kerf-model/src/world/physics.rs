@@ -244,10 +244,7 @@ impl PhysicsSystem {
                     if let Some(c) = cfl
                         && (!c.is_finite() || *c <= 0.0)
                     {
-                        issues.push((
-                            "world.physics.mpm",
-                            format!("mpm `{id}` requires cfl > 0"),
-                        ));
+                        issues.push(("world.physics.mpm", format!("mpm `{id}` requires cfl > 0")));
                     }
                 }
                 PhysicsDomainSpec::Fluid {

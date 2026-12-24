@@ -753,12 +753,15 @@ impl SimEnv {
 
     /// Construct a new closed-loop environment from `spec` (initialized with default seed `0`).
     pub fn new(spec: EnvSpec) -> Result<Self> {
-        let compile_opt = |code: Option<&str>| -> Result<Option<crate::sim_graph::CompiledFieldKernel>> {
-            match code.map(str::trim) {
-                Some(s) if !s.is_empty() => Ok(Some(crate::sim_graph::CompiledFieldKernel::compile(s)?)),
-                _ => Ok(None),
-            }
-        };
+        let compile_opt =
+            |code: Option<&str>| -> Result<Option<crate::sim_graph::CompiledFieldKernel>> {
+                match code.map(str::trim) {
+                    Some(s) if !s.is_empty() => {
+                        Ok(Some(crate::sim_graph::CompiledFieldKernel::compile(s)?))
+                    }
+                    _ => Ok(None),
+                }
+            };
         let field_kernel = compile_opt(spec.field_wrangle.as_deref())?;
         let mpm_field_kernels = spec
             .mpms
@@ -779,10 +782,14 @@ impl SimEnv {
         let primary_articulation_id = spec.articulations[0].id.clone();
         let (base_skeleton, rest_robot_geo) =
             from_world::load_articulation_template(&spec.articulations[0].domain)?;
-        let mut extra_base_skeletons = Vec::with_capacity(spec.articulations.len().saturating_sub(1));
-        let mut extra_rest_robot_geos = Vec::with_capacity(spec.articulations.len().saturating_sub(1));
-        let mut extra_articulations = Vec::with_capacity(spec.articulations.len().saturating_sub(1));
-        let mut extra_prev_link_poses = Vec::with_capacity(spec.articulations.len().saturating_sub(1));
+        let mut extra_base_skeletons =
+            Vec::with_capacity(spec.articulations.len().saturating_sub(1));
+        let mut extra_rest_robot_geos =
+            Vec::with_capacity(spec.articulations.len().saturating_sub(1));
+        let mut extra_articulations =
+            Vec::with_capacity(spec.articulations.len().saturating_sub(1));
+        let mut extra_prev_link_poses =
+            Vec::with_capacity(spec.articulations.len().saturating_sub(1));
         for art_named in spec.articulations.iter().skip(1) {
             let (sk, geo) = from_world::load_articulation_template(&art_named.domain)?;
             let n_l = sk.joints.len();
@@ -945,7 +952,11 @@ impl SimEnv {
             } else {
                 (p.mass * mass_scale).max(1e-4)
             };
-            let vel = if is_static { [0.0; 3] } else { p.initial_linear_vel };
+            let vel = if is_static {
+                [0.0; 3]
+            } else {
+                p.initial_linear_vel
+            };
             let mut body = match p.shape {
                 PropShapeSpec::Box { half_extents } => {
                     RigidBody::dynamic_box(pos, vel, half_extents, m)
@@ -1152,7 +1163,12 @@ impl SimEnv {
                         .and_then(|o| o.as_ref())
                         .or(field_kernel.as_ref())
                     {
-                        k.apply_to_fluid(&mut fluid_named.domain.grid, field_params, t_sec, dt as f32);
+                        k.apply_to_fluid(
+                            &mut fluid_named.domain.grid,
+                            field_params,
+                            t_sec,
+                            dt as f32,
+                        );
                     }
                 }
                 match world.step(dt) {
@@ -1179,7 +1195,11 @@ impl SimEnv {
                 }
             }
             for (fi, fw_named) in world.fractures.iter().enumerate() {
-                let prev = self.prev_fracture_break_counts.get(fi).copied().unwrap_or(0);
+                let prev = self
+                    .prev_fracture_break_counts
+                    .get(fi)
+                    .copied()
+                    .unwrap_or(0);
                 let total = fw_named.domain.break_events.len();
                 if total > prev {
                     new_break_events.extend_from_slice(&fw_named.domain.break_events[prev..total]);
@@ -1725,21 +1745,25 @@ impl SimEnv {
             });
         }
 
-        let fluid_volumes: Vec<(usize, kerf_geom::vdb::SparseVolume, kerf_geom::vdb::SparseVolume)> =
-            self.multiphysics
-                .as_ref()
-                .map(|mp| {
-                    mp.fluids
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(fi, f)| {
-                            let (rho, temp) = f.domain.grid.extract_sparse_volumes(1e-3);
-                            (rho.active_block_count() > 0 || temp.active_block_count() > 0)
-                                .then_some((fi, rho, temp))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+        let fluid_volumes: Vec<(
+            usize,
+            kerf_geom::vdb::SparseVolume,
+            kerf_geom::vdb::SparseVolume,
+        )> = self
+            .multiphysics
+            .as_ref()
+            .map(|mp| {
+                mp.fluids
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(fi, f)| {
+                        let (rho, temp) = f.domain.grid.extract_sparse_volumes(1e-3);
+                        (rho.active_block_count() > 0 || temp.active_block_count() > 0)
+                            .then_some((fi, rho, temp))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let mut frames = Vec::with_capacity(self.spec.cameras.len());
         for (ci, cam) in self.spec.cameras.iter().enumerate() {
@@ -2082,8 +2106,8 @@ impl SimEnv {
                     }
                 }
             }
-            let mpm_center_of_mass = (mpm_particle_count > 0)
-                .then(|| com_sum.map(|v| v / mpm_particle_count as f64));
+            let mpm_center_of_mass =
+                (mpm_particle_count > 0).then(|| com_sum.map(|v| v / mpm_particle_count as f64));
             let fluid_active_blocks = world
                 .fluids
                 .iter()

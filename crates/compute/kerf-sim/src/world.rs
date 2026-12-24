@@ -651,13 +651,13 @@ pub(crate) fn cup_sdf(p: [f64; 3], r_out: f64, r_in: f64, height: f64, bottom: f
     let half_h = 0.5 * height;
     let dy_out = (p[1] - half_h).abs() - half_h;
     let dr_out = r - r_out;
-    let d_out = (dr_out.max(0.0).powi(2) + dy_out.max(0.0).powi(2)).sqrt()
-        + dr_out.max(dy_out).min(0.0);
+    let d_out =
+        (dr_out.max(0.0).powi(2) + dy_out.max(0.0).powi(2)).sqrt() + dr_out.max(dy_out).min(0.0);
 
     let dr_in = r - r_in;
     let dy_in = bottom - p[1];
-    let d_cav = (dr_in.max(0.0).powi(2) + dy_in.max(0.0).powi(2)).sqrt()
-        + dr_in.max(dy_in).min(0.0);
+    let d_cav =
+        (dr_in.max(0.0).powi(2) + dy_in.max(0.0).powi(2)).sqrt() + dr_in.max(dy_in).min(0.0);
 
     d_out.max(-d_cav)
 }
@@ -688,4 +688,3 @@ pub(crate) fn cup_sdf_and_normal(
     };
     (d, n)
 }
-

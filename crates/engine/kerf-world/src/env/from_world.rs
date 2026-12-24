@@ -386,13 +386,13 @@ pub(super) fn append_articulation_mesh_soup(
             .and_then(|c| c.get(pt).copied())
             .unwrap_or(0)
             .max(0) as usize;
-        let p_prev =
-            if ji < cur_world.len() && ji < prev_link_poses.len() && ji < rest_world.len() {
-                let p_local = cur_world[ji].inverse().apply_point(p_cur);
-                prev_link_poses[ji].apply_point(p_local)
-            } else {
-                p_cur
-            };
+        let p_prev = if ji < cur_world.len() && ji < prev_link_poses.len() && ji < rest_world.len()
+        {
+            let p_local = cur_world[ji].inverse().apply_point(p_cur);
+            prev_link_poses[ji].apply_point(p_local)
+        } else {
+            p_cur
+        };
         soup.prev_positions.push(p_prev);
         soup.rest_positions
             .push(rest_geo.positions.get(pt).copied().unwrap_or(p_cur));
@@ -1944,8 +1944,14 @@ mod tests {
 
         // Verify ZERO fake lowering across every domain!
         assert_eq!(env.spec.props.len(), 2);
-        assert!(matches!(env.props[0].collider, kerf_sim::Collider::Capsule { .. }));
-        assert!(matches!(env.props[1].collider, kerf_sim::Collider::Cup { .. }));
+        assert!(matches!(
+            env.props[0].collider,
+            kerf_sim::Collider::Capsule { .. }
+        ));
+        assert!(matches!(
+            env.props[1].collider,
+            kerf_sim::Collider::Cup { .. }
+        ));
         assert!((env.props[0].twist.v[0] - 1.2).abs() < 1e-9);
         assert!((env.props[0].twist.omega[1] - 2.0).abs() < 1e-9);
         assert_eq!(env.spec.static_planes.len(), 1);
@@ -1979,20 +1985,42 @@ mod tests {
         // Step twice and confirm second articulation survives, all volumes & scene soup populate!
         let _ = env.step(&EnvAction::default()).unwrap();
         let _ = env.step(&EnvAction::default()).unwrap();
-        assert_eq!(env.extra_articulations.len(), 1, "2nd articulation must not be wiped!");
+        assert_eq!(
+            env.extra_articulations.len(),
+            1,
+            "2nd articulation must not be wiped!"
+        );
         assert!(env.extra_articulations[0].domain.q[0].is_finite());
 
         let soup = env.build_scene_soup().unwrap();
-        assert!(soup.tri_entity_ids.iter().any(|&id| (5000..6000).contains(&id)), "fracture shards in soup");
-        assert!(soup.tri_entity_ids.iter().any(|&id| (6000..7000).contains(&id)), "tet_fem in soup");
+        assert!(
+            soup.tri_entity_ids
+                .iter()
+                .any(|&id| (5000..6000).contains(&id)),
+            "fracture shards in soup"
+        );
+        assert!(
+            soup.tri_entity_ids
+                .iter()
+                .any(|&id| (6000..7000).contains(&id)),
+            "tet_fem in soup"
+        );
         assert!(soup.tri_entity_ids.contains(&7000), "cloth 0 in soup");
         assert!(soup.tri_entity_ids.contains(&7001), "cloth 1 in soup");
         assert!(soup.tri_entity_ids.contains(&7500), "rod 0 in soup");
         assert!(soup.tri_entity_ids.contains(&8000), "mpm 0 in soup");
 
         let (fluid_vols, mpm_vols) = env.extract_volume_fields();
-        assert_eq!(fluid_vols.len(), 2, "both active fluid volumes must be extracted");
-        assert_eq!(mpm_vols.len(), 1, "active MPM density volume must be extracted");
+        assert_eq!(
+            fluid_vols.len(),
+            2,
+            "both active fluid volumes must be extracted"
+        );
+        assert_eq!(
+            mpm_vols.len(),
+            1,
+            "active MPM density volume must be extracted"
+        );
     }
 
     #[test]

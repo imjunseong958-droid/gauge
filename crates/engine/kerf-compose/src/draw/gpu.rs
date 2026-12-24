@@ -316,6 +316,8 @@ impl Drawing {
         let mut canvas = self.gpu_draw_cached(&mut frame, 0, at, scale, None, None)?;
         if self.pass == Pass::Motion {
             canvas = frame.whole_or_nothing(canvas)?;
+        } else if self.pass == Pass::Picture {
+            canvas = self.refine_picture_gpu(&mut frame, canvas, at);
         }
         let hdr = self.hdr.as_ref().filter(|_| self.pass == Pass::Picture);
         let needs_stretch_grey = matches!(output, PassOutput::Grey16 | PassOutput::Grey10)
@@ -410,6 +412,8 @@ impl Drawing {
         let mut canvas = self.gpu_draw_cached(&mut frame, 0, at, scale, None, None)?;
         if self.pass == Pass::Motion {
             canvas = frame.whole_or_nothing(canvas)?;
+        } else if self.pass == Pass::Picture {
+            canvas = self.refine_picture_gpu(&mut frame, canvas, at);
         }
         let rgba = finish(frame, &canvas)?;
         Some(Frame {
@@ -601,6 +605,8 @@ impl Drawing {
                     return results;
                 };
                 canvas = cleaned;
+            } else if drawing.pass == Pass::Picture {
+                canvas = drawing.refine_picture_gpu(&mut frame, canvas, at);
             }
             let hdr = drawing
                 .hdr

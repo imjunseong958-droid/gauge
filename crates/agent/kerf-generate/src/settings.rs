@@ -1,30 +1,49 @@
-//! The file a person sets up the providers that reach their models in, `~/.kerf/generation.json`:
+//! The file a person sets up local command providers and embedded `.kmdl` model overrides in,
+//! `~/.kerf/generation.json`:
 //!
 //! ```json
-//! { "providers": {
-//!     "pod":    { "url": "https://example.trycloudflare.com", "protocol": "posterior-v2" },
-//!     "previs": { "run": ["vork", "render", "{ref}", "--out", "{out}"],
-//!                 "takes": { "reads": ["ref"] } } } }
+//! {
+//!   "providers": {
+//!     "previs": {
+//!       "run": ["vork", "render", "{ref}", "--out", "{out}"],
+//!       "takes": { "reads": ["ref"] }
+//!     }
+//!   },
+//!   "models": {
+//!     "geode": null,
+//!     "glint": null,
+//!     "zero_model": false
+//!   }
+//! }
 //! ```
 //!
-//! A provider with a `url` is a render model's server, spoken to in Posterior v2
-//! ([`crate::posterior`]), whether or not it says so as its `protocol`; one with a `run` is a
-//! program on the person's computer, which makes the files of `generate` steps and is one model
-//! by the provider's name ([`crate::command`]). No key is kept here: a server's key is in the
-//! system's keychain, as `generation/<provider>`.
+//! A provider with a `run` is a program on the person's computer, which makes the files of
+//! `generate` steps and is one model by the provider's name ([`crate::command`]).
 
-use kerf_generate_api::posterior::PROVIDER_PROTOCOL;
 use kerf_generate_api::{reads, ModelSpec};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::Path;
 
 use crate::command::{OUT, REQUEST};
 
+/// Local embedded `.kmdl` model preferences kept in `~/.kerf/generation.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalModelsSettings {
+    /// Optional custom path override to a local GEODE `.kmdl` physics accelerator capsule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geode: Option<String>,
+    /// Optional custom path override to a local GLINT `.kmdl` optical residual capsule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glint: Option<String>,
+    /// When true, prefer pure analytical ZeroModel (bypassing local learned `.kmdl` capsules).
+    #[serde(default)]
+    pub zero_model: bool,
+}
+
 /// What reaches a person's models, as the file says it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProviderSettings {
-    /// A render model's server that speaks Posterior v2, at `url`.
-    Endpoint { url: String },
     /// A program on the person's computer, and what it takes where that is said.
     Command {
         run: Vec<String>,
@@ -32,13 +51,12 @@ pub enum ProviderSettings {
     },
 }
 
-/// The `protocol` of the servers an older Kerf asked for files, which this one does not.
-const GENERATION_PROTOCOL: &str = "generation-v1";
-
-/// The file, read: each provider by its name, and the file as written, which a change keeps.
+/// The file, read: each provider by its name, optional local `.kmdl` overrides, and the file as
+/// written, which a change keeps.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     providers: Vec<(String, ProviderSettings)>,
+    models: LocalModelsSettings,
     written: Map<String, Value>,
 }
 
@@ -75,11 +93,20 @@ impl Settings {
             }
             Some(_) => {
                 return Err(
-                    "`providers` is not an object of providers by their names, such as {\"pod\": {\"url\": \"https://…\"}}".to_owned(),
+                    "`providers` is not an object of providers by their names, such as {\"previs\": {\"run\": [\"<program>\", \"{request}\"]}}".to_owned(),
                 );
             }
         }
-        Ok(Self { providers, written })
+        let models = match written.get("models") {
+            None | Some(Value::Null) => LocalModelsSettings::default(),
+            Some(said) => serde_json::from_value::<LocalModelsSettings>(said.clone())
+                .map_err(|error| format!("`models` is invalid: {error}"))?,
+        };
+        Ok(Self {
+            providers,
+            models,
+            written,
+        })
     }
 
     /// Each provider by its name, in the order the file names them.
@@ -89,41 +116,32 @@ impl Settings {
             .map(|(name, provider)| (name.as_str(), provider))
     }
 
-    /// Each render model's server, by its name, with its address.
-    pub fn posterior_providers(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.providers().filter_map(|(name, said)| match said {
-            ProviderSettings::Endpoint { url } => Some((name, url.as_str())),
-            ProviderSettings::Command { .. } => None,
-        })
+    /// Local `.kmdl` model overrides and ZeroModel toggle.
+    pub fn local_models(&self) -> &LocalModelsSettings {
+        &self.models
     }
 
-    /// Provider `name` set to a server at `url`, in place of any by that name.
-    pub fn set_endpoint(&mut self, name: &str, url: &str) -> Result<(), String> {
-        if !names_a_provider(name) {
-            return Err(format!(
-                "`{name}` cannot name a provider: letters, digits, `.`, `-` and `_`"
-            ));
-        }
-        let url = endpoint_url(url)?;
-        let named = self
-            .written
-            .entry("providers")
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !named.is_object() {
-            *named = Value::Object(Map::new());
-        }
-        let named = named.as_object_mut().expect("made an object above");
-        // A server keeps what else it says (its `protocol`, say); a program becomes a server.
-        let said = match named.remove(name) {
-            Some(Value::Object(mut said)) if !said.contains_key("run") => {
-                said.insert("url".to_owned(), Value::String(url));
-                Value::Object(said)
-            }
-            _ => serde_json::json!({ "url": url }),
+    /// Update local `.kmdl` model overrides and ZeroModel toggle, preserving all other keys.
+    pub fn set_local_models(&mut self, models: LocalModelsSettings) {
+        self.models = LocalModelsSettings {
+            geode: models
+                .geode
+                .map(|path| path.trim().to_owned())
+                .filter(|path| !path.is_empty()),
+            glint: models
+                .glint
+                .map(|path| path.trim().to_owned())
+                .filter(|path| !path.is_empty()),
+            zero_model: models.zero_model,
         };
-        named.insert(name.to_owned(), said);
-        *self = Self::parse(&Value::Object(self.written.clone()).to_string())?;
-        Ok(())
+        if self.models == LocalModelsSettings::default() {
+            self.written.remove("models");
+        } else {
+            self.written.insert(
+                "models".to_owned(),
+                serde_json::to_value(&self.models).expect("local models serialize"),
+            );
+        }
     }
 
     /// Provider `name` taken away; taking one that is not there leaves the file as it is.
@@ -151,33 +169,6 @@ impl Settings {
     }
 }
 
-/// A server's address as a provider holds it: `http` or `https`, with no `/` at its end.
-pub fn endpoint_url(url: &str) -> Result<String, String> {
-    let url = url.trim().trim_end_matches('/');
-    if !(url.starts_with("https://") || url.starts_with("http://"))
-        || url.contains(char::is_whitespace)
-    {
-        return Err(format!(
-            "`{url}` is not a server's address, such as https://example.trycloudflare.com"
-        ));
-    }
-    Ok(url.to_owned())
-}
-
-/// Whether a server's `protocol` is the one this Kerf speaks, said or not.
-fn speaks_posterior(said: &Value) -> Result<(), String> {
-    match said.get("protocol") {
-        None | Some(Value::Null) => Ok(()),
-        Some(Value::String(protocol)) if protocol == PROVIDER_PROTOCOL => Ok(()),
-        Some(Value::String(protocol)) if protocol == GENERATION_PROTOCOL => Err(format!(
-            "`protocol` is \"{GENERATION_PROTOCOL}\", which this Kerf speaks no more: a server speaks \"{PROVIDER_PROTOCOL}\", and what makes a file for a `generate` step is a program (`run`)"
-        )),
-        Some(other) => Err(format!(
-            "`protocol` is {other}, and a server speaks \"{PROVIDER_PROTOCOL}\""
-        )),
-    }
-}
-
 /// Provider `name` as the file says it in `said`.
 fn provider(name: &str, said: &Value) -> Result<ProviderSettings, String> {
     let wrong = |what: String| format!("provider `{name}`: {what}");
@@ -187,62 +178,51 @@ fn provider(name: &str, said: &Value) -> Result<ProviderSettings, String> {
         ));
     }
     let fields = said.as_object().ok_or_else(|| {
-        wrong("it is not an object, such as {\"url\": \"https://…\"} or {\"run\": [\"<program>\", \"{request}\"]}".to_owned())
+        wrong("it is not an object, such as {\"run\": [\"<program>\", \"{request}\"]}".to_owned())
     })?;
-    match (fields.get("url"), fields.get("run")) {
-        (Some(_), Some(_)) => Err(wrong(
-            "it has both a `url` and a `run`: a provider is a server or a program".to_owned(),
-        )),
-        (None, None) => Err(wrong(
-            "it has neither a `url`, a server's address, nor a `run`, a program and its arguments"
+    if fields.contains_key("url") {
+        return Err(wrong(
+            "remote HTTP `url` providers are no longer supported: render models run locally from `.kmdl` capsules (`~/.kerf/models/`), and `generate` steps use a local program (`run`)"
                 .to_owned(),
-        )),
-        (Some(url), None) => {
-            speaks_posterior(said).map_err(wrong)?;
-            let url = url
-                .as_str()
-                .ok_or_else(|| wrong("`url` is not text".to_owned()))?;
-            Ok(ProviderSettings::Endpoint {
-                url: endpoint_url(url).map_err(wrong)?,
-            })
-        }
-        (None, Some(run)) => {
-            if fields.get("protocol").is_some_and(|said| !said.is_null()) {
-                return Err(wrong(
-                    "a `protocol` is said of a server, and this is a program".to_owned(),
-                ));
-            }
-            let run: Vec<String> = serde_json::from_value(run.clone())
-                .ok()
-                .filter(|run: &Vec<String>| !run.is_empty())
-                .ok_or_else(|| {
-                    wrong("`run` is not a program and its arguments, as a list of words".to_owned())
-                })?;
-            if !run
-                .iter()
-                .any(|word| word.contains(REQUEST) || word.contains(OUT))
-            {
+        ));
+    }
+    let Some(run) = fields.get("run") else {
+        return Err(wrong(
+            "it has no `run`, a program and its arguments".to_owned(),
+        ));
+    };
+    if fields.get("protocol").is_some_and(|said| !said.is_null()) {
+        return Err(wrong(
+            "a `protocol` is not used by a local program (`run`)".to_owned(),
+        ));
+    }
+    let run: Vec<String> = serde_json::from_value(run.clone())
+        .ok()
+        .filter(|run: &Vec<String>| !run.is_empty())
+        .ok_or_else(|| {
+            wrong("`run` is not a program and its arguments, as a list of words".to_owned())
+        })?;
+    if !run
+        .iter()
+        .any(|word| word.contains(REQUEST) || word.contains(OUT))
+    {
+        return Err(wrong(format!(
+            "`run` names neither `{REQUEST}` nor `{OUT}`, so its program is never told what is asked or where its file goes"
+        )));
+    }
+    let takes = match fields.get("takes") {
+        None | Some(Value::Null) => None,
+        Some(takes) => {
+            let takes = ModelSpec::parse(takes).map_err(wrong)?;
+            if let Some(unknown) = takes.unknown_reads().first() {
                 return Err(wrong(format!(
-                    "`run` names neither `{REQUEST}` nor `{OUT}`, so its program is never told what is asked or where its file goes"
+                    "`reads` in `takes` names `{unknown}`, which a `generate` line never hands a model: it hands {}, {}, and a guide by what it is of, as `guide_depth`",
+                    reads::FILES.join(", "),
+                    reads::OTHERS.join(", "),
                 )));
             }
-            let takes = match fields.get("takes") {
-                None | Some(Value::Null) => None,
-                Some(takes) => {
-                    let takes = ModelSpec::parse(takes).map_err(wrong)?;
-                    // A person writes what their own program reads, so a name no line hands
-                    // a model is a slip to say now, not one a later Kerf hands.
-                    if let Some(unknown) = takes.unknown_reads().first() {
-                        return Err(wrong(format!(
-                            "`reads` in `takes` names `{unknown}`, which a `generate` line never hands a model: it hands {}, {}, and a guide by what it is of, as `guide_depth`",
-                            reads::FILES.join(", "),
-                            reads::OTHERS.join(", "),
-                        )));
-                    }
-                    Some(Box::new(takes))
-                }
-            };
-            Ok(ProviderSettings::Command { run, takes })
+            Some(Box::new(takes))
         }
-    }
+    };
+    Ok(ProviderSettings::Command { run, takes })
 }

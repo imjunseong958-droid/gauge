@@ -9,7 +9,7 @@
 //! `kerf reject` answer what an agent proposed, so a project is worked on
 //! from a terminal with no editor open. `kerf export` writes a sequence as a
 //! timeline file another editor opens, and says what the file leaves out.
-//! `kerf posterior` speaks to a render model's server in Posterior v2.
+//! `kerf posterior` packs and verifies offline Posterior v2 (`.kpb2`) files.
 
 mod acting;
 mod agent;
@@ -125,6 +125,12 @@ fn contract() -> serde_json::Value {
         "mcp": kerf_tools::docs::MCP_PROTOCOL_VERSION,
         "generation": kerf_generate::api::REQUEST_VERSION,
         "posterior": kerf_generate::api::posterior::POSTERIOR_VERSION,
+        "oracles": {
+            "physics": kerf_engine::physics_accelerator_manifest(),
+            "optical": kerf_engine::optical_residual_manifest(),
+            "defaultGeodeKmdl": kerf_engine::resolve_default_geode_kmdl(),
+            "defaultGlintKmdl": kerf_engine::resolve_default_glint_kmdl(),
+        },
         "schemas": [
             world_sheet::ANCHOR_SCHEMA,
             world_sheet::SCHEMA,
@@ -430,8 +436,8 @@ enum Command {
         #[command(subcommand)]
         action: CacheAction,
     },
-    /// Speak to a render model's server in Posterior v2: the contract this Kerf speaks, what a
-    /// provider of `generation.json` serves, a small scene run through it, and `.kpb2` files.
+    /// Offline Posterior v2 (`.kpb2`) container tools: print the contract, pack frames or a
+    /// multi-project dataset into `.kpb2`, and inspect/verify `.kpb2` files.
     Posterior {
         #[command(subcommand)]
         action: posterior::PosteriorAction,

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "What Kerf asks a model for a file, and Posterior v2: the one place Kerf and a render model's server read it from"
+description = "What Kerf asks a model for a file, and the offline Posterior v2 (.kpb2) container and tensor schema"
 
 [dependencies]
 # The names a `generate` line hands a model by are read with the line, in kerf-model.

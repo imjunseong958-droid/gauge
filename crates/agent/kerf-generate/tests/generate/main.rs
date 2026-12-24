@@ -2,5 +2,4 @@
 
 #[cfg(unix)]
 mod command;
-mod posterior;
 mod settings;

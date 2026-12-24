@@ -86,7 +86,7 @@ const PRODUCE: &[(&str, &str, &[&str], &[&str])] = &[
         "render",
         "render",
         &[
-            "quality", "codec", "name", "from", "to", "sequence", "proposal",
+            "quality", "codec", "name", "from", "to", "sequence", "proposal", "glint", "geode",
         ],
         &[],
     ),
@@ -641,21 +641,14 @@ impl KerfMcpRouter {
             extra.insert("cast".into(), listed);
         }
         if includes(StateSlice::Models) {
-            let mut render = Vec::new();
             let listed = match kerf_generate::Generator::load() {
                 Ok(models) => {
                     use kerf_engine::recipe::model::Generator as _;
-                    render = super::render_models_listed(models.settings());
                     json!(super::models_listed(models.catalog()))
                 }
                 Err(error) => json!({"error": error.to_string()}),
             };
             extra.insert("models".into(), listed);
-            // The servers of render models, which `models` has none of: there only where the
-            // person has set one up.
-            if !render.is_empty() {
-                extra.insert("renderModels".into(), json!(render));
-            }
         }
         if includes(StateSlice::ToMake) {
             extra.insert(

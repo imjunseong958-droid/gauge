@@ -14,6 +14,7 @@ kerf-gpu-cl = { path = "../kerf-gpu-cl" }
 kerf-raster = { path = "../kerf-raster" }
 pollster = "1.0"
 rayon.workspace = true
+serde = { workspace = true, features = ["derive"] }
 # `custom` is what lets kerf-gpu-cl hand wgpu a device of its own.
 wgpu = { workspace = true, features = ["wgsl", "custom"] }
 

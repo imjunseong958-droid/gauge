@@ -30,7 +30,7 @@ use gpui::{
 };
 use kerf_bridge::event::ListedModel;
 use kerf_bridge::{About, Command, CrashReports, Event};
-use kerf_generate::settings::{ProviderSettings, Settings as Generation};
+use kerf_generate::settings::{LocalModelsSettings, ProviderSettings, Settings as Generation};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -163,15 +163,13 @@ pub struct SettingsView {
     /// Settings ▸ Generation: the generation file as last read, or why it
     /// does not read.
     generation: Result<Generation, String>,
-    /// A server's name, address and API key, as typed.
-    server_name: Entity<TextInput>,
-    server_url: Entity<TextInput>,
-    server_key: Entity<TextInput>,
-    /// What checking or saving the server came to, and whether it failed.
-    server_status: Option<(SharedString, bool)>,
-    /// Asking the server which models it serves, dropped (and so let go)
-    /// with the answer.
-    checking: Option<Task<()>>,
+    /// Custom local `.kmdl` capsule overrides for GEODE and GLINT, as typed.
+    geode_path: Entity<TextInput>,
+    glint_path: Entity<TextInput>,
+    /// Pure analytical ZeroModel toggle (bypasses local learned `.kmdl` capsules).
+    zero_model: bool,
+    /// What saving or rescanning local `.kmdl` settings came to, and whether it failed.
+    kmdl_status: Option<(SharedString, bool)>,
     /// The project's `.kerf/mcp.json`, as edited here.
     servers: Entity<TextInput>,
     /// What loading or saving the servers came to, and whether it failed.
@@ -235,13 +233,26 @@ impl SettingsView {
             input.set_text(base_url_text, cx);
             input
         });
-        let server_name = cx.new(|cx| {
-            let mut input = TextInput::new(cx, "pod");
-            input.set_text("pod".to_owned(), cx);
+        let generation = Generation::read(&kerf_generate::Generator::default_file());
+        let saved_models = generation
+            .as_ref()
+            .map(|settings| settings.local_models().clone())
+            .unwrap_or_default();
+        let geode_path = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "Auto (~/.kerf/models/geode*.kmdl)");
+            if let Some(path) = saved_models.geode.clone() {
+                input.set_text(path, cx);
+            }
             input
         });
-        let server_url = cx.new(|cx| TextInput::new(cx, "https://….trycloudflare.com"));
-        let server_key = cx.new(|cx| TextInput::new(cx, "kg_…").secret());
+        let glint_path = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "Auto (~/.kerf/models/glint*.kmdl)");
+            if let Some(path) = saved_models.glint.clone() {
+                input.set_text(path, cx);
+            }
+            input
+        });
+        let zero_model = saved_models.zero_model;
         let (servers_text, servers_status) = project_servers(project.as_deref());
         let servers = cx.new(|cx| {
             // JSON, in mono: Return starts a line, ⌘↩ / Ctrl+Enter saves.
@@ -257,9 +268,8 @@ impl SettingsView {
             cx.subscribe_in(&key, window, Self::key_event),
             cx.subscribe_in(&base_url, window, Self::base_url_event),
             cx.subscribe_in(&servers, window, Self::servers_event),
-            cx.subscribe_in(&server_name, window, Self::server_event),
-            cx.subscribe_in(&server_url, window, Self::server_event),
-            cx.subscribe_in(&server_key, window, Self::server_event),
+            cx.subscribe_in(&geode_path, window, Self::kmdl_event),
+            cx.subscribe_in(&glint_path, window, Self::kmdl_event),
             cx.subscribe(&session, |this, _, event: &BridgeEvent, cx| {
                 this.bridge_event(&event.0, cx)
             }),
@@ -276,7 +286,7 @@ impl SettingsView {
                 cx.notify();
             }));
         }
-        for input in [&servers, &server_name, &server_url, &server_key] {
+        for input in [&servers, &geode_path, &glint_path] {
             let handle = input.read(cx).focus_handle(cx);
             subscriptions.push(cx.on_focus(&handle, window, |_, _, cx| cx.notify()));
             subscriptions.push(cx.on_blur(&handle, window, |_, _, cx| cx.notify()));
@@ -293,12 +303,11 @@ impl SettingsView {
             key_kept: key_text.trim().to_owned(),
             key_status: None,
             models: None,
-            generation: Generation::read(&kerf_generate::Generator::default_file()),
-            server_name,
-            server_url,
-            server_key,
-            server_status: None,
-            checking: None,
+            generation,
+            geode_path,
+            glint_path,
+            zero_model,
+            kmdl_status: None,
             servers,
             servers_status,
             client: McpClient::Cursor,
@@ -686,12 +695,22 @@ impl SettingsView {
     /// its providers reach.
     fn reload_generation(&mut self, cx: &mut Context<Self>) {
         self.generation = Generation::read(&kerf_generate::Generator::default_file());
+        if let Ok(settings) = &self.generation {
+            let local = settings.local_models();
+            self.zero_model = local.zero_model;
+            let geode = local.geode.clone().unwrap_or_default();
+            let glint = local.glint.clone().unwrap_or_default();
+            self.geode_path
+                .update(cx, |input, cx| input.set_text(geode, cx));
+            self.glint_path
+                .update(cx, |input, cx| input.set_text(glint, cx));
+        }
         self.session
             .update(cx, |session, _| session.ask_bridge(Command::Models));
         cx.notify();
     }
 
-    fn server_event(
+    fn kmdl_event(
         &mut self,
         _: &Entity<TextInput>,
         event: &InputEvent,
@@ -700,163 +719,185 @@ impl SettingsView {
     ) {
         match event {
             InputEvent::Changed => {}
-            InputEvent::Submit => self.save_server(cx),
+            InputEvent::Submit => self.save_local_models(cx),
             InputEvent::Cancel => self.dismiss(cx),
         }
     }
 
-    /// The server as typed: its name, its address as a provider holds it,
-    /// and its key (none where none is typed); or why it cannot be one.
-    fn server_typed(&self, cx: &Context<Self>) -> Result<(String, String, Option<String>), String> {
-        let name = self.server_name.read(cx).text().trim().to_owned();
-        if !kerf_generate::settings::names_a_provider(&name) {
-            return Err("A server's name is letters, digits, ., - and _".to_owned());
-        }
-        let url = kerf_generate::settings::endpoint_url(self.server_url.read(cx).text())?;
-        let key =
-            Some(self.server_key.read(cx).text().trim().to_owned()).filter(|key| !key.is_empty());
-        Ok((name, url, key))
+    fn set_zero_model(&mut self, enabled: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.zero_model = enabled;
+        self.save_local_models(cx);
     }
 
-    /// Asks the server typed which models it reaches, with the key typed, or
-    /// the one kept for it where none is: off the window's thread, as it may
-    /// take a few seconds.
-    fn check_server(&mut self, cx: &mut Context<Self>) {
-        let (name, url, key) = match self.server_typed(cx) {
-            Ok(typed) => typed,
-            Err(why) => {
-                self.server_status = Some((why.into(), true));
-                cx.notify();
-                return;
-            }
-        };
-        let key = key.or_else(|| {
-            self.session
-                .read(cx)
-                .kept_secret(&kerf_generate::secret_name(&name))
-        });
-        let Some(key) = key else {
-            self.server_status = Some((
-                "A render model's server is asked with its key: type one".into(),
-                true,
-            ));
-            cx.notify();
-            return;
-        };
-        // What the server says it serves, as `kerf posterior check` asks it.
-        let asked = cx.background_executor().spawn(async move {
-            kerf_generate::posterior::PosteriorClient::new(&name, &url, &key)
-                .capabilities()
-                .map(|serves| render_models_words(&serves))
-        });
-        self.checking = Some(cx.spawn(async move |this, cx| {
-            let answer = asked.await;
-            let _ = this.update(cx, |this, cx| {
-                this.server_status = Some(match answer {
-                    Ok(words) => (words.into(), false),
-                    Err(why) => (why.into(), true),
-                });
-                this.checking = None;
-                cx.notify();
-            });
-        }));
-        self.server_status = Some(("Checking…".into(), false));
-        cx.notify();
-    }
-
-    /// Writes the server typed into the generation file, in place of one by
-    /// its name, and keeps its key where a chat's is kept.
-    fn save_server(&mut self, cx: &mut Context<Self>) {
-        let (name, url, key) = match self.server_typed(cx) {
-            Ok(typed) => typed,
-            Err(why) => {
-                self.server_status = Some((why.into(), true));
-                cx.notify();
-                return;
-            }
-        };
-        let file = kerf_generate::Generator::default_file();
-        let written = Generation::read(&file).and_then(|mut settings| {
-            settings.set_endpoint(&name, &url)?;
-            settings
-                .write(&file)
-                .map_err(|error| format!("{} could not be written: {error}", home_relative(&file)))
-        });
-        if let Err(why) = written {
-            self.server_status = Some((why.into(), true));
-            cx.notify();
-            return;
-        }
-        let kept = match key {
-            Some(key) => self
-                .session
-                .update(cx, |session, _| {
-                    session.keep_secret(&kerf_generate::secret_name(&name), &key)
-                })
-                .map(Some),
-            None => Ok(None),
-        };
-        self.server_status = Some(match kept {
-            Ok(Some(editor_session::session::KeyKept::Keychain)) => {
-                (format!("Saved `{name}`, its key in the system keychain").into(), false)
-            }
-            Ok(Some(editor_session::session::KeyKept::SettingsFile)) => (
-                format!("Saved `{name}`, its key in Kerf's settings file: the system keychain cannot be reached here").into(),
-                false,
-            ),
-            Ok(None) => (format!("Saved `{name}`").into(), false),
-            Err(error) => (format!("Saved `{name}`, and not its key: {error}").into(), true),
-        });
-        self.server_key
-            .update(cx, |input, cx| input.set_text(String::new(), cx));
-        self.reload_generation(cx);
-    }
-
-    /// Puts server `name` in the fields, to be changed.
-    fn edit_server(&mut self, name: &str, url: &str, cx: &mut Context<Self>) {
-        self.server_name
-            .update(cx, |input, cx| input.set_text(name.to_owned(), cx));
-        self.server_url
-            .update(cx, |input, cx| input.set_text(url.to_owned(), cx));
-        self.server_key
-            .update(cx, |input, cx| input.set_text(String::new(), cx));
-        self.server_status = None;
-        cx.notify();
-    }
-
-    /// Takes server `name` out of the generation file, and forgets its key.
-    fn remove_server(&mut self, name: &str, cx: &mut Context<Self>) {
-        let file = kerf_generate::Generator::default_file();
-        let written = Generation::read(&file).and_then(|mut settings| {
-            settings.remove(name);
-            settings
-                .write(&file)
-                .map_err(|error| format!("{} could not be written: {error}", home_relative(&file)))
-        });
-        self.server_status = Some(match written {
-            Ok(()) => {
-                let forgot = self.session.update(cx, |session, _| {
-                    session.keep_secret(&kerf_generate::secret_name(name), "")
-                });
-                match forgot {
-                    Ok(_) => (format!("Removed `{name}` and its key").into(), false),
-                    Err(error) => (
-                        format!("Removed `{name}`, and not its key: {error}").into(),
+    /// Saves local `.kmdl` capsule overrides and ZeroModel preference to `generation.json`.
+    fn save_local_models(&mut self, cx: &mut Context<Self>) {
+        let geode = self.geode_path.read(cx).text().trim().to_owned();
+        let glint = self.glint_path.read(cx).text().trim().to_owned();
+        for (label, raw) in [("GEODE", &geode), ("GLINT", &glint)] {
+            if !raw.is_empty() {
+                let path = Path::new(raw);
+                if !path.is_file() {
+                    self.kmdl_status = Some((
+                        format!("{label} capsule not found: {}", path.display()).into(),
                         true,
-                    ),
+                    ));
+                    cx.notify();
+                    return;
                 }
             }
+        }
+        let local = LocalModelsSettings {
+            geode: (!geode.is_empty()).then_some(geode),
+            glint: (!glint.is_empty()).then_some(glint),
+            zero_model: self.zero_model,
+        };
+        let file = kerf_generate::Generator::default_file();
+        let written = Generation::read(&file).and_then(|mut settings| {
+            settings.set_local_models(local);
+            settings
+                .write(&file)
+                .map_err(|error| format!("{} could not be written: {error}", home_relative(&file)))
+        });
+        self.kmdl_status = Some(match written {
+            Ok(()) => ("Saved local model settings".into(), false),
             Err(why) => (why.into(), true),
         });
         self.reload_generation(cx);
+    }
+
+    /// Clears custom `.kmdl` overrides and restores automatic local discovery.
+    fn reset_local_models(&mut self, cx: &mut Context<Self>) {
+        self.zero_model = false;
+        self.geode_path
+            .update(cx, |input, cx| input.set_text(String::new(), cx));
+        self.glint_path
+            .update(cx, |input, cx| input.set_text(String::new(), cx));
+        self.save_local_models(cx);
     }
 
     fn generation_page(&self, window: &Window, cx: &Context<Self>) -> Vec<AnyElement> {
         let connected = self.session.read(cx).has_project();
         let file = kerf_generate::Generator::default_file();
         let exists = file.is_file();
-        // The providers the file sets up, each with what reaches it; a server
-        // can be put in the fields to change, or taken out.
+        let models_dir = kerf_paths::user_dir().map(|folder| folder.join("models"));
+        let discovered_geode = discover_local_kmdl(
+            "KERF_GEODE_KMDL",
+            models_dir.as_deref(),
+            &[
+                "geode.kmdl",
+                "geode_pro.kmdl",
+                "geode_core.kmdl",
+                "geode_spd_core.kmdl",
+                "geode_nano.kmdl",
+            ],
+        );
+        let discovered_glint = discover_local_kmdl(
+            "KERF_GLINT_KMDL",
+            models_dir.as_deref(),
+            &[
+                "glint.kmdl",
+                "glint_pro.kmdl",
+                "glint_core.kmdl",
+                "glint_nano.kmdl",
+            ],
+        );
+        let saved = self
+            .generation
+            .as_ref()
+            .map(|settings| settings.local_models().clone())
+            .unwrap_or_default();
+        let kmdl_row = |name: &'static str,
+                        override_path: Option<&str>,
+                        discovered: &LocalKmdlDiscovery,
+                        fallback_chip: &'static str,
+                        fallback_detail: &'static str| {
+            let (chip, detail) = if self.zero_model {
+                ("ZeroModel", "Analytical fallback enabled".to_owned())
+            } else if let Some(custom) = override_path.filter(|p| !p.is_empty()) {
+                let path = Path::new(custom);
+                let chip = if path.is_file() { "Custom" } else { "Missing" };
+                (chip, home_relative(path))
+            } else {
+                match discovered {
+                    LocalKmdlDiscovery::Found(path) => ("Installed", home_relative(path)),
+                    LocalKmdlDiscovery::DisabledByEnv => {
+                        ("ZeroModel", "Disabled by environment variable".to_owned())
+                    }
+                    LocalKmdlDiscovery::None => (fallback_chip, fallback_detail.to_owned()),
+                }
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(theme::space::S8))
+                .py(px(theme::space::S4))
+                .child(ui::label(name, text::BODY_NAME, theme::ink()))
+                .child(ui::chip(chip, theme::ink2()))
+                .child(div().flex_1().min_w_0().child(ui::label(
+                    detail,
+                    text::MONO_SMALL,
+                    theme::ink3(),
+                )))
+                .into_any_element()
+        };
+        let mut local_status: Vec<AnyElement> = vec![
+            kmdl_row(
+                "GEODE",
+                saved.geode.as_deref(),
+                &discovered_geode,
+                "Embedded",
+                "Built-in GEODE Nano physics accelerator",
+            ),
+            kmdl_row(
+                "GLINT",
+                saved.glint.as_deref(),
+                &discovered_glint,
+                "ZeroModel",
+                "Analytical optical pass-through (place glint.kmdl in models folder)",
+            ),
+        ];
+        if let Some(ref dir) = models_dir {
+            local_status.push(
+                ui::label(
+                    format!(
+                        "{}{}",
+                        home_relative(dir),
+                        if dir.is_dir() {
+                            ""
+                        } else {
+                            " (not created yet)"
+                        }
+                    ),
+                    text::MONO_SMALL,
+                    theme::ink3(),
+                )
+                .into_any_element(),
+            );
+        }
+        let models_buttons = {
+            let mut bar = div().flex().flex_none().gap(px(theme::space::S8));
+            if let Some(dir) = models_dir {
+                bar = bar.child(
+                    ui::button("settings-generation-models-dir", "Open Models Folder").on_click(
+                        move |_, _, cx| {
+                            if !dir.is_dir()
+                                && let Err(error) = std::fs::create_dir_all(&dir)
+                            {
+                                log::warn!(
+                                    "{}: the models folder could not be made: {error}",
+                                    dir.display()
+                                );
+                            }
+                            cx.open_with_system(&dir);
+                        },
+                    ),
+                );
+            }
+            bar.child(
+                ui::button("settings-generation-rescan", "Rescan")
+                    .on_click(cx.listener(|this, _, _, cx| this.reload_generation(cx))),
+            )
+        };
         let mut providers: Vec<AnyElement> = Vec::new();
         match &self.generation {
             Err(why) => providers.push(
@@ -869,19 +910,18 @@ impl SettingsView {
             ),
             Ok(settings) if settings.providers().next().is_none() => providers.push(
                 ui::label(
-                    "Nothing is set up yet: add a server below",
+                    "No local programs set up in generation.json",
                     text::CONTROL,
                     theme::ink3(),
                 )
                 .into_any_element(),
             ),
             Ok(settings) => {
-                for (index, (name, provider)) in settings.providers().enumerate() {
+                for (name, provider) in settings.providers() {
                     let (kind, what) = match provider {
-                        ProviderSettings::Endpoint { url } => ("Render model", url.clone()),
                         ProviderSettings::Command { run, .. } => ("Program", run.join(" ")),
                     };
-                    let mut line = div()
+                    let line = div()
                         .flex()
                         .items_center()
                         .gap(px(theme::space::S8))
@@ -889,29 +929,10 @@ impl SettingsView {
                         .child(ui::label(name.to_owned(), text::BODY_NAME, theme::ink()))
                         .child(ui::chip(kind, theme::ink2()))
                         .child(div().flex_1().min_w_0().child(ui::label(
-                            what.clone(),
+                            what,
                             text::MONO_SMALL,
                             theme::ink3(),
                         )));
-                    if let ProviderSettings::Endpoint { url } = provider {
-                        let (edited, url) = (name.to_owned(), url.clone());
-                        let removed = name.to_owned();
-                        line = line
-                            .child(
-                                ui::button(("settings-generation-edit", index), "Edit")
-                                    .ghost()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.edit_server(&edited, &url, cx)
-                                    })),
-                            )
-                            .child(
-                                ui::button(("settings-generation-remove", index), "Remove")
-                                    .ghost()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_server(&removed, cx)
-                                    })),
-                            );
-                    }
                     providers.push(line.into_any_element());
                 }
             }
@@ -935,8 +956,6 @@ impl SettingsView {
             .flex_none()
             .gap(px(theme::space::S8))
             .child(
-                // The file itself, in the app that opens it, to be edited;
-                // not there yet, its folder (made), to put it in.
                 ui::button("settings-generation-open", open_words).on_click(move |_, _, cx| {
                     let (_, opened) = generation_opener(&shown, shown.is_file());
                     if !shown.is_file()
@@ -967,7 +986,7 @@ impl SettingsView {
                 Vec::new(),
             )
         };
-        let status = self.server_status.clone().map(|(said, failed)| {
+        let status = self.kmdl_status.clone().map(|(said, failed)| {
             ui::label(
                 said,
                 text::CONTROL,
@@ -975,39 +994,60 @@ impl SettingsView {
             )
             .into_any_element()
         });
-        let server_buttons = div()
+        let kmdl_buttons = div()
             .flex()
             .flex_none()
             .gap(px(theme::space::S8))
             .child(
-                ui::button("settings-generation-check", "Check Connection")
-                    .disabled(self.checking.is_some())
-                    .on_click(cx.listener(|this, _, _, cx| this.check_server(cx))),
+                ui::button("settings-generation-reset", "Use Auto")
+                    .on_click(cx.listener(|this, _, _, cx| this.reset_local_models(cx))),
             )
             .child(
                 ui::button("settings-generation-save", "Save")
                     .primary()
-                    .on_click(cx.listener(|this, _, _, cx| this.save_server(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.save_local_models(cx))),
             );
         vec![group(vec![
             row(
-                "Providers",
-                Some("What reaches your shot models, from your generation file".into()),
-                Some(buttons.into_any_element()),
-                providers,
-            ),
-            text_row("Server name", "What Kerf calls it, where a command names one", &self.server_name),
-            text_row("Server URL", "A render model's server: it makes frames from what Kerf draws (Posterior v2)", &self.server_url),
-            text_row(
-                "API key",
-                "Kept in your system keychain; KERF_GENERATION_KEY is used when none is kept",
-                &self.server_key,
+                "Local .kmdl models",
+                Some("Embedded GEODE physics and GLINT optical capsules discovered locally; no network or API key".into()),
+                Some(models_buttons.into_any_element()),
+                local_status,
             ),
             row(
-                "Connection",
-                Some("Asks the server what it serves, with the key typed or the one kept".into()),
-                Some(server_buttons.into_any_element()),
+                "ZeroModel mode",
+                Some("Run pure analytical physics and optical rendering, bypassing local .kmdl capsules".into()),
+                Some(
+                    ui::switch(
+                        "settings-generation-zeromodel",
+                        self.zero_model,
+                        Self::chooser(cx, Self::set_zero_model),
+                    )
+                    .into_any_element(),
+                ),
+                Vec::new(),
+            ),
+            text_row(
+                "GEODE .kmdl path",
+                "Optional custom local GEODE capsule override (blank uses auto-discovery)",
+                &self.geode_path,
+            ),
+            text_row(
+                "GLINT .kmdl path",
+                "Optional custom local GLINT capsule override (blank uses auto-discovery)",
+                &self.glint_path,
+            ),
+            row(
+                "Model overrides",
+                Some("Save custom .kmdl paths or return to automatic discovery".into()),
+                Some(kmdl_buttons.into_any_element()),
                 status.into_iter().collect(),
+            ),
+            row(
+                "Local programs",
+                Some("Shot generation commands from your generation file".into()),
+                Some(buttons.into_any_element()),
+                providers,
             ),
             row(
                 "Models",
@@ -1018,12 +1058,6 @@ impl SettingsView {
                 }),
                 None,
                 self.models_listed(connected),
-            ),
-            row(
-                "Programs",
-                Some("A program on this computer is set up in the file: {\"<name>\": {\"run\": [\"<program>\", \"{request}\"], \"takes\": {…}}} under providers".into()),
-                None,
-                Vec::new(),
             ),
             row(
                 "Built in",
@@ -2480,35 +2514,43 @@ pub fn model_summary(model: &ListedModel) -> String {
     }
 }
 
-/// What Check Connection says of a render model's server that answered: its models, and how
-/// many frames each takes at once.
-pub fn render_models_words(serves: &kerf_generate::api::posterior::Capabilities) -> String {
-    let models: Vec<String> = serves
-        .models
-        .iter()
-        .map(|model| {
-            let chunks: Vec<String> = model
-                .supported_chunk_frames
-                .iter()
-                .map(u32::to_string)
-                .collect();
-            match chunks.as_slice() {
-                [] => model.name.clone(),
-                chunks => format!("{} ({} frames at once)", model.name, chunks.join(", ")),
-            }
-        })
-        .collect();
-    match models.as_slice() {
-        [] => format!(
-            "Connected: Posterior v{}, with no render model yet",
-            serves.posterior
-        ),
-        models => format!(
-            "Connected: Posterior v{}, rendering with {}",
-            serves.posterior,
-            models.join("; ")
-        ),
+enum LocalKmdlDiscovery {
+    Found(PathBuf),
+    DisabledByEnv,
+    None,
+}
+
+/// Auto-discover an installed local `.kmdl` capsule from `env_var` or `models_dir`.
+fn discover_local_kmdl(
+    env_var: &str,
+    models_dir: Option<&Path>,
+    candidates: &[&str],
+) -> LocalKmdlDiscovery {
+    if let Some(raw) = std::env::var_os(env_var) {
+        let text = raw.to_string_lossy();
+        let trimmed = text.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("false")
+        {
+            return LocalKmdlDiscovery::DisabledByEnv;
+        }
+        let path = PathBuf::from(trimmed);
+        if path.is_file() {
+            return LocalKmdlDiscovery::Found(path);
+        }
     }
+    if let Some(dir) = models_dir {
+        for name in candidates {
+            let path = dir.join(name);
+            if path.is_file() {
+                return LocalKmdlDiscovery::Found(path);
+            }
+        }
+    }
+    LocalKmdlDiscovery::None
 }
 
 /// The project's `.kerf/mcp.json` to edit, and what loading it came to.

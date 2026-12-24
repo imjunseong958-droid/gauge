@@ -3,11 +3,9 @@
 //! A `generate` step is asked as a [`GenerateRequest`], which a program on the person's own
 //! computer reads as a file, every file it names a path ([`REQUEST_FILE`]).
 //!
-//! A render model that makes frames as the engine draws them is spoken to in Posterior v2
-//! ([`posterior`]), under `/v2` of its server, with the person's key, `Authorization: Bearer
-//! <key>`; a request that is refused answers an [`ApiError`]. Its tensors travel in one
-//! container, live and in training files alike ([`kpb2`]), and a live session's frames are
-//! numbered, sent and handed back in order by one set of rules ([`session`]).
+//! A `.kpb2` packet carries a frame's photometric, geometric, and world-state tensors in one
+//! container ([`kpb2`], [`posterior`]) used for offline dataset packing, cross-time holdouts,
+//! and embedded local inference.
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -18,7 +16,6 @@ use std::fmt;
 pub mod host;
 pub mod kpb2;
 pub mod posterior;
-pub mod session;
 pub use host::{Catalog, CatalogModel, GenerateError, Generation, Generator, HostResult};
 
 /// The version a request says it is.
@@ -26,9 +23,6 @@ pub const REQUEST_VERSION: u32 = 1;
 
 /// The request's file, among what a take's steps made.
 pub const REQUEST_FILE: &str = "request.json";
-
-/// The header every request to a server carries the key in, as `Bearer <key>`.
-pub const AUTHORIZATION: &str = "Authorization";
 
 /// What a `generate` line hands a model, by the name the line hands it by: the files, and what a
 /// model reads beside them. A guide beside the first is `guide_<what it is of>`, as `guide_depth`;
@@ -426,10 +420,4 @@ impl<'de> Deserialize<'de> for ModelSpec {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Self::parse(&Value::deserialize(deserializer)?).map_err(D::Error::custom)
     }
-}
-
-/// What a request that is refused answers, with any status that is not a success.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApiError {
-    pub error: String,
 }

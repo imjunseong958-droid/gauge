@@ -150,7 +150,7 @@ class KpyEngineIntegrationTests(unittest.TestCase):
         kerf_bin = self._require_kerf()
         wire = kpy.posterior.contract(kerf_bin=kerf_bin)
         self.assertEqual(wire.get("posterior"), 2, wire)
-        self.assertEqual(wire.get("provider_protocol"), "posterior-v2", wire)
+        self.assertEqual(wire.get("container", {}).get("magic", {}).get("file"), "KPB2", wire)
 
         with tempfile.TemporaryDirectory(prefix="kpy_kpb2_") as tmp:
             proj = Project("KpyPosterior", dir=tmp, rate=24, size=(160, 90))

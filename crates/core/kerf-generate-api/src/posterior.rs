@@ -1,27 +1,14 @@
-//! Posterior v2: what Kerf hands a render model frame by frame, and what the model hands back.
-//! It names no model: whatever a model needs that is its own goes in an `extra` map, never in
-//! a field of its own here.
+//! Posterior v2 tensor and world-state schema for offline `.kpb2` packets and embedded optical
+//! inference. It names no model: whatever a model needs that is its own goes in an `extra` map,
+//! never in a field of its own here.
 //!
 //! A frame of the engine is one packet in three streams. Stream A is photometric, linear
 //! scene-referred HDR in `f16`; Stream B is geometry, correspondence and how well each pixel is
 //! known, raw physical values that never pass through 8-bit sRGB or an RGB VAE; Stream C is
 //! the frame's world as JSON ([`StreamC`]): camera, clock, lights, the entities in view, the
 //! sound under it, the paired references and the [`PosteriorPolicy`]. The tensors of A and B,
-//! and the training-only ones beside them, are one table, [`CATALOG`], that `GET
-//! /v2/capabilities`, a render model's server and `.kpb2` files all read: a tensor is the same
-//! dtype, channels and unit live and in a training file.
-//!
-//! | Method and path | What it does |
-//! |---|---|
-//! | `GET /v2/capabilities` | the models it serves, their modes, chunk sizes and tensors ([`Capabilities`]) |
-//! | `HEAD`, `PUT`, `GET /v2/slabs/{sha256}` | a slab by the SHA-256 of its bytes: sent once, then named |
-//! | `POST /v2/sessions` | a session for a model at a size ([`SessionOpen`]); answers [`SessionOpened`] |
-//! | `POST /v2/sessions/{id}/stream` | one or more request frames in, as many response frames out ([`crate::kpb2`]) |
-//! | `DELETE /v2/sessions/{id}` | the session closed ([`SessionClosed`]) |
-//! | `POST /v2/posterior` | a `.kpb2` file in, a `.kpb2` file of what the model made out |
-//!
-//! Every request carries `Authorization: Bearer <key>` and `X-Kerf-Posterior-Version: 2`
-//! ([`VERSION_HEADER`]); a refusal answers a [`crate::ApiError`].
+//! and the training-only ones beside them, are one table, [`CATALOG`], that `.kpb2` files and
+//! local render models read.
 //!
 //! Coordinates are Kerf's: a right-handed world in metres, a camera looking down its `+Z` with
 //! `+X` right and `+Y` down (as `kerf_geom::Se3::look_at` builds it), rotations as unit
@@ -31,50 +18,8 @@ use crate::Sha256;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// The version of this protocol: what `X-Kerf-Posterior-Version` says and
-/// [`Capabilities::posterior`] answers. One of another is refused, not misread.
+/// The Posterior v2 container and tensor schema version.
 pub const POSTERIOR_VERSION: u32 = 2;
-
-/// The header every request and answer of this protocol carries its version in.
-pub const VERSION_HEADER: &str = "X-Kerf-Posterior-Version";
-
-/// The content type of a body of frames ([`crate::kpb2::Kind::Request`] or
-/// [`crate::kpb2::Kind::Response`]).
-pub const FRAMES_CONTENT_TYPE: &str = "application/x-kerf-posterior-frames";
-
-/// The content type of a `.kpb2` file.
-pub const KPB2_CONTENT_TYPE: &str = "application/x-kerf-kpb2";
-
-/// The `provider.protocol` of `~/.kerf/generation.json` that says a server speaks this
-/// protocol.
-pub const PROVIDER_PROTOCOL: &str = "posterior-v2";
-
-/// The paths of this protocol, each under `/v2`.
-pub mod path {
-    use crate::Sha256;
-
-    /// `GET`: what the server serves ([`super::Capabilities`]).
-    pub const CAPABILITIES: &str = "/v2/capabilities";
-    /// `POST`: a session opened.
-    pub const SESSIONS: &str = "/v2/sessions";
-    /// `POST`: a `.kpb2` file in, a `.kpb2` file out.
-    pub const POSTERIOR: &str = "/v2/posterior";
-
-    /// `HEAD`, `PUT` and `GET`: the slab of this SHA-256.
-    pub fn slab(sha256: &Sha256) -> String {
-        format!("/v2/slabs/{sha256}")
-    }
-
-    /// `DELETE`: session `id` closed.
-    pub fn session(id: &str) -> String {
-        format!("{SESSIONS}/{id}")
-    }
-
-    /// `POST`: frames of session `id`.
-    pub fn stream(id: &str) -> String {
-        format!("{SESSIONS}/{id}/stream")
-    }
-}
 
 /// How a tensor's numbers are stored: little-endian, each element this many bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -89,7 +34,7 @@ pub enum Dtype {
 }
 
 impl Dtype {
-    /// Every dtype, in the order [`Capabilities::dtypes`] lists them.
+    /// Every dtype, in canonical catalog order.
     pub const ALL: [Dtype; 6] = [
         Dtype::F16,
         Dtype::F32,
@@ -466,230 +411,35 @@ pub struct StreamC {
     pub extra: Map<String, Value>,
 }
 
-/// One model a server serves, and what it takes.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ModelCapabilities {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub about: Option<String>,
-    pub modes: Vec<Mode>,
-    /// The frames one stream request may carry at once: 1 for a drag, more to look ahead
-    /// while a timeline plays.
-    pub supported_chunk_frames: Vec<u32>,
-    #[serde(default)]
-    pub supports_two_stage_switch: bool,
-    /// The largest width and height it makes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_size: Option<[u32; 2]>,
-    /// The tensors of Streams A and B it cannot do without.
-    pub required: Vec<String>,
-    /// Those it reads where they are sent.
-    #[serde(default)]
-    pub optional: Vec<String>,
-    /// The tensors it hands back.
-    pub outputs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
-    pub extra: Map<String, Value>,
-}
-
-/// A tensor as a server says it reads it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TensorDecl {
-    pub name: String,
-    pub stream: StreamKind,
-    pub dtype: Dtype,
-    pub channels: u32,
-}
-
-impl From<&TensorSpec> for TensorDecl {
-    fn from(spec: &TensorSpec) -> Self {
-        TensorDecl {
-            name: spec.name.to_owned(),
-            stream: spec.stream,
-            dtype: spec.dtype,
-            channels: spec.channels,
-        }
-    }
-}
-
-/// The transports of a session's frames and a file, as [`Capabilities::transports`] names
-/// them.
-pub mod transport {
-    /// Slabs by `HEAD`, `PUT` and `GET /v2/slabs/{sha256}`.
-    pub const HTTP_SLAB: &str = "http_slab";
-    /// A session's frames, one `POST /v2/sessions/{id}/stream` a chunk on a kept-alive
-    /// connection, its frames back in the answer.
-    pub const HTTP_FRAMES: &str = "http_frames";
-    /// A `.kpb2` file by `POST /v2/posterior`.
-    pub const HTTP_BUNDLE: &str = "http_bundle";
-    /// A session's frames as WebSocket binary messages, one frame each. Named for a later
-    /// server; the frames are the same.
-    pub const WS_STREAM: &str = "ws_stream";
-    /// A `.kpb2` file on a disk both can read, named by its path.
-    pub const MMAP_LOCAL: &str = "mmap_local";
-}
-
-/// What `GET /v2/capabilities` answers.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Capabilities {
-    /// The version of this protocol it speaks.
-    pub posterior: u32,
-    pub models: Vec<ModelCapabilities>,
-    /// Every tensor it knows, as it reads them.
-    pub tensors: Vec<TensorDecl>,
-    pub dtypes: Vec<Dtype>,
-    pub transports: Vec<String>,
-    /// What it can hand back: `kpb2_tensor`, and for a later server `hdr_frame`, `mp4` or
-    /// `png`.
-    pub output_formats: Vec<String>,
-    /// The most bytes one stream request may be.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_request_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
-    pub extra: Map<String, Value>,
-}
-
-impl Capabilities {
-    /// The model of `name`.
-    pub fn model(&self, name: &str) -> Option<&ModelCapabilities> {
-        self.models.iter().find(|model| model.name == name)
-    }
-
-    /// What Kerf and the server read differently, each in a sentence: a version not this
-    /// one, a tensor of the catalog the server says another way, a model that asks for a
-    /// tensor no one names. None is a server Kerf can speak to.
-    pub fn disagreements(&self) -> Vec<String> {
-        let mut said = Vec::new();
-        if self.posterior != POSTERIOR_VERSION {
-            said.push(format!(
-                "it speaks Posterior v{} and this Kerf speaks v{POSTERIOR_VERSION}",
-                self.posterior
-            ));
-        }
-        for declared in &self.tensors {
-            if let Some(spec) = tensor_spec(&declared.name)
-                && (spec.dtype != declared.dtype
-                    || spec.channels != declared.channels
-                    || spec.stream != declared.stream)
-            {
-                said.push(format!(
-                    "it reads `{}` as {}×{} of {:?}, and Kerf sends it as {}×{} of {:?}",
-                    declared.name,
-                    declared.dtype.name(),
-                    declared.channels,
-                    declared.stream,
-                    spec.dtype.name(),
-                    spec.channels,
-                    spec.stream
-                ));
-            }
-        }
-        for model in &self.models {
-            for name in model.required.iter().chain(&model.optional) {
-                let known = tensor_spec(name).is_some()
-                    || self.tensors.iter().any(|declared| &declared.name == name);
-                if !known {
-                    said.push(format!(
-                        "model `{}` reads `{name}`, which neither Kerf nor the server says what it is",
-                        model.name
-                    ));
-                }
-            }
-        }
-        said
-    }
-}
-
-/// What `POST /v2/sessions` is sent.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SessionOpen {
-    pub model: String,
-    /// Width and height of every frame's tensors.
-    pub size: [u32; 2],
-    /// The most frames one stream request carries.
-    pub chunk_frames: u32,
-    /// Words that hold for the whole session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<String>,
-    /// References the model keeps for the whole session, each sent as slabs first.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub paired_refs: Vec<PairedRef>,
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
-    pub extra: Map<String, Value>,
-}
-
-/// What `POST /v2/sessions` answers.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SessionOpened {
-    pub session_id: String,
-    pub chunk_frames: u32,
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
-    pub extra: Map<String, Value>,
-}
-
-/// What `DELETE /v2/sessions/{id}` answers.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionClosed {
-    pub closed: String,
-    /// The frames it answered.
-    pub frames: u64,
-}
-
-/// What `PUT /v2/slabs/{sha256}` answers.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SlabStored {
-    pub sha256: Sha256,
-}
-
-/// `patch` applied to `target` as an RFC 7386 JSON merge patch: an object's members merged
-/// in, `null` taking one away, anything else put in place.
-pub fn merge_patch(target: &mut Value, patch: &Value) {
-    let Value::Object(members) = patch else {
-        *target = patch.clone();
-        return;
-    };
-    if !target.is_object() {
-        *target = Value::Object(Map::new());
-    }
-    let Value::Object(into) = target else {
-        return;
-    };
-    for (name, value) in members {
-        if value.is_null() {
-            into.remove(name);
-        } else {
-            merge_patch(into.entry(name.clone()).or_insert(Value::Null), value);
-        }
-    }
-}
-
-/// The merge patch that makes `old` into `new` ([`merge_patch`]): what changed of an object,
-/// member by member, `null` for one taken away, and anything else whole. A `new` that holds
-/// `null` inside an object cannot be said so, and [`StreamC`] never holds one.
-pub fn merge_diff(old: &Value, new: &Value) -> Value {
-    match (old, new) {
-        (Value::Object(was), Value::Object(now)) => {
-            let mut patch = Map::new();
-            for (name, value) in now {
-                match was.get(name) {
-                    Some(before) if before == value => {}
-                    Some(before) => {
-                        patch.insert(name.clone(), merge_diff(before, value));
-                    }
-                    None => {
-                        patch.insert(name.clone(), value.clone());
-                    }
-                }
-            }
-            for name in was.keys() {
-                if !now.contains_key(name) {
-                    patch.insert(name.clone(), Value::Null);
-                }
-            }
-            Value::Object(patch)
-        }
-        _ => new.clone(),
-    }
+/// Offline KPB2 container and tensor catalog contract, as `kerf posterior contract` prints it.
+pub fn contract() -> Value {
+    use crate::kpb2;
+    serde_json::json!({
+        "posterior": POSTERIOR_VERSION,
+        "container": {
+            "format_version": kpb2::FORMAT_VERSION,
+            "holdout_observation_version": kpb2::HOLDOUT_OBSERVATION_VERSION,
+            "every_observed_pixel": kpb2::EVERY_OBSERVED_PIXEL,
+            "header_len": kpb2::HEADER_LEN,
+            "align": kpb2::ALIGN,
+            "magic": {
+                "file": String::from_utf8_lossy(&kpb2::Kind::File.magic()),
+                "request": String::from_utf8_lossy(&kpb2::Kind::Request.magic()),
+                "response": String::from_utf8_lossy(&kpb2::Kind::Response.magic()),
+            },
+        },
+        "dtypes": Dtype::ALL,
+        "continuity": Continuity::ALL,
+        "modes": [
+            Mode::Forward,
+            Mode::Inverse,
+            Mode::Relight,
+            Mode::Harmonize,
+            Mode::Complete,
+            Mode::Compose4d,
+        ],
+        "catalog": CATALOG,
+    })
 }
 
 /// `value` as the nearest IEEE 754 half, ties to even: the bits of an `f16` tensor element.

@@ -31,7 +31,7 @@ mod track;
 mod tx;
 
 pub(crate) use footage::{preview_frame_cache_stats, source_frame_cache_stats};
-pub use project::{models_listed, render_models_listed, ListedModel};
+pub use project::{models_listed, ListedModel};
 pub(crate) use surface::disclosed;
 pub use tools::system_prompt;
 pub(crate) use tools::{input, input_schema, PreviewInput};

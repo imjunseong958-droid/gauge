@@ -108,6 +108,15 @@ pub const COMPUTE_SLOTS: &[(&str, ComputeSlot)] = &[
             rank: 0,
         },
     ),
+    // Tier-2 embedded optical residual oracle (GLINT 0003+ .kmdl + Zero-Copy WGPU): depends on
+    // Base(2) `kerf-gpu` and core primitives while staying isolated from physics/vfx/audio domains.
+    (
+        "kerf-glint",
+        ComputeSlot::Domain {
+            domain: "optics",
+            rank: 0,
+        },
+    ),
 ];
 
 /// Look up a `crates/compute/` crate's [`ComputeSlot`].

@@ -46,6 +46,7 @@ crate crates/agent/kerf-tools
 crate crates/compute/kerf-audio
 crate crates/compute/kerf-draw
 crate crates/compute/kerf-geode
+crate crates/compute/kerf-glint
 crate crates/compute/kerf-gpu
 crate crates/compute/kerf-gpu-cl
 crate crates/compute/kerf-kernel
@@ -160,6 +161,8 @@ wire kerf-engine -> kerf-color dev
 wire kerf-engine -> kerf-compose
 wire kerf-engine -> kerf-generate-api dev
 wire kerf-engine -> kerf-geode
+wire kerf-engine -> kerf-glint
+wire kerf-engine -> kerf-gpu
 wire kerf-engine -> kerf-lang dev
 wire kerf-engine -> kerf-media
 wire kerf-engine -> kerf-model
@@ -175,7 +178,6 @@ wire kerf-generate -> kerf-generate-api
 wire kerf-generate -> kerf-lang dev
 wire kerf-generate -> kerf-model
 wire kerf-generate -> kerf-paths
-wire kerf-generate -> kerf-secrets
 wire kerf-generate -> kerf-sidecar
 wire kerf-generate-api -> kerf-model
 wire kerf-generate-api -> kerf-protocol
@@ -185,6 +187,9 @@ wire kerf-geode -> kerf-kmdl
 wire kerf-geode -> kerf-model dev
 wire kerf-geode -> kerf-paths
 wire kerf-geode -> kerf-sim
+wire kerf-glint -> kerf-gpu
+wire kerf-glint -> kerf-kmdl
+wire kerf-glint -> kerf-paths
 wire kerf-gpu -> kerf-color
 wire kerf-gpu -> kerf-draw
 wire kerf-gpu -> kerf-gpu-cl
@@ -328,8 +333,7 @@ door apps/kerf -> kerf_audio
 door apps/kerf -> kerf_compose
 door apps/kerf -> kerf_engine
 door apps/kerf -> kerf_generate
-door apps/kerf -> kerf_generate::live
-door apps/kerf -> kerf_generate::posterior
+door apps/kerf -> kerf_gpu::optical
 door apps/kerf -> kerf_mcp::inbound
 door apps/kerf -> kerf_media::error
 door apps/kerf -> kerf_media::media
@@ -355,7 +359,6 @@ door apps/kerf -> kerf_solve::world_segment
 door apps/kerf -> kerf_solve::world_sheet
 door apps/kerf -> kerf_tools
 door apps/kerf -> kerf_tools::docs
-door apps/kerf -> kerf_tools::posterior
 door apps/kerf -> kerf_tools::script
 door apps/kerf -> kerf_tools::worker
 door apps/kerf -> kerf_world::picture
@@ -412,6 +415,7 @@ door kerf-compose -> kerf_gpu::fluid
 door kerf-compose -> kerf_gpu::focus
 door kerf-compose -> kerf_gpu::kept
 door kerf-compose -> kerf_gpu::motion
+door kerf-compose -> kerf_gpu::optical
 door kerf-compose -> kerf_gpu::pass
 door kerf-compose -> kerf_kernel::program
 door kerf-compose -> kerf_kernel::stdlib
@@ -442,6 +446,8 @@ door kerf-engine -> kerf_audio
 door kerf-engine -> kerf_compose
 door kerf-engine -> kerf_compose::sim_gpu
 door kerf-engine -> kerf_geode
+door kerf-engine -> kerf_glint
+door kerf-engine -> kerf_gpu::optical
 door kerf-engine -> kerf_media::encoder
 door kerf-engine -> kerf_media::error
 door kerf-engine -> kerf_media::ffmpeg_encode
@@ -480,6 +486,8 @@ door kerf-engine -> kerf_world::picture
 door kerf-engine -> kerf_world::projection
 door kerf-engine -> kerf_world::scene_glb
 door kerf-geode -> kerf_sim::accel
+door kerf-glint -> kerf_gpu
+door kerf-glint -> kerf_gpu::optical
 door kerf-gpu -> kerf_draw
 door kerf-gpu -> kerf_gpu_cl
 door kerf-gpu -> kerf_raster
@@ -525,6 +533,7 @@ door kerf-recipe -> kerf_render::kpb2
 door kerf-render -> kerf_audio
 door kerf-render -> kerf_compose
 door kerf-render -> kerf_decode::footage
+door kerf-render -> kerf_gpu::optical
 door kerf-render -> kerf_media::encoder
 door kerf-render -> kerf_media::error
 door kerf-render -> kerf_media::ffmpeg_encode
@@ -577,9 +586,7 @@ door kerf-tools -> kerf_compose
 door kerf-tools -> kerf_decode::footage
 door kerf-tools -> kerf_engine
 door kerf-tools -> kerf_generate
-door kerf-tools -> kerf_generate::live
-door kerf-tools -> kerf_generate::posterior
-door kerf-tools -> kerf_generate::settings
+door kerf-tools -> kerf_gpu::optical
 door kerf-tools -> kerf_kernel::autograde
 door kerf-tools -> kerf_media::error
 door kerf-tools -> kerf_media::media
@@ -873,10 +880,7 @@ module crates/agent/kerf-bridge/src/workers.rs
 module crates/agent/kerf-cloud/src/lib.rs
 module crates/agent/kerf-cloud/src/updates.rs pub
 module crates/agent/kerf-generate/src/command.rs pub
-module crates/agent/kerf-generate/src/endpoint.rs pub
 module crates/agent/kerf-generate/src/lib.rs
-module crates/agent/kerf-generate/src/live.rs pub
-module crates/agent/kerf-generate/src/posterior.rs pub
 module crates/agent/kerf-generate/src/settings.rs pub
 module crates/agent/kerf-mcp-server/src/inbound.rs pub
 module crates/agent/kerf-mcp-server/src/lib.rs
@@ -968,7 +972,6 @@ module crates/agent/kerf-tools/src/making.rs
 module crates/agent/kerf-tools/src/media_facts.rs
 module crates/agent/kerf-tools/src/mesh_camera.rs
 module crates/agent/kerf-tools/src/neural_preview.rs pub
-module crates/agent/kerf-tools/src/posterior.rs pub
 module crates/agent/kerf-tools/src/presets.rs
 module crates/agent/kerf-tools/src/script.rs pub
 module crates/agent/kerf-tools/src/set_scale.rs
@@ -1018,6 +1021,14 @@ module crates/compute/kerf-geode/src/lib.rs
 module crates/compute/kerf-geode/src/sgs.rs
 module crates/compute/kerf-geode/src/sgs/mori_zwanzig.rs
 module crates/compute/kerf-geode/src/weights.rs
+module crates/compute/kerf-glint/src/flow.rs
+module crates/compute/kerf-glint/src/flow/gpu.rs
+module crates/compute/kerf-glint/src/generated/mod.rs
+module crates/compute/kerf-glint/src/generated/schema.rs
+module crates/compute/kerf-glint/src/lib.rs
+module crates/compute/kerf-glint/src/projector.rs
+module crates/compute/kerf-glint/src/unet.rs
+module crates/compute/kerf-glint/src/weights.rs
 module crates/compute/kerf-gpu-cl/src/backend.rs lines=1983
 module crates/compute/kerf-gpu-cl/src/cl.rs
 module crates/compute/kerf-gpu-cl/src/format.rs pub
@@ -1035,6 +1046,7 @@ module crates/compute/kerf-gpu/src/kept.rs pub
 module crates/compute/kerf-gpu/src/lib.rs lines=3711
 module crates/compute/kerf-gpu/src/motion.rs pub
 module crates/compute/kerf-gpu/src/mpm.rs pub
+module crates/compute/kerf-gpu/src/optical.rs pub
 module crates/compute/kerf-gpu/src/pass.rs pub
 module crates/compute/kerf-gpu/src/pyramid.rs pub
 module crates/compute/kerf-gpu/src/slab_cache.rs
@@ -1209,10 +1221,7 @@ module crates/core/kerf-generate-api/src/lib.rs
 module crates/core/kerf-generate-api/src/lib.rs::in_order
 module crates/core/kerf-generate-api/src/lib.rs::reads pub
 module crates/core/kerf-generate-api/src/posterior.rs pub
-module crates/core/kerf-generate-api/src/posterior.rs::path pub
-module crates/core/kerf-generate-api/src/posterior.rs::transport pub
 module crates/core/kerf-generate-api/src/posterior/catalog.rs
-module crates/core/kerf-generate-api/src/session.rs pub
 module crates/core/kerf-geom/src/acoustics.rs pub
 module crates/core/kerf-geom/src/acoustics/cascade.rs
 module crates/core/kerf-geom/src/acoustics/diffraction.rs
@@ -1508,7 +1517,6 @@ excused kerf-compose 11
 excused kerf-decode 1
 excused kerf-draw 1
 excused kerf-engine 1
-excused kerf-generate 1
 excused kerf-geom 2
 excused kerf-gpu 2
 excused kerf-gpu-cl 18
@@ -1537,6 +1545,8 @@ guard clippy::allow_attributes warn
 guard clippy::allow_attributes_without_reason warn
 guard clippy::dbg_macro warn
 guard clippy::todo warn
+guard disallowed-methods::kerf_gpu::optical::register_optical_residual on
+guard disallowed-methods::kerf_gpu::optical::register_optical_residual_loader on
 guard disallowed-methods::kerf_sim::accel::register_physics_accelerator on
 guard disallowed-methods::kerf_sim::accel::register_physics_accelerator_loader on
 guard disallowed-methods::kerf_world::backend::register_aov_render_backend on

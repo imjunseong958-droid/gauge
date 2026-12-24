@@ -598,6 +598,8 @@ impl Drawing {
         let mut image = self.draw(0, at, scale);
         if self.pass == Pass::Motion {
             whole_or_nothing(&mut image);
+        } else if self.pass == Pass::Picture {
+            self.refine_picture_cpu(&mut image, at);
         }
         let mut rgba = match &self.hdr {
             Some(output) if self.pass == Pass::Picture => {
@@ -619,6 +621,7 @@ impl Drawing {
         if scale >= 1.0
             && self.hdr.is_none()
             && self.pass == Pass::Picture
+            && !self.optical_oracle.is_active()
             && let Some(frame) = self.plain_frame(at)
         {
             return frame;
@@ -630,6 +633,8 @@ impl Drawing {
         let mut image = self.draw(0, at, scale);
         if self.pass == Pass::Motion {
             whole_or_nothing(&mut image);
+        } else if self.pass == Pass::Picture {
+            self.refine_picture_cpu(&mut image, at);
         }
         // A pass is numbers, which no display is to be fitted to.
         if let Some(output) = self.hdr.as_ref().filter(|_| self.pass == Pass::Picture) {
@@ -774,6 +779,176 @@ impl Drawing {
         }
     }
 
+    /// Zero-Copy Tier-2 optical residual refinement recorded directly onto `frame`'s command
+    /// encoder before `finish*` / `finish_async` / `queue_finish` (zero CPU readback).
+    pub(super) fn refine_picture_gpu(
+        &self,
+        frame: &mut kerf_gpu::Frame<'_>,
+        canvas: kerf_gpu::Picture,
+        at: Time,
+    ) -> kerf_gpu::Picture {
+        if self.pass != Pass::Picture || !self.optical_oracle.is_active() {
+            return canvas;
+        }
+        let is_cut_or_seek = {
+            let mut last = self
+                .optical_last_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cut = last.is_none_or(|prev| (at - prev).flicks().abs() > self.step.flicks() * 2);
+            *last = Some(at);
+            cut
+        };
+        let mut sess_guard = self
+            .optical_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sess_guard.is_none() {
+            let spec = kerf_gpu::optical::OpticalSessionSpec {
+                width: canvas.w,
+                height: canvas.h,
+                nfe: self.glint_nfe,
+                ..Default::default()
+            };
+            match self.optical_oracle.open_session(Some(frame.gpu()), &spec) {
+                Ok(s) => *sess_guard = Some(s),
+                Err(_) => return canvas,
+            }
+        }
+        let Some(session) = sess_guard.as_mut() else {
+            return canvas;
+        };
+        if is_cut_or_seek {
+            session.reset_temporal_state();
+        }
+        let dst = frame.take(canvas.w, canvas.h);
+        let frame_idx = if self.step.flicks() > 0 {
+            (at.flicks().max(0) / self.step.flicks()) as u64
+        } else {
+            0
+        };
+        let inputs = kerf_gpu::optical::OpticalFrameGpuInputs {
+            width: canvas.w,
+            height: canvas.h,
+            frame_index: frame_idx,
+            is_cut_or_seek,
+            base_radiance: &canvas.view,
+            indirect_diffuse: None,
+            indirect_specular: None,
+            volume_radiance: None,
+            sss_radiance: None,
+            albedo: None,
+            pbr: None,
+            depth: None,
+            normals: None,
+            motion_bwd: None,
+            ids: None,
+            surface_aovs: None,
+            nfe_override: self.glint_nfe,
+        };
+        let gpu = frame.gpu();
+        match session.refine_gpu(gpu, frame.encoder_mut(), &inputs, &dst.view) {
+            Ok(_) => {
+                frame.release(canvas);
+                dst
+            }
+            Err(_) => {
+                frame.release(dst);
+                canvas
+            }
+        }
+    }
+
+    /// CPU fallback Tier-2 optical residual refinement on linear RGBA `image`.
+    pub(super) fn refine_picture_cpu(&self, image: &mut Image, at: Time) {
+        if self.pass != Pass::Picture || !self.optical_oracle.is_active() {
+            return;
+        }
+        let (w, h) = (image.w, image.h);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let is_cut_or_seek = {
+            let mut last = self
+                .optical_last_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cut = last.is_none_or(|prev| (at - prev).flicks().abs() > self.step.flicks() * 2);
+            *last = Some(at);
+            cut
+        };
+        let mut sess_guard = self
+            .optical_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sess_guard.is_none() {
+            let spec = kerf_gpu::optical::OpticalSessionSpec {
+                width: w as u32,
+                height: h as u32,
+                nfe: self.glint_nfe,
+                ..Default::default()
+            };
+            match self.optical_oracle.open_session(None, &spec) {
+                Ok(s) => *sess_guard = Some(s),
+                Err(_) => return,
+            }
+        }
+        let Some(session) = sess_guard.as_mut() else {
+            return;
+        };
+        if is_cut_or_seek {
+            session.reset_temporal_state();
+        }
+        let mut base_rgb = Vec::with_capacity(w * h * 3);
+        for px in image.px.as_chunks::<4>().0 {
+            base_rgb.extend_from_slice(&px[0..3]);
+        }
+        let frame_idx = if self.step.flicks() > 0 {
+            (at.flicks().max(0) / self.step.flicks()) as u64
+        } else {
+            0
+        };
+        let inputs = kerf_gpu::optical::OpticalFrameCpuInputs {
+            width: w as u32,
+            height: h as u32,
+            frame_index: frame_idx,
+            is_cut_or_seek,
+            base_rgb: &base_rgb,
+            indirect_diffuse: None,
+            indirect_specular: None,
+            volume_radiance: None,
+            sss_radiance: None,
+            albedo: None,
+            normals_cam: None,
+            depth: None,
+            pbr: None,
+            motion_bwd: None,
+            disocclusion: None,
+            canonical_xyz: None,
+            entity_id: None,
+            footage_rgb: None,
+            precision: None,
+            anisotropy: None,
+            fixed_noise: None,
+            nfe_override: self.glint_nfe,
+        };
+        if let Ok(out) = session.refine_cpu(&inputs)
+            && out.hdr_rgb.len() == w * h * 3
+        {
+            for (dst, src) in image
+                .px
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(out.hdr_rgb.as_chunks::<3>().0)
+            {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+            }
+        }
+    }
+
     /// See [`Compositor::frame_key`](crate::Compositor::frame_key).
     pub fn frame_key(&self, at: Time, scale: f64) -> Option<u64> {
         let mut hash = DefaultHasher::new();
@@ -783,6 +958,11 @@ impl Drawing {
         // Only where it is not the picture, so that a picture's number is what it was.
         if self.pass != Pass::Picture {
             self.pass.hash(&mut hash);
+        }
+        if self.pass == Pass::Picture && self.optical_oracle.is_active() {
+            kerf_gpu::optical::optical_residual_digest_u64_for(self.optical_oracle.as_ref())
+                .hash(&mut hash);
+            self.glint_nfe.hash(&mut hash);
         }
         // A motion pass (or a Picture pass whose active camera optics read velocity AOV) depends
         // on how far things go in a frame and the height of what the file keeps of it.

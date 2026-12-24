@@ -1,7 +1,7 @@
 //! `render`: the sequence, a range of it, or what a pending proposal would make, rendered to a
 //! file by a job; or written whole as a timeline file another editor opens.
 
-use super::tools::{input, Kpb2Input, LiveInput, RenderInput};
+use super::tools::{input, Kpb2Input, RenderInput};
 use super::{program, program_position};
 use crate::{Begins, KerfMcpRouter, McpCode, McpError};
 use kerf_engine::render::kpb2::{
@@ -9,7 +9,6 @@ use kerf_engine::render::kpb2::{
     PackOptions, PacketOptions, Plate, RefAsk,
 };
 use kerf_generate::api::posterior::PosteriorPolicy;
-use kerf_generate::live::LiveOptions;
 use kerf_model::Time;
 use kerf_runtime::{ErrorCode, RenderJob, RenderQuality, RenderStatus};
 use serde_json::{json, Value};
@@ -17,10 +16,6 @@ use std::path::{Path, PathBuf};
 
 /// The most frames one `.kpb2` file `produce` writes holds.
 const MAX_KPB2_FRAMES: i64 = 4096;
-
-/// The most frames one `kpb2.live` stream sends a render model: as many as a neural preview
-/// makes (4k + 1 frames of up to 2 s at 16 fps).
-const MAX_STREAM_FRAMES: usize = 33;
 
 /// The folders made for a file a call writes: taken away again, where empty, unless the call
 /// [`kept`](Self::kept) them, so a refused call leaves no folder behind.
@@ -84,15 +79,6 @@ fn policy_of(field: &str, said: Option<&Value>) -> Result<PosteriorPolicy, McpEr
         Some(Value::String(said)) => parse_policy(said, &named).map_err(refused),
         Some(said @ Value::Object(_)) => parse_policy(&said.to_string(), &named).map_err(refused),
         Some(_) => Err(refused(format!("`{named}` is a mode or a policy object"))),
-    }
-}
-
-/// `why` the person's generation settings refused, naming their file without its folder.
-fn settings_said(why: String) -> String {
-    let file = kerf_generate::Generator::default_file();
-    match file.file_name() {
-        Some(name) => why.replace(&file.display().to_string(), &name.to_string_lossy()),
-        None => why,
     }
 }
 
@@ -404,108 +390,6 @@ impl KerfMcpRouter {
         Ok((rel, out_path))
     }
 
-    /// Stream frames of a sequence of the project, or of what a pending proposal would make,
-    /// live through a Posterior v2 render model of the person's generation settings, as
-    /// `kerf posterior stream` streams them ([`crate::posterior::stream`]), and write those the
-    /// model made as a `.kpb2` file. It sends the project's frames to the provider with the
-    /// person's key, as a neural `preview` does, so it runs as one does: only where the person
-    /// lets an agent run previews on its own (`auto`), counted against the same allowance, and
-    /// of no more frames than one preview makes. The key is in no answer or error.
-    fn posterior_stream(
-        &self,
-        asked: &Kpb2Input,
-        live: &LiveInput,
-        sequence: Option<&str>,
-        proposal: Option<&str>,
-    ) -> Result<Value, McpError> {
-        let invalid = |field: &str, why: String| {
-            McpError::new(McpCode::InvalidArguments, format!("`kpb2.{field}`: {why}"))
-        };
-        if asked.holdout.is_some() {
-            return Err(invalid(
-                "holdout",
-                "a frame the model makes is no training data to hold out of; `holdout` is for a packed file, without `live`".to_owned(),
-            ));
-        }
-        let (rel, out_path) = self.kpb2_out("kpb2", &asked.out)?;
-        let policy = policy_of("kpb2", asked.policy.as_ref())?;
-        let catalog = self.catalog();
-        let (revision, project) = self.project_at(proposal)?;
-        let footage = self.footage_of(asked, &project)?;
-        let mut resolved = project;
-        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
-        let seq = program(&resolved, sequence)?;
-        let seq_id = seq.id.to_string();
-        // Refused in a mode that keeps previews for the person, before anything is drawn.
-        self.authorize_preview(false)?;
-        let whole = 0..seq.rate.frames_floor(seq.duration()).max(1);
-        let count = match asked.frames.as_deref() {
-            Some(frames) => crate::posterior::asks(frames, &whole, "kpb2.frames")
-                .map_err(|why| McpError::new(McpCode::InvalidArguments, why))?
-                .len(),
-            None => whole.clone().count(),
-        };
-        if count > MAX_STREAM_FRAMES {
-            return Err(invalid(
-                "frames",
-                format!(
-                    "{count} frames are more than the {MAX_STREAM_FRAMES} one stream sends here, \
-                     as many as a neural preview makes"
-                ),
-            ));
-        }
-        // All that needs no provider, checked: the sequence, scale, frame height, frames and
-        // the file written over.
-        let prepared = crate::posterior::prepare(
-            &resolved,
-            &catalog,
-            &PacketOptions {
-                sequence: Some(seq_id.clone()),
-                scale: asked.scale.unwrap_or(1.0),
-                policy,
-                metres_per_frame_height: asked.metres_per_frame_height,
-                accel: kerf_engine::compose::Accel::Settled,
-                refs: refs_of(asked)?,
-                footage,
-                warp: None,
-            },
-            asked.frames.as_deref(),
-            "kpb2.frames",
-            &out_path,
-        )
-        .map_err(|why| McpError::new(McpCode::InvalidArguments, as_named(why, &out_path, rel)))?;
-        let client = kerf_generate::posterior::client(live.provider.as_deref())
-            .map_err(|why| McpError::new(McpCode::HandlerFailed, settings_said(why)))?;
-        let folders = make_parent(&out_path)?;
-        // The slot is taken last, just before the provider is asked, as `preview` takes it.
-        self.authorize_preview(true)?;
-        let streamed = crate::posterior::stream(
-            prepared,
-            &resolved,
-            &client,
-            &LiveOptions {
-                model: live.model.clone(),
-                chunk: live.chunk,
-                prompt: live.prompt.clone(),
-                ..LiveOptions::default()
-            },
-            &out_path,
-        )
-        .map_err(|not| McpError::new(McpCode::HandlerFailed, as_named(not.why, &out_path, rel)))?;
-        folders.kept();
-        let mut streamed = streamed;
-        streamed["out"] = json!(rel);
-        let mut result = json!({
-            "sequence": seq_id,
-            "revision": revision,
-            "live": streamed,
-        });
-        if let Some(proposal) = proposal {
-            result["proposal"] = json!(proposal);
-        }
-        Ok(result)
-    }
-
     pub(crate) fn render(&self, arguments: Value) -> Result<Value, McpError> {
         let input: RenderInput = input(arguments)?;
         if let Some(ref kpb2) = input.kpb2 {
@@ -515,19 +399,13 @@ impl KerfMcpRouter {
                 || input.quality.is_some()
                 || input.from.is_some()
                 || input.to.is_some()
+                || input.glint.is_some()
+                || input.geode.is_some()
             {
                 return Err(McpError::new(
                     McpCode::InvalidArguments,
-                    "`kpb2` writes a Posterior v2 `.kpb2` file; it takes no handoff, job, quality, or range (its `frames` say which)",
+                    "`kpb2` writes a Posterior v2 `.kpb2` file; it takes no handoff, job, quality, range, glint, or geode (its `frames` say which)",
                 ));
-            }
-            if let Some(ref live) = kpb2.live {
-                return self.posterior_stream(
-                    kpb2,
-                    live,
-                    input.sequence.as_deref(),
-                    input.proposal.as_deref(),
-                );
             }
             return self.render_kpb2(kpb2, input.sequence.as_deref(), input.proposal.as_deref());
         }
@@ -537,10 +415,12 @@ impl KerfMcpRouter {
                 || input.quality.is_some()
                 || input.from.is_some()
                 || input.to.is_some()
+                || input.glint.is_some()
+                || input.geode.is_some()
             {
                 return Err(McpError::new(
                     McpCode::InvalidArguments,
-                    "`handoff` writes the whole sequence as a timeline file; it takes no job, quality, or range",
+                    "`handoff` writes the whole sequence as a timeline file; it takes no job, quality, range, glint, or geode",
                 ));
             }
             return self.handoff(format, input.sequence.as_deref(), input.proposal.as_deref());
@@ -551,10 +431,12 @@ impl KerfMcpRouter {
                 || input.to.is_some()
                 || input.sequence.is_some()
                 || input.proposal.is_some()
+                || input.glint.is_some()
+                || input.geode.is_some()
             {
                 return Err(McpError::new(
                     McpCode::InvalidArguments,
-                    "`job` reads a render; it takes no quality, range, sequence, or proposal",
+                    "`job` reads a render; it takes no quality, range, sequence, proposal, glint, or geode",
                 ));
             }
             let job = if input.cancel {
@@ -600,6 +482,26 @@ impl KerfMcpRouter {
         }
         if input.wait {
             return Err(McpError::new(McpCode::InvalidArguments, "wait needs `job`"));
+        }
+        let glint_mode = input
+            .glint
+            .as_deref()
+            .map(kerf_engine::OpticalMode::parse_str)
+            .unwrap_or_default();
+        let glint_oracle = kerf_engine::resolve_optical_residual(&glint_mode)
+            .map_err(|why| McpError::new(McpCode::InvalidArguments, format!("`glint`: {why}")))?;
+        let geode_mode = input
+            .geode
+            .as_deref()
+            .map(kerf_engine::OpticalMode::parse_str)
+            .unwrap_or_default();
+        if let kerf_engine::OpticalMode::Path(ref path) = geode_mode
+            && !path.is_file()
+        {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                format!("`geode`: capsule not found at {}", path.display()),
+            ));
         }
         let quality = match input.quality.as_deref() {
             None | Some("draft") => RenderQuality::Preview,
@@ -682,6 +584,14 @@ impl KerfMcpRouter {
             "sequence": sequence.id.to_string(),
             "revision": self.runtime.get_state()?.revision,
             "deliverable": deliverable,
+            "glint": {
+                "mode": glint_mode.to_string(),
+                "oracle": glint_oracle.descriptor(),
+            },
+            "geode": {
+                "mode": geode_mode.to_string(),
+                "manifest": kerf_engine::physics_accelerator_manifest(),
+            },
         });
         if let Some(id) = input.proposal {
             result["proposal"] = json!(id);

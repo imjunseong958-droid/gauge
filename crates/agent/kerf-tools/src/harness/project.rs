@@ -55,10 +55,6 @@ impl KerfMcpRouter {
                 if !listed.is_empty() {
                     result["models"] = json!(listed);
                 }
-                let render = render_models_listed(models.settings());
-                if !render.is_empty() {
-                    result["renderModels"] = json!(render);
-                }
             }
             // A file that cannot be read would refuse a making too: the person mends it.
             Err(error) => result["modelsError"] = json!(error.to_string()),
@@ -486,25 +482,6 @@ impl KerfMcpRouter {
         });
         Ok((id, facts))
     }
-}
-
-/// The render models' servers the person has set up, as `look` lists them: each provider of
-/// their generation file that speaks Posterior v2, by its name, apart from the models a
-/// `generate` line names, which a render model's server has none of. A provider's name is
-/// what `produce` `kpb2.live` takes as `provider`. No server is asked anything and no key is
-/// read: what a server's models are and take, the server says when frames are streamed to it.
-pub fn render_models_listed(settings: &kerf_generate::settings::Settings) -> Vec<Value> {
-    settings
-        .posterior_providers()
-        .map(|(provider, _)| {
-            json!({
-                "provider": provider,
-                "protocol": kerf_generate::api::posterior::PROVIDER_PROTOCOL,
-                "renderModel": true,
-                "use": "produce op=export_kpb2 with kpb2.live (help: \"produce.kpb2\")",
-            })
-        })
-        .collect()
 }
 
 /// The models a recipe's `generate` can name, as `look` lists them: each by the name a

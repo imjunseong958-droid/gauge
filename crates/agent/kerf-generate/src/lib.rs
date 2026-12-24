@@ -1,16 +1,11 @@
-//! Where Kerf asks a model for a file, or for the frames a playhead shows.
+//! Where Kerf asks a local program for a generated media file, and reads `~/.kerf/generation.json`
+//! ([`settings`]).
 //!
-//! A person sets up what reaches their models in `~/.kerf/generation.json` ([`settings`]), as
-//! a chat's provider is set up. A program on their own computer ([`command`]) makes the files of
-//! `generate` steps: a [`Generator`] is that file read, with each program as a model, and the
-//! engine is handed it as its [`kerf_generate_api::Generator`]. A render model's server makes
-//! frames as the engine draws them: it is spoken to in Posterior v2 ([`posterior`]) with an API
-//! key ([`endpoint`]), and a playhead drives it live, frame by frame ([`live`]).
+//! A program on the person's computer ([`command`]) makes the files of `generate` steps: a
+//! [`Generator`] is that file read, with each program as a model, and the engine is handed it as
+//! its [`kerf_generate_api::Generator`].
 
 pub mod command;
-pub mod endpoint;
-pub mod live;
-pub mod posterior;
 pub mod settings;
 
 use kerf_generate_api::{Catalog, CatalogModel, GenerateError, Generation, HostResult as Result};
@@ -18,7 +13,6 @@ use settings::{ProviderSettings, Settings};
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
 
-pub use endpoint::{give_key, key, secret_name, KEY_ENV};
 pub use kerf_generate_api as api;
 
 /// The file this process reads in place of the one the environment names, set by
@@ -64,17 +58,16 @@ impl Generator {
         let settings = Settings::read(file).map_err(GenerateError::msg)?;
         let models = settings
             .providers()
-            .filter_map(|(provider, said)| match said {
-                ProviderSettings::Command { run, takes } => Some(CatalogModel {
+            .map(|(provider, said)| match said {
+                ProviderSettings::Command { run, takes } => CatalogModel {
                     provider: provider.to_owned(),
                     name: provider.to_owned(),
                     spec: takes.as_deref().cloned(),
                     by: command::shown(run),
-                }),
-                ProviderSettings::Endpoint { .. } => None,
+                },
             })
             .collect();
-        let note = note(file, &settings);
+        let note = note(file);
         Ok(Self {
             settings,
             catalog: Catalog {
@@ -142,29 +135,17 @@ impl Generator {
 }
 
 /// What a person whose model is not found is told beside which models there are: that the
-/// models file of an older Kerf is read no more, where theirs is still there; that a server
-/// makes no files.
-fn note(file: &Path, settings: &Settings) -> Option<String> {
-    let mut said = Vec::new();
+/// models file of an older Kerf is read no more, where theirs is still there.
+fn note(file: &Path) -> Option<String> {
     let old = file.with_file_name("models.json");
     if old.is_file() && !file.is_file() {
-        said.push(format!(
+        return Some(format!(
             "{} is read no more: its models are set up in {}, under \"providers\"",
             old.display(),
             file.display()
         ));
     }
-    let servers: Vec<String> = settings
-        .posterior_providers()
-        .map(|(name, _)| format!("`{name}`"))
-        .collect();
-    if !servers.is_empty() {
-        said.push(format!(
-            "a render model's server ({}) draws frames live and makes no file for a `generate` step: a program does (`run`)",
-            servers.join(", ")
-        ));
-    }
-    (!said.is_empty()).then(|| said.join("; "))
+    None
 }
 
 impl kerf_generate_api::Generator for Generator {
@@ -188,9 +169,6 @@ impl kerf_generate_api::Generator for Generator {
                 generation,
                 on_line,
             ),
-            ProviderSettings::Endpoint { .. } => {
-                unreachable!("a server is no model of the catalog")
-            }
         }
     }
 }

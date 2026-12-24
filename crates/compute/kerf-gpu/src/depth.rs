@@ -720,6 +720,20 @@ pub struct SurfaceAovsOnGpu {
     pub size: (u32, u32),
 }
 
+impl SurfaceAovsOnGpu {
+    /// Number of horizontal storage-buffer bands holding the 64-byte/pixel surface AOVs.
+    #[inline]
+    pub fn band_count(&self) -> usize {
+        self.bands.len()
+    }
+
+    /// Inspect band `index` as `(y0, rows, storage_buffer)` for Zero-Copy GPU compute shaders.
+    #[inline]
+    pub fn band(&self, index: usize) -> Option<(u32, u32, &wgpu::Buffer)> {
+        self.bands.get(index).map(|b| (b.y0, b.rows, &b.buffer))
+    }
+}
+
 impl BinnedMeshes {
     /// How many times the tile lists of these triangles have been walked: one once any pass has
     /// been drawn of them, however many there are, and none before.

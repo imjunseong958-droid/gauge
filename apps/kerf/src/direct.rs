@@ -56,6 +56,12 @@ pub(crate) struct FrameArgs {
     /// Write a 13-channel 32-bit float linear ACEScg OpenEXR film AOV plate (`R/G/B/A`, `depth.Z`, `normal.X/Y/Z`, `id.R/G/B`, `velocity.X/Y`).
     #[arg(long)]
     pub(crate) aov: bool,
+    /// Embedded GLINT optical residual mode: `auto` (default), `off` (ZeroModel), or a local `.kmdl` capsule path.
+    #[arg(long, default_value = "auto")]
+    pub(crate) glint: String,
+    /// Embedded GEODE physics accelerator mode: `auto` (default), `off` (ZeroModel), or a local `.kmdl` capsule path.
+    #[arg(long, default_value = "auto")]
+    pub(crate) geode: String,
     /// Output PNG or OpenEXR (`.exr`) path.
     #[arg(long)]
     pub(crate) out: PathBuf,
@@ -86,6 +92,12 @@ pub(crate) struct RenderArgs {
     /// Bypass and do not populate disk frame and section caches (for true cold benchmarks).
     #[arg(long)]
     pub(crate) no_cache: bool,
+    /// Embedded GLINT optical residual mode: `auto` (default), `off` (ZeroModel), or a local `.kmdl` capsule path.
+    #[arg(long, default_value = "auto")]
+    pub(crate) glint: String,
+    /// Embedded GEODE physics accelerator mode: `auto` (default), `off` (ZeroModel), or a local `.kmdl` capsule path.
+    #[arg(long, default_value = "auto")]
+    pub(crate) geode: String,
     /// Output video file path.
     #[arg(long)]
     pub(crate) out: PathBuf,
@@ -266,7 +278,20 @@ fn project_folder(document: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+fn validate_geode_flag(raw: &str) -> Result<kerf_engine::OpticalMode> {
+    let mode = kerf_engine::OpticalMode::parse_str(raw);
+    if let kerf_engine::OpticalMode::Path(ref path) = mode
+        && !path.is_file()
+    {
+        bail!("--geode: capsule not found at {}", path.display());
+    }
+    Ok(mode)
+}
+
 pub(crate) fn run_frame(args: &FrameArgs, requested_dir: Option<&Path>) -> Result<()> {
+    let glint = kerf_engine::OpticalMode::parse_str(&args.glint);
+    kerf_engine::resolve_optical_residual(&glint).map_err(|why| anyhow!("--glint: {why}"))?;
+    let _geode = validate_geode_flag(&args.geode)?;
     let path = resolve_document(args.project.as_deref(), requested_dir)?;
     let (project, catalog, _) = load_project_document_with_catalog(&path)?;
     if args.aov {
@@ -295,6 +320,8 @@ pub(crate) fn run_frame(args: &FrameArgs, requested_dir: Option<&Path>) -> Resul
             matte: args.matte.clone(),
             gpu: args.gpu,
             out: for_a_program(&args.out),
+            glint,
+            ..FrameOptions::default()
         },
     )?;
     crate::say!("{}", serde_json::to_string(&report)?);
@@ -302,6 +329,9 @@ pub(crate) fn run_frame(args: &FrameArgs, requested_dir: Option<&Path>) -> Resul
 }
 
 pub(crate) fn run_render(args: &RenderArgs, requested_dir: Option<&Path>) -> Result<()> {
+    let glint = kerf_engine::OpticalMode::parse_str(&args.glint);
+    kerf_engine::resolve_optical_residual(&glint).map_err(|why| anyhow!("--glint: {why}"))?;
+    let _geode = validate_geode_flag(&args.geode)?;
     let Some(preset) = kerf_engine::render::RenderPreset::parse(&args.preset) else {
         bail!(
             "unknown preset `{}`: use standard, review, prores_hq or hevc_hdr",
@@ -342,6 +372,7 @@ pub(crate) fn run_render(args: &RenderArgs, requested_dir: Option<&Path>) -> Res
             } else {
                 kerf_engine::render::CacheFolder::Default
             },
+            glint,
             ..kerf_engine::render::RenderOptions::default()
         },
         None,

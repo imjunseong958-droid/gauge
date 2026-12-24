@@ -482,6 +482,15 @@ pub(crate) struct Drawing {
     titles: std::sync::Mutex<Vec<(String, Arc<Image>)>>,
     /// The work it shares with drawings of other passes of the sequence ([`crate::Compositor::passes`]).
     sharing: Option<Sharing>,
+    /// Resolved Tier-2 optical residual oracle (`ZeroModelOpticalResidual` or embedded `GLINT`).
+    pub(super) optical_oracle: Arc<dyn kerf_gpu::optical::OpticalResidualOracle>,
+    /// Optional GLINT ODE step override (`1..=4`).
+    pub(super) glint_nfe: Option<u32>,
+    /// Lazy stateful causal session for sequential/scrubbed Tier-2 optical refinement.
+    pub(super) optical_session:
+        std::sync::Mutex<Option<Box<dyn kerf_gpu::optical::OpticalResidualSession>>>,
+    /// Last refined timestamp for detecting cuts/seeks and flushing causal memory.
+    pub(super) optical_last_at: std::sync::Mutex<Option<Time>>,
 }
 
 impl Drawing {
@@ -508,6 +517,8 @@ impl Drawing {
                 top.id
             )));
         }
+        let optical_oracle = kerf_gpu::optical::resolve_optical_residual(&options.glint)
+            .map_err(ComposeError::Invalid)?;
         // A matte is the ids pass with one clip's color made white.
         let pass = match options.matte.is_empty() {
             false => Pass::Ids,
@@ -560,6 +571,10 @@ impl Drawing {
             clear: std::sync::Mutex::default(),
             titles: std::sync::Mutex::default(),
             sharing: None,
+            optical_oracle,
+            glint_nfe: options.glint_nfe,
+            optical_session: std::sync::Mutex::new(None),
+            optical_last_at: std::sync::Mutex::new(None),
         })
     }
 

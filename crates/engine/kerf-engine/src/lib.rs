@@ -44,15 +44,32 @@ pub use render::encoder::{
     EncoderCapability, EncoderSelection, HardwareEncoderFamily, SelectEncoderOptions, VideoCodec,
 };
 
+pub use kerf_gpu::optical::{
+    load_optical_residual_override, optical_residual, optical_residual_digest_u64,
+    optical_residual_manifest, resolve_optical_residual, OpticalBackendKind, OpticalMode,
+    OpticalOracleDescriptor, OpticalOracleManifest,
+};
+
+/// Locate the default GEODE `.kmdl` capsule (`KERF_GEODE_KMDL` or `~/.kerf/models/geode*.kmdl`).
+pub fn resolve_default_geode_kmdl() -> Option<std::path::PathBuf> {
+    kerf_geode::resolve_default_geode_kmdl()
+}
+
+/// Locate the default GLINT `.kmdl` capsule (`KERF_GLINT_KMDL` or `~/.kerf/models/glint*.kmdl`).
+pub fn resolve_default_glint_kmdl() -> Option<std::path::PathBuf> {
+    kerf_glint::resolve_default_glint_kmdl()
+}
+
 /// Snapshot manifest of the process-wide installed physics accelerator (`ZeroModel` or GEODE 0006).
 pub fn physics_accelerator_manifest() -> kerf_sim::accel::SolverManifest {
     kerf_sim::accel::physics_accelerator_manifest()
 }
 
 /// Register unified GPU simulation (`GpuMpmSession`, Graph-Colored VBD cloth, 3D MAC Fluid),
-/// AOV rendering backends, and the first-party physics accelerator (`kerf-geode` GEODE 0006 `.kmdl`
-/// — external override or built-in Nano default, with `KERF_GEODE_KMDL=off` `ZeroModel` fallback)
-/// so every CLI, worker, MCP, editor, and `SimEnv` entry point shares ONE unified runtime.
+/// AOV rendering backends, the Tier-1 physics accelerator (`kerf-geode` GEODE 0006 `.kmdl`),
+/// and the Tier-2 optical residual oracle (`kerf-glint` GLINT 0003+ `.kmdl`, with
+/// `KERF_GLINT_KMDL=off` / absent `ZeroModelOpticalResidual` fallback) so every CLI, worker,
+/// MCP, editor, and `SimEnv` entry point shares ONE unified 3-tier runtime.
 #[expect(
     clippy::disallowed_methods,
     reason = "the one place the engine's backends and accelerators are installed"
@@ -66,4 +83,8 @@ pub fn init_unified_backends() {
         kerf_geode::GeodeLoader,
     ));
     kerf_sim::accel::register_physics_accelerator(kerf_geode::init_default_physics_accelerator());
+    kerf_gpu::optical::register_optical_residual_loader(std::sync::Arc::new(
+        kerf_glint::GlintLoader,
+    ));
+    kerf_gpu::optical::register_optical_residual(kerf_glint::init_default_optical_residual());
 }

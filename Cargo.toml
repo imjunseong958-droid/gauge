@@ -22,6 +22,7 @@ members = [
     "crates/compute/kerf-sim",
     "crates/compute/kerf-gpu",
     "crates/compute/kerf-geode",
+    "crates/compute/kerf-glint",
     "crates/compute/kerf-motion",
     "crates/compute/kerf-track",
     "crates/compute/kerf-scopes",

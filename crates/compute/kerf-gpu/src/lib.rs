@@ -33,6 +33,7 @@ pub mod focus;
 pub mod kept;
 pub mod motion;
 pub mod mpm;
+pub mod optical;
 pub mod pass;
 pub mod pyramid;
 mod slab_cache;
@@ -1793,6 +1794,12 @@ impl Uniforms {
 impl<'a> Frame<'a> {
     pub fn gpu(&self) -> &'a Gpu {
         self.gpu
+    }
+
+    /// Borrow the active command encoder so Zero-Copy GPU passes (such as Tier-2 optical residual
+    /// refinement) record directly into this frame's single submission before `finish*`.
+    pub fn encoder_mut(&mut self) -> &mut wgpu::CommandEncoder {
+        &mut self.encoder
     }
 
     /// A working picture of this size, its contents whatever they were.

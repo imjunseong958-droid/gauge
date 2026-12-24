@@ -25,6 +25,8 @@ clap = { workspace = true, features = ["derive"], optional = true }
 kerf-audio = { path = "../../compute/kerf-audio" }
 kerf-compose = { path = "../kerf-compose" }
 kerf-geode = { path = "../../compute/kerf-geode" }
+kerf-glint = { path = "../../compute/kerf-glint" }
+kerf-gpu = { path = "../../compute/kerf-gpu" }
 kerf-media = { path = "../kerf-media" }
 kerf-model = { path = "../../core/kerf-model" }
 kerf-recipe = { path = "../kerf-recipe" }

@@ -59,20 +59,6 @@ fn keychain() -> MutexGuard<'static, BTreeMap<String, Option<String>>> {
     KEYCHAIN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What a render model's server's key is kept under, before its provider's name
-/// (`generation/pod`), as [`kerf_generate::secret_name`] names it.
-const GENERATION_KEYS: &str = "generation/";
-
-/// Hands what asks a render model's server the keys `prefs` keeps for one,
-/// where the keychain could not keep them: it reads the keychain alone.
-fn hand_generation_keys(prefs: &Prefs) {
-    for (name, key) in &prefs.kept_keys {
-        if let Some(provider) = name.strip_prefix(GENERATION_KEYS) {
-            kerf_generate::give_key(provider, Some(key));
-        }
-    }
-}
-
 /// Where a key was kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyKept {
@@ -513,7 +499,6 @@ impl Session {
             if let Some(wake) = wake.clone() {
                 artwork.wake_with(move || wake.ring());
             }
-            hand_generation_keys(&prefs);
             let mut session = Self {
                 project,
                 bridge,
@@ -2303,10 +2288,6 @@ impl Session {
         // Every window's next request takes it.
         let in_keychain = (kept == KeyKept::Keychain && !key.is_empty()).then(|| key.to_owned());
         keychain().insert(name.to_owned(), in_keychain);
-        if let Some(provider) = name.strip_prefix(GENERATION_KEYS) {
-            let in_file = (kept == KeyKept::SettingsFile).then_some(key);
-            kerf_generate::give_key(provider, in_file);
-        }
         Ok(kept)
     }
 

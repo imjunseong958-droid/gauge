@@ -10956,8 +10956,9 @@ fn a_fields_whole_schema_is_read_on_demand() {
         json!({"op": "catalog", "help": "produce.kpb2"}),
     );
     assert_eq!(whole["field"], "produce.kpb2");
+    assert!(whole["schema"]["properties"]["out"].is_object(), "{whole}");
     assert!(
-        whole["schema"]["properties"]["live"]["properties"]["chunk"].is_object(),
+        whole["schema"]["properties"].get("live").is_none(),
         "{whole}"
     );
     assert!(
@@ -12828,12 +12829,11 @@ fn a_tool_never_writes_its_output_through_a_second_name_of_a_kept_file() {
 /// packer makes of the same options, its policy in every frame and its holdout held to. It refuses what the command
 /// refuses, and a file where none may be written: outside the project, hidden,
 /// over a file of its media, or over a file that is not a `.kpb2` file.
-/// A render model's server the person has set up is told to an agent that looks at the models:
-/// by its provider's name, beside the models a `generate` line names and never among them,
-/// with nothing asked of the server and neither its key nor its address said.
+/// `observe state` with `include: ["models"]` lists local command providers and never emits
+/// remote HTTP `renderModels`; legacy HTTP `url` providers are rejected with an explicit error.
 #[test]
-fn a_render_models_server_is_listed_beside_the_models_a_line_names() {
-    if !crate::alone("harness::a_render_models_server_is_listed_beside_the_models_a_line_names") {
+fn local_models_are_listed_and_legacy_http_endpoints_are_refused() {
+    if !crate::alone("harness::local_models_are_listed_and_legacy_http_endpoints_are_refused") {
         return;
     }
     let dir = TempDir::new().unwrap();
@@ -12844,8 +12844,7 @@ fn a_render_models_server_is_listed_beside_the_models_a_line_names() {
     .unwrap();
     let file = dir.path().join("generation.json");
     let shot = json!({"run": ["true", "{request}", "{out}"], "takes": {"about": "a shot", "size": [160, 90], "rate": 12}});
-    // A server no one listens at: listing it asks it nothing.
-    let studio = json!({"url": "http://127.0.0.1:9/studio-address", "protocol": "posterior-v2"});
+    let legacy = json!({"url": "http://127.0.0.1:9/studio-address", "protocol": "posterior-v2"});
     let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
     let router = router_on(dir.path(), Some(&kerfd));
     let looked = |providers: Value| {
@@ -12860,7 +12859,6 @@ fn a_render_models_server_is_listed_beside_the_models_a_line_names() {
             ok(&router, "look", json!({})),
         )
     };
-    kerf_generate::give_key("studio", Some("sk-studio-secret"));
 
     let (plain_state, plain_overview) = looked(json!({"shot": shot}));
     assert_eq!(plain_state["models"][0]["name"], "shot", "{plain_state}");
@@ -12868,32 +12866,21 @@ fn a_render_models_server_is_listed_beside_the_models_a_line_names() {
         assert!(plain.get("renderModels").is_none(), "{plain}");
     }
 
-    let (state, overview) = looked(json!({"shot": shot, "studio": studio}));
-    let listed = json!([{
-        "provider": "studio",
-        "protocol": "posterior-v2",
-        "renderModel": true,
-        "use": "produce op=export_kpb2 with kpb2.live (help: \"produce.kpb2\")",
-    }]);
-    for (with, plain) in [(&state, &plain_state), (&overview, &plain_overview)] {
-        assert_eq!(with["renderModels"], listed, "{with}");
-        // What was there is there as it was, to the byte.
-        assert_eq!(
-            with["models"].to_string(),
-            plain["models"].to_string(),
-            "{with}"
-        );
-        let said = with.to_string();
-        assert!(!said.contains("sk-studio-secret"), "{said}");
-        assert!(!said.contains("studio-address"), "{said}");
-    }
-
-    // A render model's server alone: no model a line names, and the server still told.
-    let (state, overview) = looked(json!({"studio": studio}));
-    assert_eq!(state["models"], json!([]), "{state}");
-    assert_eq!(state["renderModels"], listed, "{state}");
-    assert!(overview.get("models").is_none(), "{overview}");
-    assert_eq!(overview["renderModels"], listed, "{overview}");
+    let (state, overview) = looked(json!({"studio": legacy}));
+    assert!(
+        state["models"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("no longer supported")),
+        "{state}"
+    );
+    assert!(
+        overview["modelsError"]
+            .as_str()
+            .is_some_and(|e| e.contains("no longer supported")),
+        "{overview}"
+    );
+    assert!(state.get("renderModels").is_none(), "{state}");
+    assert!(overview.get("renderModels").is_none(), "{overview}");
 }
 
 #[test]

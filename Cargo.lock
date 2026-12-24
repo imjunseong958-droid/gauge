@@ -1752,7 +1752,6 @@ dependencies = [
  "gpui",
  "image",
  "kerf-bridge",
- "kerf-generate",
  "kerf-model",
  "kerf-paths",
  "kerf-sidecar",
@@ -3837,6 +3836,8 @@ dependencies = [
  "kerf-compose",
  "kerf-generate-api",
  "kerf-geode",
+ "kerf-glint",
+ "kerf-gpu",
  "kerf-lang",
  "kerf-media",
  "kerf-model",
@@ -3857,20 +3858,16 @@ dependencies = [
 name = "kerf-generate"
 version = "0.1.9"
 dependencies = [
- "hex",
  "kerf-engine",
  "kerf-generate-api",
  "kerf-lang",
  "kerf-model",
  "kerf-paths",
- "kerf-secrets",
  "kerf-sidecar",
  "log",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "tempfile",
- "ureq",
 ]
 
 [[package]]
@@ -3912,6 +3909,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kerf-glint"
+version = "0.1.9"
+dependencies = [
+ "bytemuck",
+ "kerf-gpu",
+ "kerf-kmdl",
+ "kerf-paths",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "wgpu",
+]
+
+[[package]]
 name = "kerf-gpu"
 version = "0.1.9"
 dependencies = [
@@ -3922,6 +3933,7 @@ dependencies = [
  "kerf-raster",
  "pollster 1.0.3",
  "rayon",
+ "serde",
  "wgpu",
 ]
 

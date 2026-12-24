@@ -28,6 +28,8 @@ disallowed-methods = [
     { path = "kerf_world::backend::register_aov_render_backend", reason = "the engine's backends are installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
     { path = "kerf_sim::accel::register_physics_accelerator", reason = "the physics accelerator is installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
     { path = "kerf_sim::accel::register_physics_accelerator_loader", reason = "the physics accelerator loader is installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
+    { path = "kerf_gpu::optical::register_optical_residual", reason = "the optical residual oracle is installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
+    { path = "kerf_gpu::optical::register_optical_residual_loader", reason = "the optical residual loader is installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
 ]
 
 # Some crates deny unwrap, expect and panics, and turn those lints on themselves. Their tests may use them.

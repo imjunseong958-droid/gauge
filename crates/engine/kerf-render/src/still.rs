@@ -272,7 +272,7 @@ pub fn load_project_document(path: &Path) -> Result<(Project, Vec<kerf_model::Di
 }
 
 /// Options for drawing one or more composited frames of a `.kerf` document and saving the last as PNG.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct FrameOptions {
     pub sequence: Option<String>,
     /// Single timestamp (`48f` or `1.5`) or comma-separated list (`18f,70f,112f`) to tile into a contact sheet.
@@ -286,6 +286,10 @@ pub struct FrameOptions {
     pub matte: Vec<String>,
     pub gpu: bool,
     pub out: std::path::PathBuf,
+    /// Tier-2 optical residual oracle mode (`Auto`, `Off`, or explicit `.kmdl` capsule path).
+    pub glint: kerf_compose::OpticalMode,
+    /// Optional GLINT ODE step count override (`1..=4`; `None` uses capsule default).
+    pub glint_nfe: Option<u32>,
 }
 
 pub fn parse_at_token(token: &str, rate: kerf_model::Rate) -> Result<i64> {
@@ -403,6 +407,8 @@ pub fn render_frame_png_with_catalog(
             matte: options.matte.clone(),
             hard_edges,
             accel: frame_accel(options, multi_sheet),
+            glint: options.glint.clone(),
+            glint_nfe: options.glint_nfe,
             ..Default::default()
         },
     )?;
@@ -1056,6 +1062,7 @@ mod tests {
                         matte: Vec::new(),
                         gpu,
                         out: std::path::PathBuf::from("out.png"),
+                        ..Default::default()
                     };
                     let expected = if gpu {
                         kerf_compose::Accel::Settled
@@ -1102,6 +1109,7 @@ mod tests {
                 matte: Vec::new(),
                 gpu: false,
                 out: dir.path().join("cpu.png"),
+                ..Default::default()
             },
         )
         .expect("cpu frame");
@@ -1120,6 +1128,7 @@ mod tests {
                 matte: Vec::new(),
                 gpu: true,
                 out: dir.path().join("gpu.png"),
+                ..Default::default()
             },
         )
         .expect("gpu frame");
@@ -1199,6 +1208,7 @@ mod tests {
                 matte: Vec::new(),
                 gpu: false,
                 out: still_exr.clone(),
+                ..Default::default()
             },
         )
         .expect("still exr");

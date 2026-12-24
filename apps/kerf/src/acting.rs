@@ -219,12 +219,6 @@ fn class(command: Option<&Command>, requested: Option<&Path>) -> Class {
                 [out.as_path()],
                 projects.iter().map(PathBuf::as_path).chain(requested),
             ),
-            PosteriorAction::Check { .. }
-            | PosteriorAction::Probe { .. }
-            | PosteriorAction::Stream { .. } => Refused(
-                "asks a render model's provider with the person's credentials, which only the \
-                 person does",
-            ),
         },
     }
 }

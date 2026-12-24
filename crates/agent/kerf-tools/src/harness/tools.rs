@@ -986,7 +986,11 @@ pub(super) struct RenderInput {
     /// Export timeline file (`otio` or `fcpxml`, reporting `notCarried`) or the captions (`srt` or `vtt`) to `deliveries/` instead of rendering.
     #[schemars(extend("enum" = ["otio", "fcpxml", "srt", "vtt"]))]
     pub(super) handoff: Option<String>,
-    /// A Posterior v2 `.kpb2` instead of video rendering, packed or streamed `live`: `help: "produce.kpb2"`.
+    /// Embedded GLINT optical residual mode: `auto` (default), `off` (ZeroModel), or a local `.kmdl` capsule path.
+    pub(super) glint: Option<String>,
+    /// Embedded GEODE physics accelerator mode: `auto` (default), `off` (ZeroModel), or a local `.kmdl` capsule path.
+    pub(super) geode: Option<String>,
+    /// A Posterior v2 `.kpb2` packet file instead of video rendering: `help: "produce.kpb2"`.
     #[schemars(extend("x-described-on-asking" = true))]
     pub(super) kpb2: Option<Kpb2Input>,
 }
@@ -999,14 +1003,14 @@ pub(super) struct RenderInput {
 pub(crate) struct Kpb2Input {
     /// Project-relative `.kpb2` path; only a `.kpb2` file there is written over.
     pub(crate) out: String,
-    /// The frames: `a..b` or `a..=b`; with `live`, several, comma-joined, at most 33 in all. All when absent.
+    /// The frames: `a..b` or `a..=b`. All when absent.
     pub(crate) frames: Option<String>,
     /// Share of the sequence's size, 1/16 to 1 (default 1).
     pub(crate) scale: Option<f64>,
     /// What every frame asks of the model: a mode (`forward`, `inverse`, `relight`, `harmonize`, `complete`, `compose_4d`) or a whole `PosteriorPolicy` object.
     #[schemars(extend("type" = ["string", "object"]))]
     pub(crate) policy: Option<Value>,
-    /// Packed only: each target frame held out of its own observations, `anchors=near2` or `anchors=0+8+16`, `nearest=2`, `seed=N`, `exposure=0.75`, `patch=16`, comma-separated.
+    /// Each target frame held out of its own observations, `anchors=near2` or `anchors=0+8+16`, `nearest=2`, `seed=N`, `exposure=0.75`, `patch=16`, comma-separated.
     pub(crate) holdout: Option<String>,
     /// Metres in a frame height (default: the sequence's `metres=`, else 1).
     pub(crate) metres_per_frame_height: Option<f64>,
@@ -1017,24 +1021,6 @@ pub(crate) struct Kpb2Input {
     pub(crate) footage: Option<String>,
     /// With `footage`: the id of a media whose grey is how far each pixel of it is believed, white wholly.
     pub(crate) trust: Option<String>,
-    /// Instead of packing: the frames streamed through the person's Posterior v2 render model, those it made written; only in `auto`, as a `preview`.
-    pub(crate) live: Option<LiveInput>,
-}
-
-/// How frames are streamed live through a Posterior v2 provider's render model, as
-/// `kerf posterior stream` streams them.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(transform = fields_unsaid)]
-pub(crate) struct LiveInput {
-    /// Frames one request carries, one the model takes (default: the most it takes, up to 8).
-    pub(crate) chunk: Option<u32>,
-    /// The provider, by its name in the person's generation settings (default: the only Posterior v2 one).
-    pub(crate) provider: Option<String>,
-    /// The model (default: the first that does `forward`).
-    pub(crate) model: Option<String>,
-    /// Words that hold for the whole session.
-    pub(crate) prompt: Option<String>,
 }
 
 // Reynolds-Transport 7-DoF rigid or 4D Euler-Lagrange trajectory adjoint fit.

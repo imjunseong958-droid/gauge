@@ -229,6 +229,10 @@ pub struct RenderOptions {
     pub section_cache: CacheFolder,
     /// Catalog to render with. When `None`, uses [`kerf_model::Catalog::builtin_arc`].
     pub catalog: Option<Arc<kerf_model::Catalog>>,
+    /// Tier-2 optical residual oracle mode (`Auto`, `Off`, or explicit `.kmdl` capsule path).
+    pub glint: kerf_compose::OpticalMode,
+    /// Optional GLINT ODE step count override (`1..=4`; `None` uses capsule default).
+    pub glint_nfe: Option<u32>,
 }
 
 impl RenderOptions {
@@ -385,6 +389,8 @@ impl Default for RenderOptions {
             frame_cache: CacheFolder::Default,
             section_cache: CacheFolder::Default,
             catalog: None,
+            glint: kerf_compose::OpticalMode::Auto,
+            glint_nfe: None,
         }
     }
 }
@@ -1599,6 +1605,8 @@ fn compose_options(sequence: Option<&str>, opts: &RenderOptions) -> ComposeOptio
         pass: opts.pass,
         matte: opts.matte.clone(),
         only_filmed: opts.only_filmed,
+        glint: opts.glint.clone(),
+        glint_nfe: opts.glint_nfe,
         // A motion pass says how far things go from one frame of the file to the next.
         rate: opts.rate,
         // And is true of the file, whose shape may not be the sequence's.

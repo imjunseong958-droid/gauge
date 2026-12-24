@@ -17,7 +17,6 @@ async-channel.workspace = true
 editor_state = { path = "../editor_state" }
 editor_ui = { path = "../editor_ui" }
 kerf-bridge = { path = "../../../../crates/agent/kerf-bridge" }
-kerf-generate = { path = "../../../../crates/agent/kerf-generate" }
 kerf-model = { path = "../../../../crates/core/kerf-model" }
 kerf-paths = { path = "../../../../crates/core/kerf-paths" }
 kerf-sidecar = { path = "../../../../crates/core/kerf-sidecar" }

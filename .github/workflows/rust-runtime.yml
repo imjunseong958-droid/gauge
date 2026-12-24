@@ -30,10 +30,8 @@ on:
       # Built into kerf-skills, and read by the tests.
       - "skills/**"
       - "fixtures/**"
-      # The Python SDK and the generation service, tested against the kerf
-      # and kerfd binaries built in linux-python.
+      # The Python SDK, tested against the kerf and kerfd binaries built in linux-python.
       - "sdk/python/**"
-      - "services/kerf-gen/**"
       - "scripts/smoke-editor-close.sh"
       - ".github/workflows/rust-runtime.yml"
       - ".github/actions/**"
@@ -140,13 +138,13 @@ jobs:
             else
               editor=false
             fi
-            if has_diff sdk/python/ services/kerf-gen/; then
+            if has_diff sdk/python/; then
               python_diff=true
             else
               python_diff=false
             fi
           fi
-          # Python SDK and kerf-gen tests run when Python code or the workspace
+          # Python SDK tests run when Python code or the workspace
           # binaries they exercise changed. A Python-only PR skips the Rust test
           # suites and runs only linux-python.
           python=false
@@ -369,7 +367,7 @@ jobs:
             "$python" -m pip install --quiet numpy pillow
             "$python" -m pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
           fi
-      - name: Test the Python SDK and the generation service
+      - name: Test the Python SDK
         env:
           KERF_BIN: ${{ github.workspace }}/target/debug/kerf
           KERFD_BIN: ${{ github.workspace }}/target/debug/kerfd
@@ -378,7 +376,6 @@ jobs:
           test -x "$KERF_BIN" && test -x "$KERFD_BIN"
           python="$RUNNER_TEMP/kerf-python/bin/python"
           "$python" -m unittest discover -s sdk/python/tests -t sdk/python
-          "$python" -m unittest discover -s services/kerf-gen -t services/kerf-gen
       # sdk/python/kerf/glb.py is written to run on a Python with nothing
       # installed beside it: here one with no packages at all. The scene is
       # put together by the kerf built above, which is all it needs.

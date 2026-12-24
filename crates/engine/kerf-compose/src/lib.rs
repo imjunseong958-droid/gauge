@@ -109,7 +109,13 @@ pub struct ComposeOptions {
     /// Optional project directory used to resolve relative audio/MIDI/patch/foley sidecars when
     /// constructing a [`Compositor`] directly from a [`Project`].
     pub base_dir: Option<std::path::PathBuf>,
+    /// Tier-2 optical residual oracle mode (`Auto`, `Off`, or explicit `.kmdl` capsule path).
+    pub glint: kerf_gpu::optical::OpticalMode,
+    /// Optional GLINT ODE step count override (`1..=4`; `None` uses capsule default).
+    pub glint_nfe: Option<u32>,
 }
+
+pub use kerf_gpu::optical::OpticalMode;
 
 /// A stamp of the code that draws frames: what was drawn under one stamp is what would be drawn
 /// again, given the same [`Compositor::frame_key`]. Anything kept by frame keys outside this crate

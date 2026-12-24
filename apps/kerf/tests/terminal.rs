@@ -562,86 +562,20 @@ fn a_url_to_import_is_refused_as_one() {
     );
 }
 
-/// Kerf's reference render server, `services/kerf-gen`, on a free port of this
-/// machine, with a key it takes; stopped when it is dropped. `None` where there is no Python.
-struct RenderServer {
-    child: std::process::Child,
-    url: String,
-    key: String,
-}
-
-impl RenderServer {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a test starts the server it speaks to, and kills it when it is done with it"
-    )]
-    fn start(data: &Path) -> Option<Self> {
-        use std::io::BufRead;
-        let script =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../services/kerf-gen/kerf-gen");
-        let python = |words: &[&str]| {
-            let mut command = Command::new("python3");
-            command.arg(&script).args(words).arg("--data").arg(data);
-            command
-        };
-        let Ok(added) = python(&["key", "add"]).output() else {
-            eprintln!("skipping: no python3 to run the reference server");
-            return None;
-        };
-        assert!(added.status.success(), "{added:?}");
-        let key = String::from_utf8(added.stdout).unwrap().trim().to_owned();
-        let mut child = python(&["serve", "--listen", "127.0.0.1:0"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("the server starts");
-        let mut first = String::new();
-        std::io::BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut first)
-            .unwrap();
-        let url = first
-            .trim()
-            .strip_prefix("listening on ")
-            .unwrap_or_else(|| panic!("the server said {first:?}"))
-            .to_owned();
-        Some(Self { child, url, key })
-    }
-}
-
-impl Drop for RenderServer {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// A render model's server spoken to in Posterior v2 from a terminal: a key it does not take is
-/// refused with where to set one, and never printed; with its key, `kerf posterior probe` runs a
-/// scene with a cut through it, the server's state flushed at the cut alone and every observed
-/// pixel back as it was sent; and `kerf posterior inspect` reads a `.kpb2` file and refuses one
-/// cut short.
+/// `kerf posterior contract` prints the offline KPB2 container & tensor catalog schema (with no
+/// HTTP endpoints or server headers), and `kerf posterior inspect` verifies packed `.kpb2` files
+/// and refuses truncated files.
 #[test]
 #[expect(
     clippy::disallowed_methods,
     reason = "a test runs the program it checks, and waits on it"
 )]
-fn a_render_model_is_spoken_to_in_posterior_v2() {
+fn posterior_contract_and_inspect_work_offline_without_any_server() {
     let folder = tempfile::tempdir().unwrap();
     let directory = folder.path();
-    let Some(server) = RenderServer::start(&directory.join("server")) else {
-        return;
-    };
-    std::fs::write(
-        directory.join("generation.json"),
-        format!(
-            r#"{{"providers": {{"live": {{"url": "{}", "protocol": "posterior-v2"}}}}}}"#,
-            server.url
-        ),
-    )
-    .unwrap();
-    let posterior = |key: &str, words: &[&str]| {
+    let posterior = |words: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
-            .env("KERF_GENERATION", directory.join("generation.json"))
-            .env("KERF_GENERATION_KEY", key)
+            .env("KERF_GPU", "0")
             .env("KERF_SECRETS", "off")
             .arg("posterior")
             .args(words)
@@ -655,70 +589,51 @@ fn a_render_model_is_spoken_to_in_posterior_v2() {
         )
     };
 
-    let wrong = "kg_not-the-servers-key";
-    let (shown, said, ok) = posterior(wrong, &["check"]);
-    assert!(!ok);
-    assert!(
-        said.contains("did not take the key: set it in Settings ▸ Generation"),
-        "{said}"
-    );
-    assert!(
-        !shown.contains(wrong) && !said.contains(wrong),
-        "{shown}{said}"
-    );
-
-    let (shown, said, ok) = posterior(&server.key, &["check"]);
+    let (shown, said, ok) = posterior(&["contract"]);
     assert!(ok, "{shown}\n{said}");
-    let checked: serde_json::Value = serde_json::from_str(&shown).unwrap();
-    assert_eq!(checked["disagreements"], serde_json::json!([]));
-
-    let (shown, said, ok) = posterior(
-        &server.key,
-        &["probe", "--size", "16x8", "--frames", "6", "--cut-at", "3"],
-    );
-    assert!(ok, "{shown}\n{said}");
-    assert!(!shown.contains(&server.key) && !said.contains(&server.key));
-    let probed: serde_json::Value = serde_json::from_str(&shown).unwrap();
-    let sent: Vec<bool> = probed["slabs"]
+    let contract: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(contract["posterior"], 2, "{shown}");
+    assert_eq!(contract["container"]["magic"]["file"], "KPB2", "{shown}");
+    assert!(contract.get("paths").is_none(), "{shown}");
+    assert!(contract.get("transports").is_none(), "{shown}");
+    assert!(contract["catalog"]
         .as_array()
-        .unwrap()
-        .iter()
-        .map(|slab| slab["sent"].as_bool().unwrap())
-        .collect();
-    assert_eq!(sent, [true, false], "a slab is sent once: {shown}");
-    let frames = probed["session"]["frames"].as_array().unwrap();
-    let flushed: Vec<bool> = frames
-        .iter()
-        .map(|frame| {
-            frame["model_says"]["reference"]["flushed"]
-                .as_bool()
-                .unwrap()
-        })
-        .collect();
-    assert_eq!(
-        flushed,
-        [false, false, false, true, false, false],
-        "{shown}"
-    );
-    for frame in frames {
-        assert_eq!(frame["observed_consistency_rms"], 0.0, "{frame}");
-    }
-    assert_eq!(probed["session"]["closed"]["frames"], 6);
-    assert_eq!(probed["batch"]["observed_pixels_kept"], 6 * 32);
+        .is_some_and(|c| !c.is_empty()));
 
-    let contract: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../services/kerf-gen/tests/contract_v2.json"
-    ))
+    // Legacy HTTP subcommands (`check`, `probe`, `stream`) are removed.
+    for retired in ["check", "probe", "stream"] {
+        let (_, _, ok) = posterior(&[retired]);
+        assert!(!ok, "`kerf posterior {retired}` should be removed");
+    }
+
+    let document = directory.join("shot.kerf");
+    std::fs::write(
+        &document,
+        concat!(
+            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=32x18 audio=48000\n",
+            "  track V1 video\n    clip room gen=mesh@1 at=0f dur=4f role=shell\n",
+            "      set kind=box width=4 length=5 height=2.5 z=0.5 color=#8899aa\n",
+            "  track V2 video\n    clip key gen=light@1 at=0f dur=4f\n",
+            "      set kind=directional x=1 y=-1 z=0.5 intensity=1.5\n",
+        ),
+    )
     .unwrap();
-    let hex = contract["kpb2_file"].as_str().unwrap();
-    let file: Vec<u8> = (0..hex.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
-        .collect();
-    std::fs::write(directory.join("whole.kpb2"), &file).unwrap();
-    std::fs::write(directory.join("cut.kpb2"), &file[..file.len() - 100]).unwrap();
     let whole = directory.join("whole.kpb2");
-    let (shown, said, ok) = posterior("", &["inspect", whole.to_str().unwrap()]);
+    let (shown, said, ok) = posterior(&[
+        "pack",
+        document.to_str().unwrap(),
+        "--cpu",
+        "--holdout",
+        "anchors=near2,seed=7",
+        "-o",
+        whole.to_str().unwrap(),
+    ]);
+    assert!(ok, "{shown}\n{said}");
+    let bytes = std::fs::read(&whole).unwrap();
+    let cut = directory.join("cut.kpb2");
+    std::fs::write(&cut, &bytes[..bytes.len() - 100]).unwrap();
+
+    let (shown, said, ok) = posterior(&["inspect", whole.to_str().unwrap()]);
     assert!(ok, "{shown}\n{said}");
     let inspected: serde_json::Value = serde_json::from_str(&shown).unwrap();
     assert_eq!(inspected["hashes"], "verified");
@@ -726,157 +641,9 @@ fn a_render_model_is_spoken_to_in_posterior_v2() {
         inspected["cross_time_holdout"]["targets"].as_u64() > Some(0),
         "{shown}"
     );
-    let cut = directory.join("cut.kpb2");
-    let (_, said, ok) = posterior("", &["inspect", cut.to_str().unwrap()]);
+    let (_, said, ok) = posterior(&["inspect", cut.to_str().unwrap()]);
     assert!(!ok);
     assert!(said.contains("cut short"), "{said}");
-}
-
-/// `kerf posterior stream` streams a playhead's frames of a document live through a render
-/// model: every frame asked for comes back and is written, in the order asked; a cut and a seek
-/// reach the model as such, and it starts afresh at each; bytes that do not change are sent once
-/// as a slab however often they are asked for again; and a key the server does not take is
-/// refused with where to set one, never printed, and nothing written.
-#[test]
-#[ignore = "slow e2e: live streaming through render model CLI"]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a test runs the program it checks, and waits on it"
-)]
-fn a_document_is_streamed_live_through_a_render_model() {
-    let folder = tempfile::tempdir().unwrap();
-    let directory = folder.path();
-    let Some(server) = RenderServer::start(&directory.join("server")) else {
-        return;
-    };
-    std::fs::write(
-        directory.join("generation.json"),
-        format!(
-            r#"{{"providers": {{"live": {{"url": "{}", "protocol": "posterior-v2"}}}}}}"#,
-            server.url
-        ),
-    )
-    .unwrap();
-    // Nothing moves, and the camera changes at frame 4: two shots, each the same every frame.
-    let document = directory.join("shot.kerf");
-    let text = concat!(
-        "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n",
-        "  track V1 video\n    clip room gen=mesh@1 at=0f dur=8f role=shell\n",
-        "      set kind=box width=4 length=5 height=2.5 z=0.5 color=#8899aa\n",
-        "  track V2 video\n    clip crate gen=mesh@1 at=0f dur=8f\n",
-        "      set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x=-0.1 color=#cc7733\n",
-        "  track V3 video\n    clip key gen=light@1 at=0f dur=8f\n",
-        "      set kind=directional x=1 y=-1 z=0.5 intensity=1.5\n",
-        "  track V4 video\n    clip cam1 gen=camera@1 at=0f dur=4f\n      set fov=50\n",
-        "    clip cam2 gen=camera@1 at=4f dur=4f\n      set x=0.05 pan=8 tilt=-4 fov=50\n",
-    );
-    std::fs::write(&document, text).unwrap();
-    let out = directory.join("made.kpb2");
-    let stream = |key: &str| {
-        let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
-            .env("KERF_GENERATION", directory.join("generation.json"))
-            .env("KERF_GENERATION_KEY", key)
-            .env("KERF_GPU", "0")
-            .env("KERF_SECRETS", "off")
-            .args(["posterior", "stream", document.to_str().unwrap(), "--cpu"])
-            .args(["--frames", "0..6,2..8", "--chunk", "4", "-o"])
-            .arg(&out)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .expect("kerf runs");
-        (
-            String::from_utf8_lossy(&output.stdout).into_owned(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-            output.status.success(),
-        )
-    };
-
-    let wrong = "kg_not-the-servers-key";
-    let (shown, said, ok) = stream(wrong);
-    assert!(!ok);
-    assert!(
-        said.contains("did not take the key: set it in Settings ▸ Generation"),
-        "{said}"
-    );
-    assert!(
-        !shown.contains(wrong) && !said.contains(wrong),
-        "{shown}{said}"
-    );
-    assert!(!out.exists());
-
-    let (shown, said, ok) = stream(&server.key);
-    assert!(ok, "{shown}\n{said}");
-    assert!(!shown.contains(&server.key) && !said.contains(&server.key));
-    let streamed: serde_json::Value = serde_json::from_str(&shown).unwrap();
-    let frames = streamed["frames"].as_array().unwrap();
-    let asked: Vec<i64> = frames
-        .iter()
-        .map(|f| f["frame"].as_i64().unwrap())
-        .collect();
-    assert_eq!(asked, [0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 6, 7]);
-    assert!(frames.iter().all(|frame| frame["made"] == true), "{shown}");
-    let sent: Vec<&str> = frames.iter().map(|f| f["sent"].as_str().unwrap()).collect();
-    let fresh: Vec<bool> = frames
-        .iter()
-        .map(|f| f["model_says"]["reference"]["flushed"].as_bool().unwrap())
-        .collect();
-    for (k, continuity) in sent.iter().enumerate() {
-        let starts = ["seek", "cut"].contains(continuity);
-        assert_eq!(starts, [0, 4, 6, 8].contains(&k), "frame {k}: {shown}");
-        assert_eq!(fresh[k], starts, "frame {k}: {shown}");
-    }
-    assert_eq!(sent[6], "seek");
-    // The bytes of each tensor sent once in a frame, once as a slab, and named after. Each shot
-    // has its own, but for the motion and what is new of a frame that none came before, which
-    // both have the same of, and of one that follows another, where they may.
-    let slabs = &streamed["slabs"];
-    let [inline, slabbed, named] =
-        ["inline", "sent", "named"].map(|how| slabs[how].as_u64().unwrap());
-    let tensors = (inline + slabbed + named) / 12;
-    assert_eq!(inline + slabbed + named, 12 * tensors, "{shown}");
-    assert!(tensors > 2, "{shown}");
-    assert!((2 * tensors..=2 * tensors + 2).contains(&inline), "{shown}");
-    assert_eq!(slabbed, inline, "{shown}");
-    assert_eq!(slabs["held_already"], 0, "{shown}");
-    assert_eq!(streamed["closed_frames"], 12);
-
-    let inspected = Command::new(env!("CARGO_BIN_EXE_kerf"))
-        .args(["posterior", "inspect"])
-        .arg(&out)
-        .output()
-        .expect("kerf runs");
-    assert!(inspected.status.success(), "{inspected:?}");
-    let inspected: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
-    assert_eq!(inspected["frames"], 12);
-    assert_eq!(inspected["hashes"], "verified");
-
-    // What the model made is footage: a media of the file plays its frames, each the one
-    // the model answered in that place, with nothing to say against the file.
-    let cut = directory.join("cut.kerf");
-    let text = concat!(
-        "kerf 1\nproject name=\"t\"\n",
-        "media m path=\"made.kpb2\" rate=24 dur=12f video=320x180 bits=16 color=linear709\n",
-        "sequence s1 rate=24 size=320x180 audio=48000\n",
-        "  track V1 video\n    clip c1 media=m src=0f at=0f dur=12f\n",
-    );
-    std::fs::write(&cut, text).unwrap();
-    let drawn = |at: &str| {
-        let picture = directory.join(format!("{at}.png"));
-        let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
-            .env("KERF_GPU", "0")
-            .args(["frame", cut.to_str().unwrap(), "--at", at, "--out"])
-            .arg(&picture)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .expect("kerf runs");
-        assert!(output.status.success(), "{output:?}");
-        let said: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(said["problems"], serde_json::json!([]), "{said}");
-        std::fs::read(picture).unwrap()
-    };
-    // Frames 2 and 3 are one shot, which nothing moves in; frame 4 is the camera after it.
-    assert!(drawn("2f") == drawn("3f"), "one shot's frames differ");
-    assert!(drawn("3f") != drawn("4f"), "the cut does not show");
 }
 
 /// A media whose own file is named `.kpb2` is made by a `render` step into `{out}` as
@@ -1021,19 +788,6 @@ fn a_document_is_packed_as_posterior_v2_from_a_terminal() {
     let (_, said, ok) = pack(&["--frames", "two", "-o", out]);
     assert!(!ok);
     assert!(said.contains("`--frames` is `a..b` or `a..=b`"), "{said}");
-    // A stream's frames are checked before the provider's settings are read: none here.
-    let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
-        .env("KERF_GPU", "0")
-        .env("KERF_SECRETS", "off")
-        .env("KERF_GENERATION", directory.join("no-generation.json"))
-        .args(["posterior", "stream", document.to_str().unwrap(), "--cpu"])
-        .args(["--frames", "0..0", "-o", out])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("kerf runs");
-    let said = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
-    assert!(said.contains("`--frames 0..0` asks for no frame"), "{said}");
     let (_, said, ok) = pack(&["-o", document.to_str().unwrap()]);
     assert!(!ok);
     assert!(said.contains("which the document is or names"), "{said}");
@@ -1082,31 +836,29 @@ fn a_kpb2_file_is_never_written_over_a_file_the_document_names() {
     #[cfg(not(unix))]
     let spellings = vec![through_a_folder];
     for out in &spellings {
-        for action in ["pack", "stream"] {
-            let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
-                .env("KERF_GPU", "0")
-                .env("KERF_SECRETS", "off")
-                .env("KERF_GENERATION", directory.join("none.json"))
-                .args([
-                    "posterior",
-                    action,
-                    document.to_str().unwrap(),
-                    "--cpu",
-                    "-o",
-                ])
-                .arg(out)
-                .stdin(std::process::Stdio::null())
-                .output()
-                .expect("kerf runs");
-            let said = String::from_utf8_lossy(&output.stderr);
-            assert!(!output.status.success(), "{action} -o {}", out.display());
-            assert!(
-                said.contains("which the document is or names"),
-                "{action} -o {}: {said}",
-                out.display()
-            );
-            assert_eq!(std::fs::read(&plate).unwrap(), b"");
-        }
+        let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
+            .env("KERF_GPU", "0")
+            .env("KERF_SECRETS", "off")
+            .env("KERF_GENERATION", directory.join("none.json"))
+            .args([
+                "posterior",
+                "pack",
+                document.to_str().unwrap(),
+                "--cpu",
+                "-o",
+            ])
+            .arg(out)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("kerf runs");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "pack -o {}", out.display());
+        assert!(
+            said.contains("which the document is or names"),
+            "pack -o {}: {said}",
+            out.display()
+        );
+        assert_eq!(std::fs::read(&plate).unwrap(), b"");
     }
 }
 

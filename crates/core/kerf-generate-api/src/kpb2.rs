@@ -443,25 +443,7 @@ pub fn read_next<R: std::io::Read>(reader: &mut R, most: u64) -> std::io::Result
     Ok(Some(bytes))
 }
 
-/// The most bytes one response frame of frames `size` takes: its header, the longest manifest,
-/// and every tensor of the catalog at the widest dtype, each padded. What a reader of a
-/// session's answer takes from the server's word at most.
-pub fn most_response_frame(size: [u32; 2]) -> u64 {
-    let pixels = u64::from(size[0]) * u64::from(size[1]);
-    let widest = Dtype::ALL
-        .iter()
-        .map(|dtype| dtype.size())
-        .max()
-        .unwrap_or(4);
-    crate::posterior::CATALOG
-        .iter()
-        .fold(HEADER_LEN + MAX_MANIFEST_LEN + ALIGN, |most, spec| {
-            let bytes = pixels
-                .saturating_mul(u64::from(spec.channels))
-                .saturating_mul(widest);
-            most.saturating_add(bytes).saturating_add(ALIGN)
-        })
-}
+pub use crate::posterior::contract;
 
 /// The header of the first 64 bytes of `bytes`, checked against itself alone.
 fn header_alone(bytes: &[u8]) -> Result<Header> {
@@ -1235,10 +1217,8 @@ pub fn verify_cross_time_holdout(
 /// What a request frame's manifest says beside its tensors.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RequestManifest {
-    /// The frame's Stream C as an RFC 7386 merge patch over the session's last
-    /// ([`crate::posterior::merge_patch`]); the first frame's is whole. A server that answers a
-    /// body of frames with a success has taken every frame's patch, whether it made the frame or
-    /// not; one that refuses the body took none of them.
+    /// The frame's Stream C as an RFC 7386 merge patch over the prior frame; the first frame's
+    /// is whole.
     pub stream_c: Value,
     #[serde(default)]
     pub tensors: Vec<TensorEntry>,
@@ -1408,8 +1388,7 @@ impl FrameResponse {
     }
 }
 
-/// The frames of one session as they are sent: each Stream C a merge patch over the one
-/// before it ([`crate::posterior::merge_diff`]), the first whole.
+/// Sequential request frames encoded with RFC 7386 merge-patch deltas over `StreamC`.
 #[derive(Clone, Debug, Default)]
 pub struct FrameEncoder {
     last: Option<Value>,
@@ -1427,7 +1406,7 @@ impl FrameEncoder {
             let now = serde_json::to_value(&frame.stream_c)
                 .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
             let patch = match &self.last {
-                Some(last) => crate::posterior::merge_diff(last, &now),
+                Some(last) => canonical_seq::merge_diff(last, &now),
                 None => now.clone(),
             };
             let manifest = RequestManifest {
@@ -1496,7 +1475,7 @@ pub use canonical_seq::{
 };
 
 /// Minimum eigenvalue $\lambda_{\min}(G)$ of a packed symmetric 2×2 pullback metric tensor
-/// `[g11, g12, g22]`, matching `eigen_2x2_symmetric` in `services/kerf-gen`.
+/// `[g11, g12, g22]`.
 #[inline]
 pub fn metric_tensor_min_eigenvalue(g11: f32, g12: f32, g22: f32) -> f32 {
     let trace = g11 + g22;

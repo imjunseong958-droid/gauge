@@ -4,22 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Where Kerf asks a model for a file: the providers a person sets up in ~/.kerf/generation.json, a program on their computer, or a render model's server that speaks Posterior v2"
+description = "Where Kerf asks a model for a file: local command providers and embedded model settings in ~/.kerf/generation.json"
 
 [dependencies]
 kerf-generate-api = { path = "../../core/kerf-generate-api" }
 kerf-model = { path = "../../core/kerf-model" }
 kerf-paths = { path = "../../core/kerf-paths" }
-kerf-secrets = { path = "../../core/kerf-secrets" }
 kerf-sidecar = { path = "../../core/kerf-sidecar" }
 log.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-sha2.workspace = true
-hex.workspace = true
-# A server's API, trusting the system's certificates as well, so a network that
-# inspects TLS with its own CA still works.
-ureq = { workspace = true, features = ["json", "platform-verifier"] }
 
 [dev-dependencies]
 kerf-generate-api = { path = "../../core/kerf-generate-api" }

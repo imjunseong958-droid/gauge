@@ -17,7 +17,7 @@ One unified spacetime engine — zero bolted-on sub-engines — structured so ca
 - **Unified 4D Spacetime Engine (Rust + WGSL/OpenCL/CPU)**:
   - **Physics & Multi-Physics Core (`kerf-sim` + `kerf-world` + `kerf-gpu`)**: Deterministic $SE(3)$ rigid bodies, Featherstone $O(n)$ ABA articulated robots (URDF/UsdSkel), Voronoi fracture + breakable XPBD glue, intersection-free IPC $C^2$ log-barrier + GPU graph-colored AVBD cloth, 1D Cosserat rods, GPU-resident fused G2P2G MLS-MPM/APIC continua (liquid/elastic/snow), Eulerian 3D MAC Pyro/Smoke fluid, and energy-preserving Port-Hamiltonian Dirac coupling — serving both single-world cinema ($B=1$) and closed-loop multimodal robot environments (RGB/Depth/Normals/Flow/IDs, LiDAR, 6-axis F/T, Tactile, IMU, Modal Foley).
   - **Unified Pure-Code Sound Physics & Streaming Audio DAG (`kerf-audio`)**: One zero-latency, sample-accurate 48 kHz stereo DAG mixer with aux sends, topological longest-path PDC, and 3D BVH/ARC spatial acoustics — **procedural SFX and physics-synchronized modal foley** (`audio.sfx`, `audio.foley`) run right alongside **pure-code musical instruments and vintage analog circuits** (`audio.synth`, `audio.analog_fx`: 4x PolyBLEP + ADAA2 oscillators, ZDF/TPT Newton-solved Ladder/SVF/Sallen-Key/Diode filters, SAV stiff-string + Kirchhoff soundboard bridge, reed/bowed continuous-gesture voices, BBD chorus, Jiles-Atherton tape hysteresis, FDN hall reverb, and 24-band ERB perceptual fingerprinting) directly on the shared timeline alongside recorded audio clips, live playback, render, and audio-reactive visuals.
-  - **Unified Optics, Kernels, Embedded Physics Accelerators & Generative/Audio Oracles (`kerf-compose` + `kerf-kernel` + `kerf-kmdl` + `kerf-geode` + `kerf-generate-api` + `kerf-render`)**: Compiles the spacetime worldsheet once (`CompiledWorldsheet`) with 2D/4D DoD/RoI pruning, E-Graph-fused differentiable kernels across `Image`, `Surface`, `Geometry`, `Audio`, and `Field` domains, linear ACEScg multi-AOV rendering (`.exr`), schema-free `.kmdl` weight capsules (`kerf-kmdl`), first-party embedded GEODE `0006` Operator-Space Deflation & Mori–Zwanzig Closure (`kerf-geode`) guarded by `kerf-sim::accel` analytical invariants (`PhysicsAccelerator` / `PhysicsOptimizer`), generative video/appearance diffusion (`PosteriorOracle` / `.kpb2` in `kerf-generate-api`), unified 5-Atom & 3-Band Hybrid Room Acoustics in `kerf-sim`, and the 48 kHz streaming DAW/Mixer in `kerf-audio`. FFmpeg/ffprobe act only as controlled sidecars for decode/encode/probe.
+  - **Unified Optics, Kernels, Embedded Physics & Optical Oracles (`kerf-compose` + `kerf-kernel` + `kerf-kmdl` + `kerf-geode` + `kerf-glint` + `kerf-generate-api` + `kerf-render`)**: Compiles the spacetime worldsheet once (`CompiledWorldsheet`) with 2D/4D DoD/RoI pruning, E-Graph-fused differentiable kernels across `Image`, `Surface`, `Geometry`, `Audio`, and `Field` domains, linear ACEScg multi-AOV rendering (`.exr`), schema-free `.kmdl` weight capsules (`kerf-kmdl`), first-party embedded GEODE `0006` Operator-Space Deflation & Mori–Zwanzig Closure (`kerf-geode`) guarded by `kerf-sim::accel` analytical invariants (`PhysicsAccelerator` / `PhysicsOptimizer`), embedded GLINT optical residual inference (`kerf-glint` + `kerf-gpu::optical`) with offline `.kpb2` packet export (`kerf-generate-api`), unified 5-Atom & 3-Band Hybrid Room Acoustics in `kerf-sim`, and the 48 kHz streaming DAW/Mixer in `kerf-audio`. FFmpeg/ffprobe act only as controlled sidecars for decode/encode/probe.
 
 ## Build and run
 
@@ -98,22 +98,23 @@ incremented by `+1` on every GEODE update and synced from `geode/spec.py` via
 directly into `kerf-geode` and enabled out of the box; higher-capacity external capsules placed in
 `~/.kerf/models/` (`geode.kmdl`, `geode_pro.kmdl`, `geode_core.kmdl`, `geode_spd_core.kmdl`, or
 `geode_nano.kmdl`) or pointed to by `KERF_GEODE_KMDL` override the built-in Nano weights (set
-`KERF_GEODE_KMDL=off` to force pure analytical `ZeroModel` fallback).
+`KERF_GEODE_KMDL=off` to force pure analytical `ZeroModel` fallback). Similarly, local GLINT
+`.kmdl` optical capsules placed in `~/.kerf/models/` (or pointed to by `KERF_GLINT_KMDL` /
+`--glint <auto|off|path>`) run embedded in-process with zero HTTP transport (set
+`KERF_GLINT_KMDL=off` or `--glint off` for pure analytical `ZeroModel` fallback).
 For built-in chat/terminal (not needed for `kerf-mcp`),
 connect an API key (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, with optional
 `--provider`, `--model`, `--base-url`) or use an installed local CLI (`Claude
 Code` or `Codex`) in **Settings → Chat**.
 
-What makes new pictures is configured in `~/.kerf/generation.json` (`KERF_GENERATION`): a
-program on your computer (`run`), which a recipe's `generate` step asks for a file, or a
-render model's server (`url`), which speaks **Posterior v2** (`services/kerf-gen` is a
-reference one) and has its key in the OS keychain:
+Local command providers for recipe `generate` steps and custom `.kmdl` overrides are configured in
+`~/.kerf/generation.json` (`KERF_GENERATION`). Offline Posterior v2 `.kpb2` datasets are packed and
+verified directly with `kerf posterior`:
 
 ```bash
 kerf posterior pack shot.kerf --frames 0..48 --scale 0.5 -o shot.kpb2
-kerf posterior stream shot.kerf --frames 0..48 --chunk 4 -o made.kpb2
-kerf posterior dataset rooms/* --each 8 --scale 0.5 --target across=2,paths=64 -o train/  # to train a render model on: what a live session is sent, and the path-traced answer
-services/kerf-gen/kerf-gen serve --data ~/kerf-gen --listen 127.0.0.1:8190
+kerf posterior dataset rooms/* --each 8 --scale 0.5 --target across=2,paths=64 -o train/
+kerf posterior inspect --verify shot.kpb2
 ```
 
 ## Testing
@@ -125,7 +126,6 @@ cargo test --workspace                                # fast local suite (skips 
 cargo test --workspace -- --ignored --skip crash_on_purpose --skip real_keychain --skip real_footage_roto_under_a_shutter
 KERF_BIN="$PWD/target/debug/kerf" KERFD_BIN="$PWD/target/debug/kerfd" \
   python3 -m unittest discover -s sdk/python/tests -t sdk/python
-python3 -m unittest discover -s services/kerf-gen -t services/kerf-gen
 ```
 
 Heavy FFmpeg render, multi-second daemon, and 3D solver E2E tests are marked `#[ignore = "slow ..."]` so local `cargo test` stays fast while CI runs both the fast and slow/E2E suites.

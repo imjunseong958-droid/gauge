@@ -1,10 +1,10 @@
-//! The generation file as Settings ▸ Generation changes it: what the person wrote there that is
+//! The generation file as Settings ▸ Models changes it: what the person wrote there that is
 //! not changed stays as they wrote it.
 
-use kerf_generate::settings::{ProviderSettings, Settings};
+use kerf_generate::settings::{LocalModelsSettings, ProviderSettings, Settings};
 
 #[test]
-fn a_server_set_up_or_taken_away_leaves_the_rest_of_the_file_as_it_was() {
+fn local_models_settings_round_trip_and_preserve_unknown_keys() {
     let written = r#"{
   "providers": {
     "previs": { "run": ["vork", "render", "{ref}", "--out", "{out}"], "takes": { "reads": ["ref"] } }
@@ -12,85 +12,52 @@ fn a_server_set_up_or_taken_away_leaves_the_rest_of_the_file_as_it_was() {
   "note": "mine"
 }"#;
     let mut settings = Settings::parse(written).unwrap();
-    settings
-        .set_endpoint("pod", " https://a.trycloudflare.com/ ")
-        .unwrap();
+    assert_eq!(settings.local_models(), &LocalModelsSettings::default());
+    settings.set_local_models(LocalModelsSettings {
+        geode: Some(" /tmp/custom_geode.kmdl ".to_owned()),
+        glint: Some("/tmp/custom_glint.kmdl".to_owned()),
+        zero_model: true,
+    });
     let read = Settings::parse(&settings.text()).unwrap();
     let providers: Vec<(&str, &ProviderSettings)> = read.providers().collect();
-    assert_eq!(providers.len(), 2);
+    assert_eq!(providers.len(), 1);
     assert!(matches!(
-        providers.iter().find(|(name, _)| *name == "pod").unwrap().1,
-        ProviderSettings::Endpoint { url } if url == "https://a.trycloudflare.com"
+        providers[0],
+        ("previs", ProviderSettings::Command { run, takes: Some(_) }) if run[0] == "vork"
     ));
-    assert!(matches!(
-        providers.iter().find(|(name, _)| *name == "previs").unwrap().1,
-        ProviderSettings::Command { run, takes: Some(_) } if run[0] == "vork"
-    ));
+    assert_eq!(
+        read.local_models(),
+        &LocalModelsSettings {
+            geode: Some("/tmp/custom_geode.kmdl".to_owned()),
+            glint: Some("/tmp/custom_glint.kmdl".to_owned()),
+            zero_model: true,
+        }
+    );
     assert!(settings.text().contains("\"note\": \"mine\""));
 
-    // Set again, it is changed where it is; taken away, the program stays.
-    settings
-        .set_endpoint("pod", "http://127.0.0.1:8190")
-        .unwrap();
-    settings.remove("pod");
+    // Resetting to defaults clears the `models` key while keeping providers and notes.
+    settings.set_local_models(LocalModelsSettings::default());
     let read = Settings::parse(&settings.text()).unwrap();
-    assert_eq!(
-        read.providers().map(|(name, _)| name).collect::<Vec<_>>(),
-        ["previs"]
-    );
-
-    // What cannot be a provider is refused, and leaves it as it was.
-    let before = settings.text();
-    for (name, url) in [
-        ("a/b", "https://x.dev"),
-        ("pod", "ftp://x.dev"),
-        ("pod", "x.dev"),
-    ] {
-        assert!(settings.set_endpoint(name, url).is_err(), "{name} {url}");
-    }
-    assert_eq!(settings.text(), before);
-}
-
-/// A server's address changed in Settings ▸ Generation keeps what else the file says of it. A
-/// program made a server is a server alone.
-#[test]
-fn a_server_given_a_new_address_keeps_what_else_it_says() {
-    let mut settings = Settings::parse(
-        r#"{"providers": {
-            "live": {"url": "http://127.0.0.1:8391", "protocol": "posterior-v2", "note": "mine"},
-            "previs": {"run": ["vork", "{out}"]}
-        }}"#,
-    )
-    .unwrap();
-    settings
-        .set_endpoint("live", "https://render.example")
-        .unwrap();
-    settings
-        .set_endpoint("previs", "https://previs.example")
-        .unwrap();
-    let read = Settings::parse(&settings.text()).unwrap();
-    assert_eq!(
-        read.posterior_providers().collect::<Vec<_>>(),
-        [
-            ("live", "https://render.example"),
-            ("previs", "https://previs.example")
-        ]
-    );
-    assert!(settings.text().contains("\"protocol\": \"posterior-v2\""));
+    assert_eq!(read.local_models(), &LocalModelsSettings::default());
+    assert!(!settings.text().contains("\"models\""));
     assert!(settings.text().contains("\"note\": \"mine\""));
-    assert!(matches!(
-        read.providers().find(|(name, _)| *name == "previs").unwrap().1,
-        ProviderSettings::Endpoint { url } if url == "https://previs.example"
-    ));
+
+    settings.remove("previs");
+    let read = Settings::parse(&settings.text()).unwrap();
+    assert_eq!(read.providers().count(), 0);
 }
 
 #[test]
-fn a_provider_that_is_neither_a_server_nor_a_program_is_refused_by_its_name() {
+fn invalid_providers_and_legacy_http_endpoints_are_refused() {
     for (written, why) in [
-        (r#"{"providers": {"pod": {}}}"#, "neither a `url`"),
+        (r#"{"providers": {"pod": {}}}"#, "no `run`"),
+        (
+            r#"{"providers": {"pod": {"url": "https://x.dev"}}}"#,
+            "no longer supported",
+        ),
         (
             r#"{"providers": {"pod": {"url": "https://x.dev", "run": ["a", "{out}"]}}}"#,
-            "both a `url` and a `run`",
+            "no longer supported",
         ),
         (
             r#"{"providers": {"cli": {"run": ["a", "b"]}}}"#,
@@ -100,8 +67,6 @@ fn a_provider_that_is_neither_a_server_nor_a_program_is_refused_by_its_name() {
             r#"{"providers": {"cli": {"run": ["a", "{out}"], "takes": {"rate": 0}}}}"#,
             "`rate` in `takes`",
         ),
-        // A program set up by hand that says it reads what no line hands a model is a slip
-        // said now, where a server's model saying so is one a later Kerf hands.
         (
             r#"{"providers": {"cli": {"run": ["a", "{out}"], "takes": {"reads": ["guide", "gude_depth"]}}}}"#,
             "names `gude_depth`",

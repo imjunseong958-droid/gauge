@@ -393,3 +393,30 @@ pub fn encode_canonical_sequence_kpb2_with_options(
     encode(Kind::File, 0, Continuity::Cut, manifest, &tensors, true)
         .map_err(|e| Kpb2Error::Manifest(e.to_string()))
 }
+
+/// RFC 7386 JSON merge diff between consecutive `StreamC` frames inside [`super::FrameEncoder`].
+pub(crate) fn merge_diff(old: &Value, new: &Value) -> Value {
+    match (old, new) {
+        (Value::Object(was), Value::Object(now)) => {
+            let mut patch = Map::new();
+            for (name, value) in now {
+                match was.get(name) {
+                    Some(before) if before == value => {}
+                    Some(before) => {
+                        patch.insert(name.clone(), merge_diff(before, value));
+                    }
+                    None => {
+                        patch.insert(name.clone(), value.clone());
+                    }
+                }
+            }
+            for name in was.keys() {
+                if !now.contains_key(name) {
+                    patch.insert(name.clone(), Value::Null);
+                }
+            }
+            Value::Object(patch)
+        }
+        _ => new.clone(),
+    }
+}

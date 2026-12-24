@@ -655,6 +655,7 @@ fn draw_frame(args: &FrameArgs) -> Result<Value> {
             matte: args.matte.clone(),
             gpu: args.gpu,
             out: args.out.clone(),
+            ..Default::default()
         },
     )?;
     Ok(value)

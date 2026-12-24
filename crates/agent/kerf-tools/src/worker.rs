@@ -1012,6 +1012,7 @@ fn handle_ping(router: &KerfMcpRouter) -> Value {
     let (pf_hits, pf_misses) = crate::harness::preview_frame_cache_stats();
     let (sf_hits, sf_misses) = crate::harness::source_frame_cache_stats();
     let oracles = kerf_engine::physics_accelerator_manifest();
+    let optical = kerf_engine::optical_residual_manifest();
     json!({
         "pong": true,
         "pid": std::process::id(),
@@ -1020,6 +1021,7 @@ fn handle_ping(router: &KerfMcpRouter) -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "capabilities": CAPABILITIES,
         "oracles": oracles,
+        "opticalOracles": optical,
         "cacheStats": {
             "qc": {"hits": qc_hits, "misses": qc_misses},
             "worldsheet": {"hits": ws_hits, "misses": ws_misses},
@@ -1126,14 +1128,21 @@ fn handle_observe(
         params.insert("op".into(), json!("state"));
     }
     let mut res = call_router_tool(router, "observe", Value::Object(params), include_images)?;
-    if let Some(obj) = res.as_object_mut()
-        && !obj.contains_key("oracles")
-    {
-        obj.insert(
-            "oracles".into(),
-            serde_json::to_value(kerf_engine::physics_accelerator_manifest())
-                .unwrap_or(Value::Null),
-        );
+    if let Some(obj) = res.as_object_mut() {
+        if !obj.contains_key("oracles") {
+            obj.insert(
+                "oracles".into(),
+                serde_json::to_value(kerf_engine::physics_accelerator_manifest())
+                    .unwrap_or(Value::Null),
+            );
+        }
+        if !obj.contains_key("opticalOracles") {
+            obj.insert(
+                "opticalOracles".into(),
+                serde_json::to_value(kerf_engine::optical_residual_manifest())
+                    .unwrap_or(Value::Null),
+            );
+        }
     }
     Ok(res)
 }
@@ -1630,6 +1639,7 @@ fn handle_frame(router: &KerfMcpRouter, params: Map<String, Value>) -> Result<Va
             matte,
             gpu,
             out: out_path,
+            ..FrameOptions::default()
         },
     )
     .map_err(|error| McpError::new(McpCode::RenderFailed, error.to_string()))?;

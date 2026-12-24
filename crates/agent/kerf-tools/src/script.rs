@@ -58,7 +58,7 @@ pub const KEY_VARIABLES: &[&str] = &[
     "GITHUB_TOKEN",
     "GH_TOKEN",
     "GOOGLE_APPLICATION_CREDENTIALS",
-    kerf_generate::KEY_ENV,
+    "KERF_GENERATION_KEY",
 ];
 
 /// Max bytes a sandboxed agent Python script may write to a single file (`RLIMIT_FSIZE`).

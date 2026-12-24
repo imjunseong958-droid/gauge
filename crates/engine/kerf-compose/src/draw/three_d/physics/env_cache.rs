@@ -54,7 +54,7 @@ pub(in crate::draw) struct SimEnvFrameSample {
 pub(in crate::draw) struct SimEnvTimelineCache {
     digest: u64,
     step_flicks: i64,
-    checkpoints: BTreeMap<u64, SimEnv>,
+    checkpoints: BTreeMap<u64, (SimEnv, Option<Se3>)>,
     lru_order: Vec<u64>,
     last: Option<(u64, SimEnv)>,
     prev_cam_pose: Option<Se3>,
@@ -82,7 +82,7 @@ impl SimEnvTimelineCache {
         let _ = env.reset(seed, None).map_err(|e| e.to_string())?;
         let init_cam = env.resolved_camera_poses().first().copied();
         let mut checkpoints = BTreeMap::new();
-        checkpoints.insert(0, env.clone());
+        checkpoints.insert(0, (env.clone(), init_cam));
         Ok(Self {
             digest,
             step_flicks,
@@ -104,11 +104,13 @@ impl SimEnvTimelineCache {
         (at.flicks().max(0) / self.step_flicks.max(1)) as u64
     }
 
-    fn record_checkpoint(&mut self, tick: u64, env: &SimEnv) {
+    fn record_checkpoint(&mut self, tick: u64, env: &SimEnv, prev_cam: Option<Se3>) {
         if tick == 0 || !tick.is_multiple_of(CHECKPOINT_STRIDE) {
             return;
         }
-        self.checkpoints.entry(tick).or_insert_with(|| env.clone());
+        self.checkpoints
+            .entry(tick)
+            .or_insert_with(|| (env.clone(), prev_cam));
         self.lru_order.retain(|&t| t != tick);
         self.lru_order.push(tick);
         while self.lru_order.len() > MAX_CHECKPOINTS {
@@ -128,14 +130,15 @@ impl SimEnvTimelineCache {
                 let steps = tick - *cur_tick;
                 let (mut cur, mut env) = self.last.take()?;
                 for _ in 0..steps {
-                    self.prev_cam_pose = env.resolved_camera_poses().first().copied();
+                    let prev_cam = env.resolved_camera_poses().first().copied();
+                    self.prev_cam_pose = prev_cam;
                     if env.step(&zero_action).is_err() {
                         self.last = Some((cur, env));
                         return self.last.as_ref().map(|(_, e)| e);
                     }
                     cur += 1;
                     if cur.is_multiple_of(CHECKPOINT_STRIDE) {
-                        self.record_checkpoint(cur, &env);
+                        self.record_checkpoint(cur, &env, prev_cam);
                     }
                 }
                 self.last = Some((cur, env));
@@ -143,14 +146,15 @@ impl SimEnvTimelineCache {
             }
         }
 
-        let (&cp_tick, cp_env) = self.checkpoints.range(..=tick).next_back()?;
+        let (&cp_tick, (cp_env, cp_prev_cam)) = self.checkpoints.range(..=tick).next_back()?;
+        let cp_prev_cam = *cp_prev_cam;
+        let mut env = cp_env.clone();
         if cp_tick > 0 {
             self.lru_order.retain(|&t| t != cp_tick);
             self.lru_order.push(cp_tick);
         }
-        let mut env = cp_env.clone();
         let mut cur = cp_tick;
-        let mut prev_cam = env.resolved_camera_poses().first().copied();
+        let mut prev_cam = cp_prev_cam;
         while cur < tick {
             prev_cam = env.resolved_camera_poses().first().copied();
             if env.step(&zero_action).is_err() {
@@ -158,7 +162,7 @@ impl SimEnvTimelineCache {
             }
             cur += 1;
             if cur.is_multiple_of(CHECKPOINT_STRIDE) {
-                self.record_checkpoint(cur, &env);
+                self.record_checkpoint(cur, &env, prev_cam);
             }
         }
         self.prev_cam_pose = prev_cam;
@@ -176,38 +180,60 @@ impl SimEnvTimelineCache {
     /// at sequence time `at`.
     pub(in crate::draw) fn sample_frame(&mut self, at: Time) -> Option<SimEnvFrameSample> {
         let tick = self.tick_for(at);
-        let prev_cam_before = self.prev_cam_pose;
-        let env = self.env_at_tick(tick)?;
-        let soup = env.build_scene_soup().ok()?;
-        let (fluid, mpm_density) = env.extract_volume_fields();
-        let cam_pose = env
-            .resolved_camera_poses()
-            .first()
-            .copied()
-            .unwrap_or(Se3::IDENTITY);
+        let (
+            soup,
+            fluid,
+            mpm_density,
+            ground_y,
+            light_dir,
+            light_color,
+            ambient,
+            cam_pose,
+            default_fov_y_deg,
+        ) = {
+            let env = self.env_at_tick(tick)?;
+            let soup = env.build_scene_soup().ok()?;
+            let (fluid, mpm_density) = env.extract_volume_fields();
+            let cam_pose = env
+                .resolved_camera_poses()
+                .first()
+                .copied()
+                .unwrap_or(Se3::IDENTITY);
+            let default_fov_y_deg = env.spec.cameras.first().map_or(50.0, |c| c.fov_y_deg);
+            let li = env.active_light_intensity();
+            let light_color = [
+                (env.spec.light_color[0] * li) as f32,
+                (env.spec.light_color[1] * li) as f32,
+                (env.spec.light_color[2] * li) as f32,
+            ];
+            let ambient = [
+                env.spec.ambient[0] as f32,
+                env.spec.ambient[1] as f32,
+                env.spec.ambient[2] as f32,
+            ];
+            (
+                soup,
+                fluid,
+                mpm_density,
+                env.spec.ground_y,
+                env.active_light_dir(),
+                light_color,
+                ambient,
+                cam_pose,
+                default_fov_y_deg,
+            )
+        };
         let default_prev_camera_pose = if tick > 0 {
-            prev_cam_before.unwrap_or(cam_pose)
+            self.prev_cam_pose.unwrap_or(cam_pose)
         } else {
             cam_pose
         };
-        let default_fov_y_deg = env.spec.cameras.first().map_or(50.0, |c| c.fov_y_deg);
-        let li = env.active_light_intensity();
-        let light_color = [
-            (env.spec.light_color[0] * li) as f32,
-            (env.spec.light_color[1] * li) as f32,
-            (env.spec.light_color[2] * li) as f32,
-        ];
-        let ambient = [
-            env.spec.ambient[0] as f32,
-            env.spec.ambient[1] as f32,
-            env.spec.ambient[2] as f32,
-        ];
         Some(SimEnvFrameSample {
             soup,
             fluid,
             mpm_density,
-            ground_y: env.spec.ground_y,
-            light_dir: env.active_light_dir(),
+            ground_y,
+            light_dir,
             light_color,
             ambient,
             default_camera_pose: cam_pose,

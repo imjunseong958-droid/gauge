@@ -40,8 +40,8 @@ use serde_json::Value;
 use crate::geo_graph::eval_geo_graph;
 use crate::sensors_foley::{sync_env_arena_snapshot, SensorSuiteSpec};
 use crate::sim_graph::{
-    substep_flicks, Continua, CoupledClothSpec, CoupledFluidSpec, CoupledFractureSpec,
-    CoupledMpmSpec, CoupledRodSpec, CoupledTetFemSpec, LoopConstraintSpec,
+    CoupledAcousticCavitySpec, CoupledChipSpec, CoupledClothSpec, CoupledFluidSpec,
+    CoupledFractureSpec, CoupledMpmSpec, CoupledRodSpec, CoupledTetFemSpec, LoopConstraintSpec,
 };
 
 /// Deterministic SplitMix64 PRNG for bit-identical domain randomization across threads/platforms.
@@ -345,6 +345,26 @@ pub struct EnvSpec {
     /// Multi-instance 3D volumetric Stable Neo-Hookean Tet FEM substrates.
     #[serde(default)]
     pub tet_fems: Vec<NamedDomain<CoupledTetFemSpec>>,
+    /// Multi-instance DEC Chip / EM / Thermal / Thermo-Elastic cochain fields.
+    #[serde(default)]
+    pub chip_fields: Vec<NamedDomain<CoupledChipSpec>>,
+    /// Multi-instance 3D solid-carved DEC acoustic cavities (`CoupledAcousticCavity`).
+    #[serde(default)]
+    pub acoustic_cavities: Vec<NamedDomain<CoupledAcousticCavitySpec>>,
+    /// Declarative Exterior-GENERIC Dirac coupling ports resolved across named domains.
+    #[serde(
+        default,
+        serialize_with = "crate::sim_graph::serialize_dirac_ports",
+        deserialize_with = "crate::sim_graph::deserialize_dirac_ports"
+    )]
+    pub dirac_ports: Vec<kerf_model::world::DiracPortDecl>,
+    /// Integer Flicks multirate clock strata (optical / macro / acoustic / optional micro).
+    #[serde(
+        default,
+        serialize_with = "crate::sim_graph::serialize_clock_strata",
+        deserialize_with = "crate::sim_graph::deserialize_clock_strata"
+    )]
+    pub clock_strata: kerf_model::world::MultirateClockStrata,
     /// Optional `KernelDomain::Field` expression (`vec4(ax, ay, az, density_rate)`) injecting a
     /// programmable 3D spacetime acceleration/source field across props, MPM, and fluid.
     #[serde(default)]
@@ -458,7 +478,7 @@ pub struct CameraSummary {
     pub max_flow_px: f32,
 }
 
-/// Compact multiphysics continuum/fluid/rod state summary embedded in [`EnvObservation`].
+/// Compact multiphysics continuum/fluid/rod/chip/cavity/multirate state summary embedded in [`EnvObservation`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MultiphysicsSummary {
     pub mpm_particle_count: usize,
@@ -467,6 +487,24 @@ pub struct MultiphysicsSummary {
     pub fluid_active_blocks: usize,
     pub rod_tip_positions: Vec<[f64; 3]>,
     pub last_momentum_residual: f64,
+    #[serde(default)]
+    pub current_flicks: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chip_peak_temp_k: Option<f64>,
+    #[serde(default)]
+    pub chip_joule_heat_w: f64,
+    #[serde(default)]
+    pub chip_maxwell_residual: f64,
+    #[serde(default)]
+    pub acoustic_cavity_count: usize,
+    #[serde(default)]
+    pub multirate_audit_count: usize,
+    #[serde(default)]
+    pub multirate_max_balance_residual: f64,
+    #[serde(default = "default_true")]
+    pub multirate_all_passive: bool,
+    #[serde(default)]
+    pub etg_island_count: usize,
 }
 
 /// Structured observation returned by [`SimEnv::reset`] and [`SimEnv::step`].
@@ -474,6 +512,8 @@ pub struct MultiphysicsSummary {
 pub struct EnvObservation {
     pub step: usize,
     pub time_sec: f64,
+    #[serde(default)]
+    pub current_flicks: i64,
     pub q: Vec<f64>,
     pub qd: Vec<f64>,
     pub link_poses: Vec<Pose6D>,
@@ -678,6 +718,7 @@ pub struct SimEnv {
     pub prop_colors: Vec<[f64; 3]>,
     pub step_index: usize,
     pub time_sec: f64,
+    pub current_flicks: i64,
     pub sampled: SampledRandomization,
     stiffness_scale: f64,
     light_dir: [f64; 3],
@@ -689,11 +730,12 @@ pub struct SimEnv {
     prev_cam_poses: Vec<Se3>,
     sensor_rig: Option<crate::sensors_foley::MultimodalSensorRig>,
     last_sensors: Option<crate::sensors_foley::SensorSuiteReading>,
-    /// Optional unified two-way multiphysics continuum/fluid/rod/fracture/tet world.
+    /// Optional unified two-way multiphysics continuum/fluid/rod/fracture/tet/chip/cavity world.
     pub multiphysics: Option<CoupledMultiphysicsWorld>,
-    fracture_shard_meshes: Vec<Vec<GeoTable>>,
-    prev_fracture_break_counts: Vec<usize>,
+    pub(crate) fracture_shard_meshes: Vec<Vec<GeoTable>>,
+    pub(crate) prev_fracture_break_counts: Vec<usize>,
     last_momentum_residual: f64,
+    wave2_telemetry: crate::sim_graph::Wave2Telemetry,
     /// Optional global `KernelDomain::Field` external spacetime force field.
     pub(crate) field_kernel: Option<crate::sim_graph::CompiledFieldKernel>,
     /// Per-MPM-domain compiled `KernelDomain::Field` kernels.
@@ -726,7 +768,7 @@ impl SimEnv {
         }
     }
 
-    fn build_static_colliders(&self) -> Vec<Collider> {
+    pub(crate) fn build_static_colliders(&self) -> Vec<Collider> {
         let mut out = Vec::with_capacity(1 + self.spec.static_planes.len());
         out.push(Collider::Plane {
             normal: [0.0, 1.0, 0.0],
@@ -839,6 +881,10 @@ impl SimEnv {
             fracture_shard_meshes: Vec::new(),
             prev_fracture_break_counts: Vec::new(),
             last_momentum_residual: 0.0,
+            wave2_telemetry: crate::sim_graph::Wave2Telemetry {
+                multirate_all_passive: true,
+                ..Default::default()
+            },
             field_kernel,
             mpm_field_kernels,
             fluid_field_kernels,
@@ -858,6 +904,7 @@ impl SimEnv {
             prop_colors,
             step_index: 0,
             time_sec: 0.0,
+            current_flicks: 0,
         };
         env.reset(0, None)?;
         Ok(env)
@@ -984,6 +1031,7 @@ impl SimEnv {
 
         self.step_index = 0;
         self.time_sec = 0.0;
+        self.current_flicks = 0;
         self.bvh_cache.invalidate();
         self.stiffness_scale = stiffness_scale;
         self.light_dir = light_dir;
@@ -1003,37 +1051,9 @@ impl SimEnv {
         self.prev_prop_poses = self.props.iter().map(|b| b.pose).collect();
         self.prev_cam_poses = self.resolved_camera_poses();
         self.last_momentum_residual = 0.0;
+        self.wave2_telemetry.reset();
 
-        // Initialize unified two-way multiphysics substrates (MPM, Fluid, Cloth, Rods, Fracture, TetFem).
-        let continua = Continua {
-            mpms: &self.spec.mpms,
-            fluids: &self.spec.fluids,
-            cloths: &self.spec.cloths,
-            rods: &self.spec.rods,
-            fractures: &self.spec.fractures,
-            tet_fems: &self.spec.tet_fems,
-        };
-        if continua.is_empty() {
-            self.multiphysics = None;
-            self.fracture_shard_meshes.clear();
-            self.prev_fracture_break_counts.clear();
-        } else {
-            let mut world = CoupledMultiphysicsWorld {
-                gravity: self.spec.gravity,
-                static_colliders: self.build_static_colliders(),
-                ..CoupledMultiphysicsWorld::default()
-            };
-            let fps = if self.spec.fps.is_finite() && self.spec.fps > 0.0 {
-                self.spec.fps
-            } else {
-                24.0
-            };
-            let step_flicks = substep_flicks(fps, self.spec.substeps.max(1));
-            let built = continua.put_into(&mut world, step_flicks, "env")?;
-            self.fracture_shard_meshes = built.fracture_shard_meshes;
-            self.prev_fracture_break_counts = vec![0; world.fractures.len()];
-            self.multiphysics = Some(world);
-        }
+        from_world::init_multiphysics_world(self)?;
 
         if !self.spec.sensors.is_empty() || self.spec.record_foley {
             let mut rig = crate::sensors_foley::MultimodalSensorRig::new(
@@ -1077,8 +1097,21 @@ impl SimEnv {
             24.0
         };
         let substeps = self.spec.substeps.max(1);
-        let dt_frame = 1.0 / fps;
-        let dt = dt_frame / substeps as f64;
+        let f_sec = kerf_model::time::FLICKS_PER_SECOND;
+        let frame_start_flicks = self.current_flicks;
+        let next_idx = (self.step_index + 1) as i128;
+        let frame_end_flicks = if (fps - fps.round()).abs() < 1e-9 && fps >= 1.0 {
+            ((next_idx * i128::from(f_sec)) / (fps.round() as i128)) as i64
+        } else {
+            ((next_idx as f64 * f_sec as f64) / fps).round() as i64
+        };
+        let frame_span = (frame_end_flicks - frame_start_flicks).max(substeps as i64);
+        let dt_frame = frame_span as f64 / f_sec as f64;
+        let sub_flicks_for = |s: usize, prev: i64| -> i64 {
+            let end_s = frame_start_flicks
+                + (((s as i128 + 1) * i128::from(frame_span)) / (substeps as i128)) as i64;
+            (end_s - prev).max(1)
+        };
 
         // Configure actuators from policy action.
         let mut action_l2 = 0.0;
@@ -1130,8 +1163,12 @@ impl SimEnv {
             world.gravity = g;
 
             let mut step_err: Option<EngineError> = None;
+            let mut cursor = frame_start_flicks;
             for sub in 0..substeps {
-                let t_sec = (self.time_sec + sub as f64 * dt) as f32;
+                let sf = sub_flicks_for(sub, cursor);
+                let dt = sf as f64 / f_sec as f64;
+                let t_sec = (cursor as f64 / f_sec as f64) as f32;
+                cursor += sf;
                 if let Some(ref kernel) = field_kernel {
                     kernel.apply_to_rigids(&mut world.rigid_bodies, field_params, t_sec, dt);
                 }
@@ -1155,10 +1192,11 @@ impl SimEnv {
                         k.apply_to_fluid(&mut fluid_named.domain.grid, field_params, t_sec, dt as f32);
                     }
                 }
-                match world.step(dt) {
+                match world.step_flicks(sf) {
                     Ok(rep) => {
                         self.last_momentum_residual =
                             self.last_momentum_residual.max(rep.mpm_momentum_residual);
+                        self.wave2_telemetry.record_report(&rep);
                     }
                     Err(e) => {
                         step_err = Some(EngineError::msg(format!("env multiphysics step: {e}")));
@@ -1166,6 +1204,7 @@ impl SimEnv {
                     }
                 }
             }
+            self.current_flicks = world.current_flicks;
             if step_err.is_none() && self.spec.transport.enable_multi_scatter_volume {
                 for fluid_named in &mut world.fluids {
                     let _ = crate::volume::apply_fluid_rhd_step(
@@ -1199,21 +1238,26 @@ impl SimEnv {
                 return Err(err);
             }
         } else {
+            let mut cursor = frame_start_flicks;
             for sub in 0..substeps {
+                let sf = sub_flicks_for(sub, cursor);
+                let dt = sf as f64 / f_sec as f64;
+                let t_sec = (cursor as f64 / f_sec as f64) as f32;
+                cursor += sf;
                 self.articulation.step(dt, &static_cols, &mut self.props);
                 for extra in &mut self.extra_articulations {
                     extra.domain.step(dt, &static_cols, &mut self.props);
                 }
                 if let Some(ref kernel) = field_kernel {
-                    let t_sec = (self.time_sec + sub as f64 * dt) as f32;
                     kernel.apply_to_rigids(&mut self.props, field_params, t_sec, dt);
                 }
                 let _ = kerf_sim::step_rigid_bodies_xpbd(&mut self.props, &static_cols, g, dt, 2);
             }
+            self.current_flicks = cursor;
         }
 
         self.step_index += 1;
-        self.time_sec = self.step_index as f64 * dt_frame;
+        self.time_sec = self.current_flicks as f64 / f_sec as f64;
         self.bvh_cache.invalidate();
 
         let min_prop_y = self
@@ -1621,9 +1665,40 @@ impl SimEnv {
                 &fallback_oracle
             }
         };
-        active
+        let mut frame = active
             .render_spatial_audio(&req, &ctx)
-            .map_err(|e| EngineError::msg(format!("spatial audio renderer failed: {e}")))
+            .map_err(|e| EngineError::msg(format!("spatial audio renderer failed: {e}")))?;
+        if let Some(mp) = self.multiphysics.as_ref()
+            && !mp.acoustic_cavities.is_empty()
+        {
+            let mic_pos = req.listener_pose.trans;
+            for cav_named in &mp.acoustic_cavities {
+                let stereo = cav_named.domain.sample_latest_at_mic(mic_pos, num_samples);
+                for (dst, src) in frame.interleaved_f32.iter_mut().zip(&stereo) {
+                    *dst += *src;
+                }
+            }
+        }
+        Ok(frame)
+    }
+
+    /// Drain and render `num_samples` stereo frames (`2 * num_samples` interleaved `f32`) from all
+    /// active 3D DEC [`kerf_sim::CoupledAcousticCavity`] domains at microphone `mic_pos`.
+    pub fn render_acoustic_cavity_audio(
+        &mut self,
+        mic_pos: [f64; 3],
+        num_samples: usize,
+    ) -> Vec<f32> {
+        let mut mix = vec![0.0f32; num_samples * 2];
+        if let Some(mp) = self.multiphysics.as_mut() {
+            for cav_named in &mut mp.acoustic_cavities {
+                let stereo = cav_named.domain.render_at_mic(mic_pos, num_samples);
+                for (dst, src) in mix.iter_mut().zip(&stereo) {
+                    *dst += *src;
+                }
+            }
+        }
+        mix
     }
 
     /// Resolve world-space camera poses (applying mount link transform + domain randomization jitter).
@@ -2070,47 +2145,17 @@ impl SimEnv {
             None => Vec::new(),
         };
         let multiphysics = self.multiphysics.as_ref().map(|world| {
-            let mut mpm_particle_count = 0usize;
-            let mut com_sum = [0.0f64; 3];
-            for mpm_named in &world.mpms {
-                let n = mpm_named.domain.particles().len();
-                if n > 0 {
-                    let st = mpm_named.domain.stats(0);
-                    mpm_particle_count += st.particle_count;
-                    for k in 0..3 {
-                        com_sum[k] += st.center_of_mass[k] * st.particle_count as f64;
-                    }
-                }
-            }
-            let mpm_center_of_mass = (mpm_particle_count > 0)
-                .then(|| com_sum.map(|v| v / mpm_particle_count as f64));
-            let fluid_active_blocks = world
-                .fluids
-                .iter()
-                .map(|f| {
-                    f.domain
-                        .grid
-                        .extract_sparse_volumes(1e-3)
-                        .0
-                        .active_block_count()
-                })
-                .sum();
-            let rod_tip_positions = world
-                .rods
-                .iter()
-                .filter_map(|r| r.domain.positions.last().copied())
-                .collect();
-            MultiphysicsSummary {
-                mpm_particle_count,
-                mpm_center_of_mass,
-                fluid_active_blocks,
-                rod_tip_positions,
-                last_momentum_residual: self.last_momentum_residual,
-            }
+            from_world::summarize_multiphysics(
+                world,
+                self.last_momentum_residual,
+                self.current_flicks,
+                &self.wave2_telemetry,
+            )
         });
         EnvObservation {
             step: self.step_index,
             time_sec: self.time_sec,
+            current_flicks: self.current_flicks,
             q: self.articulation.q.clone(),
             qd: self.articulation.qd.clone(),
             link_poses,
@@ -2562,6 +2607,10 @@ mod tests {
             rods: Vec::new(),
             fractures: Vec::new(),
             tet_fems: Vec::new(),
+            chip_fields: Vec::new(),
+            acoustic_cavities: Vec::new(),
+            dirac_ports: Vec::new(),
+            clock_strata: Default::default(),
             field_wrangle: None,
             field_params: [0.0; 8],
             acoustic_emitters: Vec::new(),

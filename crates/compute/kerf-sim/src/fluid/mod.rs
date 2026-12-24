@@ -332,6 +332,42 @@ impl FluidGrid {
         (&self.u, &self.v, &self.w)
     }
 
+    /// Mean MAC grid velocity `[u, v, w]` and total active fluid volume mass (kg) for bilateral
+    /// Fluid-Structure Dirac port momentum exchange ($\Delta p_{\text{fluid}} = M_{\text{fluid}} \Delta v$).
+    pub fn mean_velocity_and_mass(&self) -> ([f64; 3], f64) {
+        let mean = |sl: &[f32]| -> f64 {
+            if sl.is_empty() {
+                return 0.0;
+            }
+            sl.iter().map(|&v| f64::from(v)).sum::<f64>() / sl.len() as f64
+        };
+        let cell_vol = f64::from(self.cfg.voxel_size).powi(3);
+        let n_cells = self.nx * self.ny * self.nz;
+        let mass = (n_cells as f64 * cell_vol * 1.225).max(1e-3);
+        ([mean(&self.u), mean(&self.v), mean(&self.w)], mass)
+    }
+
+    /// Inject a uniform velocity increment `dv` (m/s) into all MAC face velocity slices so total
+    /// fluid momentum shifts by exactly `mass * dv`.
+    pub fn add_uniform_velocity_delta(&mut self, dv: [f64; 3]) {
+        let (du, dv_y, dw) = (dv[0] as f32, dv[1] as f32, dv[2] as f32);
+        if du.is_finite() && du != 0.0 {
+            for val in &mut self.u {
+                *val += du;
+            }
+        }
+        if dv_y.is_finite() && dv_y != 0.0 {
+            for val in &mut self.v {
+                *val += dv_y;
+            }
+        }
+        if dw.is_finite() && dw != 0.0 {
+            for val in &mut self.w {
+                *val += dw;
+            }
+        }
+    }
+
     /// Compute instantaneous velocity-CFL and Beale–Kato–Majda (BKM) vortex-stretching metrics.
     pub fn stability_metrics(&self, dt: f32) -> FluidStabilityMetrics {
         compute_stability_metrics(

@@ -51,10 +51,14 @@ use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
 use crate::volume::{render_sparse_volume_exr, VolumeRenderConfig, VolumeRenderStats};
 
 mod coupled;
-pub(crate) use coupled::Continua;
+pub(crate) use coupled::{
+    deserialize_clock_strata, deserialize_dirac_ports, serialize_clock_strata,
+    serialize_dirac_ports, Continua, Wave2Telemetry,
+};
 pub use coupled::{
-    seed_capsule_mesh, seed_cup_mesh, CoupledClothSpec, CoupledFractureSpec, CoupledRodSpec,
-    CoupledTetFemSpec, FluidAdvectionSpec, FluidTurbulenceSpec, LoopConstraintSpec, TetFemSpec,
+    seed_capsule_mesh, seed_cup_mesh, CoupledAcousticCavitySpec, CoupledChipSpec, CoupledClothSpec,
+    CoupledFractureSpec, CoupledRodSpec, CoupledTetFemSpec, FluidAdvectionSpec,
+    FluidTurbulenceSpec, LoopConstraintSpec, TetFemSpec,
 };
 
 /// The flicks one of a frame's `substeps` takes at `fps`: the whole number of them nearest to
@@ -2148,6 +2152,8 @@ fn run_sim_request_with_loader(
                 rods: &rod_v,
                 fractures: &[],
                 tet_fems: &[],
+                chip_fields: &[],
+                acoustic_cavities: &[],
             }
             .put_into(&mut world, step_flicks, "coupled")?;
             let cloth_base_geo = built.cloth_rests.into_iter().next();

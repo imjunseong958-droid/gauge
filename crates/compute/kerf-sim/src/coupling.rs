@@ -286,6 +286,32 @@ pub struct CouplingStepReport {
     pub dirac_schur_used: bool,
     /// Composed Dirac–Schur deflation basis rank used during this step.
     pub dirac_schur_basis_rank: usize,
+    /// Exact integer Flicks timestamp after this step.
+    pub current_flicks: i64,
+    /// Per-chip-domain step metrics emitted by [`crate::port_hamiltonian::CochainFieldSolver`].
+    pub chip_metrics: Vec<crate::port_hamiltonian::ChipStepMetrics>,
+    /// Per-acoustic-cavity step metrics emitted by [`crate::acoustics::CoupledAcousticCavity`].
+    pub acoustic_cavity_metrics: Vec<AcousticCavityStepMetrics>,
+    /// Multirate energy audits from active `VibroAcoustic` Dirac ports during this step.
+    pub multirate_audits: Vec<crate::acoustics::MultirateEnergyAudit>,
+    /// Hannaford–Ryu scattering-wave passivity clamp reports (Open Problem #902 defense).
+    pub passivity_clamps: Vec<crate::acoustics::PassivityClampReport>,
+    /// Latest ETG spectral-diversity island partition plan (Open Problem #903 defense).
+    pub etg_plan: Option<crate::accel::EtgPartitionPlan>,
+    /// Per-island deflation rank budgets allocated from [`Self::etg_plan`].
+    pub etg_deflation_ranks: Vec<usize>,
+    /// Number of resolved [`ResolvedDiracPort`] couplers executed during this step.
+    pub dirac_ports_executed: usize,
+}
+
+/// Per-step telemetry emitted for each active [`crate::acoustics::CoupledAcousticCavity`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AcousticCavityStepMetrics {
+    pub air_cells: usize,
+    pub recompiled: bool,
+    pub mode_count: usize,
+    pub fundamental_hz: f64,
+    pub excited_samples: usize,
 }
 
 /// Project relative velocity `v_rel` onto the unilateral separating Coulomb friction cone for
@@ -453,9 +479,39 @@ impl CoupledClothDomain {
     }
 }
 
+/// Resolved domain reference targeting any box inside [`CoupledMultiphysicsWorld`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DiracDomainRef {
+    RigidBody(usize),
+    Articulation(usize),
+    Mpm(usize),
+    Fluid(usize),
+    Cloth(usize),
+    TetFem(usize),
+    Rod(usize),
+    Fracture(usize),
+    ChipField(usize),
+    AcousticCavity(usize),
+}
+
+/// Resolved bidirectional Dirac coupling port bridging two named domains in
+/// [`CoupledMultiphysicsWorld`] across Mechanical, FluidStructure, ElectroThermoElastic, or
+/// VibroAcoustic (`MultirateDiracPort` + passivity clamp) boundaries.
+#[derive(Clone, Debug)]
+pub struct ResolvedDiracPort {
+    pub id: String,
+    pub domain_a: DiracDomainRef,
+    pub domain_b: DiracDomainRef,
+    pub kind: kerf_model::world::DiracCouplingKind,
+    pub z0_impedance: f64,
+    pub multirate_substeps: Option<u32>,
+    pub multirate_port: Option<crate::acoustics::MultirateDiracPort>,
+}
+
 /// Unified two-way multiphysics orchestrator coupling articulations, rigid bodies, MPM,
-/// Eulerian fluid/pyro, deformable cloth, 3D Tet FEM bodies, 1D Cosserat rods, and RBD fracture
-/// through a single dynamic SDF field.
+/// Eulerian fluid/pyro, deformable cloth, 3D Tet FEM bodies, 1D Cosserat rods, RBD fracture,
+/// DEC Chip/EM/Thermal cochain fields, 3D Acoustic Cavities, and typed Dirac ports under an
+/// exact integer Flicks multirate scheduler and ETG spectral-diversity island partitioner.
 #[derive(Clone, Debug)]
 pub struct CoupledMultiphysicsWorld {
     pub articulations: Vec<NamedDomain<ArticulationState>>,
@@ -471,6 +527,12 @@ pub struct CoupledMultiphysicsWorld {
     pub tet_bodies: Vec<NamedDomain<(crate::tet::TetMeshSpec, crate::tet::TetState)>>,
     pub rods: Vec<NamedDomain<CosseratRod>>,
     pub fractures: Vec<NamedDomain<crate::fracture::FractureWorld>>,
+    pub chip_fields: Vec<NamedDomain<crate::port_hamiltonian::CochainFieldSolver>>,
+    pub acoustic_cavities: Vec<NamedDomain<crate::acoustics::CoupledAcousticCavity>>,
+    pub dirac_ports: Vec<ResolvedDiracPort>,
+    pub clock_strata: kerf_model::world::MultirateClockStrata,
+    pub scheduler: crate::acoustics::FlicksMultirateScheduler,
+    pub current_flicks: i64,
     pub gravity: [f64; 3],
     /// Default unilateral contact margin for Tet FEM and newly attached continua (meters).
     pub contact_margin: f64,
@@ -480,6 +542,9 @@ pub struct CoupledMultiphysicsWorld {
 
 impl Default for CoupledMultiphysicsWorld {
     fn default() -> Self {
+        let clock_strata = kerf_model::world::MultirateClockStrata::default();
+        let scheduler = crate::acoustics::FlicksMultirateScheduler::from_strata(clock_strata)
+            .unwrap_or_default();
         Self {
             articulations: Vec::new(),
             rigid_bodies: Vec::new(),
@@ -492,6 +557,12 @@ impl Default for CoupledMultiphysicsWorld {
             tet_bodies: Vec::new(),
             rods: Vec::new(),
             fractures: Vec::new(),
+            chip_fields: Vec::new(),
+            acoustic_cavities: Vec::new(),
+            dirac_ports: Vec::new(),
+            clock_strata,
+            scheduler,
+            current_flicks: 0,
             gravity: [0.0, -9.81, 0.0],
             contact_margin: 0.015,
             phs_ports: Vec::new(),
@@ -548,6 +619,233 @@ impl CoupledMultiphysicsWorld {
 
     pub fn find_fracture(&self, id: &str) -> Option<usize> {
         self.fractures.iter().position(|d| d.id == id)
+    }
+
+    pub fn find_chip(&self, id: &str) -> Option<usize> {
+        self.chip_fields.iter().position(|d| d.id == id)
+    }
+
+    pub fn find_acoustic_cavity(&self, id: &str) -> Option<usize> {
+        self.acoustic_cavities.iter().position(|d| d.id == id)
+    }
+
+    /// Resolve any declared domain ID across all 10 physical domain families.
+    pub fn resolve_domain_ref(&self, id: &str) -> Option<DiracDomainRef> {
+        self.find_rigid_body(id)
+            .map(DiracDomainRef::RigidBody)
+            .or_else(|| self.find_articulation(id).map(DiracDomainRef::Articulation))
+            .or_else(|| self.find_mpm(id).map(DiracDomainRef::Mpm))
+            .or_else(|| self.find_fluid(id).map(DiracDomainRef::Fluid))
+            .or_else(|| self.find_cloth(id).map(DiracDomainRef::Cloth))
+            .or_else(|| self.find_tet(id).map(DiracDomainRef::TetFem))
+            .or_else(|| self.find_rod(id).map(DiracDomainRef::Rod))
+            .or_else(|| self.find_fracture(id).map(DiracDomainRef::Fracture))
+            .or_else(|| self.find_chip(id).map(DiracDomainRef::ChipField))
+            .or_else(|| {
+                self.find_acoustic_cavity(id)
+                    .map(DiracDomainRef::AcousticCavity)
+            })
+    }
+
+    /// Configure the integer Flicks multirate clock strata and rebuild [`Self::scheduler`].
+    pub fn set_clock_strata(
+        &mut self,
+        strata: kerf_model::world::MultirateClockStrata,
+    ) -> Result<(), String> {
+        let sched = crate::acoustics::FlicksMultirateScheduler::from_strata(strata)?;
+        self.clock_strata = strata;
+        self.scheduler = sched;
+        Ok(())
+    }
+
+    /// Resolve and attach a declarative [`kerf_model::world::DiracPortDecl`] by endpoint IDs.
+    ///
+    /// Returns an explicit error if either `domain_a` or `domain_b` does not match a known domain.
+    pub fn attach_dirac_port(
+        &mut self,
+        decl: &kerf_model::world::DiracPortDecl,
+    ) -> Result<usize, String> {
+        let domain_a = self.resolve_domain_ref(&decl.endpoint_a).ok_or_else(|| {
+            format!(
+                "Dirac port `{}` references unknown endpoint_a `{}`",
+                decl.id, decl.endpoint_a
+            )
+        })?;
+        let domain_b = self.resolve_domain_ref(&decl.endpoint_b).ok_or_else(|| {
+            format!(
+                "Dirac port `{}` references unknown endpoint_b `{}`",
+                decl.id, decl.endpoint_b
+            )
+        })?;
+        if !(decl.z0_impedance.is_finite() && decl.z0_impedance > 0.0) {
+            return Err(format!(
+                "Dirac port `{}` requires finite z0_impedance > 0, got {}",
+                decl.id, decl.z0_impedance
+            ));
+        }
+        let multirate_port = if decl.kind == kerf_model::world::DiracCouplingKind::VibroAcoustic {
+            let mut net = crate::acoustics::AtomicNetwork::new(2, 1);
+            let modal = crate::acoustics::ModalField::new(
+                vec![2.0 * std::f64::consts::PI * 220.0, 2.0 * std::f64::consts::PI * 440.0],
+                vec![6.0, 10.0],
+                Vec::new(),
+                vec![(crate::acoustics::Port::grounded(1), vec![1.0, 0.7])],
+                vec![1.0, 0.7],
+            );
+            net.add_modal(modal);
+            net.add_port_law(crate::acoustics::PortLaw::new(
+                crate::acoustics::Port::grounded(1),
+                crate::acoustics::PortLawKind::LinearConductance {
+                    g: (1.0 / decl.z0_impedance).clamp(1e-4, 1e2),
+                },
+                1,
+            ));
+            let acoustic_hz = self.clock_strata.acoustic_hz.max(1000);
+            let macro_hz = self.clock_strata.macro_hz.max(10);
+            let clock = if let Some(n_sub) = decl.multirate_substeps.filter(|&n| n > 0) {
+                let dt_micro_f =
+                    (kerf_model::time::FLICKS_PER_SECOND / i64::from(acoustic_hz)).max(1);
+                crate::acoustics::MultirateClock {
+                    dt_macro: kerf_model::Time::from_flicks(dt_micro_f * i64::from(n_sub)),
+                    dt_micro: kerf_model::Time::from_flicks(dt_micro_f),
+                    n_sub: n_sub as usize,
+                    macro_steps: 0,
+                    current_time: kerf_model::Time::ZERO,
+                }
+            } else {
+                crate::acoustics::MultirateClock::from_rates(macro_hz, acoustic_hz)
+                    .unwrap_or_else(|_| crate::acoustics::MultirateClock::mech_240_audio_48k())
+            };
+            let macro_ref = match (domain_a, domain_b) {
+                (m, DiracDomainRef::AcousticCavity(_)) => m,
+                (DiracDomainRef::AcousticCavity(_), m) => m,
+                (m, _) => m,
+            };
+            let macro_mass = self.domain_kinematics(macro_ref).2.clamp(1e-3, 1e4);
+            let k_couple = (decl.z0_impedance * decl.z0_impedance).clamp(1.0, 1e5);
+            let c_couple = (0.05 * decl.z0_impedance).clamp(1e-4, 50.0);
+            Some(crate::acoustics::MultirateDiracPort::attach_with_clock(
+                net, 1, macro_mass, k_couple, c_couple, clock,
+            )?)
+        } else {
+            None
+        };
+        let idx = self.dirac_ports.len();
+        self.dirac_ports.push(ResolvedDiracPort {
+            id: decl.id.clone(),
+            domain_a,
+            domain_b,
+            kind: decl.kind,
+            z0_impedance: decl.z0_impedance,
+            multirate_substeps: decl.multirate_substeps,
+            multirate_port,
+        });
+        Ok(idx)
+    }
+
+    /// Build the pure `ZeroModel` ETG spectral-diversity island partition plan and per-island
+    /// deflation rank allocation across all active domains & Dirac ports (Open Problem #903).
+    pub fn etg_plan(&self) -> (crate::accel::EtgPartitionPlan, Vec<usize>) {
+        let mut sigs = Vec::new();
+        let mut ref_to_idx: std::collections::HashMap<DiracDomainRef, usize> =
+            std::collections::HashMap::new();
+        let macro_hz = f64::from(self.clock_strata.macro_hz.max(1));
+        let acoustic_hz = f64::from(self.clock_strata.acoustic_hz.max(1));
+        let micro_hz = f64::from(self.clock_strata.micro_hz.unwrap_or(960_000).max(1));
+        let mut push_sig =
+            |r: DiracDomainRef, id: String, wmin: f64, wmax: f64, z0: f64, clk: f64, nr: usize| {
+                let i = sigs.len();
+                ref_to_idx.insert(r, i);
+                sigs.push(crate::accel::DomainSpectralSignature {
+                    id,
+                    omega_min: wmin,
+                    omega_max: wmax,
+                    z0,
+                    clock_hz: clk,
+                    null_rank: nr,
+                });
+            };
+        for (i, b) in self.rigid_bodies.iter().enumerate() {
+            let id = self
+                .rigid_body_ids
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| format!("rigid_{i}"));
+            let m = if b.is_dynamic() { 1.0 / b.inv_mass } else { 1e4 };
+            push_sig(DiracDomainRef::RigidBody(i), id, 1.0, 200.0, m.sqrt(), macro_hz, 6);
+        }
+        for (i, d) in self.articulations.iter().enumerate() {
+            push_sig(
+                DiracDomainRef::Articulation(i),
+                d.id.clone(),
+                2.0,
+                400.0,
+                15.0,
+                macro_hz,
+                6,
+            );
+        }
+        for (i, d) in self.cloths.iter().enumerate() {
+            push_sig(DiracDomainRef::Cloth(i), d.id.clone(), 5.0, 300.0, 2.0, macro_hz, 6);
+        }
+        for (i, d) in self.tet_bodies.iter().enumerate() {
+            let wmax = d.domain.0.youngs_modulus.sqrt().clamp(50.0, 5e4);
+            push_sig(DiracDomainRef::TetFem(i), d.id.clone(), 5.0, wmax, 25.0, macro_hz, 6);
+        }
+        for (i, d) in self.rods.iter().enumerate() {
+            push_sig(DiracDomainRef::Rod(i), d.id.clone(), 5.0, 500.0, 5.0, macro_hz, 6);
+        }
+        for (i, d) in self.fractures.iter().enumerate() {
+            push_sig(DiracDomainRef::Fracture(i), d.id.clone(), 2.0, 600.0, 40.0, macro_hz, 6);
+        }
+        for (i, d) in self.mpms.iter().enumerate() {
+            push_sig(DiracDomainRef::Mpm(i), d.id.clone(), 1.0, 800.0, 30.0, macro_hz, 3);
+        }
+        for (i, d) in self.fluids.iter().enumerate() {
+            push_sig(DiracDomainRef::Fluid(i), d.id.clone(), 0.5, 400.0, 10.0, macro_hz, 1);
+        }
+        for (i, d) in self.acoustic_cavities.iter().enumerate() {
+            let z0 = d.domain.air_density * d.domain.speed_of_sound;
+            let f0 = d.domain.modal_data.freqs_hz.first().copied().unwrap_or(60.0);
+            push_sig(
+                DiracDomainRef::AcousticCavity(i),
+                d.id.clone(),
+                2.0 * std::f64::consts::PI * f0,
+                2.0 * std::f64::consts::PI * 0.45 * acoustic_hz,
+                z0,
+                acoustic_hz,
+                1,
+            );
+        }
+        for (i, d) in self.chip_fields.iter().enumerate() {
+            let z0 = (d.domain.config.permeability_h_m / d.domain.config.permittivity_f_m).sqrt();
+            push_sig(
+                DiracDomainRef::ChipField(i),
+                d.id.clone(),
+                1.0e4,
+                1.0e7,
+                z0,
+                micro_hz,
+                1,
+            );
+        }
+        let mut edges = Vec::with_capacity(self.dirac_ports.len());
+        for p in &self.dirac_ports {
+            if let (Some(&a), Some(&b)) = (ref_to_idx.get(&p.domain_a), ref_to_idx.get(&p.domain_b))
+            {
+                edges.push(crate::accel::CouplingHyperedge {
+                    domain_a: a,
+                    domain_b: b,
+                    coupling_strength: p.z0_impedance.clamp(1e-4, 1e4),
+                    is_causal_delay: p.kind == kerf_model::world::DiracCouplingKind::VibroAcoustic,
+                });
+            }
+        }
+        let partitioner = crate::accel::EtgIslandPartitioner::default();
+        let plan = partitioner.partition(&sigs, &edges);
+        let budget = (sigs.len() * 8).max(16);
+        let ranks = partitioner.allocate_deflation_ranks(&plan, &sigs, budget);
+        (plan, ranks)
     }
 
     /// Gather the current frame's unified [`DynamicSolid`] field from all articulations, rigid
@@ -651,6 +949,26 @@ impl CoupledMultiphysicsWorld {
         self.step_with_accelerator(dt, &crate::accel::physics_accelerator())
     }
 
+    /// Advance all active physical subsystems by an **exact integer `step_flicks > 0`** using the
+    /// process-wide [`crate::accel::physics_accelerator`] with zero floating-point clock drift.
+    pub fn step_flicks(&mut self, step_flicks: i64) -> Result<CouplingStepReport, String> {
+        self.step_with_flicks(step_flicks, &crate::accel::physics_accelerator())
+    }
+
+    /// Advance all active physical subsystems by an **exact integer `step_flicks > 0`** against an
+    /// explicit [`crate::accel::PhysicsAccelerator`] with zero floating-point clock drift.
+    pub fn step_with_flicks(
+        &mut self,
+        step_flicks: i64,
+        accel: &Arc<dyn crate::accel::PhysicsAccelerator>,
+    ) -> Result<CouplingStepReport, String> {
+        if step_flicks <= 0 {
+            return Err("coupled multiphysics step_flicks must be > 0".to_owned());
+        }
+        let dt = step_flicks as f64 / kerf_model::time::FLICKS_PER_SECOND as f64;
+        self.step_inner(dt, step_flicks, accel)
+    }
+
     /// Advance all active physical subsystems by one coupled step `dt > 0` against an explicit
     /// [`crate::accel::PhysicsAccelerator`], routing each subsystem across the canonical 2-domain
     /// contract (`ZeroModel` for ABA/explicit-APIC/free-SE(3)/uniform-GMG vs `Geode` for cloth,
@@ -663,6 +981,17 @@ impl CoupledMultiphysicsWorld {
         if !(dt.is_finite() && dt > 0.0) {
             return Err("coupled multiphysics step dt must be finite and > 0".to_owned());
         }
+        let step_flicks =
+            ((dt * kerf_model::time::FLICKS_PER_SECOND as f64).round() as i64).max(1);
+        self.step_inner(dt, step_flicks, accel)
+    }
+
+    fn step_inner(
+        &mut self,
+        dt: f64,
+        step_flicks: i64,
+        accel: &Arc<dyn crate::accel::PhysicsAccelerator>,
+    ) -> Result<CouplingStepReport, String> {
         for art in &mut self.articulations {
             art.domain.refresh_kinematics();
         }
@@ -711,8 +1040,11 @@ impl CoupledMultiphysicsWorld {
                 _ => None,
             })
             .collect();
-        let step_flicks =
-            ((dt * kerf_model::time::FLICKS_PER_SECOND as f64).round() as i64).max(1);
+        let etg_iface_rank = if !self.phs_ports.is_empty() && !self.cloths.is_empty() {
+            self.etg_plan().1.iter().copied().max().unwrap_or(8).clamp(4, 32)
+        } else {
+            8
+        };
         let mut phs_integrated_rigid = false;
         for (ci, cloth_named) in self.cloths.iter_mut().enumerate() {
             let cloth = &mut cloth_named.domain;
@@ -742,13 +1074,13 @@ impl CoupledMultiphysicsWorld {
                     self.phs_ports.clone(),
                 ) {
                     phs.gravity = self.gravity;
-                    if let Ok((_, ds_rep)) = phs.step_dirac_schur(
-                        dt,
-                        accel.as_ref(),
-                        crate::accel::DiracSchurConfig::default(),
-                        400,
-                        1e-10,
-                    ) {
+                    let ds_cfg = crate::accel::DiracSchurConfig {
+                        interface_rank: etg_iface_rank,
+                        ..crate::accel::DiracSchurConfig::default()
+                    };
+                    if let Ok((_, ds_rep)) =
+                        phs.step_dirac_schur(dt, accel.as_ref(), ds_cfg, 400, 1e-10)
+                    {
                         cloth.state = phs.surface_state;
                         for (rb, pb) in self.rigid_bodies.iter_mut().zip(&phs.bodies) {
                             if rb.is_dynamic() {
@@ -1017,6 +1349,11 @@ impl CoupledMultiphysicsWorld {
             }
         }
 
+        // 5b. Execute Wave 2 micro chip fields, acoustic cavities, Flicks O(1) scheduler, and all
+        //     4 Dirac coupling port kinds BEFORE step 6 so Articulation external wrenches integrate
+        //     on the very same step with exact bilateral momentum conservation.
+        self.step_wave2_domains_and_ports(dt, step_flicks, &solids, accel, &mut report)?;
+
         // 6. Step articulations & dynamic rigid bodies via full XPBD `step_world` (exact OBB/
         //    Capsule/Cup/Convex/Mesh contact manifolds, Coulomb friction, rotational inertia & events).
         for art in &mut self.articulations {
@@ -1049,6 +1386,352 @@ impl CoupledMultiphysicsWorld {
             }
         }
         Ok(report)
+    }
+
+    fn domain_kinematics(&self, r: DiracDomainRef) -> ([f64; 3], [f64; 3], f64) {
+        match r {
+            DiracDomainRef::RigidBody(i) => self.rigid_bodies.get(i).map_or(([0.0; 3], [0.0; 3], 1.0), |b| {
+                (b.pose.trans, b.twist.v, if b.is_dynamic() { 1.0 / b.inv_mass } else { 1e6 })
+            }),
+            DiracDomainRef::Articulation(i) => self.articulations.get(i).map_or(([0.0; 3], [0.0; 3], 1.0), |a| {
+                let p = a.domain.link_poses().last().map_or(a.domain.base_pose.trans, |x| x.trans);
+                let v = a.domain.link_twists().last().map_or([0.0; 3], |t| t.v);
+                let m = a.domain.skeleton.joints.last().map_or(1.0, |j| j.inertia.mass.max(1e-3));
+                (p, v, m)
+            }),
+            DiracDomainRef::Cloth(i) => self.cloths.get(i).map_or(([0.0; 3], [0.0; 3], 1.0), |c| {
+                let (mut p, mut v, mut mass) = ([0.0; 3], [0.0; 3], 0.0);
+                let areas = c.domain.spec.operator().mass();
+                let rho = c.domain.spec.area_density.max(1e-6);
+                for (k, (&pi, &vi)) in c.domain.state.positions.iter().zip(&c.domain.state.velocities).enumerate() {
+                    if !c.domain.spec.pinned.get(k).copied().unwrap_or(false) {
+                        let mk = (rho * areas.get(k).copied().unwrap_or(0.0)).max(1e-6);
+                        p = add3(p, mul3(pi, mk));
+                        v = add3(v, mul3(vi, mk));
+                        mass += mk;
+                    }
+                }
+                let inv = 1.0 / mass.max(1e-6);
+                (mul3(p, inv), mul3(v, inv), mass.max(1e-4))
+            }),
+            DiracDomainRef::TetFem(i) => self.tet_bodies.get(i).map_or(([0.0; 3], [0.0; 3], 1.0), |t| {
+                let (mut p, mut v, mut mass) = ([0.0; 3], [0.0; 3], 0.0);
+                let vols = t.domain.0.nodal_volumes();
+                let rho = t.domain.0.density.max(1e-6);
+                for (k, (&pi, &vi)) in t.domain.1.positions.iter().zip(&t.domain.1.velocities).enumerate() {
+                    if !t.domain.0.pinned.get(k).copied().unwrap_or(false) {
+                        let mk = (rho * vols.get(k).copied().unwrap_or(0.0)).max(1e-6);
+                        p = add3(p, mul3(pi, mk));
+                        v = add3(v, mul3(vi, mk));
+                        mass += mk;
+                    }
+                }
+                let inv = 1.0 / mass.max(1e-6);
+                (mul3(p, inv), mul3(v, inv), mass.max(1e-4))
+            }),
+            DiracDomainRef::Rod(i) => self.rods.get(i).map_or(([0.0; 3], [0.0; 3], 1.0), |rd| {
+                let (mut p, mut v, mut mass) = ([0.0; 3], [0.0; 3], 0.0);
+                for ((&pi, &vi), &wi) in rd.domain.positions.iter().zip(&rd.domain.velocities).zip(&rd.domain.inv_masses) {
+                    if wi > 0.0 {
+                        let mk = 1.0 / wi;
+                        p = add3(p, mul3(pi, mk));
+                        v = add3(v, mul3(vi, mk));
+                        mass += mk;
+                    }
+                }
+                let inv = 1.0 / mass.max(1e-6);
+                (mul3(p, inv), mul3(v, inv), mass.max(1e-4))
+            }),
+            DiracDomainRef::Fracture(i) => self.fractures.get(i).map_or(([0.0; 3], [0.0; 3], 1.0), |fw| {
+                let (mut p, mut v, mut mass) = ([0.0; 3], [0.0; 3], 0.0);
+                for pc in &fw.domain.pieces {
+                    if pc.inv_mass > 0.0 {
+                        let mk = 1.0 / pc.inv_mass;
+                        p = add3(p, mul3(pc.pose.trans, mk));
+                        v = add3(v, mul3(pc.vel, mk));
+                        mass += mk;
+                    }
+                }
+                let inv = 1.0 / mass.max(1e-6);
+                (mul3(p, inv), mul3(v, inv), mass.max(1e-4))
+            }),
+            DiracDomainRef::Mpm(i) => self.mpms.get(i).map_or(([0.0; 3], [0.0; 3], 1.0), |m| {
+                let (mut p, mut v, mut mass) = ([0.0; 3], [0.0; 3], 0.0);
+                for pt in m.domain.particles() {
+                    p = add3(p, mul3(pt.pos, pt.mass));
+                    v = add3(v, mul3(pt.vel, pt.mass));
+                    mass += pt.mass;
+                }
+                let inv = 1.0 / mass.max(1e-6);
+                (mul3(p, inv), mul3(v, inv), mass.max(1e-4))
+            }),
+            DiracDomainRef::Fluid(i) => self.fluids.get(i).map_or(([0.0; 3], [0.0; 3], 1.0), |fl| {
+                let c = &fl.domain.grid.cfg;
+                let center = [
+                    f64::from(c.origin[0]) + 0.5 * c.dims[0] as f64 * f64::from(c.voxel_size),
+                    f64::from(c.origin[1]) + 0.5 * c.dims[1] as f64 * f64::from(c.voxel_size),
+                    f64::from(c.origin[2]) + 0.5 * c.dims[2] as f64 * f64::from(c.voxel_size),
+                ];
+                let (v, mass) = fl.domain.grid.mean_velocity_and_mass();
+                (center, v, mass)
+            }),
+            DiracDomainRef::ChipField(i) => self.chip_fields.get(i).map_or(([0.0; 3], [0.0; 3], 1.0), |ch| {
+                (ch.domain.config.origin, [0.0; 3], 1.0)
+            }),
+            DiracDomainRef::AcousticCavity(i) => self.acoustic_cavities.get(i).map_or(([0.0; 3], [0.0; 3], 1.0), |ac| {
+                (ac.domain.default_mic_pos, [0.0; 3], 1.0)
+            }),
+        }
+    }
+
+    fn apply_domain_impulse(&mut self, r: DiracDomainRef, imp: [f64; 3], dt: f64) {
+        if len3(imp) < 1e-14 || !imp.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let m_tot = self.domain_kinematics(r).2.max(1e-6);
+        let dv = mul3(imp, 1.0 / m_tot);
+        match r {
+            DiracDomainRef::RigidBody(i) => {
+                if let Some(b) = self.rigid_bodies.get_mut(i) && b.is_dynamic() {
+                    b.twist.v = add3(b.twist.v, mul3(imp, b.inv_mass));
+                }
+            }
+            DiracDomainRef::Articulation(i) => {
+                if let Some(a) = self.articulations.get_mut(i) && !a.domain.skeleton.joints.is_empty() {
+                    let link = a.domain.skeleton.joints.len() - 1;
+                    let f = mul3(imp, 1.0 / dt.max(1e-9));
+                    a.domain.add_external_wrench_world(link, [0.0, 0.0, 0.0, f[0], f[1], f[2]]);
+                }
+            }
+            DiracDomainRef::Fluid(i) => {
+                if let Some(fl) = self.fluids.get_mut(i) {
+                    fl.domain.grid.add_uniform_velocity_delta(dv);
+                }
+            }
+            DiracDomainRef::Cloth(i) => {
+                if let Some(c) = self.cloths.get_mut(i) {
+                    for (v, &pin) in c.domain.state.velocities.iter_mut().zip(&c.domain.spec.pinned) {
+                        if !pin { *v = add3(*v, dv); }
+                    }
+                }
+            }
+            DiracDomainRef::TetFem(i) => {
+                if let Some(t) = self.tet_bodies.get_mut(i) {
+                    for (v, &pin) in t.domain.1.velocities.iter_mut().zip(&t.domain.0.pinned) {
+                        if !pin { *v = add3(*v, dv); }
+                    }
+                }
+            }
+            DiracDomainRef::Rod(i) => {
+                if let Some(rd) = self.rods.get_mut(i) {
+                    for (v, &w) in rd.domain.velocities.iter_mut().zip(&rd.domain.inv_masses) {
+                        if w > 0.0 { *v = add3(*v, dv); }
+                    }
+                }
+            }
+            DiracDomainRef::Fracture(i) => {
+                if let Some(fw) = self.fractures.get_mut(i) {
+                    for pc in &mut fw.domain.pieces {
+                        if pc.inv_mass > 0.0 { pc.vel = add3(pc.vel, dv); }
+                    }
+                }
+            }
+            DiracDomainRef::Mpm(i) => {
+                if let Some(m) = self.mpms.get_mut(i) {
+                    for pt in m.domain.particles_mut() {
+                        pt.vel = add3(pt.vel, dv);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn step_wave2_domains_and_ports(
+        &mut self,
+        dt: f64,
+        step_flicks: i64,
+        solids: &[DynamicSolid],
+        accel: &Arc<dyn crate::accel::PhysicsAccelerator>,
+        report: &mut CouplingStepReport,
+    ) -> Result<(), String> {
+        let target_flicks = self.current_flicks.saturating_add(step_flicks.max(1));
+        let counts = self.scheduler.advance_to_flicks_summary(target_flicks);
+        let micro_ticks = counts.micro.min(4) as usize;
+        self.current_flicks = target_flicks;
+        report.current_flicks = self.current_flicks;
+
+        // A. Micro stratum: step all persistent DEC ChipCochainField solvers.
+        if !self.chip_fields.is_empty() {
+            let sub = micro_ticks.max(1);
+            let sub_dt = dt / sub as f64;
+            for ch in &mut self.chip_fields {
+                let mut m = ch.domain.last_metrics;
+                for _ in 0..sub {
+                    m = ch
+                        .domain
+                        .step_with_accelerator(sub_dt, None, None, accel.as_ref())
+                        .map_err(|e| format!("chip field `{}` step failed: {e}", ch.id))?;
+                }
+                report.chip_metrics.push(m);
+            }
+        }
+
+        // B. Acoustic cavities: update solid-carved masks against dynamic solids.
+        for ac in &mut self.acoustic_cavities {
+            let recompiled = ac.domain.update_solids(solids).unwrap_or(false);
+            report.acoustic_cavity_metrics.push(AcousticCavityStepMetrics {
+                air_cells: ac.domain.air_cell_count(),
+                recompiled,
+                mode_count: ac.domain.modal_data.freqs_hz.len(),
+                fundamental_hz: ac.domain.modal_data.freqs_hz.first().copied().unwrap_or(0.0),
+                excited_samples: 0,
+            });
+        }
+
+        // C. Execute ALL resolved Dirac ports with exact bilateral momentum conservation,
+        //    2nd-law thermal passivity, and continuous VibroAcoustic MultirateDiracPort state.
+        let num_ports = self.dirac_ports.len();
+        for pi in 0..num_ports {
+            let (da, db, kind, z0) = {
+                let p = &self.dirac_ports[pi];
+                (p.domain_a, p.domain_b, p.kind, p.z0_impedance)
+            };
+            report.dirac_ports_executed += 1;
+            match kind {
+                kerf_model::world::DiracCouplingKind::Mechanical => {
+                    let (_, va, ma) = self.domain_kinematics(da);
+                    let (_, vb, mb) = self.domain_kinematics(db);
+                    let dv = sub3(va, vb);
+                    let m_eff = (ma * mb) / (ma + mb).max(1e-6);
+                    let (a_w, _) = crate::accel::power_wave_exchange(&dv, &[0.0; 3], &[z0; 3]);
+                    let scale = (z0 * dt / (m_eff + z0 * dt)).clamp(0.0, 1.0);
+                    let imp = mul3(
+                        [a_w[0] * (2.0 * z0).sqrt(), a_w[1] * (2.0 * z0).sqrt(), a_w[2] * (2.0 * z0).sqrt()],
+                        -scale * m_eff * 0.5,
+                    );
+                    self.apply_domain_impulse(da, imp, dt);
+                    self.apply_domain_impulse(db, mul3(imp, -1.0), dt);
+                }
+                kerf_model::world::DiracCouplingKind::FluidStructure => {
+                    let (_, va, ma) = self.domain_kinematics(da);
+                    let (_, vb, mb) = self.domain_kinematics(db);
+                    let dv = sub3(va, vb);
+                    let r_port = ((z0 - 1.0) / (z0 + 1.0)).clamp(-0.95, 0.95);
+                    let t_port = (1.0 - r_port.abs()).max(0.05);
+                    let s_mat = crate::accel::PortScatteringMatrix::from_reciprocal_2port(
+                        r_port.abs() * 0.5,
+                        r_port.abs() * 0.5,
+                        t_port * 0.5,
+                    );
+                    let g_robin = crate::accel::scattering_to_admittance(&s_mat)
+                        .map_or(z0, |y| y.get(0, 0).abs().max(1e-3));
+                    let m_eff = (ma * mb) / (ma + mb).max(1e-6);
+                    let imp = mul3(dv, -((g_robin * dt).min(m_eff * 0.5)));
+                    self.apply_domain_impulse(da, imp, dt);
+                    self.apply_domain_impulse(db, mul3(imp, -1.0), dt);
+                }
+                kerf_model::world::DiracCouplingKind::ElectroThermoElastic => match (da, db) {
+                    (DiracDomainRef::ChipField(ia), DiracDomainRef::ChipField(ib)) if ia != ib => {
+                        let ca = self.chip_fields[ia].domain.total_heat_capacity();
+                        let cb = self.chip_fields[ib].domain.total_heat_capacity();
+                        let ta = self.chip_fields[ia].domain.temperature_field().iter().sum::<f64>()
+                            / self.chip_fields[ia].domain.node_count().max(1) as f64;
+                        let tb = self.chip_fields[ib].domain.temperature_field().iter().sum::<f64>()
+                            / self.chip_fields[ib].domain.node_count().max(1) as f64;
+                        // 2nd-law equilibrium bound: |Q| <= C_eff * |T_A - T_B| / dt (Delta S >= 0).
+                        let c_eff = (ca * cb) / (ca + cb).max(1e-12);
+                        let q_max = c_eff * (ta - tb).abs() / dt.max(1e-9);
+                        let q_ab = ((1.0 / z0.max(1e-3)) * (ta - tb)).clamp(-q_max, q_max);
+                        let (na, nb) = (
+                            self.chip_fields[ia].domain.node_count().max(1),
+                            self.chip_fields[ib].domain.node_count().max(1),
+                        );
+                        self.chip_fields[ia].domain.apply_external_heat_flux(&vec![-q_ab / na as f64; na]);
+                        self.chip_fields[ib].domain.apply_external_heat_flux(&vec![q_ab / nb as f64; nb]);
+                    }
+                    (DiracDomainRef::ChipField(ci), other) | (other, DiracDomainRef::ChipField(ci)) => {
+                        // Passive viscous mechanical-to-thermal conversion: deduct Delta K from
+                        // `other` and inject exact Delta K / dt into the chip thermal reservoir.
+                        let (_, vo, mo) = self.domain_kinematics(other);
+                        let gamma = (0.05 / z0.max(1e-3)).min(0.25 * mo / dt.max(1e-9));
+                        let beta = (gamma * dt) / (mo + gamma * dt).max(1e-9);
+                        let damp_imp = mul3(vo, -beta * mo);
+                        let v_after = mul3(vo, 1.0 - beta);
+                        let delta_k = (0.5 * mo * (dot3(vo, vo) - dot3(v_after, v_after))).max(0.0);
+                        self.apply_domain_impulse(other, damp_imp, dt);
+                        // Carnot-bounded thermal expansion work deducted from chip thermal energy.
+                        let ch = &self.chip_fields[ci].domain;
+                        let n0 = ch.node_count().max(1);
+                        let t_mean = ch.temperature_field().iter().sum::<f64>() / n0 as f64;
+                        let dtemp = (t_mean - ch.config.ambient_temp_k).max(0.0);
+                        let e_avail = (ch.total_heat_capacity() * dtemp * (dtemp / t_mean.max(1.0))).max(0.0);
+                        let dv_des = (dtemp * ch.config.thermal_expansion_per_k * z0 * 1e4 * dt / mo.max(1e-3)).min(1.0);
+                        let dv_cap = (2.0 * e_avail / mo.max(1e-3)).sqrt();
+                        let dv_y = dv_des.min(dv_cap);
+                        let ke_exp = 0.5 * mo * dv_y * dv_y;
+                        if dv_y > 1e-12 {
+                            self.apply_domain_impulse(other, [0.0, dv_y * mo, 0.0], dt);
+                        }
+                        let net_q_w = (delta_k - ke_exp) / dt.max(1e-9);
+                        self.chip_fields[ci].domain.apply_external_heat_flux(&vec![net_q_w / n0 as f64; n0]);
+                    }
+                    _ => {}
+                },
+                kerf_model::world::DiracCouplingKind::VibroAcoustic => {
+                    let (mech_ref, cav_idx) = match (da, db) {
+                        (m, DiracDomainRef::AcousticCavity(c)) => (m, Some(c)),
+                        (DiracDomainRef::AcousticCavity(c), m) => (m, Some(c)),
+                        (m, _) => (m, None),
+                    };
+                    let (pos, vel, _) = self.domain_kinematics(mech_ref);
+                    let speed = len3(vel);
+                    let dir = if speed > 1e-9 { mul3(vel, 1.0 / speed) } else { [0.0, 1.0, 0.0] };
+                    let v_proj = dot3(vel, dir);
+                    if let Some(ref mut mr_port) = self.dirac_ports[pi].multirate_port {
+                        // Preserve continuous `macro_pos` across ticks (never discard spring energy!).
+                        let pos_prev = mr_port.macro_pos;
+                        mr_port.set_macro_state(pos_prev, v_proj);
+                        let n_sub = mr_port.substeps_per_macro.max(1);
+                        let mut audio_buf = vec![0.0f32; n_sub];
+                        let audit = mr_port.step_macro(0.0, &mut audio_buf);
+                        let v_after = mr_port.macro_vel;
+                        let port_mass = mr_port.macro_mass;
+                        let mut out_waves: Vec<f64> =
+                            audio_buf.iter().map(|&s| f64::from(s)).collect();
+                        let clamp = crate::acoustics::clamp_spurious_port_waves(
+                            &audit,
+                            &mut out_waves,
+                            dt,
+                            1e-10,
+                        );
+                        if clamp.clamped {
+                            for (dst, &w) in audio_buf.iter_mut().zip(&out_waves) {
+                                *dst = w as f32;
+                            }
+                        }
+                        if let Some(ci) = cav_idx && let Some(cav) = self.acoustic_cavities.get_mut(ci) {
+                            cav.domain.excite_at(pos, &audio_buf);
+                            if let Some(cm) = report.acoustic_cavity_metrics.get_mut(ci) {
+                                cm.excited_samples += audio_buf.len();
+                            }
+                        }
+                        let dv_recoil = v_after - v_proj;
+                        self.apply_domain_impulse(mech_ref, mul3(dir, dv_recoil * port_mass), dt);
+                        report.multirate_audits.push(audit);
+                        report.passivity_clamps.push(clamp);
+                    }
+                }
+            }
+        }
+
+        // D. ETG spectral-diversity island partitioning & deflation rank budget (Open Problem #903).
+        let (plan, ranks) = self.etg_plan();
+        if !plan.islands.is_empty() {
+            report.etg_plan = Some(plan);
+            report.etg_deflation_ranks = ranks;
+        }
+        Ok(())
     }
 }
 
@@ -2173,5 +2856,284 @@ mod tests {
         assert!(arena.bodies.len() >= 5);
         assert_eq!(arena.nodes.len(), 20);
         assert!(arena.grid.active_bricks > 0);
+    }
+
+    #[test]
+    fn wave2_dirac_ports_conserve_momentum_2nd_law_and_preserve_vibro_macro_pos() {
+        use kerf_geom::skel::{JointSpec, JointType, LinkInertia, Skeleton};
+        use kerf_model::world::{DiracCouplingKind, DiracPortDecl};
+
+        // 1. Bilateral Fluid <-> Rigid momentum conservation (gravity = 0, no emitters).
+        let mut fl_grid = FluidGrid::new(FluidConfig {
+            dims: [4, 4, 4],
+            voxel_size: 0.25,
+            origin: [-0.5, -0.5, -0.5],
+            ..FluidConfig::default()
+        })
+        .unwrap();
+        fl_grid.add_uniform_velocity_delta([2.0, 0.0, 0.0]);
+        let mut w_fsi = CoupledMultiphysicsWorld {
+            gravity: [0.0; 3],
+            fluids: vec![NamedDomain::new(
+                "air",
+                CoupledFluidDomain::new(fl_grid, Vec::new()),
+            )],
+            ..Default::default()
+        };
+        w_fsi.add_rigid_body_named(
+            "vane",
+            RigidBody::dynamic_sphere([5.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.1, 2.0),
+        );
+        w_fsi
+            .attach_dirac_port(&DiracPortDecl {
+                id: "fsi".to_owned(),
+                endpoint_a: "air".to_owned(),
+                endpoint_b: "vane".to_owned(),
+                kind: DiracCouplingKind::FluidStructure,
+                z0_impedance: 10.0,
+                multirate_substeps: None,
+            })
+            .unwrap();
+        let (v_fl0, m_fl) = w_fsi.fluids[0].domain.grid.mean_velocity_and_mass();
+        let p_tot_0 = add3(mul3(v_fl0, m_fl), mul3(w_fsi.rigid_bodies[0].twist.v, 2.0));
+        // Direct Wave-2 Dirac port step (isolating out static outer box wall pressure projection)
+        // must conserve total linear momentum (Fluid + Rigid) to f32 MAC precision!
+        let mut rep_fsi = CouplingStepReport::default();
+        let zero_acc: Arc<dyn crate::accel::PhysicsAccelerator> =
+            Arc::new(crate::accel::ZeroModelAccelerator);
+        w_fsi
+            .step_wave2_domains_and_ports(
+                1.0 / 120.0,
+                kerf_model::time::FLICKS_PER_SECOND / 120,
+                &[],
+                &zero_acc,
+                &mut rep_fsi,
+            )
+            .unwrap();
+        let (v_fl1, _) = w_fsi.fluids[0].domain.grid.mean_velocity_and_mass();
+        let p_tot_1 = add3(mul3(v_fl1, m_fl), mul3(w_fsi.rigid_bodies[0].twist.v, 2.0));
+        assert!(
+            (v_fl1[0] - v_fl0[0]).abs() > 1e-4,
+            "FluidStructure port must modify fluid MAC velocity directly: {} -> {}",
+            v_fl0[0],
+            v_fl1[0]
+        );
+        assert!(
+            len3(sub3(p_tot_1, p_tot_0)) < 1e-5,
+            "Fluid <-> Rigid Dirac port must conserve total linear momentum: p0={p_tot_0:?} p1={p_tot_1:?}"
+        );
+        let _ = w_fsi.step(1.0 / 120.0).unwrap();
+
+        // 2. Bilateral Mpm <-> Rigid exact momentum conservation (gravity = 0, interior away from MPM wall pad).
+        let mut mpm = MpmSolver::new(MpmConfig {
+            dims: [12, 12, 12],
+            voxel_size: 0.2,
+            origin: [-1.2, -1.2, -1.2],
+            gravity: [0.0; 3],
+            linear_damping: 0.0,
+            ..MpmConfig::default()
+        })
+        .unwrap();
+        mpm.add_particle([0.0, 0.0, 0.0], [3.0, 0.0, 0.0], 0.4, 1e-3)
+            .unwrap();
+        mpm.add_particle([0.05, 0.0, 0.0], [3.0, 0.0, 0.0], 0.6, 1e-3)
+            .unwrap();
+        let mut w_mpm = CoupledMultiphysicsWorld {
+            gravity: [0.0; 3],
+            mpms: vec![NamedDomain::new("gel", mpm)],
+            ..Default::default()
+        };
+        w_mpm.add_rigid_body_named(
+            "sled",
+            RigidBody::dynamic_sphere([4.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.1, 2.5),
+        );
+        w_mpm
+            .attach_dirac_port(&DiracPortDecl {
+                id: "mpm_mech".to_owned(),
+                endpoint_a: "gel".to_owned(),
+                endpoint_b: "sled".to_owned(),
+                kind: DiracCouplingKind::Mechanical,
+                z0_impedance: 12.0,
+                multirate_substeps: None,
+            })
+            .unwrap();
+        let mpm_mom = |m: &MpmSolver| {
+            m.particles()
+                .iter()
+                .fold([0.0; 3], |acc, pt| add3(acc, mul3(pt.vel, pt.mass)))
+        };
+        let p0 = add3(mpm_mom(&w_mpm.mpms[0].domain), mul3(w_mpm.rigid_bodies[0].twist.v, 2.5));
+        let _ = w_mpm.step(1.0 / 240.0).unwrap();
+        let p1 = add3(mpm_mom(&w_mpm.mpms[0].domain), mul3(w_mpm.rigid_bodies[0].twist.v, 2.5));
+        assert!(
+            len3(sub3(p1, p0)) < 1e-10,
+            "Mpm <-> Rigid Dirac port must conserve total momentum to 1e-10: p0={p0:?} p1={p1:?}"
+        );
+
+        // 3. Articulation <-> Cloth bilateral port accelerates articulation link via wrench!
+        let skel = Skeleton {
+            name: "slider".to_owned(),
+            joints: vec![JointSpec {
+                name: "j0".to_owned(),
+                parent: None,
+                joint_type: JointType::Prismatic {
+                    axis: [1.0, 0.0, 0.0],
+                },
+                rest_local: Se3::IDENTITY,
+                limits: None,
+                inertia: LinkInertia {
+                    mass: 2.0,
+                    com: [0.0; 3],
+                    inertia: [[0.1, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, 0.0, 0.1]],
+                },
+                collider: None,
+                extra_colliders: Vec::new(),
+            }],
+        };
+        let art = ArticulationState::new(
+            skel,
+            ArticulationConfig {
+                gravity: [0.0; 3],
+                ..Default::default()
+            },
+        );
+        let cloth_spec = SurfaceMeshSpec::try_new(
+            vec![
+                [2.0, 0.0, 0.0],
+                [2.5, 0.0, 0.0],
+                [2.5, 0.0, 0.5],
+                [2.0, 0.0, 0.5],
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+            705_600_000 / 240,
+        )
+        .unwrap();
+        let mut cloth_state = cloth_spec.initial_state();
+        cloth_state.velocities.fill([4.0, 0.0, 0.0]);
+        let mut w_ac = CoupledMultiphysicsWorld {
+            gravity: [0.0; 3],
+            articulations: vec![NamedDomain::new("arm", art)],
+            cloths: vec![NamedDomain::new(
+                "sail",
+                CoupledClothDomain {
+                    spec: cloth_spec,
+                    state: cloth_state,
+                    contact_margin: 0.01,
+                    use_ipc: false,
+                    self_collision: false,
+                },
+            )],
+            ..Default::default()
+        };
+        w_ac.attach_dirac_port(&DiracPortDecl {
+            id: "arm_sail".to_owned(),
+            endpoint_a: "arm".to_owned(),
+            endpoint_b: "sail".to_owned(),
+            kind: DiracCouplingKind::Mechanical,
+            z0_impedance: 15.0,
+            multirate_substeps: None,
+        })
+        .unwrap();
+        let _ = w_ac.step(1.0 / 240.0).unwrap();
+        assert!(
+            w_ac.articulations[0].domain.qd[0] > 1e-4,
+            "Articulation <-> Cloth Dirac port must accelerate articulation joint via wrench: qd={:?}",
+            w_ac.articulations[0].domain.qd
+        );
+
+        // 4. ElectroThermoElastic Chip <-> Chip with tiny z0=1e-4 stays 2nd-law bounded (no overshoot!).
+        let mut chip_hot = crate::port_hamiltonian::CochainFieldSolver::new(
+            crate::port_hamiltonian::CochainFieldConfig {
+                dims: [3, 3, 1],
+                axiom_mask: crate::accel::AxiomMask::DIFFUSION,
+                convective_coeff_w_m2k: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        chip_hot.apply_external_heat_flux(&vec![0.5; chip_hot.node_count()]);
+        let _ = chip_hot
+            .step_with_accelerator(0.1, None, None, &crate::accel::ZeroModelAccelerator)
+            .unwrap();
+        let t_hot0 = chip_hot.temperature_field()[0];
+        let chip_cold = crate::port_hamiltonian::CochainFieldSolver::new(
+            crate::port_hamiltonian::CochainFieldConfig {
+                dims: [3, 3, 1],
+                axiom_mask: crate::accel::AxiomMask::DIFFUSION,
+                convective_coeff_w_m2k: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let t_cold0 = chip_cold.temperature_field()[0];
+        assert!(t_hot0 > t_cold0 + 1.0);
+        let mut w_th = CoupledMultiphysicsWorld {
+            gravity: [0.0; 3],
+            chip_fields: vec![
+                NamedDomain::new("hot", chip_hot),
+                NamedDomain::new("cold", chip_cold),
+            ],
+            ..Default::default()
+        };
+        w_th.attach_dirac_port(&DiracPortDecl {
+            id: "thermal_bridge".to_owned(),
+            endpoint_a: "hot".to_owned(),
+            endpoint_b: "cold".to_owned(),
+            kind: DiracCouplingKind::ElectroThermoElastic,
+            z0_impedance: 1e-4, // Extreme conductance that would overshoot without 2nd-law bound!
+            multirate_substeps: None,
+        })
+        .unwrap();
+        for _ in 0..4 {
+            let _ = w_th.step(0.05).unwrap();
+        }
+        let t_hot1 = w_th.chip_fields[0].domain.temperature_field()[0];
+        let t_cold1 = w_th.chip_fields[1].domain.temperature_field()[0];
+        assert!(
+            t_hot1 >= t_cold0 - 1e-6 && t_hot1 <= t_hot0 + 1e-6 && t_cold1 >= t_cold0 - 1e-6 && t_cold1 <= t_hot0 + 1e-6,
+            "Chip <-> Chip thermal port must never overshoot equilibrium: [{t_cold0}, {t_hot0}] -> hot={t_hot1}, cold={t_cold1}"
+        );
+
+        // 5. VibroAcoustic port adopts real macro_mass = 3.5 and preserves continuous macro_pos!
+        let cav = crate::acoustics::CoupledAcousticCavity::new(
+            [4, 3, 4],
+            0.5,
+            [-1.0, 0.0, -1.0],
+            343.0,
+            1.225,
+            &[],
+        )
+        .unwrap();
+        let mut w_va = CoupledMultiphysicsWorld {
+            gravity: [0.0; 3],
+            acoustic_cavities: vec![NamedDomain::new("cav", cav)],
+            ..Default::default()
+        };
+        w_va.add_rigid_body_named(
+            "bell",
+            RigidBody::dynamic_sphere([0.0, 0.5, 0.0], [0.0, -3.0, 0.0], 0.1, 3.5),
+        );
+        w_va.attach_dirac_port(&DiracPortDecl {
+            id: "bell_cav".to_owned(),
+            endpoint_a: "bell".to_owned(),
+            endpoint_b: "cav".to_owned(),
+            kind: DiracCouplingKind::VibroAcoustic,
+            z0_impedance: 12.0,
+            multirate_substeps: Some(200),
+        })
+        .unwrap();
+        assert!(
+            (w_va.dirac_ports[0].multirate_port.as_ref().unwrap().macro_mass - 3.5).abs() < 1e-12,
+            "VibroAcoustic port must adopt real attached body mass 3.5"
+        );
+        let _ = w_va.step(1.0 / 240.0).unwrap();
+        let pos1 = w_va.dirac_ports[0].multirate_port.as_ref().unwrap().macro_pos;
+        assert!(pos1.abs() > 1e-5, "step 1 must advance macro_pos: {pos1}");
+        let _ = w_va.step(1.0 / 240.0).unwrap();
+        let pos2 = w_va.dirac_ports[0].multirate_port.as_ref().unwrap().macro_pos;
+        assert!(
+            pos2.abs() > pos1.abs(),
+            "step 2 must continue integrating macro_pos continuously rather than resetting to 0: pos1={pos1} pos2={pos2}"
+        );
     }
 }

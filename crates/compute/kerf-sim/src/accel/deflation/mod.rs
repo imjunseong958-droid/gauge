@@ -23,11 +23,13 @@
 
 mod contact_patch;
 mod dirac_schur;
+mod etg_partition;
 mod ritz;
 mod skew_gmres;
 
 pub use contact_patch::*;
 pub use dirac_schur::*;
+pub use etg_partition::*;
 pub use ritz::*;
 pub use skew_gmres::*;
 

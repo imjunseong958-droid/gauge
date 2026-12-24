@@ -166,6 +166,69 @@ impl VoxelRoomGrid {
             normals,
         }
     }
+    /// Construct a 3D [`VoxelRoomGrid`] from cavity box `(dims, voxel_size, origin)` carving out
+    /// any voxel whose center lies inside one of `solids` (`signed_distance < 0`).
+    ///
+    /// Guarantees at least 4 interior air voxels survive even when solids fill nearly all cells.
+    pub fn from_cavity_and_solids(
+        dims: [usize; 3],
+        voxel_size: f64,
+        origin: [f64; 3],
+        solids: &[crate::coupling::DynamicSolid],
+    ) -> Self {
+        let nx = dims[0].max(2);
+        let ny = dims[1].max(2);
+        let nz = dims[2].max(2);
+        let h = voxel_size.max(1e-3);
+        let n = nx * ny * nz;
+        let mut air = vec![true; n];
+        if !solids.is_empty() {
+            let mut min_phi = vec![f64::INFINITY; n];
+            let mut air_count = 0usize;
+            for z in 0..nz {
+                for y in 0..ny {
+                    for x in 0..nx {
+                        let p = [
+                            origin[0] + (x as f64 + 0.5) * h,
+                            origin[1] + (y as f64 + 0.5) * h,
+                            origin[2] + (z as f64 + 0.5) * h,
+                        ];
+                        let mut phi = f64::INFINITY;
+                        for s in solids {
+                            phi = phi.min(s.query(p).phi);
+                        }
+                        let idx = (z * ny + y) * nx + x;
+                        min_phi[idx] = phi;
+                        let is_air = phi >= 0.0;
+                        air[idx] = is_air;
+                        if is_air {
+                            air_count += 1;
+                        }
+                    }
+                }
+            }
+            if air_count < 4 {
+                let mut order: Vec<usize> = (0..n).collect();
+                order.sort_by(|&a, &b| min_phi[b].total_cmp(&min_phi[a]));
+                for &idx in order.iter().take(4.min(n)) {
+                    air[idx] = true;
+                }
+            }
+        }
+        Self {
+            nx,
+            ny,
+            nz,
+            cell_size_m: h,
+            origin_m: origin,
+            air,
+        }
+    }
+
+    /// Number of active interior air voxels (`true` entries in `air`).
+    pub fn air_cell_count(&self) -> usize {
+        self.air.iter().filter(|&&b| b).count()
+    }
 }
 
 /// Watertight boundary triangle mesh extracted from a [`VoxelRoomGrid`].
@@ -183,6 +246,8 @@ pub struct CavityModalData {
     pub freqs_hz: Vec<f64>,
     pub sigma: Vec<f64>,
     pub mode_shapes: Vec<Vec<f64>>,
+    pub speed_of_sound: f64,
+    pub air_density: f64,
     cell_index: Vec<usize>,
     nx: usize,
     ny: usize,
@@ -355,13 +420,44 @@ fn lanczos_lowest_modes(op: &SparseNeumann3d, num_modes: usize) -> (Vec<f64>, Ve
     (out_lams, out_vecs)
 }
 
-/// Compile a 3D [`VoxelRoomGrid`] into volumetric Neumann DEC / Helmholtz eigenmodes.
+/// Compile a 3D [`VoxelRoomGrid`] into volumetric Neumann DEC / Helmholtz eigenmodes using
+/// standard air (`343.0 m/s`, `1.225 kg/m³`).
 pub fn compile_3d_cavity_modes(
     grid: &VoxelRoomGrid,
     num_modes: usize,
     wall_absorption: f64,
     max_freq_hz: f64,
 ) -> Result<CavityModalData, String> {
+    compile_3d_cavity_modes_with_medium(
+        grid,
+        num_modes,
+        wall_absorption,
+        max_freq_hz,
+        SPEED_OF_SOUND_MPS,
+        1.225,
+    )
+}
+
+/// Compile a 3D [`VoxelRoomGrid`] into volumetric Neumann DEC / Helmholtz eigenmodes for an
+/// arbitrary acoustic medium `(speed_of_sound, air_density)` (e.g. warm air, helium, water).
+pub fn compile_3d_cavity_modes_with_medium(
+    grid: &VoxelRoomGrid,
+    num_modes: usize,
+    wall_absorption: f64,
+    max_freq_hz: f64,
+    speed_of_sound: f64,
+    air_density: f64,
+) -> Result<CavityModalData, String> {
+    let c = if speed_of_sound.is_finite() && speed_of_sound > 1.0 {
+        speed_of_sound
+    } else {
+        SPEED_OF_SOUND_MPS
+    };
+    let rho = if air_density.is_finite() && air_density > 1e-4 {
+        air_density
+    } else {
+        1.225
+    };
     let h = grid.cell_size_m;
     let (complex, cell_index) =
         CellComplex::from_voxel_mask_3d(grid.nx, grid.ny, grid.nz, h, &grid.air)
@@ -420,7 +516,7 @@ pub fn compile_3d_cavity_modes(
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
 
     for (lam, shape) in lams.into_iter().zip(vecs) {
-        let w = SPEED_OF_SOUND_MPS * lam.max(0.0).sqrt();
+        let w = c * lam.max(0.0).sqrt();
         let f_hz = w / (2.0 * PI);
         if f_hz > f_cap {
             continue;
@@ -430,7 +526,7 @@ pub fn compile_3d_cavity_modes(
             .enumerate()
             .map(|(ci, &p)| f64::from(op.wall_faces[ci]) * p * p)
             .sum();
-        let sig = (SPEED_OF_SOUND_MPS * alpha_w * wall_e / (4.0 * h)).clamp(0.35, 180.0);
+        let sig = (c * alpha_w * wall_e / (4.0 * h)).clamp(0.35, 180.0);
         omega.push(w);
         freqs_hz.push(f_hz);
         sigma.push(sig);
@@ -445,6 +541,8 @@ pub fn compile_3d_cavity_modes(
         freqs_hz,
         sigma,
         mode_shapes,
+        speed_of_sound: c,
+        air_density: rho,
         cell_index,
         nx: grid.nx,
         ny: grid.ny,
@@ -487,10 +585,48 @@ impl HybridRoomAcoustics {
         crossover_hz: f64,
         num_cavity_modes: usize,
     ) -> Result<Self, String> {
+        Self::from_voxel_room_with_medium(
+            grid,
+            emitter_pos,
+            listener_pos,
+            material,
+            crossover_hz,
+            num_cavity_modes,
+            (SPEED_OF_SOUND_MPS, 1.225),
+        )
+    }
+
+    pub fn from_voxel_room_with_medium(
+        grid: &VoxelRoomGrid,
+        emitter_pos: [f64; 3],
+        listener_pos: [f64; 3],
+        material: AcousticMaterial,
+        crossover_hz: f64,
+        num_cavity_modes: usize,
+        (speed_of_sound, air_density): (f64, f64),
+    ) -> Result<Self, String> {
         let xo = crossover_hz.clamp(120.0, 600.0);
         let wall_alpha = material.absorption[0].clamp(0.02, 0.90);
-        let cavity = compile_3d_cavity_modes(grid, num_cavity_modes, wall_alpha, xo * 1.45)?;
+        let c_scale = (speed_of_sound / SPEED_OF_SOUND_MPS).clamp(0.25, 8.0);
+        let cavity = compile_3d_cavity_modes_with_medium(
+            grid,
+            num_cavity_modes,
+            wall_alpha,
+            (xo * 1.45 * c_scale).max(400.0),
+            speed_of_sound,
+            air_density,
+        )?;
+        Self::from_compiled_cavity(grid, &cavity, emitter_pos, listener_pos, material, xo)
+    }
 
+    fn from_compiled_cavity(
+        grid: &VoxelRoomGrid,
+        cavity: &CavityModalData,
+        emitter_pos: [f64; 3],
+        listener_pos: [f64; 3],
+        material: AcousticMaterial,
+        xo: f64,
+    ) -> Result<Self, String> {
         let mut lf_net = AtomicNetwork::new(2, 1);
         let modal = cavity.to_modal_field(&[(Port::grounded(1), emitter_pos, 4.5)], listener_pos);
         lf_net.add_modal(modal);
@@ -547,7 +683,7 @@ impl HybridRoomAcoustics {
 
         Ok(Self {
             crossover_hz: xo,
-            cavity_freqs_hz: cavity.freqs_hz,
+            cavity_freqs_hz: cavity.freqs_hz.clone(),
             arc_transfer,
             btm_edges,
             lf_net,
@@ -747,5 +883,308 @@ impl HybridRoomAcoustics {
             out[2 * i + 1] = r;
         }
         out
+    }
+}
+
+/// Stateful 3D acoustic cavity domain runtime backing `PhysicsDomainSpec::AcousticCavity` inside
+/// [`crate::coupling::CoupledMultiphysicsWorld`].
+///
+/// Unites a solid-carved [`VoxelRoomGrid`], medium-aware 3D DEC Neumann [`CavityModalData`], and
+/// 3-Band [`HybridRoomAcoustics`] with an excitation/readout stereo sample ring buffer.
+#[derive(Clone, Debug)]
+pub struct CoupledAcousticCavity {
+    pub grid: VoxelRoomGrid,
+    pub modal_data: CavityModalData,
+    pub room: HybridRoomAcoustics,
+    pub speed_of_sound: f64,
+    pub air_density: f64,
+    pub sample_rate: u32,
+    pub material: AcousticMaterial,
+    pub crossover_hz: f64,
+    pub num_modes: usize,
+    pub default_mic_pos: [f64; 3],
+    ring_stereo: std::collections::VecDeque<[f32; 2]>,
+}
+
+impl CoupledAcousticCavity {
+    /// Maximum buffered stereo samples retained in the internal ring before oldest frames drop.
+    const MAX_RING_SAMPLES: usize = 48_000 * 4;
+
+    /// Construct a new [`CoupledAcousticCavity`] carved against `solids` for medium
+    /// `(speed_of_sound, air_density)`.
+    pub fn new(
+        dims: [usize; 3],
+        voxel_size: f64,
+        origin: [f64; 3],
+        speed_of_sound: f64,
+        air_density: f64,
+        solids: &[crate::coupling::DynamicSolid],
+    ) -> Result<Self, String> {
+        let c = if speed_of_sound.is_finite() && speed_of_sound > 1.0 {
+            speed_of_sound
+        } else {
+            SPEED_OF_SOUND_MPS
+        };
+        let rho = if air_density.is_finite() && air_density > 1e-4 {
+            air_density
+        } else {
+            1.225
+        };
+        let grid = VoxelRoomGrid::from_cavity_and_solids(dims, voxel_size, origin, solids);
+        let ext = grid.extents_m();
+        let emitter_pos = [
+            origin[0] + 0.35 * ext[0],
+            origin[1] + 0.50 * ext[1],
+            origin[2] + 0.35 * ext[2],
+        ];
+        let default_mic_pos = [
+            origin[0] + 0.65 * ext[0],
+            origin[1] + 0.50 * ext[1],
+            origin[2] + 0.65 * ext[2],
+        ];
+        let material = AcousticMaterial::CONCRETE;
+        let crossover_hz = 280.0;
+        let num_modes = 16;
+        let wall_alpha = material.absorption[0].clamp(0.02, 0.90);
+        let c_scale = (c / SPEED_OF_SOUND_MPS).clamp(0.25, 8.0);
+        let max_freq_hz = (crossover_hz * 1.45 * c_scale).max(400.0);
+        let modal_data = compile_3d_cavity_modes_with_medium(
+            &grid,
+            num_modes,
+            wall_alpha,
+            max_freq_hz,
+            c,
+            rho,
+        )?;
+        let room = HybridRoomAcoustics::from_compiled_cavity(
+            &grid,
+            &modal_data,
+            emitter_pos,
+            default_mic_pos,
+            material,
+            crossover_hz,
+        )?;
+        Ok(Self {
+            grid,
+            modal_data,
+            room,
+            speed_of_sound: c,
+            air_density: rho,
+            sample_rate: AUDIO_RATE,
+            material,
+            crossover_hz,
+            num_modes,
+            default_mic_pos,
+            ring_stereo: std::collections::VecDeque::new(),
+        })
+    }
+
+    /// Re-carve the voxel air mask against updated solid poses, recompiling modes only when the
+    /// carved air mask actually changed. Returns `Ok(true)` if recompiled.
+    pub fn update_solids(&mut self, solids: &[crate::coupling::DynamicSolid]) -> Result<bool, String> {
+        let new_grid = VoxelRoomGrid::from_cavity_and_solids(
+            [self.grid.nx, self.grid.ny, self.grid.nz],
+            self.grid.cell_size_m,
+            self.grid.origin_m,
+            solids,
+        );
+        if new_grid.air == self.grid.air {
+            return Ok(false);
+        }
+        let wall_alpha = self.material.absorption[0].clamp(0.02, 0.90);
+        let c_scale = (self.speed_of_sound / SPEED_OF_SOUND_MPS).clamp(0.25, 8.0);
+        let max_freq_hz = (self.crossover_hz * 1.45 * c_scale).max(400.0);
+        let modal_data = compile_3d_cavity_modes_with_medium(
+            &new_grid,
+            self.num_modes,
+            wall_alpha,
+            max_freq_hz,
+            self.speed_of_sound,
+            self.air_density,
+        )?;
+        let ext = new_grid.extents_m();
+        let emitter_pos = [
+            new_grid.origin_m[0] + 0.35 * ext[0],
+            new_grid.origin_m[1] + 0.50 * ext[1],
+            new_grid.origin_m[2] + 0.35 * ext[2],
+        ];
+        let room = HybridRoomAcoustics::from_compiled_cavity(
+            &new_grid,
+            &modal_data,
+            emitter_pos,
+            self.default_mic_pos,
+            self.material,
+            self.crossover_hz,
+        )?;
+        self.grid = new_grid;
+        self.modal_data = modal_data;
+        self.room = room;
+        Ok(true)
+    }
+
+    /// Inject mono excitation samples at world position `pos_m` into the 3D cavity modal & HF field,
+    /// storing the resulting stereo wave response in the cavity's ring buffer.
+    pub fn excite_at(&mut self, pos_m: [f64; 3], samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        // Update low-frequency modal injection vector to match `pos_m`.
+        let z0_ref = (1.225 * SPEED_OF_SOUND_MPS).sqrt();
+        let z0_med = (self.air_density * self.speed_of_sound).sqrt().max(1e-6);
+        let gain = 4.5 * (z0_ref / z0_med).clamp(0.1, 10.0);
+        let port_vec = self.modal_data.port_vector_at(pos_m, gain);
+        if let Some(modal) = self.room.lf_net.modals.first_mut()
+            && let Some((_, vec_slot)) = modal.ports.first_mut()
+            && vec_slot.len() == port_vec.len()
+        {
+            vec_slot.copy_from_slice(&port_vec);
+        }
+        for &s in samples {
+            let lr = self.room.process_sample(f64::from(s));
+            if self.ring_stereo.len() >= Self::MAX_RING_SAMPLES {
+                let _ = self.ring_stereo.pop_front();
+            }
+            self.ring_stereo.push_back(lr);
+        }
+    }
+
+    /// Read `num_samples` stereo frames (`2 * num_samples` interleaved `f32`) at virtual microphone
+    /// position `mic_pos_m`, draining queued excitations and continuing modal/FDN decay tails.
+    pub fn render_at_mic(&mut self, mic_pos_m: [f64; 3], num_samples: usize) -> Vec<f32> {
+        self.default_mic_pos = mic_pos_m;
+        let ear_l = [mic_pos_m[0] - 0.09, mic_pos_m[1], mic_pos_m[2]];
+        let ear_r = [mic_pos_m[0] + 0.09, mic_pos_m[1], mic_pos_m[2]];
+        let rl = self.modal_data.port_vector_at(ear_l, 1.0);
+        let rr = self.modal_data.port_vector_at(ear_r, 1.0);
+        if rl.len() == self.room.ear_readout_l.len() {
+            self.room.ear_readout_l = rl;
+            self.room.ear_readout_r = rr;
+        }
+        let mut out = Vec::with_capacity(num_samples * 2);
+        for _ in 0..num_samples {
+            let [l, r] = self
+                .ring_stereo
+                .pop_front()
+                .unwrap_or_else(|| self.room.process_sample(0.0));
+            out.push(l);
+            out.push(r);
+        }
+        out
+    }
+
+    /// Non-draining readout of the **most recent** `num_samples` stereo frames (`2 * num_samples`
+    /// interleaved `f32`) from the tail of the internal ring buffer (padding any remainder with
+    /// live modal/FDN decay evaluated at `mic_pos_m`). Safe for `&self` queries such as
+    /// `SimEnv::render_spatial_audio` without replaying stale front-of-ring audio.
+    pub fn sample_latest_at_mic(&self, mic_pos_m: [f64; 3], num_samples: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(num_samples * 2);
+        let take_n = num_samples.min(self.ring_stereo.len());
+        let start = self.ring_stereo.len() - take_n;
+        for &[l, r] in self.ring_stereo.iter().skip(start) {
+            out.push(l);
+            out.push(r);
+        }
+        if take_n < num_samples {
+            let mut room_clone = self.room.clone();
+            let ear_l = [mic_pos_m[0] - 0.09, mic_pos_m[1], mic_pos_m[2]];
+            let ear_r = [mic_pos_m[0] + 0.09, mic_pos_m[1], mic_pos_m[2]];
+            let rl = self.modal_data.port_vector_at(ear_l, 1.0);
+            let rr = self.modal_data.port_vector_at(ear_r, 1.0);
+            if rl.len() == room_clone.ear_readout_l.len() {
+                room_clone.ear_readout_l = rl;
+                room_clone.ear_readout_r = rr;
+            }
+            for _ in take_n..num_samples {
+                let [l, r] = room_clone.process_sample(0.0);
+                out.push(l);
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    /// Number of active interior air voxels in the carved cavity grid.
+    pub fn air_cell_count(&self) -> usize {
+        self.grid.air_cell_count()
+    }
+
+    /// Number of stereo frames currently queued in the internal ring buffer.
+    pub fn buffered_samples(&self) -> usize {
+        self.ring_stereo.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coupling::{DynamicSolid, SolidGeometry, SolidOwner};
+    use kerf_geom::lie::Twist;
+
+    #[test]
+    fn cavity_modes_scale_proportionally_with_speed_of_sound() {
+        let grid = VoxelRoomGrid::shoebox(4, 3, 4, 0.5);
+        let air = compile_3d_cavity_modes_with_medium(&grid, 6, 0.1, 600.0, 343.0, 1.225)
+            .expect("standard air modes");
+        let helium = compile_3d_cavity_modes_with_medium(&grid, 6, 0.1, 1800.0, 686.0, 0.178)
+            .expect("double-c modes");
+        assert!(!air.freqs_hz.is_empty());
+        assert_eq!(air.freqs_hz.len(), helium.freqs_hz.len());
+        for (f_a, f_h) in air.freqs_hz.iter().zip(&helium.freqs_hz) {
+            let ratio = f_h / f_a;
+            assert!(
+                (ratio - 2.0).abs() < 1e-6,
+                "modal frequency must scale linearly with speed_of_sound: ratio={ratio}"
+            );
+        }
+    }
+
+    #[test]
+    fn coupled_acoustic_cavity_carves_solids_and_renders_audible_response() {
+        let dims = [5, 4, 5];
+        let origin = [-1.25, 0.0, -1.25];
+        let empty = CoupledAcousticCavity::new(dims, 0.5, origin, 343.0, 1.225, &[])
+            .expect("empty cavity");
+        let obstacle = DynamicSolid {
+            owner: SolidOwner::RigidBody(0),
+            geometry: SolidGeometry::Box {
+                half_extents: [0.6, 0.6, 0.6],
+            },
+            pose: Se3::from_translation([0.0, 0.8, 0.0]),
+            twist: Twist::ZERO,
+            friction: 0.5,
+            drag_coeff: 1.0,
+        };
+        let mut carved =
+            CoupledAcousticCavity::new(dims, 0.5, origin, 343.0, 1.225, &[obstacle])
+                .expect("carved cavity");
+        assert!(
+            carved.air_cell_count() < empty.air_cell_count(),
+            "solid box inside cavity must carve air voxels: empty={} carved={}",
+            empty.air_cell_count(),
+            carved.air_cell_count()
+        );
+        let mut impulse = vec![0.0f32; 256];
+        impulse[0] = 1.0;
+        impulse[1] = 0.5;
+        carved.excite_at([-0.6, 0.8, -0.6], &impulse);
+        assert_eq!(carved.buffered_samples(), 256);
+        assert_eq!(carved.sample_rate, AUDIO_RATE);
+        let stereo = carved.render_at_mic([0.6, 0.8, 0.6], 512);
+        assert_eq!(stereo.len(), 1024);
+        assert_eq!(carved.buffered_samples(), 0);
+        let peak = stereo
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0f32, f32::max);
+        assert!(
+            peak.is_finite() && peak > 1e-4,
+            "coupled cavity must produce audible stereo tail, got peak={peak}"
+        );
+        assert!(
+            carved.update_solids(&[]).expect("remove solid"),
+            "removing solid must recompile cavity mask"
+        );
+        assert_eq!(carved.air_cell_count(), empty.air_cell_count());
     }
 }

@@ -2056,8 +2056,7 @@ fn run_sim_request_with_loader(
                         bottom_thickness,
                     },
                 };
-                let is_kin =
-                    s.kinematic || s.mass <= 0.0 || matches!(geom, SolidGeometry::Cup { .. });
+                let is_kin = s.kinematic || s.mass <= 0.0;
                 if is_kin {
                     world.extra_solids.push(DynamicSolid {
                         owner: SolidOwner::Kinematic(kin_idx),

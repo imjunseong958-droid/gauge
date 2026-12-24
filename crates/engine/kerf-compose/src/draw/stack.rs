@@ -229,9 +229,10 @@ impl Drawing {
         let plan = &self.sequences[index];
         let (w, h) = output_size(plan.width, plan.height, scale);
         let tracks = self.in_order(plan, at, scale, angle);
+        let has_3d_tracks = tracks.iter().any(|track| track.in_depth(at));
         let has_depth_run = tracks.iter().any(|track| track.lone_in_depth(at).is_some());
         let (mut canvas, env_layer) =
-            match self.draw_sim_env_rendered(plan, at, (w, h), None, has_depth_run) {
+            match self.draw_sim_env_rendered(plan, at, (w, h), None, has_3d_tracks) {
                 Some(rendered) if has_depth_run => {
                     let bg = rendered.sky.clone().unwrap_or_else(|| spare::clear(w, h));
                     (bg, Some(rendered))

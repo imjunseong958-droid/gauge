@@ -205,7 +205,7 @@ impl Drawing {
         let mut disocc_pic: Option<usize> = None;
         let mut entity_ids: Option<Vec<u32>> = None;
 
-        if gpu_surface_aovs.is_none() && (has_meshes || has_env) {
+        if has_meshes || has_env {
             let maovs = self.mesh_aovs(at, scale);
             if maovs.pixels.w == w && maovs.pixels.h == h {
                 let unpacked = unpack_surface_aovs(&maovs.pixels);
@@ -221,16 +221,18 @@ impl Drawing {
                     uploaded.push(pic);
                     idx
                 };
-                depth_pic = Some(push_pic(&image_from_scalar(&unpacked.depth, w, h)));
-                normals_pic = Some(push_pic(&image_from_rgb(&unpacked.normals_cam, w, h)));
-                motion_pic = Some(push_pic(&image_from_vec2(&unpacked.motion_bwd, w, h)));
-                canon_pic = Some(push_pic(&image_from_rgb(&unpacked.canonical_xyz, w, h)));
                 disocc_pic = Some(push_pic(&image_from_scalar(&disocc, w, h)));
-                entity_ids = Some(unpacked.entity_id);
+                if gpu_surface_aovs.is_none() {
+                    depth_pic = Some(push_pic(&image_from_scalar(&unpacked.depth, w, h)));
+                    normals_pic = Some(push_pic(&image_from_rgb(&unpacked.normals_cam, w, h)));
+                    motion_pic = Some(push_pic(&image_from_vec2(&unpacked.motion_bwd, w, h)));
+                    canon_pic = Some(push_pic(&image_from_rgb(&unpacked.canonical_xyz, w, h)));
+                    entity_ids = Some(unpacked.entity_id);
+                }
             }
         }
 
-        // 2. Upload decomposed radiance & surface material passes when 3D meshes are present.
+        // 2. Upload decomposed radiance & surface material passes when 3D meshes or SimEnv are present.
         let mut idiff_pic: Option<usize> = None;
         let mut ispec_pic: Option<usize> = None;
         let mut ivol_pic: Option<usize> = None;
@@ -265,6 +267,15 @@ impl Drawing {
                     uploaded.push(pic);
                 }
             }
+        } else if has_env
+            && let Some((albedo, pbr)) = self.sim_env_albedo_pbr(at, (w, h), Some(frame.gpu()))
+        {
+            let apic = frame.image(&image_from_rgb(&albedo, w, h));
+            albedo_pic = Some(uploaded.len());
+            uploaded.push(apic);
+            let ppic = frame.image(&image_from_rgba(&pbr, w, h));
+            pbr_pic = Some(uploaded.len());
+            uploaded.push(ppic);
         }
 
         let dst = frame.take(canvas.w, canvas.h);
@@ -382,6 +393,9 @@ impl Drawing {
         let parts_opt = has_meshes
             .then(|| self.scene_radiance_parts(at, scale))
             .filter(|p| p.direct.width as usize == w && p.direct.height as usize == h);
+        let env_mat_opt = (!has_meshes && has_env)
+            .then(|| self.sim_env_albedo_pbr(at, (w, h), None))
+            .flatten();
 
         let frame_idx = if self.step.flicks() > 0 {
             (at.flicks().max(0) / self.step.flicks()) as u64
@@ -410,12 +424,14 @@ impl Drawing {
                 .and_then(|p| nonzero_rgb_slice(&p.subsurface, rgb_len)),
             albedo: parts_opt
                 .as_ref()
-                .and_then(|p| (p.albedo.len() == w * h * 3).then_some(p.albedo.as_slice())),
+                .and_then(|p| (p.albedo.len() == w * h * 3).then_some(p.albedo.as_slice()))
+                .or_else(|| env_mat_opt.as_ref().map(|(a, _)| a.as_slice())),
             normals_cam: surface_opt.as_ref().map(|s| s.normals_cam.as_slice()),
             depth: surface_opt.as_ref().map(|s| s.depth.as_slice()),
             pbr: parts_opt
                 .as_ref()
-                .and_then(|p| (p.pbr.len() == w * h * 4).then_some(p.pbr.as_slice())),
+                .and_then(|p| (p.pbr.len() == w * h * 4).then_some(p.pbr.as_slice()))
+                .or_else(|| env_mat_opt.as_ref().map(|(_, p)| p.as_slice())),
             motion_bwd: surface_opt.as_ref().map(|s| s.motion_bwd.as_slice()),
             disocclusion: disocc_opt.as_deref(),
             canonical_xyz: surface_opt.as_ref().map(|s| s.canonical_xyz.as_slice()),

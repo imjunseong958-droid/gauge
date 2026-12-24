@@ -276,15 +276,11 @@ impl kerf_world::backend::AovRenderBackend for WgpuAovRenderBackend {
 
     fn refine_camera_aov(
         &self,
+        session_id: u64,
         glint_mode: &str,
         frame: &mut kerf_world::env::CameraAovFrame,
     ) -> Result<(), String> {
-        use std::collections::HashMap;
-        use std::sync::{Mutex, OnceLock};
-
-        type SessionKey = (String, String, u32, u32);
-        type SessionEntry = (Box<dyn kerf_gpu::optical::OpticalResidualSession>, u64);
-        static SESSIONS: OnceLock<Mutex<HashMap<SessionKey, SessionEntry>>> = OnceLock::new();
+        use std::sync::Mutex;
 
         let mode = kerf_gpu::optical::OpticalMode::parse_str(glint_mode);
         if mode.is_off() {
@@ -299,25 +295,71 @@ impl kerf_world::backend::AovRenderBackend for WgpuAovRenderBackend {
         if n_px == 0 || frame.rgb.len() != n_px * 3 {
             return Ok(());
         }
-        let key: SessionKey = (glint_mode.to_owned(), frame.camera_name.clone(), w, h);
-        let cache = SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut guard = cache
+        let key: CameraGlintSessionKey = (
+            session_id,
+            glint_mode.to_owned(),
+            frame.camera_name.clone(),
+            w,
+            h,
+        );
+        let entry_arc = {
+            let cache = camera_glint_sessions();
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.get(&key) {
+                Arc::clone(existing)
+            } else {
+                let spec = kerf_gpu::optical::OpticalSessionSpec {
+                    width: w,
+                    height: h,
+                    ..Default::default()
+                };
+                let session = oracle
+                    .open_session(kerf_gpu::shared(), &spec)
+                    .map_err(|e| e.to_string())?;
+                let arc = Arc::new(Mutex::new(CameraGlintSessionEntry {
+                    session,
+                    frame_counter: 0,
+                    prev_entity: Vec::new(),
+                    prev_depth: Vec::new(),
+                    prev_canonical: Vec::new(),
+                }));
+                guard.insert(key, Arc::clone(&arc));
+                arc
+            }
+        };
+        let mut entry = entry_arc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.contains_key(&key) {
-            let spec = kerf_gpu::optical::OpticalSessionSpec {
-                width: w,
-                height: h,
-                ..Default::default()
-            };
-            let session = oracle
-                .open_session(kerf_gpu::shared(), &spec)
-                .map_err(|e| e.to_string())?;
-            guard.insert(key.clone(), (session, 0));
-        }
-        let (session, frame_counter) = guard.get_mut(&key).expect("session inserted");
-        let cur_idx = *frame_counter;
+        let cur_idx = entry.frame_counter;
         let is_cut_or_seek = cur_idx == 0;
+        let has_vis = frame.entity_id.len() == n_px
+            && frame.depth.len() == n_px
+            && frame.canonical_xyz.len() == n_px * 3
+            && frame.motion_bwd.len() == n_px * 2;
+        let disocc_buf: Option<Vec<f32>> = has_vis.then(|| {
+            let cur_shown = kerf_geom::epistemic::Shown {
+                entity: frame.entity_id.as_slice().into(),
+                depth: frame.depth.as_slice().into(),
+                canonical: frame.canonical_xyz.as_slice().into(),
+            };
+            let prev_shown = (!is_cut_or_seek
+                && entry.prev_entity.len() == n_px
+                && entry.prev_depth.len() == n_px
+                && entry.prev_canonical.len() == n_px * 3)
+                .then(|| kerf_geom::epistemic::Shown {
+                    entity: entry.prev_entity.as_slice().into(),
+                    depth: entry.prev_depth.as_slice().into(),
+                    canonical: entry.prev_canonical.as_slice().into(),
+                });
+            kerf_geom::epistemic::disocclusion(
+                (w as usize, h as usize),
+                &frame.motion_bwd,
+                &cur_shown,
+                prev_shown.as_ref(),
+            )
+        });
         let base_is_beauty = frame.direct_rgb.is_none() || !frame.has_decomposed_indirect();
         let inputs = kerf_gpu::optical::OpticalFrameCpuInputs {
             width: w,
@@ -336,7 +378,7 @@ impl kerf_world::backend::AovRenderBackend for WgpuAovRenderBackend {
             depth: (frame.depth.len() == n_px).then_some(frame.depth.as_slice()),
             pbr: frame.pbr.as_deref(),
             motion_bwd: (frame.motion_bwd.len() == n_px * 2).then_some(frame.motion_bwd.as_slice()),
-            disocclusion: None,
+            disocclusion: disocc_buf.as_deref(),
             canonical_xyz: (frame.canonical_xyz.len() == n_px * 3)
                 .then_some(frame.canonical_xyz.as_slice()),
             entity_id: (frame.entity_id.len() == n_px).then_some(frame.entity_id.as_slice()),
@@ -347,13 +389,56 @@ impl kerf_world::backend::AovRenderBackend for WgpuAovRenderBackend {
             fixed_noise: None,
             nfe_override: None,
         };
-        let out = session.refine_cpu(&inputs).map_err(|e| e.to_string())?;
-        *frame_counter = cur_idx.saturating_add(1);
+        let out = entry
+            .session
+            .refine_cpu(&inputs)
+            .map_err(|e| e.to_string())?;
+        entry.frame_counter = cur_idx.saturating_add(1);
+        if has_vis {
+            entry.prev_entity = frame.entity_id.clone();
+            entry.prev_depth = frame.depth.clone();
+            entry.prev_canonical = frame.canonical_xyz.clone();
+        }
         if out.hdr_rgb.len() == n_px * 3 {
             frame.rgb = out.hdr_rgb;
         }
         Ok(())
     }
+
+    fn clear_camera_aov_sessions(&self, session_id: u64) {
+        let cache = camera_glint_sessions();
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|k, _| k.0 != session_id);
+    }
+}
+
+type CameraGlintSessionKey = (u64, String, String, u32, u32);
+
+struct CameraGlintSessionEntry {
+    session: Box<dyn kerf_gpu::optical::OpticalResidualSession>,
+    frame_counter: u64,
+    prev_entity: Vec<u32>,
+    prev_depth: Vec<f32>,
+    prev_canonical: Vec<f32>,
+}
+
+fn camera_glint_sessions() -> &'static std::sync::Mutex<
+    std::collections::HashMap<
+        CameraGlintSessionKey,
+        Arc<std::sync::Mutex<CameraGlintSessionEntry>>,
+    >,
+> {
+    static SESSIONS: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                CameraGlintSessionKey,
+                Arc<std::sync::Mutex<CameraGlintSessionEntry>>,
+            >,
+        >,
+    > = std::sync::OnceLock::new();
+    SESSIONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 /// Rasterize a Metric Y-Up [`kerf_world::backend::MeshAovSceneRequest`] into lossless
@@ -755,7 +840,7 @@ pub(crate) fn shade_env_surface_aovs(
             } else {
                 f64::INFINITY
             };
-            let ground_hit = (dir_world[1].abs() > 1e-9)
+            let ground_hit = (req.ground_y.is_finite() && dir_world[1].abs() > 1e-9)
                 .then(|| {
                     let t_g = (req.ground_y - orig[1]) / dir_world[1];
                     let z_g = t_g * dir_cam[2];

@@ -33,7 +33,7 @@ use kerf_interchange::exr::{write_exr, ExrImage};
 use kerf_media::error::{EngineError, Result};
 use kerf_sim::articulation::{ArticulationConfig, ArticulationState};
 use kerf_sim::coupling::{CoupledMultiphysicsWorld, NamedDomain};
-use kerf_sim::world::{Collider, RigidBody};
+use kerf_sim::world::RigidBody;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -766,6 +766,15 @@ pub struct SimEnv {
     pub(crate) physics_accelerator: Option<kpb2_export::EnvPhysicsHandle>,
     /// Optional per-environment `GLINT` optical residual mode (`None` / `"off"` = disabled).
     pub(crate) glint_mode: Option<String>,
+    pub(crate) glint_session: kpb2_export::EnvGlintSessionId,
+}
+
+impl Drop for SimEnv {
+    fn drop(&mut self) {
+        if let Some(backend) = crate::backend::aov_render_backend() {
+            backend.clear_camera_aov_sessions(self.glint_session.id());
+        }
+    }
 }
 
 impl SimEnv {
@@ -786,31 +795,6 @@ impl SimEnv {
         } else {
             self.extra_articulations.get(index - 1).map(|n| &n.domain)
         }
-    }
-
-    pub(crate) fn build_static_colliders(&self) -> Vec<Collider> {
-        let mut out = Vec::with_capacity(1 + self.spec.static_planes.len());
-        out.push(Collider::Plane {
-            normal: [0.0, 1.0, 0.0],
-            offset: self.spec.ground_y,
-        });
-        for pl in &self.spec.static_planes {
-            let n_len = len3(pl.domain.normal);
-            let (normal, offset) = if n_len > 1e-12 && n_len.is_finite() {
-                (
-                    [
-                        pl.domain.normal[0] / n_len,
-                        pl.domain.normal[1] / n_len,
-                        pl.domain.normal[2] / n_len,
-                    ],
-                    pl.domain.offset / n_len,
-                )
-            } else {
-                ([0.0, 1.0, 0.0], pl.domain.offset)
-            };
-            out.push(Collider::Plane { normal, offset });
-        }
-        out
     }
 
     /// Construct a new closed-loop environment from `spec` (initialized with default seed `0`).
@@ -920,6 +904,7 @@ impl SimEnv {
             deflation_cache: kerf_sim::accel::AmortizedDeflationCache::default(),
             physics_accelerator: None,
             glint_mode: None,
+            glint_session: kpb2_export::EnvGlintSessionId::new(),
             spec,
             primary_articulation_id,
             base_skeleton,
@@ -947,6 +932,10 @@ impl SimEnv {
         seed: u64,
         rand: Option<&DomainRandomizationSpec>,
     ) -> Result<EnvObservation> {
+        let old = self.glint_session.rotate();
+        if let Some(backend) = crate::backend::aov_render_backend() {
+            backend.clear_camera_aov_sessions(old);
+        }
         let mut rng = SplitMix64::new(seed);
         let dr = rand.cloned().unwrap_or_default();
 
@@ -1180,7 +1169,7 @@ impl SimEnv {
         action_l2 = action_l2.sqrt();
         crate::sensors_foley::apply_annotation_controls(self, frame_start_flicks, frame_span);
 
-        let static_cols = self.build_static_colliders();
+        let (static_cols, static_mats) = self.build_static_colliders_with_materials();
         let g = self.spec.gravity;
         let field_kernel = self.field_kernel.clone();
         let field_params = self.spec.field_params;
@@ -1200,6 +1189,7 @@ impl SimEnv {
             world.rigid_bodies = props;
             world.rigid_body_ids = self.spec.props.iter().map(|p| p.name.clone()).collect();
             world.static_colliders = static_cols;
+            world.static_collider_materials = static_mats;
             world.gravity = g;
 
             let env_accel = self.effective_physics_accelerator();
@@ -1301,7 +1291,14 @@ impl SimEnv {
                 if let Some(ref kernel) = field_kernel {
                     kernel.apply_to_rigids(&mut self.props, field_params, t_sec, dt);
                 }
-                let _ = kerf_sim::step_rigid_bodies_xpbd(&mut self.props, &static_cols, g, dt, 2);
+                let _ = kerf_sim::step_rigid_bodies_xpbd_with_materials(
+                    &mut self.props,
+                    &static_cols,
+                    &static_mats,
+                    g,
+                    dt,
+                    2,
+                );
             }
             self.current_flicks = cursor;
         }
@@ -1315,10 +1312,15 @@ impl SimEnv {
             .iter()
             .map(|b| b.pose.trans[1])
             .fold(f64::INFINITY, f64::min);
+        let fallback_y = if self.spec.ground_y.is_finite() {
+            self.spec.ground_y
+        } else {
+            0.0
+        };
         let min_prop_y = if min_prop_y.is_finite() {
             min_prop_y
         } else {
-            self.spec.ground_y
+            fallback_y
         };
         let max_link_speed = self
             .articulation
@@ -1423,8 +1425,10 @@ impl SimEnv {
             .fold(f64::INFINITY, f64::min);
         let min_prop_y = if min_prop_y_raw.is_finite() {
             min_prop_y_raw
-        } else {
+        } else if self.spec.ground_y.is_finite() {
             self.spec.ground_y
+        } else {
+            0.0
         };
         (ee, goal_dist, contacts, min_prop_y)
     }
@@ -2081,38 +2085,15 @@ impl SimEnv {
             if let Some(mode) = self.active_glint_mode()
                 && let Some(backend) = crate::backend::aov_render_backend()
             {
-                backend.refine_camera_aov(mode, &mut frame).map_err(|e| {
-                    EngineError::msg(format!("GLINT camera AOV refine ({mode}): {e}"))
-                })?;
+                backend
+                    .refine_camera_aov(self.glint_session.id(), mode, &mut frame)
+                    .map_err(|e| {
+                        EngineError::msg(format!("GLINT camera AOV refine ({mode}): {e}"))
+                    })?;
             }
             frames.push(frame);
         }
         Ok(frames)
-    }
-
-    fn world_to_canonical_for_entity(&self, entity_id: u32, p_world: [f64; 3]) -> [f64; 3] {
-        if (2..200).contains(&entity_id) {
-            let ji = (entity_id - 2) as usize;
-            if let Some(pose) = self.articulation.link_poses().get(ji) {
-                return pose.inverse().apply_point(p_world);
-            }
-        } else if (200..1000).contains(&entity_id) {
-            let ei = ((entity_id - 200) / 64) as usize;
-            let ji = ((entity_id - 200) % 64) as usize;
-            if let Some(pose) = self
-                .extra_articulations
-                .get(ei)
-                .and_then(|a| a.domain.link_poses().get(ji))
-            {
-                return pose.inverse().apply_point(p_world);
-            }
-        }
-        if let Some(pi) = self.prop_ids.iter().position(|&id| id == entity_id)
-            && let Some(body) = self.props.get(pi)
-        {
-            return body.pose.inverse().apply_point(p_world);
-        }
-        p_world
     }
 
     pub(crate) fn build_observation(&self, rendered: Option<&[CameraAovFrame]>) -> EnvObservation {
@@ -2379,7 +2360,7 @@ pub fn run_env_rollout(req: &EnvRolloutRequest) -> Result<EnvRolloutReport> {
     Ok(EnvRolloutReport {
         initial_obs,
         steps,
-        sampled_randomization: env.sampled,
+        sampled_randomization: env.sampled.clone(),
     })
 }
 

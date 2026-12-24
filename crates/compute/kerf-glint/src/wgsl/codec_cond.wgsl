@@ -499,6 +499,8 @@ fn combine_surface_and_ode(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (cparams.mode_flag == 7u) {
         let du = clamp(cparams.a * buf_b[i], -1.5, 1.5);
         buf_out[i] = clamp(buf_a[i] + du, -10.0, 10.0);
+    } else if (cparams.mode_flag == 8u) {
+        buf_out[i] = max(cparams.a * buf_a[i] + cparams.b * buf_b[i] + cparams.c * buf_c[i], 0.0);
     }
 }
 
@@ -513,6 +515,7 @@ struct MaskTrustParams {
     // 1: mask !nothing (bit3==0) only on [3*HW]
     // 2: apply_trust: out = x0 + (x - x0) * scale using u_flags[2]=open_cnt
     // 3: zero_if_guard_tripped on [total_n] using u_flags[0] != 0u
+    // 4: select_b_if_guard_tripped: out = select(mt_a[i], mt_b[i], u_flags[0] != 0u)
     has_depth: u32,
     walled: f32,
     open_sky: f32,
@@ -535,6 +538,11 @@ fn apply_mask_trust_guard(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (mtp.op_mode == 3u) {
         let tripped = mt_u32[0u] != 0u;
         mt_out[i] = select(mt_a[i], 0.0, tripped);
+        return;
+    }
+    if (mtp.op_mode == 4u) {
+        let tripped = mt_u32[0u] != 0u;
+        mt_out[i] = select(mt_a[i], mt_b[i], tripped);
         return;
     }
     if (mtp.op_mode == 2u) {

@@ -622,8 +622,8 @@ pub fn export_dataset_batch_with_oracles(
                     foley_wav_path,
                     annotations_path: Some(ann_rel),
                     annotation_count,
-                    randomization: env.sampled,
-                    diffusion: env.spec.diffusion,
+                    randomization: env.sampled.clone(),
+                    diffusion: env.spec.diffusion.clone(),
                 },
                 agg_lines,
             ))
@@ -744,11 +744,104 @@ impl std::fmt::Debug for EnvPhysicsHandle {
     }
 }
 
+static NEXT_ENV_GLINT_SESSION_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+/// Unique per-`SimEnv` GLINT optical session token: allocates a fresh ID on `new`, `Clone`, and
+/// `rotate` so independent envs and parallel Rayon episodes never share causal optical state.
+#[derive(Debug)]
+pub(crate) struct EnvGlintSessionId(u64);
+
+impl EnvGlintSessionId {
+    pub(crate) fn new() -> Self {
+        Self(NEXT_ENV_GLINT_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub(crate) fn id(&self) -> u64 {
+        self.0
+    }
+
+    /// Replace this token with a fresh monotonic ID and return the previous ID for cache eviction.
+    pub(crate) fn rotate(&mut self) -> u64 {
+        let old = self.0;
+        self.0 = NEXT_ENV_GLINT_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        old
+    }
+}
+
+impl Clone for EnvGlintSessionId {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
 fn normalize_glint_mode(mode: Option<String>) -> Option<String> {
     mode.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
 impl SimEnv {
+    pub(crate) fn build_static_colliders_with_materials(
+        &self,
+    ) -> (Vec<kerf_sim::world::Collider>, Vec<(f64, f64)>) {
+        let mut cols = Vec::with_capacity(1 + self.spec.static_planes.len());
+        let mut mats = Vec::with_capacity(1 + self.spec.static_planes.len());
+        if self.spec.ground_y.is_finite() {
+            cols.push(kerf_sim::world::Collider::Plane {
+                normal: [0.0, 1.0, 0.0],
+                offset: self.spec.ground_y,
+            });
+            mats.push((0.6 * self.sampled.friction_scale, 0.2));
+        }
+        for pl in &self.spec.static_planes {
+            let n = pl.domain.normal;
+            let n_len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            let (normal, offset) = if n_len > 1e-12 && n_len.is_finite() {
+                (
+                    [n[0] / n_len, n[1] / n_len, n[2] / n_len],
+                    pl.domain.offset / n_len,
+                )
+            } else {
+                ([0.0, 1.0, 0.0], pl.domain.offset)
+            };
+            cols.push(kerf_sim::world::Collider::Plane { normal, offset });
+            mats.push((
+                pl.domain.friction * self.sampled.friction_scale,
+                pl.domain.restitution,
+            ));
+        }
+        (cols, mats)
+    }
+
+    pub(crate) fn world_to_canonical_for_entity(
+        &self,
+        entity_id: u32,
+        p_world: [f64; 3],
+    ) -> [f64; 3] {
+        if (2..200).contains(&entity_id) {
+            let ji = (entity_id - 2) as usize;
+            if let Some(pose) = self.articulation.link_poses().get(ji) {
+                return pose.inverse().apply_point(p_world);
+            }
+        } else if (200..1000).contains(&entity_id) {
+            let ei = ((entity_id - 200) / 64) as usize;
+            let ji = ((entity_id - 200) % 64) as usize;
+            if let Some(pose) = self
+                .extra_articulations
+                .get(ei)
+                .and_then(|a| a.domain.link_poses().get(ji))
+            {
+                return pose.inverse().apply_point(p_world);
+            }
+        }
+        if let Some(pi) = self.prop_ids.iter().position(|&id| id == entity_id)
+            && let Some(body) = self.props.get(pi)
+        {
+            return body.pose.inverse().apply_point(p_world);
+        }
+        p_world
+    }
+
     /// Builder injecting per-environment GEODE physics accelerator and GLINT optical residual mode
     /// overrides without mutating process-wide defaults.
     pub fn with_oracles(

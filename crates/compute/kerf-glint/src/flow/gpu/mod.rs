@@ -33,6 +33,7 @@ pub(crate) struct GpuSessionState<'a> {
     pub spec: &'a OpticalSessionSpec,
     pub prev_mem_gpu: &'a mut Option<(u32, u32, wgpu::Buffer)>,
     pub prev_noise_gpu: &'a mut Option<(u32, u32, wgpu::Buffer)>,
+    pub prev_guard_gpu: &'a mut Option<wgpu::Buffer>,
     pub cached_refs: Option<&'a CachedGpuPairedRefs>,
 }
 
@@ -707,6 +708,7 @@ pub fn refine_gpu(
         spec,
         prev_mem_gpu,
         prev_noise_gpu,
+        prev_guard_gpu,
         cached_refs,
     } = state;
     let (w, h) = (frame.width, frame.height);
@@ -736,11 +738,12 @@ pub fn refine_gpu(
     if frame.is_cut_or_seek {
         *prev_mem_gpu = None;
         *prev_noise_gpu = None;
+        *prev_guard_gpu = None;
     }
 
     let noise_scale = cfg.init_noise_sigma.max(0.0);
     if weights.is_zero_out_proj() && noise_scale == 0.0 {
-        nyquist::dispatch_adelic_guard_and_decode(
+        let _ = nyquist::dispatch_adelic_guard_and_decode(
             &mut ctx,
             cfg,
             &fc,
@@ -800,7 +803,7 @@ pub fn refine_gpu(
             &ow_x0,
             frame.fixed_noise,
             frame_seed,
-            prev_noise_gpu,
+            (prev_noise_gpu, prev_guard_gpu.as_ref()),
         );
         total_pcg_iters += n_it;
         dispatch_combine(
@@ -1110,7 +1113,7 @@ pub fn refine_gpu(
         .nfe_override
         .or(spec.nfe)
         .unwrap_or(cfg.nfe_steps as u32)
-        .max(1) as usize;
+        .clamp(1, 4) as usize;
     let dt = 1.0 / (n_steps as f32);
     let solver = cfg.sampler_method.to_ascii_lowercase();
     let mut last_mem: Option<wgpu::Buffer> = None;
@@ -1232,7 +1235,7 @@ pub fn refine_gpu(
         x_cur = x_ret;
     }
 
-    let guarded_mem = nyquist::dispatch_adelic_guard_and_decode(
+    let (guarded_mem, guard_out) = nyquist::dispatch_adelic_guard_and_decode(
         &mut ctx,
         cfg,
         &fc,
@@ -1244,6 +1247,7 @@ pub fn refine_gpu(
     if let Some(m) = guarded_mem {
         *prev_mem_gpu = Some((w, h, m));
     }
+    *prev_guard_gpu = Some(guard_out);
 
     Ok(OpticalFrameStats {
         nfe: nfe_count,

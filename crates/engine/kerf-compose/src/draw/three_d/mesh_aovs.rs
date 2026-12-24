@@ -185,6 +185,29 @@ impl Drawing {
         }
         crate::MeshAovs { pixels, clips }
     }
+
+    /// Extract per-pixel linear `albedo` (`[W*H*3]`) and `pbr` (`[W*H*4]`) for pure-`SimEnv`
+    /// sequences without adding a `draw::output -> draw::three_d` module edge.
+    pub(in crate::draw) fn sim_env_albedo_pbr(
+        &self,
+        at: Time,
+        size: (usize, usize),
+        gpu: Option<&kerf_gpu::Gpu>,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        let seq = self.sequences.first()?;
+        let env_arc = seq.env_cache.as_ref()?;
+        let world_at = seq.warp.as_ref().map_or(at, |w| w.eval(at).max(Time::ZERO));
+        let sample = {
+            let mut cache = env_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.sample_frame(world_at)?
+        };
+        let cam = physics::env_cache::resolve_env_camera(seq, &sample, at, self.step, size, false);
+        Some(physics::env_cache::render_sim_env_albedo_pbr(
+            &sample, cam, size, gpu,
+        ))
+    }
 }
 
 /// Lift covered legacy Y-down frame-height [`SurfaceAovs`] pixels into canonical Metric Y-Up SI

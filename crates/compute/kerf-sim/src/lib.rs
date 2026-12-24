@@ -96,9 +96,9 @@ pub use cache::{
 };
 pub use coupling::{
     couple_cloth_with_solids, couple_rod_with_solids, step_rigid_bodies_xpbd,
-    AcousticCavityStepMetrics, CoupledClothDomain, CoupledFluidDomain, CoupledMultiphysicsWorld,
-    CouplingStepReport, DiracDomainRef, DynamicSolid, NamedDomain, ResolvedDiracPort,
-    SolidGeometry, SolidOwner, SolidReaction, SolidSample,
+    step_rigid_bodies_xpbd_with_materials, AcousticCavityStepMetrics, CoupledClothDomain,
+    CoupledFluidDomain, CoupledMultiphysicsWorld, CouplingStepReport, DiracDomainRef, DynamicSolid,
+    NamedDomain, ResolvedDiracPort, SolidGeometry, SolidOwner, SolidReaction, SolidSample,
 };
 pub use diff_rollout::{
     apply_saltation_adjoint, apply_saltation_forward, backprop_surface_rollout,

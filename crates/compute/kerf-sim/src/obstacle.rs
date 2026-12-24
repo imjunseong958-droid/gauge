@@ -955,21 +955,35 @@ pub fn step_rigid_bodies_xpbd(
     dt: f64,
     substeps: u32,
 ) -> Vec<crate::arena::ArenaImpulseEvent> {
+    step_rigid_bodies_xpbd_with_materials(bodies, static_colliders, &[], gravity, dt, substeps)
+}
+
+/// Variant of [`step_rigid_bodies_xpbd`] honoring per-static-collider `(friction, restitution)`
+/// material pairs (falling back to `(0.6, 0.2)` for any unspecified trailing entries).
+pub fn step_rigid_bodies_xpbd_with_materials(
+    bodies: &mut [crate::world::RigidBody],
+    static_colliders: &[crate::world::Collider],
+    static_materials: &[(f64, f64)],
+    gravity: [f64; 3],
+    dt: f64,
+    substeps: u32,
+) -> Vec<crate::arena::ArenaImpulseEvent> {
     if bodies.is_empty() || !(dt.is_finite() && dt > 0.0) {
         return Vec::new();
     }
     let dyn_count = bodies.len();
     let mut all_bodies = Vec::with_capacity(dyn_count + static_colliders.len());
     all_bodies.extend_from_slice(bodies);
-    for col in static_colliders {
+    for (ci, col) in static_colliders.iter().enumerate() {
+        let (friction, restitution) = static_materials.get(ci).copied().unwrap_or((0.6, 0.2));
         all_bodies.push(crate::world::RigidBody {
             pose: kerf_geom::lie::Se3::IDENTITY,
             twist: kerf_geom::lie::Twist::ZERO,
             inv_mass: 0.0,
             inv_inertia: [0.0; 3],
             collider: col.clone(),
-            restitution: 0.2,
-            friction: 0.6,
+            restitution: restitution.clamp(0.0, 1.0),
+            friction: friction.max(0.0),
             linear_damping: 0.0,
             angular_damping: 0.0,
             spawn_flicks: 0,

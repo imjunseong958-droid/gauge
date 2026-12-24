@@ -81,7 +81,9 @@ pub(crate) fn build_obs_weights_gpu(
 
     let l_lin = mk_buf(dev, "glint-l-lin", n_bytes);
     let l_obs_low = mk_buf(dev, "glint-l-obs", n_bytes);
-    if cfg.linear_hdr_tangent && cfg.fisher_exposure_norm {
+    if (cfg.linear_hdr_tangent && cfg.fisher_exposure_norm)
+        || (fc.has_footage && fc.has_sub_nyquist)
+    {
         dispatch_combine(
             ctx,
             (u_state, ctx.dummy, ctx.dummy),
@@ -620,8 +622,9 @@ pub(crate) fn shape_or_sample_noise_gpu(
     ow: &GpuObsWeights,
     fixed_noise: Option<&[f32]>,
     frame_seed: u64,
-    prev_noise_gpu: &mut Option<(u32, u32, wgpu::Buffer)>,
+    prev_state: (&mut Option<(u32, u32, wgpu::Buffer)>, Option<&wgpu::Buffer>),
 ) -> (wgpu::Buffer, u32) {
+    let (prev_noise_gpu, prev_guard_gpu) = prev_state;
     let dev = ctx.gpu.device();
     let n = 3 * fc.hw;
     let n_bytes = (n * 4) as u64;
@@ -655,7 +658,19 @@ pub(crate) fn shape_or_sample_noise_gpu(
                 (fc.w, fc.h, 3),
                 (fc.has_motion, fc.has_disocc, true),
             );
-            warped
+            if let Some(gbuf) = prev_guard_gpu {
+                let guarded = mk_buf(dev, "glint-guarded-eta1", n_bytes);
+                dispatch_mask_trust(
+                    ctx,
+                    (&warped, &fresh_buf, gbuf),
+                    &guarded,
+                    (fc.hw as u32, n as u32, 4, false),
+                    (1.0, 1.0),
+                );
+                guarded
+            } else {
+                warped
+            }
         } else {
             fresh_buf
         }
@@ -837,7 +852,7 @@ pub(crate) fn dispatch_adelic_guard_and_decode(
     x_final: &wgpu::Buffer,
     views: (&wgpu::TextureView, &wgpu::TextureView),
     mem_state: (bool, Option<&wgpu::Buffer>, usize),
-) -> Option<wgpu::Buffer> {
+) -> (Option<wgpu::Buffer>, wgpu::Buffer) {
     let (base_radiance, out_hdr) = views;
     let (force_passthrough, mem_buf_opt, mem_len) = mem_state;
     let dev = ctx.gpu.device();
@@ -1010,7 +1025,7 @@ pub(crate) fn dispatch_adelic_guard_and_decode(
         pass.dispatch_workgroups(fc.w.div_ceil(16), fc.h.div_ceil(16), 1);
     }
 
-    mem_buf_opt.map(|m| {
+    let guarded_mem = mem_buf_opt.map(|m| {
         let guarded_mem = mk_buf(dev, "glint-guarded-mem", (mem_len * 4) as u64);
         dispatch_mask_trust(
             ctx,
@@ -1020,5 +1035,6 @@ pub(crate) fn dispatch_adelic_guard_and_decode(
             (1.0, 1.0),
         );
         guarded_mem
-    })
+    });
+    (guarded_mem, guard_out)
 }

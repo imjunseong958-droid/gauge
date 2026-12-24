@@ -80,9 +80,11 @@ pub(super) fn init_multiphysics_world(env: &mut SimEnv) -> Result<()> {
         env.prev_fracture_break_counts.clear();
         return Ok(());
     }
+    let (static_colliders, static_collider_materials) = env.build_static_colliders_with_materials();
     let mut world = CoupledMultiphysicsWorld {
         gravity: env.spec.gravity,
-        static_colliders: env.build_static_colliders(),
+        static_colliders,
+        static_collider_materials,
         ..CoupledMultiphysicsWorld::default()
     };
     world
@@ -1369,6 +1371,9 @@ impl EnvSpec {
                         ));
                     }
                 }
+            }
+            if !has_ground {
+                ground_y = f64::NEG_INFINITY;
             }
 
             // Route each FluidSmoke emitter into the fluid grid(s) containing it (or all grids if
@@ -3382,5 +3387,101 @@ mod tests {
             r1 > r0 + 1e-4,
             "Joule-heated ChipCochainField must shift thermal RGB radiance in SceneMeshSoup: r0={r0:.4}, r1={r1:.4}"
         );
+    }
+
+    #[test]
+    fn p0_ground_none_plane_materials_and_glint_session_isolation() {
+        // 1. ground_y == None with NO static plane must let a falling sphere pass below y = 0.
+        let mut world_no_floor = World::metric_y_up();
+        world_no_floor.fps = Some(30.0);
+        world_no_floor.physics = Some(Box::new(PhysicsSystem {
+            gravity: [0.0, -9.81, 0.0],
+            ground_y: None,
+            substeps: 2,
+            domains: vec![PhysicsDomainSpec::RigidBody {
+                id: "free_ball".to_owned(),
+                pose: Se3::from_translation([0.0, 0.2, 0.0]),
+                linear_vel: [0.0; 3],
+                angular_vel: [0.0; 3],
+                mass: 1.0,
+                restitution: 0.0,
+                friction: 0.5,
+                collider: ColliderDecl::Sphere { radius: 0.1 },
+                color: [0.8, 0.3, 0.2],
+                is_static: false,
+            }],
+            ..Default::default()
+        }));
+        let mut env_free = SimEnv::from_world("no_floor", &world_no_floor, 1.0, 0).unwrap();
+        assert!(!env_free.spec.ground_y.is_finite());
+        for _ in 0..15 {
+            env_free.step(&EnvAction::default()).unwrap();
+        }
+        assert!(
+            env_free.props[0].pose.trans[1] < -0.5,
+            "ball with ground_y=None must fall freely below y=0, got y={}",
+            env_free.props[0].pose.trans[1]
+        );
+
+        // 2. PlaneColliderSpec friction & restitution must be honored in XPBD contact resolution.
+        let run_with_plane_friction = |plane_mu: f64| -> f64 {
+            let mut w = World::metric_y_up();
+            w.fps = Some(60.0);
+            w.physics = Some(Box::new(PhysicsSystem {
+                gravity: [0.0, -9.81, 0.0],
+                ground_y: Some(-10.0),
+                substeps: 4,
+                domains: vec![
+                    PhysicsDomainSpec::RigidBody {
+                        id: "ramp".to_owned(),
+                        pose: Se3::IDENTITY,
+                        linear_vel: [0.0; 3],
+                        angular_vel: [0.0; 3],
+                        mass: 0.0,
+                        restitution: 0.0,
+                        friction: plane_mu,
+                        collider: ColliderDecl::Plane {
+                            normal: [0.0, 1.0, 0.0],
+                            offset: 0.0,
+                        },
+                        color: [0.5; 3],
+                        is_static: true,
+                    },
+                    PhysicsDomainSpec::RigidBody {
+                        id: "slider".to_owned(),
+                        pose: Se3::from_translation([0.0, 0.1, 0.0]),
+                        linear_vel: [4.0, 0.0, 0.0],
+                        angular_vel: [0.0; 3],
+                        mass: 1.0,
+                        restitution: 0.0,
+                        friction: 0.8,
+                        collider: ColliderDecl::Box {
+                            half_extents: [0.1, 0.1, 0.1],
+                        },
+                        color: [0.2, 0.6, 0.9],
+                        is_static: false,
+                    },
+                ],
+                ..Default::default()
+            }));
+            let mut env = SimEnv::from_world("plane_mu", &w, 1.0, 0).unwrap();
+            for _ in 0..20 {
+                env.step(&EnvAction::default()).unwrap();
+            }
+            env.props[0].pose.trans[0]
+        };
+        let x_ice = run_with_plane_friction(0.0);
+        let x_rubber = run_with_plane_friction(1.2);
+        assert!(
+            x_ice > x_rubber + 0.05,
+            "zero-friction plane must let slider travel further than high-friction plane: x_ice={x_ice:.4}, x_rubber={x_rubber:.4}"
+        );
+
+        // 3. Per-env GLINT session token must be distinct across Clone and reset().
+        let id0 = env_free.glint_session.id();
+        let cloned = env_free.clone();
+        assert_ne!(id0, cloned.glint_session.id());
+        env_free.reset(1, None).unwrap();
+        assert_ne!(id0, env_free.glint_session.id());
     }
 }

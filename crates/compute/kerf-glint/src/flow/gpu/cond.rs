@@ -694,7 +694,7 @@ pub(crate) fn pack_frame_conditioning_gpu(
                 ctx,
                 (&obs_pack_buf, &ind_delta_buf, ctx.dummy),
                 &y_obs_buf,
-                (hw as u32, 0, 2),
+                (hw as u32, 0, 8),
                 (1.0, 1.0, 0.0),
             );
         } else {

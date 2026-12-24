@@ -247,8 +247,7 @@ impl Planned {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             events.extend(cache.foley_events_up_to(world_duration));
-        }
-        if let Some(phys_arc) = plan.physics.as_ref() {
+        } else if let Some(phys_arc) = plan.physics.as_ref() {
             let mut phys = phys_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);

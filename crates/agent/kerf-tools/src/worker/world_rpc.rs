@@ -885,36 +885,64 @@ pub(super) fn handle_world_bake(
 }
 
 fn check_dataset_output_dir(router: &KerfMcpRouter, out_dir: &Path) -> Result<(), McpError> {
-    let real = super::real_worker_write_place(out_dir, "world.export_dataset.out_dir")?;
+    check_dataset_output_dir_with_mode(
+        router,
+        out_dir,
+        std::env::var_os(crate::ACTING_AS).is_some(),
+    )
+}
+
+fn check_dataset_output_dir_with_mode(
+    router: &KerfMcpRouter,
+    out_dir: &Path,
+    acting_as_agent: bool,
+) -> Result<(), McpError> {
+    const FIELD: &str = "world.export_dataset.out_dir";
+    let real = super::real_worker_write_place(out_dir, FIELD)?;
+    let _ = super::real_worker_write_place(&out_dir.join("meta/info.json"), FIELD)?;
     if real.join("project.kerf").is_file() {
         return Err(McpError::new(
             McpCode::InvalidArguments,
             format!(
-                "`world.export_dataset.out_dir` cannot target a Kerf project root directly: {}",
+                "`{FIELD}` cannot target a Kerf project root directly: {}",
                 real.display()
             ),
         ));
     }
-    check_worker_write_paths(
-        router,
-        "world.export_dataset.out_dir",
-        &[out_dir.join("meta/info.json")],
-    )?;
+    if acting_as_agent {
+        check_worker_write_paths(router, FIELD, &[out_dir.join("meta/info.json")])?;
+    }
     for anc in real.ancestors() {
         if anc.join("project.kerf").is_file()
             && let Ok(rel) = real.strip_prefix(anc)
         {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if rel_str == ".kerf"
-                || (rel_str.starts_with(".kerf/") && !rel_str.starts_with(".kerf/cache/"))
+            let in_cache = rel_str.strip_prefix(".kerf/cache/").is_some_and(|tail| {
+                !tail.is_empty() && !tail.split('/').any(|seg| seg.starts_with('.'))
+            });
+            let has_hidden_segment = rel_str.split('/').any(|seg| seg.starts_with('.'));
+            if rel_str.is_empty()
                 || rel_str == "project.kerf"
+                || rel_str == "cast.kerfcast"
+                || (!in_cache && has_hidden_segment)
             {
                 return Err(McpError::new(
                     McpCode::InvalidArguments,
-                    format!(
-                        "`world.export_dataset.out_dir` cannot write inside protected project path `{rel_str}`"
-                    ),
+                    format!("`{FIELD}` cannot write inside protected project path `{rel_str}`"),
                 ));
+            }
+            for probe in [
+                "meta/info.json",
+                "meta/episodes.jsonl",
+                "meta/annotations.jsonl",
+            ] {
+                let rel_file = format!("{rel_str}/{probe}");
+                crate::harness::not_over_media(anc, &rel_file).map_err(|why| {
+                    McpError::new(
+                        McpCode::InvalidArguments,
+                        format!("`{FIELD}` cannot be written at `{rel_file}`: {why}"),
+                    )
+                })?;
             }
         }
     }
@@ -1336,5 +1364,39 @@ sequence main rate=30 size=160x90
             ann_meta.contains("\"bow_opt\""),
             "expected user annotation in meta/annotations.jsonl: {ann_meta}"
         );
+    }
+
+    #[test]
+    fn dataset_output_dir_allows_project_subdir_for_user_and_guards_protected_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        fs::write(tmp.path().join("project.kerf"), "project \"test\" {}\n").expect("project.kerf");
+        let router = KerfMcpRouter::new(tmp.path());
+
+        let user_ds = tmp.path().join("dataset");
+        assert!(
+            check_dataset_output_dir_with_mode(&router, &user_ds, false).is_ok(),
+            "non-agent user dataset export to <project>/dataset must be allowed"
+        );
+        assert!(
+            check_dataset_output_dir_with_mode(&router, &user_ds, true).is_err(),
+            "agent dataset export outside cache/edit dirs must be rejected"
+        );
+        let cache_ds = tmp.path().join(".kerf/cache/dataset");
+        assert!(check_dataset_output_dir_with_mode(&router, &cache_ds, false).is_ok());
+        assert!(check_dataset_output_dir_with_mode(&router, &cache_ds, true).is_ok());
+
+        for bad in [
+            tmp.path().to_path_buf(),
+            tmp.path().join(".kerf/state"),
+            tmp.path().join(".git/hooks"),
+            tmp.path().join("project.kerf"),
+            tmp.path().join("../escaped"),
+        ] {
+            assert!(
+                check_dataset_output_dir_with_mode(&router, &bad, false).is_err(),
+                "expected protected path {} to be rejected",
+                bad.display()
+            );
+        }
     }
 }

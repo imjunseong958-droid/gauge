@@ -91,17 +91,17 @@ pub(crate) fn tx_op_for(op: &Op) -> &'static str {
         Op::RemoveSequence { .. } => "remove-sequence",
         Op::SetWorld { world: Some(_), .. } => "world-set",
         Op::SetWorld { world: None, .. } => "world-remove",
-        Op::Output { change, .. } => match change {
-            gauge_model::OutputChange::UpsertCut(_) => "output-cut-set",
-            gauge_model::OutputChange::RemoveCut { .. } => "output-cut-remove",
-            gauge_model::OutputChange::UpsertOpticalOp(_)
-            | gauge_model::OutputChange::UpsertAudioOp(_) => "output-op-set",
-            gauge_model::OutputChange::SetOpticalOpEnabled { .. }
-            | gauge_model::OutputChange::SetAudioOpEnabled { .. } => "output-op-toggle",
-            gauge_model::OutputChange::RemoveOpticalOp { .. }
-            | gauge_model::OutputChange::RemoveAudioOp { .. } => "output-op-remove",
-            gauge_model::OutputChange::UpsertOverlay(_) => "output-overlay-set",
-            gauge_model::OutputChange::RemoveOverlay { .. } => "output-overlay-remove",
+        Op::Output { edit, .. } => match edit {
+            gauge_model::OutputEdit::UpsertCut(_) => "output-cut-set",
+            gauge_model::OutputEdit::RemoveCut { .. } => "output-cut-remove",
+            gauge_model::OutputEdit::UpsertOpticalOp(_)
+            | gauge_model::OutputEdit::UpsertAudioOp(_) => "output-op-set",
+            gauge_model::OutputEdit::SetOpticalOpEnabled { .. }
+            | gauge_model::OutputEdit::SetAudioOpEnabled { .. } => "output-op-toggle",
+            gauge_model::OutputEdit::RemoveOpticalOp { .. }
+            | gauge_model::OutputEdit::RemoveAudioOp { .. } => "output-op-remove",
+            gauge_model::OutputEdit::UpsertOverlay(_) => "output-overlay-set",
+            gauge_model::OutputEdit::RemoveOverlay { .. } => "output-overlay-remove",
         },
         Op::AddTrack { .. } => "add-track",
         Op::Overwrite { .. } => "overwrite",

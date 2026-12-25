@@ -1486,15 +1486,25 @@ fn loaded(path: &str) -> std::result::Result<Arc<super::gltf::Read>, String> {
     static FILES: std::sync::Mutex<Vec<(String, Kept)>> = std::sync::Mutex::new(Vec::new());
     let file = std::fs::metadata(path).map_err(|error| error.to_string())?;
     let now = (file.len(), file.modified().ok());
+    {
+        let files = FILES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, (length, modified, read))) = files.iter().find(|(kept, _)| kept == path)
+            && (*length, *modified) == now
+        {
+            return Ok(read.clone());
+        }
+    }
+    let read = Arc::new(super::gltf::read(std::path::Path::new(path))?);
     let mut files = FILES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((_, (length, modified, read))) = files.iter().find(|(kept, _)| kept == path)
+    if let Some((_, (length, modified, existing))) = files.iter().find(|(kept, _)| kept == path)
         && (*length, *modified) == now
     {
-        return Ok(read.clone());
+        return Ok(existing.clone());
     }
-    let read = Arc::new(super::gltf::read(std::path::Path::new(path))?);
     files.retain(|(kept, _)| kept != path);
     files.push((path.to_owned(), (now.0, now.1, read.clone())));
     Ok(read)

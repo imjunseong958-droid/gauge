@@ -343,7 +343,10 @@ fn raymarch_sparse_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let idx = gid.y * w + gid.x;
     let shade_mode = u.flags.y;
-    let opaque_d = select(DEPTH_INF, out_depth[idx], u.flags.w != 0u);
+    var opaque_d = DEPTH_INF;
+    if u.flags.w != 0u {
+        opaque_d = out_depth[idx];
+    }
     out_rgba[idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     out_depth[idx] = DEPTH_INF;
     if shade_mode == 3u {

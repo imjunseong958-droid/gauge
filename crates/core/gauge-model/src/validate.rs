@@ -233,6 +233,11 @@ impl Validator<'_> {
                 self.error(code, id, msg);
             }
         }
+        if let Some(out) = &world.output {
+            for (code, msg) in out.validate_issues(id.as_str()) {
+                self.error(code, id, msg);
+            }
+        }
     }
 
     fn ids(&mut self) {
@@ -388,150 +393,13 @@ impl Validator<'_> {
         }
     }
 
-    /// Buses have their own ids, feed buses of the sequence without a loop, and hold sound effects;
-    /// tracks feeding a bus are sound tracks.
-    fn buses(&mut self, sequence: &Sequence) {
+    /// Validate audio track mix properties, insert effects, and sequence time warp.
+    fn audio_tracks(&mut self, sequence: &Sequence) {
         let id = &sequence.id;
-        let mut names = std::collections::HashSet::new();
-        for bus in &sequence.buses {
-            if !names.insert(bus.id.as_str()) {
-                self.error(
-                    "bus.duplicate",
-                    &bus.id,
-                    format!("`{id}` has two buses `{}`", bus.id),
-                );
-            }
-            if let Some(to) = &bus.to
-                && sequence.bus(to.as_str()).is_none()
-            {
-                self.error(
-                    "bus.unknown",
-                    &bus.id,
-                    format!("bus `{}` feeds `{to}`, which `{id}` does not have", bus.id),
-                );
-            }
-            for send in &bus.sends {
-                if sequence.bus(send.to.as_str()).is_none() {
-                    self.error(
-                        "bus.unknown",
-                        &bus.id,
-                        format!(
-                            "bus `{}` sends to `{}`, which `{id}` does not have",
-                            bus.id, send.to
-                        ),
-                    );
-                }
-                if let Some(gain_def) = self.catalog.prop(Domain::Audio, "gain")
-                    && let Err(message) = gain_def.check(&send.level)
-                {
-                    self.error("param.invalid", &bus.id, message);
-                }
-            }
-            // Following primary `to` and auxiliary `sends` must stay acyclic (DAG).
-            let mut visited = std::collections::HashSet::new();
-            let mut stack: Vec<&str> = Vec::new();
-            if let Some(to) = &bus.to {
-                stack.push(to.as_str());
-            }
-            for send in &bus.sends {
-                stack.push(send.to.as_str());
-            }
-            while let Some(next_id) = stack.pop() {
-                if next_id == bus.id.as_str() {
-                    self.error(
-                        "bus.loop",
-                        &bus.id,
-                        format!("bus `{}` feeds itself", bus.id),
-                    );
-                    break;
-                }
-                if !visited.insert(next_id) {
-                    continue;
-                }
-                if let Some(next_bus) = sequence.bus(next_id) {
-                    if let Some(to) = &next_bus.to {
-                        stack.push(to.as_str());
-                    }
-                    for send in &next_bus.sends {
-                        stack.push(send.to.as_str());
-                    }
-                }
-            }
-            for (key, param) in &bus.params {
-                match self.catalog.prop(Domain::Audio, key) {
-                    None => self.error(
-                        "param.unknown",
-                        &bus.id,
-                        format!("bus `{}` has no property `{key}`", bus.id),
-                    ),
-                    Some(def) => {
-                        if let Err(message) = def.check(param) {
-                            self.error("param.invalid", &bus.id, message);
-                        }
-                    }
-                }
-            }
-            for effect in &bus.effects {
-                self.fx_params(
-                    &bus.id,
-                    (&effect.fx, effect.version),
-                    FxKind::Effect,
-                    Domain::Audio,
-                    &effect.params,
-                );
-            }
-        }
         for track in &sequence.tracks {
-            if let Some(bus) = &track.bus {
-                if track.kind != TrackKind::Audio {
-                    self.error(
-                        "bus.track",
-                        &track.id,
-                        format!(
-                            "only sound tracks feed a bus, and `{}` is not one",
-                            track.id
-                        ),
-                    );
-                } else if sequence.bus(bus.as_str()).is_none() {
-                    self.error(
-                        "bus.unknown",
-                        &track.id,
-                        format!(
-                            "track `{}` feeds `{bus}`, which `{id}` does not have",
-                            track.id
-                        ),
-                    );
-                }
-            }
-            for send in &track.sends {
-                if track.kind != TrackKind::Audio {
-                    self.error(
-                        "bus.track",
-                        &track.id,
-                        format!(
-                            "only sound tracks send to a bus, and `{}` is not one",
-                            track.id
-                        ),
-                    );
-                } else if sequence.bus(send.to.as_str()).is_none() {
-                    self.error(
-                        "bus.unknown",
-                        &track.id,
-                        format!(
-                            "track `{}` sends to `{}`, which `{id}` does not have",
-                            track.id, send.to
-                        ),
-                    );
-                }
-                if let Some(gain_def) = self.catalog.prop(Domain::Audio, "gain")
-                    && let Err(message) = gain_def.check(&send.level)
-                {
-                    self.error("param.invalid", &track.id, message);
-                }
-            }
             if track.solo && track.kind != TrackKind::Audio {
                 self.error(
-                    "bus.track",
+                    "track.audio",
                     &track.id,
                     format!(
                         "only sound tracks can be soloed, and `{}` is not one",
@@ -541,7 +409,7 @@ impl Validator<'_> {
             }
             if !track.params.is_empty() && track.kind != TrackKind::Audio {
                 self.error(
-                    "bus.track",
+                    "track.audio",
                     &track.id,
                     format!(
                         "only sound tracks carry mix properties, and `{}` is not one",
@@ -565,7 +433,7 @@ impl Validator<'_> {
             }
             if !track.effects.is_empty() && track.kind != TrackKind::Audio {
                 self.error(
-                    "bus.track",
+                    "track.audio",
                     &track.id,
                     format!(
                         "only sound tracks carry track insert effects, and `{}` is not one",
@@ -583,20 +451,6 @@ impl Validator<'_> {
                 );
             }
         }
-        if let Some(tempo) = &sequence.tempo {
-            for pt in &tempo.points {
-                if !pt.beat.is_finite() || pt.beat < 0.0 || !pt.bpm.is_finite() || pt.bpm <= 0.0 {
-                    self.error(
-                        "tempo.invalid",
-                        id,
-                        format!(
-                            "`{id}` has invalid tempo point beat={} bpm={}",
-                            pt.beat, pt.bpm
-                        ),
-                    );
-                }
-            }
-        }
         if let Some(warp) = &sequence.warp
             && !warp.is_valid()
         {
@@ -611,7 +465,7 @@ impl Validator<'_> {
         self.audio_effects(sequence);
     }
 
-    /// Validate audio effect invariants across clips, tracks, and buses:
+    /// Validate audio effect invariants across clips and tracks:
     /// - `audio.world_mic` `emitter` (when non-empty) must name a clip in `sequence`.
     /// - `audio.kernel` `code` (when static text) must be non-empty.
     fn audio_effects(&mut self, sequence: &Sequence) {
@@ -657,15 +511,10 @@ impl Validator<'_> {
                 }
             }
         }
-        for bus in &sequence.buses {
-            for effect in &bus.effects {
-                check_effect(self, &bus.id, effect);
-            }
-        }
     }
 
     fn sequence(&mut self, sequence: &Sequence) {
-        self.buses(sequence);
+        self.audio_tracks(sequence);
         self.world(sequence);
         let id = &sequence.id;
         if sequence.width == 0 || sequence.height == 0 || sequence.sample_rate == 0 {
@@ -773,9 +622,6 @@ impl Validator<'_> {
             // (owner, effect or transition, its parameters)
             let mut uses: Vec<(&Id, &Id, &Params)> = Vec::new();
             check_expr_params(self, &track.id, &track.params);
-            for send in &track.sends {
-                check_expr_param(self, &track.id, "level", &send.level);
-            }
             for effect in &track.effects {
                 check_expr_params(self, &track.id, &effect.params);
                 uses.push((&track.id, &effect.fx, &effect.params));
@@ -841,79 +687,6 @@ impl Validator<'_> {
                         );
                     } else {
                         reads.push((track.id.as_str(), read, id));
-                    }
-                }
-            }
-        }
-        // Validate audio-reactive expressions & Sound/Track params on audio buses too.
-        let mut bus_expr_tracks = Vec::new();
-        for bus in &sequence.buses {
-            for (name, param) in &bus.params {
-                bus_expr_tracks.clear();
-                param.audio_tracks(&mut bus_expr_tracks);
-                for read in &bus_expr_tracks {
-                    if !sound(read) {
-                        self.error(
-                            "track.read",
-                            &bus.id,
-                            format!(
-                                "`{}`: `{name}` expression reads `{read}`, which is not a sound track of this sequence",
-                                bus.id
-                            ),
-                        );
-                    }
-                }
-            }
-            for send in &bus.sends {
-                bus_expr_tracks.clear();
-                send.level.audio_tracks(&mut bus_expr_tracks);
-                for read in &bus_expr_tracks {
-                    if !sound(read) {
-                        self.error(
-                            "track.read",
-                            &bus.id,
-                            format!(
-                                "`{}`: `level` expression reads `{read}`, which is not a sound track of this sequence",
-                                bus.id
-                            ),
-                        );
-                    }
-                }
-            }
-            for effect in &bus.effects {
-                for (name, param) in &effect.params {
-                    bus_expr_tracks.clear();
-                    param.audio_tracks(&mut bus_expr_tracks);
-                    for read in &bus_expr_tracks {
-                        if !sound(read) {
-                            self.error(
-                                "track.read",
-                                &bus.id,
-                                format!(
-                                    "`{}`: `{name}` expression reads `{read}`, which is not a sound track of this sequence",
-                                    bus.id
-                                ),
-                            );
-                        }
-                    }
-                }
-                if let Some(def) = self.catalog.fx(effect.fx.as_str()) {
-                    for (name, param) in &effect.params {
-                        if let (Some(param_def), Param::Static(Value::Text(read))) =
-                            (def.find(name), param)
-                            && param_def.ty == ParamType::Sound
-                            && !read.is_empty()
-                            && !sound(read.as_str())
-                        {
-                            self.error(
-                                "track.read",
-                                &bus.id,
-                                format!(
-                                    "`{}` {}: `{name}` names `{read}`, which is not a sound track of this sequence",
-                                    bus.id, effect.fx
-                                ),
-                            );
-                        }
                     }
                 }
             }
@@ -1000,29 +773,6 @@ impl Validator<'_> {
                             "marker.read",
                             owner,
                             format!("`{owner}` {fx}: `{name}` names `{marker}`, which is not a marker of sequence `{}`", sequence.id),
-                        );
-                    }
-                }
-            }
-        }
-        for bus in &sequence.buses {
-            for effect in &bus.effects {
-                let Some(def) = self.catalog.fx(effect.fx.as_str()) else {
-                    continue;
-                };
-                for (name, param) in &effect.params {
-                    if let (Some(param_def), Param::Static(Value::Text(marker))) =
-                        (def.find(name), param)
-                        && param_def.ty == ParamType::Time
-                        && !markers.contains(marker.as_str())
-                    {
-                        self.error(
-                            "marker.read",
-                            &bus.id,
-                            format!(
-                                "`{}` {}: `{name}` names `{marker}`, which is not a marker of sequence `{}`",
-                                bus.id, effect.fx, sequence.id
-                            ),
                         );
                     }
                 }

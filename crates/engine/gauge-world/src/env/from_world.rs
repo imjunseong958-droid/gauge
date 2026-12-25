@@ -537,33 +537,38 @@ pub(super) fn append_multiphysics_soup(
     fracture_shard_meshes: &[Vec<GeoTable>],
     dt_frame: f64,
 ) {
+    use gauge_geom::acoustics::AcousticMaterial;
+    let push_tri = |soup: &mut SceneMeshSoup,
+                    tri: [u32; 3],
+                    eid: u32,
+                    mat: AcousticMaterial,
+                    pbr: ([f32; 3], [f32; 4], [f32; 3])| {
+        let [p0, p1, p2] = tri.map(|i| soup.positions[i as usize]);
+        let n = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
+        soup.push_tri_pbr(tri, n, eid, mat, pbr);
+    };
+
     // 3a. Coupled DEC cloths (`entity_id = 7000 + ci`).
     for (ci, cloth_named) in mp.cloths.iter().enumerate() {
         let (spec, state) = (&cloth_named.domain.spec, &cloth_named.domain.state);
-        let eid = 7000 + ci as u32;
-        let base_pt = soup.positions.len() as u32;
-        let rest = spec.rest_positions();
-        for (vi, (&p, &v)) in state
-            .positions
-            .iter()
-            .zip(state.velocities.iter())
-            .enumerate()
-        {
+        let (eid, base_pt, rest) = (
+            7000 + ci as u32,
+            soup.positions.len() as u32,
+            spec.rest_positions(),
+        );
+        for (vi, (&p, &v)) in state.positions.iter().zip(&state.velocities).enumerate() {
             soup.positions.push(p);
             soup.prev_positions.push(sub3(p, mul3(v, dt_frame)));
             soup.rest_positions.push(rest.get(vi).copied().unwrap_or(p));
         }
+        let pbr = ([0.82, 0.76, 0.68], [0.85, 0.0, 0.0, 1.5], [0.0; 3]);
         for &tri in spec.triangles() {
-            let p0 = soup.positions[base_pt as usize + tri[0] as usize];
-            let p1 = soup.positions[base_pt as usize + tri[1] as usize];
-            let p2 = soup.positions[base_pt as usize + tri[2] as usize];
-            let n = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
-            soup.push_tri_pbr(
-                [base_pt + tri[0], base_pt + tri[1], base_pt + tri[2]],
-                n,
+            push_tri(
+                soup,
+                tri.map(|i| base_pt + i),
                 eid,
-                gauge_geom::acoustics::AcousticMaterial::FABRIC,
-                ([0.82, 0.76, 0.68], [0.85, 0.0, 0.0, 1.5], [0.0; 3]),
+                AcousticMaterial::FABRIC,
+                pbr,
             );
         }
     }
@@ -571,16 +576,13 @@ pub(super) fn append_multiphysics_soup(
     // 3b. Cosserat rods (`entity_id = 7500 + ri`) tessellated into closed 4-sided tubes.
     for (ri, rod_named) in mp.rods.iter().enumerate() {
         let rod = &rod_named.domain;
-        let rad = rod.config.radius.max(0.008);
-        let eid = 7500 + ri as u32;
-        let color = [0.88f32, 0.62, 0.24];
+        let (rad, eid) = (rod.config.radius.max(0.008), 7500 + ri as u32);
+        let pbr = ([0.88f32, 0.62, 0.24], [0.55, 0.0, 0.0, 1.5], [0.0; 3]);
         for seg in 0..rod.positions.len().saturating_sub(1) {
-            let a = rod.positions[seg];
-            let b = rod.positions[seg + 1];
+            let (a, b) = (rod.positions[seg], rod.positions[seg + 1]);
             let va = rod.velocities.get(seg).copied().unwrap_or([0.0; 3]);
             let vb = rod.velocities.get(seg + 1).copied().unwrap_or([0.0; 3]);
-            let a_prev = sub3(a, mul3(va, dt_frame));
-            let b_prev = sub3(b, mul3(vb, dt_frame));
+            let (a_prev, b_prev) = (sub3(a, mul3(va, dt_frame)), sub3(b, mul3(vb, dt_frame)));
             let tangent = normalize_or(sub3(b, a), [0.0, 1.0, 0.0]);
             let ref_up = if tangent[1].abs() < 0.9 {
                 [0.0, 1.0, 0.0]
@@ -589,28 +591,24 @@ pub(super) fn append_multiphysics_soup(
             };
             let u_ax = normalize_or(cross3(tangent, ref_up), [1.0, 0.0, 0.0]);
             let v_ax = cross3(tangent, u_ax);
-            let ring_offs = [
+            let ring = [
                 mul3(u_ax, rad),
                 mul3(v_ax, rad),
                 mul3(u_ax, -rad),
                 mul3(v_ax, -rad),
             ];
             let base = soup.positions.len() as u32;
-            let s0 = seg as f64 * rad * 2.0;
-            let s1 = (seg + 1) as f64 * rad * 2.0;
-            for (k, &off) in ring_offs.iter().enumerate() {
-                let ang = (k as f64) * std::f64::consts::FRAC_PI_2;
-                soup.positions.push(add3(a, off));
-                soup.prev_positions.push(add3(a_prev, off));
-                soup.rest_positions
-                    .push([rad * ang.cos(), s0, rad * ang.sin()]);
-            }
-            for (k, &off) in ring_offs.iter().enumerate() {
-                let ang = (k as f64) * std::f64::consts::FRAC_PI_2;
-                soup.positions.push(add3(b, off));
-                soup.prev_positions.push(add3(b_prev, off));
-                soup.rest_positions
-                    .push([rad * ang.cos(), s1, rad * ang.sin()]);
+            for (pt, prev, s) in [
+                (a, a_prev, seg as f64 * rad * 2.0),
+                (b, b_prev, (seg + 1) as f64 * rad * 2.0),
+            ] {
+                for (k, &off) in ring.iter().enumerate() {
+                    let ang = (k as f64) * std::f64::consts::FRAC_PI_2;
+                    soup.positions.push(add3(pt, off));
+                    soup.prev_positions.push(add3(prev, off));
+                    soup.rest_positions
+                        .push([rad * ang.cos(), s, rad * ang.sin()]);
+                }
             }
             for k in 0..4u32 {
                 let kn = (k + 1) & 3;
@@ -618,17 +616,7 @@ pub(super) fn append_multiphysics_soup(
                     [base + k, base + kn, base + 4 + kn],
                     [base + k, base + 4 + kn, base + 4 + k],
                 ] {
-                    let p0 = soup.positions[tri[0] as usize];
-                    let p1 = soup.positions[tri[1] as usize];
-                    let p2 = soup.positions[tri[2] as usize];
-                    let n = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
-                    soup.push_tri_pbr(
-                        tri,
-                        n,
-                        eid,
-                        gauge_geom::acoustics::AcousticMaterial::FABRIC,
-                        (color, [0.55, 0.0, 0.0, 1.5], [0.0; 3]),
-                    );
+                    push_tri(soup, tri, eid, AcousticMaterial::FABRIC, pbr);
                 }
             }
         }
@@ -659,42 +647,56 @@ pub(super) fn append_multiphysics_soup(
         if particles.is_empty() {
             continue;
         }
-        let eid = 8000 + mi as u32;
-        let stride = (particles.len() / 2048).max(1);
-        let r = (mpm.config().voxel_size * 0.45).max(0.015);
-        let color = match mpm.config().material {
-            MpmMaterial::Liquid { .. } => [0.22f32, 0.54, 0.86],
-            MpmMaterial::Snow { .. } => [0.92f32, 0.94, 0.97],
-            MpmMaterial::NeoHookean { .. } => [0.82f32, 0.34, 0.48],
-            MpmMaterial::Sand { .. } => [0.84f32, 0.72, 0.46],
-            MpmMaterial::Metal { .. } => [0.74f32, 0.76, 0.80],
-        };
-        let mat = match mpm.config().material {
-            MpmMaterial::Liquid { .. } => gauge_geom::acoustics::AcousticMaterial::GLASS,
-            _ => gauge_geom::acoustics::AcousticMaterial::WOOD,
-        };
-        let (pbr, sss) = match mpm.config().material {
-            MpmMaterial::Liquid { .. } => ([0.08, 0.0, 0.75, 1.333], [0.0; 3]),
-            MpmMaterial::Metal { .. } => ([0.22, 0.9, 0.0, 1.5], [0.0; 3]),
-            MpmMaterial::Snow { .. } => ([0.85, 0.0, 0.0, 1.5], [0.025, 0.028, 0.032]),
-            _ => ([0.55, 0.0, 0.0, 1.5], [0.0; 3]),
+        let (eid, stride, r) = (
+            8000 + mi as u32,
+            (particles.len() / 2048).max(1),
+            (mpm.config().voxel_size * 0.45).max(0.015),
+        );
+        let (color, mat, pbr, sss) = match mpm.config().material {
+            MpmMaterial::Liquid { .. } => (
+                [0.22f32, 0.54, 0.86],
+                AcousticMaterial::GLASS,
+                [0.08, 0.0, 0.75, 1.333],
+                [0.0; 3],
+            ),
+            MpmMaterial::Snow { .. } => (
+                [0.92f32, 0.94, 0.97],
+                AcousticMaterial::WOOD,
+                [0.85, 0.0, 0.0, 1.5],
+                [0.025, 0.028, 0.032],
+            ),
+            MpmMaterial::NeoHookean { .. } => (
+                [0.82f32, 0.34, 0.48],
+                AcousticMaterial::WOOD,
+                [0.55, 0.0, 0.0, 1.5],
+                [0.0; 3],
+            ),
+            MpmMaterial::Sand { .. } => (
+                [0.84f32, 0.72, 0.46],
+                AcousticMaterial::WOOD,
+                [0.55, 0.0, 0.0, 1.5],
+                [0.0; 3],
+            ),
+            MpmMaterial::Metal { .. } => (
+                [0.74f32, 0.76, 0.80],
+                AcousticMaterial::WOOD,
+                [0.22, 0.9, 0.0, 1.5],
+                [0.0; 3],
+            ),
         };
         for p in particles.iter().step_by(stride) {
-            let p_prev = sub3(p.pos, mul3(p.vel, dt_frame));
-            let base = soup.positions.len() as u32;
+            let (p_prev, base) = (
+                sub3(p.pos, mul3(p.vel, dt_frame)),
+                soup.positions.len() as u32,
+            );
             for v in OCT_VERTS {
                 let off = mul3(v, r);
                 soup.positions.push(add3(p.pos, off));
                 soup.prev_positions.push(add3(p_prev, off));
                 soup.rest_positions.push(off);
             }
-            for [a, b, c] in OCT_FACES {
-                let tri = [base + a, base + b, base + c];
-                let p0 = soup.positions[tri[0] as usize];
-                let p1 = soup.positions[tri[1] as usize];
-                let p2 = soup.positions[tri[2] as usize];
-                let n = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
-                soup.push_tri_pbr(tri, n, eid, mat, (color, pbr, sss));
+            for face in OCT_FACES {
+                push_tri(soup, face.map(|i| base + i), eid, mat, (color, pbr, sss));
             }
         }
     }
@@ -705,62 +707,59 @@ pub(super) fn append_multiphysics_soup(
         let Ok(geo) = spec.to_geo_table(state) else {
             continue;
         };
-        let eid = 6000 + ti as u32;
-        let base_pt = soup.positions.len() as u32;
-        let rest = spec.rest_positions();
+        let (eid, base_pt, rest) = (
+            6000 + ti as u32,
+            soup.positions.len() as u32,
+            spec.rest_positions(),
+        );
         for (vi, &p) in geo.positions.iter().enumerate() {
             let v = state.velocities.get(vi).copied().unwrap_or([0.0; 3]);
             soup.positions.push(p);
             soup.prev_positions.push(sub3(p, mul3(v, dt_frame)));
             soup.rest_positions.push(rest.get(vi).copied().unwrap_or(p));
         }
-        let color = [0.36f32, 0.72, 0.56];
+        let pbr = ([0.36f32, 0.72, 0.56], [0.42, 0.0, 0.0, 1.5], [0.0; 3]);
         for tri in geo.triangulate_point_indices() {
-            let p0 = soup.positions[base_pt as usize + tri[0] as usize];
-            let p1 = soup.positions[base_pt as usize + tri[1] as usize];
-            let p2 = soup.positions[base_pt as usize + tri[2] as usize];
-            let n = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
-            soup.push_tri_pbr(
-                [base_pt + tri[0], base_pt + tri[1], base_pt + tri[2]],
-                n,
+            push_tri(
+                soup,
+                tri.map(|i| base_pt + i),
                 eid,
-                gauge_geom::acoustics::AcousticMaterial::WOOD,
-                (color, [0.42, 0.0, 0.0, 1.5], [0.0; 3]),
+                AcousticMaterial::WOOD,
+                pbr,
             );
         }
     }
 
     // 3e. Voronoi RBD Fracture shards (`entity_id = 5000 + fi * 100 + pi`).
     for (fi, fw_named) in mp.fractures.iter().enumerate() {
-        let fw = &fw_named.domain;
         let Some(shard_meshes) = fracture_shard_meshes.get(fi) else {
             continue;
         };
-        let color = [0.68f32, 0.64, 0.58];
-        for (pi, (piece, mesh)) in fw.pieces.iter().zip(shard_meshes.iter()).enumerate() {
+        let pbr = ([0.68f32, 0.64, 0.58], [0.68, 0.0, 0.0, 1.5], [0.0; 3]);
+        for (pi, (piece, mesh)) in fw_named.domain.pieces.iter().zip(shard_meshes).enumerate() {
             if mesh.positions.is_empty() {
                 continue;
             }
-            let eid = 5000 + (fi as u32) * 100 + pi as u32;
-            let base_pt = soup.positions.len() as u32;
-            let prev_trans = sub3(piece.pose.trans, mul3(piece.vel, dt_frame));
-            let prev_pose = Se3::new(piece.pose.rot, prev_trans);
+            let (eid, base_pt) = (
+                5000 + (fi as u32) * 100 + pi as u32,
+                soup.positions.len() as u32,
+            );
+            let prev_pose = Se3::new(
+                piece.pose.rot,
+                sub3(piece.pose.trans, mul3(piece.vel, dt_frame)),
+            );
             for &p_local in &mesh.positions {
                 soup.positions.push(piece.pose.apply_point(p_local));
                 soup.prev_positions.push(prev_pose.apply_point(p_local));
                 soup.rest_positions.push(p_local);
             }
             for tri in mesh.triangulate_point_indices() {
-                let p0 = soup.positions[base_pt as usize + tri[0] as usize];
-                let p1 = soup.positions[base_pt as usize + tri[1] as usize];
-                let p2 = soup.positions[base_pt as usize + tri[2] as usize];
-                let n = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
-                soup.push_tri_pbr(
-                    [base_pt + tri[0], base_pt + tri[1], base_pt + tri[2]],
-                    n,
+                push_tri(
+                    soup,
+                    tri.map(|i| base_pt + i),
                     eid,
-                    gauge_geom::acoustics::AcousticMaterial::CONCRETE,
-                    (color, [0.68, 0.0, 0.0, 1.5], [0.0; 3]),
+                    AcousticMaterial::CONCRETE,
+                    pbr,
                 );
             }
         }
@@ -768,57 +767,59 @@ pub(super) fn append_multiphysics_soup(
 }
 
 fn lower_mpm_material(mat: MpmMaterialDecl) -> MpmMaterialSpec {
+    use MpmMaterialDecl as D;
+    use MpmMaterialSpec as S;
     match mat {
-        MpmMaterialDecl::Liquid {
+        D::Liquid {
             bulk_modulus,
             gamma,
             viscosity,
-        } => MpmMaterialSpec::Liquid {
+        } => S::Liquid {
             bulk_modulus,
             gamma,
             viscosity,
         },
-        MpmMaterialDecl::NeoHookean {
-            youngs_modulus,
-            poisson_ratio,
-        } => MpmMaterialSpec::NeoHookean {
-            youngs_modulus,
-            poisson_ratio,
+        D::NeoHookean {
+            youngs_modulus: y,
+            poisson_ratio: p,
+        } => S::NeoHookean {
+            youngs_modulus: y,
+            poisson_ratio: p,
         },
-        MpmMaterialDecl::Snow {
-            youngs_modulus,
-            poisson_ratio,
-            critical_compression,
-            critical_stretch,
-            hardening,
-        } => MpmMaterialSpec::Snow {
-            youngs_modulus,
-            poisson_ratio,
-            critical_compression,
-            critical_stretch,
-            hardening,
+        D::Snow {
+            youngs_modulus: y,
+            poisson_ratio: p,
+            critical_compression: cc,
+            critical_stretch: cs,
+            hardening: h,
+        } => S::Snow {
+            youngs_modulus: y,
+            poisson_ratio: p,
+            critical_compression: cc,
+            critical_stretch: cs,
+            hardening: h,
         },
-        MpmMaterialDecl::Sand {
-            youngs_modulus,
-            poisson_ratio,
-            friction_angle_deg,
-            cohesion,
-        } => MpmMaterialSpec::Sand {
-            youngs_modulus,
-            poisson_ratio,
-            friction_angle_deg,
-            cohesion,
+        D::Sand {
+            youngs_modulus: y,
+            poisson_ratio: p,
+            friction_angle_deg: f,
+            cohesion: c,
+        } => S::Sand {
+            youngs_modulus: y,
+            poisson_ratio: p,
+            friction_angle_deg: f,
+            cohesion: c,
         },
-        MpmMaterialDecl::Metal {
-            youngs_modulus,
-            poisson_ratio,
-            yield_stress,
-            hardening,
-        } => MpmMaterialSpec::Metal {
-            youngs_modulus,
-            poisson_ratio,
-            yield_stress,
-            hardening_modulus: hardening,
+        D::Metal {
+            youngs_modulus: y,
+            poisson_ratio: p,
+            yield_stress: ys,
+            hardening: h,
+        } => S::Metal {
+            youngs_modulus: y,
+            poisson_ratio: p,
+            yield_stress: ys,
+            hardening_modulus: h,
         },
     }
 }
@@ -833,31 +834,33 @@ fn lower_fluid_advection(adv: FluidAdvectionDecl) -> FluidAdvectionSpec {
 }
 
 fn lower_fluid_turbulence(turb: FluidTurbulenceDecl) -> FluidTurbulenceSpec {
+    use FluidTurbulenceDecl as D;
+    use FluidTurbulenceSpec as S;
     match turb {
-        FluidTurbulenceDecl::LegacyVorticity => FluidTurbulenceSpec::LegacyVorticity,
-        FluidTurbulenceDecl::None => FluidTurbulenceSpec::None,
-        FluidTurbulenceDecl::WavePacketSgs {
-            strength,
-            viscosity,
-            energy_budget_eta,
-        } => FluidTurbulenceSpec::WavePacketSgs {
-            strength: strength as f32,
-            viscosity: viscosity as f32,
-            energy_budget_eta: energy_budget_eta as f32,
+        D::LegacyVorticity => S::LegacyVorticity,
+        D::None => S::None,
+        D::WavePacketSgs {
+            strength: s,
+            viscosity: v,
+            energy_budget_eta: e,
+        } => S::WavePacketSgs {
+            strength: s as f32,
+            viscosity: v as f32,
+            energy_budget_eta: e as f32,
         },
-        FluidTurbulenceDecl::SymplecticReservoirSgs {
-            gamma_helical,
-            gamma_curl,
-            eddy_viscosity,
-            t_sgs_scale,
-            vorticity_mode,
+        D::SymplecticReservoirSgs {
+            gamma_helical: gh,
+            gamma_curl: gc,
+            eddy_viscosity: ev,
+            t_sgs_scale: ts,
+            vorticity_mode: vm,
             seed,
-        } => FluidTurbulenceSpec::SymplecticReservoirSgs {
-            gamma_helical,
-            gamma_curl,
-            eddy_viscosity,
-            t_sgs_scale,
-            vorticity_mode,
+        } => S::SymplecticReservoirSgs {
+            gamma_helical: gh,
+            gamma_curl: gc,
+            eddy_viscosity: ev,
+            t_sgs_scale: ts,
+            vorticity_mode: vm,
             seed,
         },
     }
@@ -920,9 +923,7 @@ impl EnvSpec {
                     .map(|s| f64::from(s.optical_hz))
             })
             .unwrap_or(24.0);
-        let mut gravity = [0.0, -9.81, 0.0];
-        let mut ground_y = 0.0;
-        let mut substeps = world
+        let substeps = world
             .clock_strata
             .as_deref()
             .map(|s| ((s.macro_hz as f64) / fps.max(1.0)).round().max(1.0) as usize)
@@ -931,50 +932,95 @@ impl EnvSpec {
             .seconds
             .map(|s| (s * fps).round().max(1.0) as usize)
             .unwrap_or(120);
-
-        let mut articulations: Vec<NamedDomain<EnvArticulationSpec>> = Vec::new();
-        let mut props = Vec::new();
-        let mut static_planes: Vec<NamedDomain<PlaneColliderSpec>> = Vec::new();
-        let mut cameras = Vec::new();
-        let mut sensors = SensorSuiteSpec::default();
-        let mut acoustic_emitters = Vec::new();
-        let mut fluid_emitters = Vec::new();
-        let mut mpms: Vec<NamedDomain<CoupledMpmSpec>> = Vec::new();
-        let mut fluids: Vec<NamedDomain<CoupledFluidSpec>> = Vec::new();
-        let mut cloths: Vec<NamedDomain<CoupledClothSpec>> = Vec::new();
-        let mut rods: Vec<NamedDomain<CoupledRodSpec>> = Vec::new();
-        let mut fractures: Vec<NamedDomain<CoupledFractureSpec>> = Vec::new();
-        let mut tet_fems: Vec<NamedDomain<CoupledTetFemSpec>> = Vec::new();
-        let mut chip_fields: Vec<NamedDomain<CoupledChipSpec>> = Vec::new();
-        let mut acoustic_cavities: Vec<NamedDomain<CoupledAcousticCavitySpec>> = Vec::new();
-        let mut acoustic_bodies: Vec<NamedDomain<CoupledAcousticBodySpec>> = Vec::new();
-        let mut analog_circuits: Vec<NamedDomain<CoupledCircuitSpec>> = Vec::new();
-        let mut annotations: Vec<ControlAnnotation> = Vec::new();
-        let mut dirac_ports: Vec<DiracPortDecl> = Vec::new();
-        let clock_strata = world.clock_strata.as_deref().copied().unwrap_or_default();
-        let field_wrangle = None;
-        let mut record_foley = false;
+        let mut spec = EnvSpec {
+            name: name.into(),
+            ground_y: 0.0,
+            gravity: [0.0, -9.81, 0.0],
+            fps,
+            substeps,
+            max_steps,
+            light_dir: [0.45, 0.82, 0.35],
+            light_color: [1.0, 0.98, 0.94],
+            ambient: [0.14, 0.16, 0.20],
+            foley_material: "concrete".to_owned(),
+            clock_strata: world.clock_strata.as_deref().copied().unwrap_or_default(),
+            ..EnvSpec::default()
+        };
+        let make_prop = |name: String,
+                         entity_id: u32,
+                         shape: PropShapeSpec,
+                         mass: f64,
+                         pose: Se3,
+                         vel: ([f64; 3], [f64; 3]),
+                         color: [f64; 3],
+                         mat: (f64, f64, String)| EnvPropSpec {
+            name,
+            entity_id,
+            shape,
+            mass,
+            initial_pos: pose.trans,
+            initial_rot: pose.rot,
+            initial_linear_vel: vel.0,
+            initial_angular_vel: vel.1,
+            color,
+            friction: mat.0,
+            restitution: mat.1,
+            acoustic_material: mat.2,
+            roughness: 0.45,
+            metallic: 0.0,
+            transmission: 0.0,
+            ior: 1.5,
+            sss_mfp: [0.0; 3],
+        };
 
         if let Some(phys) = &world.physics {
-            gravity = phys.gravity;
+            spec.gravity = phys.gravity;
             let mut has_ground = phys.ground_y.is_some();
             if let Some(gy) = phys.ground_y {
-                ground_y = gy;
+                spec.ground_y = gy;
             }
             if world.clock_strata.is_none()
                 || phys.substeps != gauge_model::world::PhysicsSystem::default().substeps
             {
-                substeps = phys.substeps.max(1) as usize;
+                spec.substeps = phys.substeps.max(1) as usize;
             }
-            dirac_ports = phys.ports.clone();
-            annotations = phys.annotations.clone();
+            spec.dirac_ports = phys.ports.clone();
+            spec.annotations = phys.annotations.clone();
 
+            let mut set_primary_light = false;
+            for light in &phys.lights {
+                if light.kind == gauge_model::world::LightKind::EnvironmentIbl {
+                    spec.ambient = light.color_rgb.map(|c| (c * light.intensity).max(0.0));
+                } else if !set_primary_light {
+                    set_primary_light = true;
+                    let pos = lift_pt(light.pose.trans);
+                    let fwd = lift_se3(light.pose).rot.rotate_vec([0.0, 0.0, 1.0]);
+                    spec.light_dir =
+                        super::normalize_or(pos, super::normalize_or(fwd, spec.light_dir));
+                    spec.light_color = light.color_rgb.map(|c| (c * light.intensity).max(0.0));
+                }
+            }
+            for ms in &phys.media_sources {
+                if ms.kind == gauge_model::world::MediaSourceKind::AcousticTransducer {
+                    spec.record_foley = true;
+                    spec.acoustic_emitters.push(EnvAcousticEmitterSpec {
+                        id: ms.id.clone(),
+                        position: lift_pt(ms.pose.trans),
+                        velocity: [0.0; 3],
+                        gain: 10.0_f64.powf(ms.gain_db / 20.0).max(0.0),
+                        directivity: 0.0,
+                        freq_hz: None,
+                    });
+                }
+            }
+
+            let mut fluid_emitters = Vec::new();
             for emitter in &phys.emitters {
                 let pos = lift_pt(emitter.position);
                 match emitter.kind {
                     EmitterKind::AcousticSource => {
-                        record_foley = true;
-                        acoustic_emitters.push(EnvAcousticEmitterSpec {
+                        spec.record_foley = true;
+                        spec.acoustic_emitters.push(EnvAcousticEmitterSpec {
                             id: emitter.id.clone(),
                             position: pos,
                             velocity: emitter.velocity,
@@ -983,29 +1029,22 @@ impl EnvSpec {
                             freq_hz: emitter.freq_hz,
                         });
                     }
-                    EmitterKind::FluidSmoke => {
-                        fluid_emitters.push(FluidEmitterSpec {
-                            center: [pos[0] as f32, pos[1] as f32, pos[2] as f32],
-                            radius: emitter.radius.unwrap_or(0.12) as f32,
-                            density_rate: emitter.intensity.max(0.0) as f32,
-                            temperature: 650.0,
-                            fuel_rate: 0.0,
-                            velocity: [
-                                emitter.velocity[0] as f32,
-                                emitter.velocity[1] as f32,
-                                emitter.velocity[2] as f32,
-                            ],
-                        });
-                    }
+                    EmitterKind::FluidSmoke => fluid_emitters.push(FluidEmitterSpec {
+                        center: pos.map(|v| v as f32),
+                        radius: emitter.radius.unwrap_or(0.12) as f32,
+                        density_rate: emitter.intensity.max(0.0) as f32,
+                        temperature: 650.0,
+                        fuel_rate: 0.0,
+                        velocity: emitter.velocity.map(|v| v as f32),
+                    }),
                 }
             }
-
             if phys
                 .ports
                 .iter()
                 .any(|p| p.kind == DiracCouplingKind::VibroAcoustic)
             {
-                record_foley = true;
+                spec.record_foley = true;
             }
 
             for (idx, domain) in phys.domains.iter().enumerate() {
@@ -1033,12 +1072,12 @@ impl EnvSpec {
                             let horiz = n[1] > 0.999 && n[0].abs() < 1e-4 && n[2].abs() < 1e-4;
                             let def_mat = (*friction - 0.5).abs() < 1e-6 && *restitution <= 1e-6;
                             if *is_static && horiz && !has_ground && def_mat {
-                                (ground_y, has_ground) = (eff_offset / n[1], true);
+                                (spec.ground_y, has_ground) = (eff_offset / n[1], true);
                             } else {
                                 if *is_static && horiz && !has_ground {
-                                    (ground_y, has_ground) = (f64::NEG_INFINITY, true);
+                                    (spec.ground_y, has_ground) = (f64::NEG_INFINITY, true);
                                 }
-                                static_planes.push(NamedDomain::new(
+                                spec.static_planes.push(NamedDomain::new(
                                     id.clone(),
                                     PlaneColliderSpec {
                                         normal: n,
@@ -1071,26 +1110,17 @@ impl EnvSpec {
                             },
                             ColliderDecl::Plane { .. } => unreachable!(),
                         };
-                        let lifted = lift_se3(*pose);
-                        props.push(EnvPropSpec {
-                            name: id.clone(),
-                            entity_id: 1000 + idx as u32,
+                        let m = if *is_static { 0.0 } else { (*mass).max(1e-3) };
+                        spec.props.push(make_prop(
+                            id.clone(),
+                            1000 + idx as u32,
                             shape,
-                            mass: if *is_static { 0.0 } else { (*mass).max(1e-3) },
-                            initial_pos: lifted.trans,
-                            initial_rot: lifted.rot,
-                            initial_linear_vel: *linear_vel,
-                            initial_angular_vel: *angular_vel,
-                            color: color.map(f64::from),
-                            friction: *friction,
-                            restitution: *restitution,
-                            acoustic_material: "concrete".to_owned(),
-                            roughness: 0.45,
-                            metallic: 0.0,
-                            transmission: 0.0,
-                            ior: 1.5,
-                            sss_mfp: [0.0; 3],
-                        });
+                            m,
+                            lift_se3(*pose),
+                            (*linear_vel, *angular_vel),
+                            color.map(f64::from),
+                            (*friction, *restitution, "concrete".to_owned()),
+                        ));
                     }
                     PhysicsDomainSpec::Articulation {
                         id,
@@ -1100,22 +1130,18 @@ impl EnvSpec {
                         use_hydroelastic,
                         enable_self_collision,
                         hydroelastic_modulus,
-                    } => {
-                        articulations.push(NamedDomain::new(
-                            id.clone(),
-                            EnvArticulationSpec {
-                                skeleton: None,
-                                urdf_xml: xml.clone(),
-                                mesh_graph: None,
-                                base_pose: lift_se3(*bp),
-                                initial_q: q0.clone(),
-                                use_hydroelastic: *use_hydroelastic,
-                                enable_self_collision: *enable_self_collision,
-                                hydroelastic_modulus: *hydroelastic_modulus,
-                                loop_constraints: Vec::new(),
-                            },
-                        ));
-                    }
+                    } => spec.articulations.push(NamedDomain::new(
+                        id.clone(),
+                        EnvArticulationSpec {
+                            urdf_xml: xml.clone(),
+                            base_pose: lift_se3(*bp),
+                            initial_q: q0.clone(),
+                            use_hydroelastic: *use_hydroelastic,
+                            enable_self_collision: *enable_self_collision,
+                            hydroelastic_modulus: *hydroelastic_modulus,
+                            ..EnvArticulationSpec::default()
+                        },
+                    )),
                     PhysicsDomainSpec::Mpm {
                         id,
                         graph,
@@ -1131,27 +1157,25 @@ impl EnvSpec {
                         flip_ratio,
                         boundary_friction,
                         cfl,
-                    } => {
-                        mpms.push(NamedDomain::new(
-                            id.clone(),
-                            CoupledMpmSpec {
-                                graph: graph.clone(),
-                                material: lower_mpm_material(*material),
-                                dims: *dims,
-                                voxel_size: *voxel_size,
-                                origin: lift_pt(*origin),
-                                particle_spacing: particle_spacing
-                                    .unwrap_or_else(|| (voxel_size * 0.65).max(1e-3)),
-                                density: *density,
-                                initial_velocity: *initial_velocity,
-                                integrator: lower_mpm_integrator(*integrator),
-                                flip_ratio: *flip_ratio,
-                                boundary_friction: *boundary_friction,
-                                cfl: *cfl,
-                                field_wrangle: fw.clone(),
-                            },
-                        ));
-                    }
+                    } => spec.mpms.push(NamedDomain::new(
+                        id.clone(),
+                        CoupledMpmSpec {
+                            graph: graph.clone(),
+                            material: lower_mpm_material(*material),
+                            dims: *dims,
+                            voxel_size: *voxel_size,
+                            origin: lift_pt(*origin),
+                            particle_spacing: particle_spacing
+                                .unwrap_or_else(|| (voxel_size * 0.65).max(1e-3)),
+                            density: *density,
+                            initial_velocity: *initial_velocity,
+                            integrator: lower_mpm_integrator(*integrator),
+                            flip_ratio: *flip_ratio,
+                            boundary_friction: *boundary_friction,
+                            cfl: *cfl,
+                            field_wrangle: fw.clone(),
+                        },
+                    )),
                     PhysicsDomainSpec::Fluid {
                         id,
                         dims,
@@ -1167,33 +1191,30 @@ impl EnvSpec {
                         density_dissipation,
                         temperature_cooling,
                         multiphase,
-                    } => {
-                        let orig = lift_pt(*origin);
-                        fluids.push(NamedDomain::new(
-                            id.clone(),
-                            CoupledFluidSpec {
-                                dims: *dims,
-                                voxel_size: *voxel_size as f32,
-                                origin: [orig[0] as f32, orig[1] as f32, orig[2] as f32],
-                                buoyancy_beta: *buoyancy_beta as f32,
-                                vorticity_confinement: *vorticity_confinement as f32,
-                                emitters: Vec::new(),
-                                advection: lower_fluid_advection(*advection),
-                                turbulence: lower_fluid_turbulence(*turbulence),
-                                open_top: *open_top,
-                                use_mgpcg: *use_mgpcg,
-                                density_dissipation: density_dissipation.map(|d| d as f32),
-                                temperature_cooling: temperature_cooling.map(|c| c as f32),
-                                multiphase: multiphase.map(|mp| FluidMultiphaseSpec {
-                                    rho_heavy: mp.rho_heavy as f32,
-                                    rho_light: mp.rho_light as f32,
-                                    surface_tension_sigma: mp.surface_tension_sigma as f32,
-                                    interface_y: lift_pt([0.0, mp.interface_y, 0.0])[1] as f32,
-                                }),
-                                field_wrangle: fw.clone(),
-                            },
-                        ));
-                    }
+                    } => spec.fluids.push(NamedDomain::new(
+                        id.clone(),
+                        CoupledFluidSpec {
+                            dims: *dims,
+                            voxel_size: *voxel_size as f32,
+                            origin: lift_pt(*origin).map(|v| v as f32),
+                            buoyancy_beta: *buoyancy_beta as f32,
+                            vorticity_confinement: *vorticity_confinement as f32,
+                            emitters: Vec::new(),
+                            advection: lower_fluid_advection(*advection),
+                            turbulence: lower_fluid_turbulence(*turbulence),
+                            open_top: *open_top,
+                            use_mgpcg: *use_mgpcg,
+                            density_dissipation: density_dissipation.map(|d| d as f32),
+                            temperature_cooling: temperature_cooling.map(|c| c as f32),
+                            multiphase: multiphase.map(|mp| FluidMultiphaseSpec {
+                                rho_heavy: mp.rho_heavy as f32,
+                                rho_light: mp.rho_light as f32,
+                                surface_tension_sigma: mp.surface_tension_sigma as f32,
+                                interface_y: lift_pt([0.0, mp.interface_y, 0.0])[1] as f32,
+                            }),
+                            field_wrangle: fw.clone(),
+                        },
+                    )),
                     PhysicsDomainSpec::Cloth {
                         id,
                         graph,
@@ -1205,22 +1226,20 @@ impl EnvSpec {
                         area_density,
                         contact_margin,
                         self_collision,
-                    } => {
-                        cloths.push(NamedDomain::new(
-                            id.clone(),
-                            CoupledClothSpec {
-                                graph: graph.clone(),
-                                stretch_stiffness: *stretch_stiffness,
-                                bending_stiffness: *bending_stiffness,
-                                area_density: area_density.unwrap_or(1.0),
-                                linear_damping: *damping,
-                                pinned_vertices: pinned_vertices.clone(),
-                                contact_margin: contact_margin.unwrap_or(0.015),
-                                use_ipc: *use_ipc,
-                                self_collision: *self_collision,
-                            },
-                        ));
-                    }
+                    } => spec.cloths.push(NamedDomain::new(
+                        id.clone(),
+                        CoupledClothSpec {
+                            graph: graph.clone(),
+                            stretch_stiffness: *stretch_stiffness,
+                            bending_stiffness: *bending_stiffness,
+                            area_density: area_density.unwrap_or(1.0),
+                            linear_damping: *damping,
+                            pinned_vertices: pinned_vertices.clone(),
+                            contact_margin: contact_margin.unwrap_or(0.015),
+                            use_ipc: *use_ipc,
+                            self_collision: *self_collision,
+                        },
+                    )),
                     PhysicsDomainSpec::CosseratRod {
                         id,
                         points,
@@ -1235,13 +1254,14 @@ impl EnvSpec {
                             points.iter().map(|&p| lift_pt(p)).collect();
                         let start = lifted_pts.first().copied().unwrap_or([0.0, 1.0, 0.0]);
                         let end = lifted_pts.last().copied().unwrap_or([0.5, 1.0, 0.0]);
-                        rods.push(NamedDomain::new(
+                        let segments = lifted_pts.len().saturating_sub(1).max(4);
+                        spec.rods.push(NamedDomain::new(
                             id.clone(),
                             CoupledRodSpec {
-                                points: lifted_pts.clone(),
+                                points: lifted_pts,
                                 start,
                                 end,
-                                segments: lifted_pts.len().saturating_sub(1).max(4),
+                                segments,
                                 radius: *radius,
                                 density: *density,
                                 stretch_compliance: *stretch_compliance,
@@ -1263,20 +1283,18 @@ impl EnvSpec {
                         glue_strength,
                         restitution,
                         friction,
-                    } => {
-                        fractures.push(NamedDomain::new(
-                            id.clone(),
-                            CoupledFractureSpec {
-                                graph: graph.clone(),
-                                density: *density,
-                                glue_strength: *glue_strength,
-                                restitution: *restitution,
-                                friction: *friction,
-                                pinned_pieces: Vec::new(),
-                                enable_static_equilibrium: true,
-                            },
-                        ));
-                    }
+                    } => spec.fractures.push(NamedDomain::new(
+                        id.clone(),
+                        CoupledFractureSpec {
+                            graph: graph.clone(),
+                            density: *density,
+                            glue_strength: *glue_strength,
+                            restitution: *restitution,
+                            friction: *friction,
+                            pinned_pieces: Vec::new(),
+                            enable_static_equilibrium: true,
+                        },
+                    )),
                     PhysicsDomainSpec::TetFem {
                         id,
                         graph,
@@ -1285,19 +1303,17 @@ impl EnvSpec {
                         density,
                         damping,
                         pinned_vertices,
-                    } => {
-                        tet_fems.push(NamedDomain::new(
-                            id.clone(),
-                            CoupledTetFemSpec {
-                                graph: graph.clone(),
-                                youngs_modulus: *youngs_modulus,
-                                poisson_ratio: *poisson_ratio,
-                                density: *density,
-                                linear_damping: damping.unwrap_or(0.02),
-                                pinned_vertices: pinned_vertices.clone(),
-                            },
-                        ));
-                    }
+                    } => spec.tet_fems.push(NamedDomain::new(
+                        id.clone(),
+                        CoupledTetFemSpec {
+                            graph: graph.clone(),
+                            youngs_modulus: *youngs_modulus,
+                            poisson_ratio: *poisson_ratio,
+                            density: *density,
+                            linear_damping: damping.unwrap_or(0.02),
+                            pinned_vertices: pinned_vertices.clone(),
+                        },
+                    )),
                     PhysicsDomainSpec::AcousticCavity {
                         id,
                         dims,
@@ -1308,8 +1324,8 @@ impl EnvSpec {
                         absorption,
                         material,
                     } => {
-                        record_foley = true;
-                        acoustic_cavities.push(NamedDomain::new(
+                        spec.record_foley = true;
+                        spec.acoustic_cavities.push(NamedDomain::new(
                             id.clone(),
                             CoupledAcousticCavitySpec {
                                 dims: *dims,
@@ -1329,23 +1345,26 @@ impl EnvSpec {
                         voxel_size,
                         origin,
                     } => {
-                        let resolved_mask = if *axiom_mask == 0 {
+                        let mask = if *axiom_mask == 0 {
                             gauge_sim::AxiomMask::CHIP_PDE.0
                         } else {
                             *axiom_mask
                         };
-                        let has_maxwell = (resolved_mask & gauge_sim::AxiomMask::MAXWELL.0) != 0;
-                        let has_poisson = (resolved_mask & gauge_sim::AxiomMask::POISSON.0) != 0;
                         let drv = f64::from(!phys.annotations.iter().any(|a| a.domain == *id));
-                        chip_fields.push(NamedDomain::new(
+                        spec.chip_fields.push(NamedDomain::new(
                             id.clone(),
                             CoupledChipSpec {
                                 dims: *dims,
                                 voxel_size: *voxel_size,
                                 origin: lift_pt(*origin),
                                 axiom_mask: *axiom_mask,
-                                drive_current_a: f64::from(has_poisson) * drv,
-                                drive_edge_current_a: f64::from(has_maxwell) * 5.0 * drv,
+                                drive_current_a: f64::from(
+                                    (mask & gauge_sim::AxiomMask::POISSON.0) != 0,
+                                ) * drv,
+                                drive_edge_current_a: f64::from(
+                                    (mask & gauge_sim::AxiomMask::MAXWELL.0) != 0,
+                                ) * 5.0
+                                    * drv,
                             },
                         ));
                     }
@@ -1355,8 +1374,8 @@ impl EnvSpec {
                         graph_json,
                         material,
                     } => {
-                        record_foley = true;
-                        acoustic_bodies.push(NamedDomain::new(
+                        spec.record_foley = true;
+                        spec.acoustic_bodies.push(NamedDomain::new(
                             id.clone(),
                             CoupledAcousticBodySpec {
                                 pose: lift_se3(*pose),
@@ -1370,8 +1389,8 @@ impl EnvSpec {
                         pose,
                         graph_json,
                     } => {
-                        record_foley = true;
-                        analog_circuits.push(NamedDomain::new(
+                        spec.record_foley = true;
+                        spec.analog_circuits.push(NamedDomain::new(
                             id.clone(),
                             CoupledCircuitSpec {
                                 pose: lift_se3(*pose),
@@ -1379,58 +1398,74 @@ impl EnvSpec {
                             },
                         ));
                     }
+                    PhysicsDomainSpec::VisualMesh {
+                        id,
+                        geo_graph,
+                        pose,
+                        scale,
+                        is_environment_shell,
+                        material_override,
+                        ..
+                    } => {
+                        if !*is_environment_shell
+                            && let Some(g) = geo_graph
+                            && let Some(half) = crate::geo_graph::geo_graph_half_extents(g, *scale)
+                        {
+                            let mat = material_override
+                                .clone()
+                                .unwrap_or_else(|| "concrete".to_owned());
+                            spec.props.push(make_prop(
+                                id.clone(),
+                                1000 + idx as u32,
+                                PropShapeSpec::Box { half_extents: half },
+                                0.0,
+                                lift_se3(*pose),
+                                ([0.0; 3], [0.0; 3]),
+                                [0.75, 0.75, 0.78],
+                                (0.5, 0.2, mat),
+                            ));
+                        }
+                    }
                 }
             }
             if !has_ground {
-                ground_y = f64::NEG_INFINITY;
+                spec.ground_y = f64::NEG_INFINITY;
             }
-
-            // Route each FluidSmoke emitter into the fluid grid(s) containing it (or all grids if
-            // outside every grid AABB so single-fluid scenes remain unchanged).
-            if !fluids.is_empty() && !fluid_emitters.is_empty() {
-                for em in &fluid_emitters {
-                    let mut matched_any = false;
-                    for f in &mut fluids {
-                        if emitter_inside_fluid(em, &f.domain) {
-                            f.domain.emitters.push(em.clone());
-                            matched_any = true;
-                        }
+            for em in &fluid_emitters {
+                let mut matched = false;
+                for f in &mut spec.fluids {
+                    if emitter_inside_fluid(em, &f.domain) {
+                        f.domain.emitters.push(em.clone());
+                        matched = true;
                     }
-                    if !matched_any {
-                        for f in &mut fluids {
-                            f.domain.emitters.push(em.clone());
-                        }
+                }
+                if !matched {
+                    for f in &mut spec.fluids {
+                        f.domain.emitters.push(em.clone());
                     }
                 }
             }
 
-            // Collect `(articulation_idx, link_idx, joint_name)` and per-articulation link counts
-            // across ALL declared articulations for exact multi-URDF sensor mounting.
             let mut art_joints: Vec<(usize, usize, String)> = Vec::new();
-            let mut art_link_counts: Vec<usize> = Vec::with_capacity(articulations.len());
-            for (ai, art) in articulations.iter().enumerate() {
-                let mut count = 0usize;
-                if let Some(xml) = art.domain.urdf_xml.as_deref()
+            let mut art_link_counts: Vec<usize> = Vec::with_capacity(spec.articulations.len());
+            for (ai, art) in spec.articulations.iter().enumerate() {
+                let joints: Vec<String> = if let Some(xml) = art.domain.urdf_xml.as_deref()
                     && let Ok(robot) = read_urdf(xml)
                 {
-                    count = robot.skeleton.joints.len();
-                    for (li, j) in robot.skeleton.joints.into_iter().enumerate() {
-                        art_joints.push((ai, li, j.name));
-                    }
+                    robot.skeleton.joints.into_iter().map(|j| j.name).collect()
                 } else if let Some(skel) = &art.domain.skeleton {
-                    count = skel.joints.len();
-                    for (li, j) in skel.joints.iter().enumerate() {
-                        art_joints.push((ai, li, j.name.clone()));
-                    }
-                }
-                art_link_counts.push(count);
+                    skel.joints.iter().map(|j| j.name.clone()).collect()
+                } else {
+                    Vec::new()
+                };
+                art_link_counts.push(joints.len());
+                art_joints.extend(joints.into_iter().enumerate().map(|(li, jn)| (ai, li, jn)));
             }
             let resolve_mount = |mount: Option<&str>| -> Option<(usize, usize)> {
                 let name = mount?;
-                // 1. Scoped `"art_id/joint_name"` or `"art_id:joint_name"`
                 if let Some((a_name, j_name)) =
                     name.split_once('/').or_else(|| name.split_once(':'))
-                    && let Some(ai) = articulations.iter().position(|a| a.id == a_name)
+                    && let Some(ai) = spec.articulations.iter().position(|a| a.id == a_name)
                 {
                     if let Some((_, li, _)) = art_joints
                         .iter()
@@ -1444,71 +1479,60 @@ impl EnvSpec {
                         return Some((ai, li));
                     }
                 }
-                // 2. Exact joint name match across all articulations
                 if let Some((ai, li, _)) = art_joints.iter().find(|(_, _, jn)| jn == name) {
                     return Some((*ai, *li));
                 }
-                // 3. Exact articulation domain ID -> mount onto that articulation's end-effector link
-                if let Some(ai) = articulations.iter().position(|a| a.id == name) {
-                    let count = art_link_counts.get(ai).copied().unwrap_or(0);
-                    return Some((ai, count.saturating_sub(1)));
+                if let Some(ai) = spec.articulations.iter().position(|a| a.id == name) {
+                    return Some((
+                        ai,
+                        art_link_counts
+                            .get(ai)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_sub(1),
+                    ));
                 }
-                // 4. Bare numeric link index on primary articulation (when valid)
-                if let Ok(li) = name.parse::<usize>()
-                    && li < art_link_counts.first().copied().unwrap_or(0)
-                {
-                    return Some((0, li));
-                }
-                None
+                name.parse::<usize>()
+                    .ok()
+                    .filter(|&li| li < art_link_counts.first().copied().unwrap_or(0))
+                    .map(|li| (0, li))
             };
 
             for sensor in &phys.sensors {
                 let pose = lift_se3(sensor.pose);
-                let mount = resolve_mount(sensor.mount_domain.as_deref());
-                let (mount_art, mount_link) = match mount {
-                    Some((ai, li)) => (ai, Some(li)),
-                    None => (0, None),
-                };
+                let (mount_art, mount_link) = resolve_mount(sensor.mount_domain.as_deref())
+                    .map_or((0, None), |(ai, li)| (ai, Some(li)));
                 match sensor.kind {
-                    SensorKind::Camera => {
-                        let fwd = pose.rot.rotate_vec([0.0, 0.0, -1.0]);
-                        cameras.push(EnvCameraSpec {
-                            name: sensor.id.clone(),
-                            width: sensor.width.unwrap_or(64),
-                            height: sensor.height.unwrap_or(64),
-                            fov_y_deg: sensor.fov_y_deg.unwrap_or(50.0),
-                            eye: pose.trans,
-                            target: [
-                                pose.trans[0] + fwd[0],
-                                pose.trans[1] + fwd[1],
-                                pose.trans[2] + fwd[2],
-                            ],
-                            mount_articulation: mount_art,
-                            mount_link,
-                            mount_offset: if mount_link.is_some() {
-                                pose
-                            } else {
-                                Se3::IDENTITY
-                            },
-                        });
-                    }
-                    SensorKind::Lidar => {
-                        sensors.lidars.push(gauge_sim::sensors::LidarSpec {
-                            name: sensor.id.clone(),
-                            articulation_index: mount_art,
-                            mount_link,
-                            pose,
-                            h_beams: sensor.width.unwrap_or(64).max(1) as usize,
-                            v_beams: sensor.height.unwrap_or(16).max(1) as usize,
-                            h_fov_deg: sensor.fov_y_deg.unwrap_or(120.0),
-                            v_fov_deg: [-15.0, 15.0],
-                            min_range: 0.05,
-                            max_range: 20.0,
-                            range_noise_std: 0.0,
-                        });
-                    }
+                    SensorKind::Camera => spec.cameras.push(EnvCameraSpec {
+                        name: sensor.id.clone(),
+                        width: sensor.width.unwrap_or(64),
+                        height: sensor.height.unwrap_or(64),
+                        fov_y_deg: sensor.fov_y_deg.unwrap_or(50.0),
+                        eye: pose.trans,
+                        target: add3(pose.trans, pose.rot.rotate_vec([0.0, 0.0, -1.0])),
+                        mount_articulation: mount_art,
+                        mount_link,
+                        mount_offset: if mount_link.is_some() {
+                            pose
+                        } else {
+                            Se3::IDENTITY
+                        },
+                    }),
+                    SensorKind::Lidar => spec.sensors.lidars.push(gauge_sim::sensors::LidarSpec {
+                        name: sensor.id.clone(),
+                        articulation_index: mount_art,
+                        mount_link,
+                        pose,
+                        h_beams: sensor.width.unwrap_or(64).max(1) as usize,
+                        v_beams: sensor.height.unwrap_or(16).max(1) as usize,
+                        h_fov_deg: sensor.fov_y_deg.unwrap_or(120.0),
+                        v_fov_deg: [-15.0, 15.0],
+                        min_range: 0.05,
+                        max_range: 20.0,
+                        range_noise_std: 0.0,
+                    }),
                     SensorKind::ForceTorque => {
-                        sensors
+                        spec.sensors
                             .force_torque
                             .push(gauge_sim::sensors::ForceTorqueSpec {
                                 name: sensor.id.clone(),
@@ -1520,32 +1544,32 @@ impl EnvSpec {
                             });
                     }
                     SensorKind::Tactile => {
-                        sensors.tactile.push(gauge_sim::sensors::TactileArraySpec {
-                            name: sensor.id.clone(),
-                            articulation_index: mount_art,
-                            link_index: mount_link.unwrap_or(0),
-                            local_pose: pose,
-                            rows: sensor.height.unwrap_or(4).max(1) as usize,
-                            cols: sensor.width.unwrap_or(4).max(1) as usize,
-                            size: [0.04, 0.04],
-                            kernel_sigma: 0.02,
-                        });
+                        spec.sensors
+                            .tactile
+                            .push(gauge_sim::sensors::TactileArraySpec {
+                                name: sensor.id.clone(),
+                                articulation_index: mount_art,
+                                link_index: mount_link.unwrap_or(0),
+                                local_pose: pose,
+                                rows: sensor.height.unwrap_or(4).max(1) as usize,
+                                cols: sensor.width.unwrap_or(4).max(1) as usize,
+                                size: [0.04, 0.04],
+                                kernel_sigma: 0.02,
+                            });
                     }
-                    SensorKind::Imu => {
-                        sensors.imus.push(gauge_sim::sensors::ImuSpec {
-                            name: sensor.id.clone(),
-                            articulation_index: mount_art,
-                            link_index: mount_link.unwrap_or(0),
-                            local_pose: pose,
-                            accel_noise_std: 0.0,
-                            gyro_noise_std: 0.0,
-                            accel_bias_walk: 0.0,
-                            gyro_bias_walk: 0.0,
-                        });
-                    }
+                    SensorKind::Imu => spec.sensors.imus.push(gauge_sim::sensors::ImuSpec {
+                        name: sensor.id.clone(),
+                        articulation_index: mount_art,
+                        link_index: mount_link.unwrap_or(0),
+                        local_pose: pose,
+                        accel_noise_std: 0.0,
+                        gyro_noise_std: 0.0,
+                        accel_bias_walk: 0.0,
+                        gyro_bias_walk: 0.0,
+                    }),
                     SensorKind::AcousticMic => {
-                        record_foley = true;
-                        sensors.acoustic_mics.push(AcousticMicSpec {
+                        spec.record_foley = true;
+                        spec.sensors.acoustic_mics.push(AcousticMicSpec {
                             name: sensor.id.clone(),
                             articulation_index: mount_art,
                             mount_link,
@@ -1556,8 +1580,8 @@ impl EnvSpec {
             }
         }
 
-        if cameras.is_empty() {
-            cameras.push(EnvCameraSpec {
+        if spec.cameras.is_empty() {
+            spec.cameras.push(EnvCameraSpec {
                 name: "main".to_owned(),
                 width: 64,
                 height: 64,
@@ -1569,9 +1593,8 @@ impl EnvSpec {
                 mount_offset: Se3::IDENTITY,
             });
         }
-
-        if articulations.is_empty() {
-            articulations.push(NamedDomain::new(
+        if spec.articulations.is_empty() {
+            spec.articulations.push(NamedDomain::new(
                 "world_root",
                 EnvArticulationSpec {
                     skeleton: Some(default_root_skeleton()),
@@ -1579,45 +1602,7 @@ impl EnvSpec {
                 },
             ));
         }
-
-        EnvSpec {
-            name: name.into(),
-            articulations,
-            props,
-            static_planes,
-            ground_y,
-            gravity,
-            fps,
-            substeps,
-            max_steps,
-            action_mode: ActionMode::default(),
-            cameras,
-            light_dir: [0.45, 0.82, 0.35],
-            light_color: [1.0, 0.98, 0.94],
-            ambient: [0.14, 0.16, 0.20],
-            goal_pos: None,
-            diffusion: DiffusionMetadata::default(),
-            sensors,
-            record_foley,
-            foley_material: "concrete".to_owned(),
-            mpms,
-            fluids,
-            cloths,
-            rods,
-            fractures,
-            tet_fems,
-            chip_fields,
-            acoustic_cavities,
-            acoustic_bodies,
-            analog_circuits,
-            annotations,
-            dirac_ports,
-            clock_strata,
-            field_wrangle,
-            field_params: [0.0; 8],
-            acoustic_emitters,
-            transport: Default::default(),
-        }
+        spec
     }
 
     /// Deterministic 64-bit FNV-1a content digest of this [`EnvSpec`] for timeline cache keying.
@@ -1844,6 +1829,8 @@ mod tests {
                     freq_hz: None,
                 },
             ],
+            lights: Vec::new(),
+            media_sources: Vec::new(),
             annotations: Vec::new(),
         }));
 
@@ -3145,6 +3132,8 @@ mod tests {
                 },
             ],
             emitters: Vec::new(),
+            lights: Vec::new(),
+            media_sources: Vec::new(),
             annotations: vec![
                 ControlAnnotation {
                     id: "arm_tau".to_owned(),
@@ -3494,5 +3483,109 @@ mod tests {
         assert_ne!(id0, cloned.glint_session.id());
         env_free.reset(1, None).unwrap();
         assert_ne!(id0, env_free.glint_session.id());
+    }
+
+    #[test]
+    fn unified_layer_p_visual_mesh_lights_media_sources_and_annotations_lower_into_env() {
+        use gauge_model::time::FLICKS_PER_SECOND;
+        use gauge_model::world::{
+            AnnotationInterpolation, AnnotationOrigin, AnnotationValue, BezierAnnotationKey,
+            ControlAnnotation, LightDecl, LightKind, MediaSourceDecl, MediaSourceKind,
+        };
+        use std::collections::BTreeMap;
+
+        let mut world = World::metric_y_up();
+        let box_g = gauge_model::GeoGraphSpec::parse_json(
+            r#"{"nodes":[{"id":"b","op":"seed_box","size":[0.6,0.4,0.2],"divs":[1,1,1]}]}"#,
+        )
+        .unwrap();
+        world
+            .add_visual_mesh(
+                "plinth",
+                Se3::from_translation([0.0, 0.2, -1.0]),
+                None,
+                Some(box_g),
+                false,
+            )
+            .add_light(LightDecl {
+                id: "sun".into(),
+                kind: LightKind::Directional,
+                pose: Se3::from_translation([0.0, 6.0, 3.0]),
+                color_rgb: [1.0, 0.9, 0.8],
+                intensity: 2.0,
+                radius_m: None,
+                spot_cone_deg: None,
+                shadow: true,
+                environment_path: None,
+            })
+            .add_light(LightDecl {
+                id: "sky".into(),
+                kind: LightKind::EnvironmentIbl,
+                pose: Se3::IDENTITY,
+                color_rgb: [0.2, 0.3, 0.4],
+                intensity: 0.5,
+                radius_m: None,
+                spot_cone_deg: None,
+                shadow: false,
+                environment_path: None,
+            })
+            .add_media_source(MediaSourceDecl {
+                id: "pa_speaker".into(),
+                kind: MediaSourceKind::AcousticTransducer,
+                media_path: "audio/voice.wav".into(),
+                pose: Se3::from_translation([1.0, 1.2, -0.5]),
+                size_m: [0.3, 0.5],
+                start_flicks: 0,
+                rate_scale: 1.0,
+                gain_db: 0.0,
+            })
+            .annotate(ControlAnnotation {
+                id: "fade".into(),
+                domain: "sun".into(),
+                port: "intensity".into(),
+                t_flicks: 0,
+                duration_flicks: Some(FLICKS_PER_SECOND),
+                value: AnnotationValue::BezierCurve(vec![
+                    BezierAnnotationKey {
+                        t_flicks: 0,
+                        values: vec![0.0],
+                        out_tangent: [0.42, 0.0],
+                        in_tangent: [0.0, 0.0],
+                    },
+                    BezierAnnotationKey {
+                        t_flicks: FLICKS_PER_SECOND,
+                        values: vec![2.0],
+                        out_tangent: [1.0, 1.0],
+                        in_tangent: [0.58, 1.0],
+                    },
+                ]),
+                interpolation: AnnotationInterpolation::Bezier,
+                origin: AnnotationOrigin::UserControl,
+                tags: BTreeMap::new(),
+            })
+            .annotate(ControlAnnotation {
+                id: "tint".into(),
+                domain: "sun".into(),
+                port: "color".into(),
+                t_flicks: 0,
+                duration_flicks: None,
+                value: AnnotationValue::Color([0.9, 0.8, 0.7, 1.0]),
+                interpolation: AnnotationInterpolation::MinimumJerk,
+                origin: AnnotationOrigin::UserControl,
+                tags: BTreeMap::new(),
+            });
+
+        let spec = EnvSpec::from_world("unified_p", &world, 1.0);
+        assert_eq!(spec.props.len(), 1);
+        assert_eq!(spec.props[0].name, "plinth");
+        assert!((spec.light_color[0] - 2.0).abs() < 1e-9);
+        assert!((spec.ambient[2] - 0.2).abs() < 1e-9);
+        assert!(spec.record_foley);
+        assert!(spec.acoustic_emitters.iter().any(|e| e.id == "pa_speaker"));
+
+        // Verify EnvSpec JSON serde roundtrip preserves BezierCurve, Color, Bezier, MinimumJerk.
+        let json = serde_json::to_string(&spec).expect("serialize EnvSpec");
+        let rt: EnvSpec = serde_json::from_str(&json).expect("deserialize EnvSpec");
+        assert_eq!(rt.annotations, spec.annotations);
     }
 }

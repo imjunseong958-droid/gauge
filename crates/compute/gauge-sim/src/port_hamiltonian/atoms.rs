@@ -638,6 +638,12 @@ pub enum EvaluatedAnnotation {
         pose: gauge_geom::lie::Se3,
         body_twist: [f64; 6],
     },
+    /// Discrete boolean gate/switch/visibility value.
+    Bool(bool),
+    /// Discrete symbolic state (material, caption, semantic token).
+    Symbol(String),
+    /// Linear RGBA color `[r, g, b, a]`.
+    Color([f64; 4]),
 }
 
 impl EvaluatedAnnotation {
@@ -647,11 +653,19 @@ impl EvaluatedAnnotation {
             Self::Scalar(v) => *v,
             Self::Vec(vs) => vs.first().copied().unwrap_or(0.0),
             Self::Map(m) => m.values().next().copied().unwrap_or(0.0),
-            Self::Se3 { .. } => 0.0,
+            Self::Se3 { .. } | Self::Symbol(_) => 0.0,
+            Self::Bool(b) => {
+                if *b {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Self::Color(rgba) => rgba[0],
         }
     }
 
-    /// Vector view (allocates for `Scalar` / `Map` values).
+    /// Vector view (allocates for `Scalar` / `Map` / `Color` values).
     pub fn to_vec(&self) -> Vec<f64> {
         match self {
             Self::Scalar(v) => vec![*v],
@@ -666,15 +680,26 @@ impl EvaluatedAnnotation {
                 pose.rot.y,
                 pose.rot.z,
             ],
+            Self::Bool(b) => vec![if *b { 1.0 } else { 0.0 }],
+            Self::Symbol(_) => Vec::new(),
+            Self::Color(rgba) => rgba.to_vec(),
         }
     }
 
-    /// Named parameter lookup (falling back to positional index `idx` on `Vec`/`Scalar`).
+    /// Named parameter lookup (falling back to positional index `idx` on `Vec`/`Scalar`/`Color`).
     pub fn get_field(&self, key: &str, idx: usize) -> Option<f64> {
         match self {
             Self::Map(m) => m.get(key).copied(),
             Self::Vec(vs) => vs.get(idx).copied(),
             Self::Scalar(v) if idx == 0 => Some(*v),
+            Self::Bool(b) if idx == 0 => Some(if *b { 1.0 } else { 0.0 }),
+            Self::Color(rgba) => match key {
+                "r" => Some(rgba[0]),
+                "g" => Some(rgba[1]),
+                "b" => Some(rgba[2]),
+                "a" => Some(rgba[3]),
+                _ => rgba.get(idx).copied(),
+            },
             _ => None,
         }
     }
@@ -708,322 +733,8 @@ pub trait ExergeticPortBox {
     ) -> PortBoxStepOutput;
 }
 
-/// Evaluate a Flicks-indexed [`gauge_spacetime::physics::ControlAnnotation`] over the step interval
-/// `[t_flicks, t_flicks + dt_flicks)` using exact `Impulse` ($\bar{u}=I_k/\Delta t$), `StepZoh`,
-/// `Linear`, Fritsch–Carlson `Pchip`, or Kim–Kim–Shin (1995) `Se3LieSpline` interpolation.
-pub fn evaluate_annotation_at_flicks(
-    ann: &gauge_spacetime::physics::ControlAnnotation,
-    t_flicks: i64,
-    dt_flicks: i64,
-) -> Option<EvaluatedAnnotation> {
-    use gauge_spacetime::physics::{AnnotationInterpolation as Interp, AnnotationValue as Val};
-    use gauge_spacetime::time::FLICKS_PER_SECOND;
-
-    let dt_f = dt_flicks.max(1);
-    let dt_sec = (dt_f as f64) / (FLICKS_PER_SECOND as f64);
-
-    if ann.interpolation == Interp::Impulse {
-        let t_end = t_flicks.saturating_add(dt_f);
-        match &ann.value {
-            Val::Scalar(v) => {
-                return (ann.t_flicks >= t_flicks && ann.t_flicks < t_end)
-                    .then_some(EvaluatedAnnotation::Scalar(*v / dt_sec));
-            }
-            Val::Vec(vs) => {
-                return (ann.t_flicks >= t_flicks && ann.t_flicks < t_end)
-                    .then(|| EvaluatedAnnotation::Vec(vs.iter().map(|&v| v / dt_sec).collect()));
-            }
-            Val::Map(m) => {
-                return (ann.t_flicks >= t_flicks && ann.t_flicks < t_end).then(|| {
-                    EvaluatedAnnotation::Map(
-                        m.iter().map(|(k, &v)| (k.clone(), v / dt_sec)).collect(),
-                    )
-                });
-            }
-            Val::Curve(pts) => {
-                let mut acc: Vec<f64> = Vec::new();
-                let mut hit = false;
-                for (kt, kv) in pts {
-                    if *kt >= t_flicks && *kt < t_end {
-                        hit = true;
-                        if acc.len() < kv.len() {
-                            acc.resize(kv.len(), 0.0);
-                        }
-                        for (dst, &v) in acc.iter_mut().zip(kv) {
-                            *dst += v / dt_sec;
-                        }
-                    }
-                }
-                return hit.then_some(EvaluatedAnnotation::Vec(acc));
-            }
-            Val::Se3Spline(pts) => {
-                for (kt, p) in pts {
-                    if *kt >= t_flicks && *kt < t_end {
-                        return Some(EvaluatedAnnotation::Se3 {
-                            pose: *p,
-                            body_twist: [0.0; 6],
-                        });
-                    }
-                }
-                return None;
-            }
-        }
-    }
-
-    // Active window check for continuous / ZOH annotations.
-    if t_flicks < ann.t_flicks {
-        return None;
-    }
-    if let Some(dur) = ann.duration_flicks
-        && t_flicks > ann.t_flicks.saturating_add(dur)
-    {
-        return None;
-    }
-
-    match &ann.value {
-        Val::Scalar(v) => Some(EvaluatedAnnotation::Scalar(*v)),
-        Val::Vec(vs) => Some(EvaluatedAnnotation::Vec(vs.clone())),
-        Val::Map(m) => Some(EvaluatedAnnotation::Map(m.clone())),
-        Val::Curve(pts) => {
-            if pts.is_empty() {
-                return None;
-            }
-            let vals = eval_curve_at(pts, t_flicks, ann.interpolation);
-            Some(EvaluatedAnnotation::Vec(vals))
-        }
-        Val::Se3Spline(pts) => {
-            if pts.is_empty() {
-                return None;
-            }
-            let (pose, body_twist) = eval_se3_spline_at(pts, t_flicks, dt_f, ann.interpolation);
-            Some(EvaluatedAnnotation::Se3 { pose, body_twist })
-        }
-    }
-}
-
-fn eval_curve_at(
-    pts: &[(i64, Vec<f64>)],
-    t_flicks: i64,
-    interp: gauge_spacetime::physics::AnnotationInterpolation,
-) -> Vec<f64> {
-    use gauge_spacetime::physics::AnnotationInterpolation as Interp;
-
-    if pts.len() == 1 || t_flicks <= pts[0].0 {
-        return pts[0].1.clone();
-    }
-    let last = pts.len() - 1;
-    if t_flicks >= pts[last].0 {
-        return pts[last].1.clone();
-    }
-    let idx = pts
-        .partition_point(|(kt, _)| *kt <= t_flicks)
-        .saturating_sub(1);
-    let k = idx.min(last - 1);
-    if interp == Interp::StepZoh || pts[k + 1].0 <= pts[k].0 {
-        return pts[k].1.clone();
-    }
-    let t0 = pts[k].0 as f64;
-    let t1 = pts[k + 1].0 as f64;
-    let h = t1 - t0;
-    let s = ((t_flicks as f64 - t0) / h).clamp(0.0, 1.0);
-    let dim = pts[k].1.len().max(pts[k + 1].1.len());
-    let get = |i: usize, c: usize| pts[i].1.get(c).copied().unwrap_or(0.0);
-
-    if interp != Interp::Pchip || pts.len() < 2 {
-        return (0..dim)
-            .map(|c| {
-                let y0 = get(k, c);
-                let y1 = get(k + 1, c);
-                y0 + (y1 - y0) * s
-            })
-            .collect();
-    }
-
-    // Fritsch–Carlson (1980) monotonicity-preserving C^1 PCHIP cubic Hermite interpolation.
-    let h00 = (2.0 * s - 3.0) * s * s + 1.0;
-    let h10 = ((s - 2.0) * s + 1.0) * s;
-    let h01 = (-2.0 * s + 3.0) * s * s;
-    let h11 = (s - 1.0) * s * s;
-
-    let sec = |a: usize, b: usize, c: usize| -> (f64, f64) {
-        let dt_raw = pts[b].0 - pts[a].0;
-        if dt_raw <= 0 {
-            return (0.0, 0.0);
-        }
-        let dt = dt_raw as f64;
-        (dt, (get(b, c) - get(a, c)) / dt)
-    };
-
-    let slope_at = |i: usize, c: usize| -> f64 {
-        if i == 0 {
-            let (h0, d0) = sec(0, 1, c);
-            if h0 <= 0.0 || pts.len() == 2 {
-                return d0;
-            }
-            let (h1, d1) = sec(1, 2, c);
-            if h1 <= 0.0 {
-                return d0;
-            }
-            let m = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
-            return clamp_pchip_endpoint(m, d0, d1);
-        }
-        if i == last {
-            let (hm1, dm1) = sec(last - 1, last, c);
-            if hm1 <= 0.0 || pts.len() == 2 {
-                return dm1;
-            }
-            let (hm2, dm2) = sec(last - 2, last - 1, c);
-            if hm2 <= 0.0 {
-                return dm1;
-            }
-            let m = ((2.0 * hm1 + hm2) * dm1 - hm1 * dm2) / (hm1 + hm2);
-            return clamp_pchip_endpoint(m, dm1, dm2);
-        }
-        let (hl, dl) = sec(i - 1, i, c);
-        let (hr, dr) = sec(i, i + 1, c);
-        if hl <= 0.0 || hr <= 0.0 || dl == 0.0 || dr == 0.0 || dl.signum() != dr.signum() {
-            return 0.0;
-        }
-        let w1 = 2.0 * hr + hl;
-        let w2 = hr + 2.0 * hl;
-        (w1 + w2) / (w1 / dl + w2 / dr)
-    };
-
-    (0..dim)
-        .map(|c| {
-            let y0 = get(k, c);
-            let y1 = get(k + 1, c);
-            let m0 = slope_at(k, c);
-            let m1 = slope_at(k + 1, c);
-            h00 * y0 + h10 * h * m0 + h01 * y1 + h11 * h * m1
-        })
-        .collect()
-}
-
-fn clamp_pchip_endpoint(m: f64, d_end: f64, d_adj: f64) -> f64 {
-    if d_end == 0.0 || m.signum() != d_end.signum() {
-        0.0
-    } else if d_end.signum() != d_adj.signum() && m.abs() > 3.0 * d_end.abs() {
-        3.0 * d_end
-    } else {
-        m
-    }
-}
-
-/// Interpolating $C^1$ Kim–Kim–Shin (1995) cumulative cubic Bézier spline on $SE(3)$ with
-/// non-uniform knot-weighted $\mathfrak{se}(3)$ Catmull–Rom tangents and exact body twist
-/// $\mathcal{V} = T^{-1}\dot{T}$.
-fn eval_se3_spline_at(
-    pts: &[(i64, gauge_geom::lie::Se3)],
-    t_flicks: i64,
-    dt_flicks: i64,
-    interp: gauge_spacetime::physics::AnnotationInterpolation,
-) -> (gauge_geom::lie::Se3, [f64; 6]) {
-    use gauge_geom::lie::{Se3, Twist};
-    use gauge_spacetime::physics::AnnotationInterpolation as Interp;
-    use gauge_spacetime::time::FLICKS_PER_SECOND;
-
-    let scale_tw = |t: Twist, s: f64| Twist::new(t.omega.map(|x| x * s), t.v.map(|x| x * s));
-    let add_tw = |a: Twist, b: Twist| {
-        Twist::new(
-            [
-                a.omega[0] + b.omega[0],
-                a.omega[1] + b.omega[1],
-                a.omega[2] + b.omega[2],
-            ],
-            [a.v[0] + b.v[0], a.v[1] + b.v[1], a.v[2] + b.v[2]],
-        )
-    };
-    let last = pts.len() - 1;
-    let seg_vel = |a: usize, b: usize| -> Twist {
-        let dt_raw = pts[b].0 - pts[a].0;
-        if dt_raw <= 0 {
-            return Twist::ZERO;
-        }
-        scale_tw(
-            pts[a].1.inverse().compose(&pts[b].1).log(),
-            1.0 / dt_raw as f64,
-        )
-    };
-    let node_vel = |i: usize| -> Twist {
-        if pts.len() < 2 {
-            return Twist::ZERO;
-        }
-        if i == 0 {
-            return seg_vel(0, 1);
-        }
-        if i == last {
-            return seg_vel(last - 1, last);
-        }
-        let (dt_l, dt_r) = (
-            (pts[i].0 - pts[i - 1].0) as f64,
-            (pts[i + 1].0 - pts[i].0) as f64,
-        );
-        if dt_l <= 0.0 || dt_r <= 0.0 {
-            return Twist::ZERO;
-        }
-        let d = dt_l + dt_r;
-        add_tw(
-            scale_tw(seg_vel(i - 1, i), dt_r / d),
-            scale_tw(seg_vel(i, i + 1), dt_l / d),
-        )
-    };
-
-    let sample_pose = |tau: f64| -> Se3 {
-        if pts.len() == 1 || tau <= pts[0].0 as f64 {
-            return pts[0].1;
-        }
-        if tau >= pts[last].0 as f64 {
-            return pts[last].1;
-        }
-        let mut k = 0usize;
-        while k + 1 < last && (pts[k + 1].0 as f64) <= tau {
-            k += 1;
-        }
-        if interp == Interp::StepZoh || pts[k + 1].0 <= pts[k].0 {
-            return pts[k].1;
-        }
-        let dt_seg = (pts[k + 1].0 - pts[k].0) as f64;
-        let u = ((tau - pts[k].0 as f64) / dt_seg).clamp(0.0, 1.0);
-        let rel = pts[k].1.inverse().compose(&pts[k + 1].1);
-        if interp == Interp::Linear || pts.len() == 2 {
-            return pts[k].1.compose(&Se3::exp(scale_tw(rel.log(), u)));
-        }
-        let alpha1 = scale_tw(node_vel(k), dt_seg / 3.0);
-        let alpha3 = scale_tw(node_vel(k + 1), dt_seg / 3.0);
-        let alpha2 = Se3::exp(scale_tw(alpha1, -1.0))
-            .compose(&rel)
-            .compose(&Se3::exp(scale_tw(alpha3, -1.0)))
-            .log();
-        let (u2, u3) = (u * u, u * u * u);
-        pts[k]
-            .1
-            .compose(&Se3::exp(scale_tw(alpha1, 1.0 - (1.0 - u).powi(3))))
-            .compose(&Se3::exp(scale_tw(alpha2, 3.0 * u2 - 2.0 * u3)))
-            .compose(&Se3::exp(scale_tw(alpha3, u3)))
-    };
-
-    let t_f = t_flicks as f64;
-    let pose = sample_pose(t_f);
-    let h_f = (dt_flicks.max(1) as f64 * 0.25).max(1.0);
-    let xi = if t_f + h_f <= pts[last].0 as f64 {
-        pose.inverse().compose(&sample_pose(t_f + h_f)).log()
-    } else if t_f - h_f >= pts[0].0 as f64 {
-        sample_pose(t_f - h_f).inverse().compose(&pose).log()
-    } else {
-        Twist::ZERO
-    };
-    let inv_dt = 1.0 / (h_f / FLICKS_PER_SECOND as f64).max(1e-12);
-    let body_twist = [
-        xi.omega[0] * inv_dt,
-        xi.omega[1] * inv_dt,
-        xi.omega[2] * inv_dt,
-        xi.v[0] * inv_dt,
-        xi.v[1] * inv_dt,
-        xi.v[2] * inv_dt,
-    ];
-    (pose, body_twist)
-}
+#[cfg(test)]
+use super::{evaluate_annotation_at_flicks, minimum_jerk_ease};
 
 /// Decompose a compiled 0D/1D [`crate::acoustics::AtomicNetwork`] into the universal
 /// Exterior-GENERIC 5-Atom representation `(storages, port_laws, dirac_ports)`.
@@ -2448,5 +2159,107 @@ mod tests {
             .apply_power_conserving(&[0.9, -0.4], &[1.7], &mut fa_x, &mut fb_x)
             .expect("apply transformer");
         assert!(res_x < 1e-14, "transformer power residual {res_x}");
+    }
+
+    #[test]
+    fn extended_annotations_bezier_minimum_jerk_bool_symbol_color() {
+        use gauge_spacetime::physics::{
+            AnnotationInterpolation, AnnotationOrigin, AnnotationValue, BezierAnnotationKey,
+            ControlAnnotation,
+        };
+        use gauge_spacetime::time::FLICKS_PER_SECOND;
+        use std::collections::BTreeMap;
+
+        let dt = FLICKS_PER_SECOND / 60;
+
+        // 1. MinimumJerk exact endpoints, midpoint, and symmetry s(1 - u) = 1 - s(u)
+        assert!((minimum_jerk_ease(0.0) - 0.0).abs() < 1e-15);
+        assert!((minimum_jerk_ease(0.5) - 0.5).abs() < 1e-15);
+        assert!((minimum_jerk_ease(1.0) - 1.0).abs() < 1e-15);
+        for k in 1..10 {
+            let u = k as f64 / 10.0;
+            assert!((minimum_jerk_ease(u) + minimum_jerk_ease(1.0 - u) - 1.0).abs() < 1e-14);
+        }
+
+        // 2. BezierCurve with linear handles equals linear, and ease-in-out is symmetric at 0.5
+        let bez = ControlAnnotation {
+            id: "fade".into(),
+            domain: "sun".into(),
+            port: "intensity".into(),
+            t_flicks: 0,
+            duration_flicks: Some(FLICKS_PER_SECOND),
+            value: AnnotationValue::BezierCurve(vec![
+                BezierAnnotationKey {
+                    t_flicks: 0,
+                    values: vec![0.0, 10.0],
+                    out_tangent: [0.42, 0.0],
+                    in_tangent: [0.0, 0.0],
+                },
+                BezierAnnotationKey {
+                    t_flicks: FLICKS_PER_SECOND,
+                    values: vec![1.0, 20.0],
+                    out_tangent: [1.0, 1.0],
+                    in_tangent: [0.58, 1.0],
+                },
+            ]),
+            interpolation: AnnotationInterpolation::Bezier,
+            origin: AnnotationOrigin::UserControl,
+            tags: BTreeMap::new(),
+        };
+        let mid = evaluate_annotation_at_flicks(&bez, FLICKS_PER_SECOND / 2, dt).unwrap();
+        let mv = mid.to_vec();
+        assert!(
+            (mv[0] - 0.5).abs() < 1e-9,
+            "symmetric ease midpoint: {mv:?}"
+        );
+        assert!((mv[1] - 15.0).abs() < 1e-8);
+
+        // 3. Bool, Symbol, Color evaluation + field access
+        let b_ann = ControlAnnotation {
+            id: "gate".into(),
+            domain: "sun".into(),
+            port: "enabled".into(),
+            t_flicks: 0,
+            duration_flicks: Some(FLICKS_PER_SECOND),
+            value: AnnotationValue::Bool(true),
+            interpolation: AnnotationInterpolation::StepZoh,
+            origin: AnnotationOrigin::UserControl,
+            tags: BTreeMap::new(),
+        };
+        assert_eq!(
+            evaluate_annotation_at_flicks(&b_ann, 0, dt),
+            Some(EvaluatedAnnotation::Bool(true))
+        );
+
+        let s_ann = ControlAnnotation {
+            id: "mat".into(),
+            domain: "stage".into(),
+            port: "material".into(),
+            t_flicks: 0,
+            duration_flicks: None,
+            value: AnnotationValue::Symbol("brushed_steel".into()),
+            interpolation: AnnotationInterpolation::StepZoh,
+            origin: AnnotationOrigin::UserControl,
+            tags: BTreeMap::new(),
+        };
+        assert_eq!(
+            evaluate_annotation_at_flicks(&s_ann, dt, dt),
+            Some(EvaluatedAnnotation::Symbol("brushed_steel".into()))
+        );
+
+        let c_ann = ControlAnnotation {
+            id: "col".into(),
+            domain: "sun".into(),
+            port: "color".into(),
+            t_flicks: 0,
+            duration_flicks: None,
+            value: AnnotationValue::Color([1.0, 0.5, 0.25, 1.0]),
+            interpolation: AnnotationInterpolation::StepZoh,
+            origin: AnnotationOrigin::UserControl,
+            tags: BTreeMap::new(),
+        };
+        let ev_c = evaluate_annotation_at_flicks(&c_ann, 0, dt).unwrap();
+        assert_eq!(ev_c.get_field("g", 1), Some(0.5));
+        assert_eq!(ev_c.get_field("b", 2), Some(0.25));
     }
 }

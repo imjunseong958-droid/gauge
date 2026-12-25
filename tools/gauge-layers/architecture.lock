@@ -75,7 +75,6 @@ crate tools/gauge-layers
 wire apps/gauge -> gauge-collab
 wire apps/gauge -> gauge-engine
 wire apps/gauge -> gauge-generate
-wire apps/gauge -> gauge-interchange
 wire apps/gauge -> gauge-lang
 wire apps/gauge -> gauge-mcp-server
 wire apps/gauge -> gauge-model
@@ -189,8 +188,6 @@ wire gauge-gpu -> gauge-raster
 wire gauge-gpu-cl -> gauge-paths
 wire gauge-interchange -> gauge-color
 wire gauge-interchange -> gauge-geom
-wire gauge-interchange -> gauge-lang dev
-wire gauge-interchange -> gauge-model
 wire gauge-kernel -> gauge-geom
 wire gauge-lang -> gauge-model
 wire gauge-mcp-server -> gauge-compose dev
@@ -294,7 +291,6 @@ wire gauge-tools -> gauge-compose
 wire gauge-tools -> gauge-engine
 wire gauge-tools -> gauge-generate
 wire gauge-tools -> gauge-geom
-wire gauge-tools -> gauge-interchange
 wire gauge-tools -> gauge-kernel
 wire gauge-tools -> gauge-lang
 wire gauge-tools -> gauge-model
@@ -914,7 +910,7 @@ module crates/agent/gauge-runtime/src/crash/native.rs
 module crates/agent/gauge-runtime/src/crash/native.rs::unix
 module crates/agent/gauge-runtime/src/crash/native.rs::windows
 module crates/agent/gauge-runtime/src/ipc.rs lines=2220
-module crates/agent/gauge-runtime/src/kernel.rs lines=2337
+module crates/agent/gauge-runtime/src/kernel.rs lines=2041
 module crates/agent/gauge-runtime/src/lib.rs
 module crates/agent/gauge-runtime/src/logging.rs pub
 module crates/agent/gauge-runtime/src/named_pipe.rs
@@ -963,7 +959,7 @@ module crates/agent/gauge-tools/src/harness/stability.rs
 module crates/agent/gauge-tools/src/harness/surface.rs
 module crates/agent/gauge-tools/src/harness/tools.rs
 module crates/agent/gauge-tools/src/harness/track.rs
-module crates/agent/gauge-tools/src/harness/tx.rs lines=1622
+module crates/agent/gauge-tools/src/harness/tx.rs
 module crates/agent/gauge-tools/src/lib.rs
 module crates/agent/gauge-tools/src/making.rs
 module crates/agent/gauge-tools/src/media_facts.rs
@@ -1242,18 +1238,15 @@ module crates/core/gauge-geom/src/space.rs pub
 module crates/core/gauge-geom/src/vdb.rs pub
 module crates/core/gauge-gmdl/src/lib.rs
 module crates/core/gauge-interchange/src/exr.rs pub
-module crates/core/gauge-interchange/src/fcpxml.rs pub
 module crates/core/gauge-interchange/src/gvdb.rs pub
 module crates/core/gauge-interchange/src/lib.rs
 module crates/core/gauge-interchange/src/mjcf.rs
-module crates/core/gauge-interchange/src/otio.rs pub
-module crates/core/gauge-interchange/src/otio_json.rs pub
 module crates/core/gauge-interchange/src/urdf.rs pub
 module crates/core/gauge-interchange/src/usd.rs pub lines=2209
 module crates/core/gauge-interchange/src/usd_physics.rs
 module crates/core/gauge-lang/src/captions.rs
 module crates/core/gauge-lang/src/diff.rs
-module crates/core/gauge-lang/src/doc.rs lines=2381
+module crates/core/gauge-lang/src/doc.rs lines=2157
 module crates/core/gauge-lang/src/facts.rs
 module crates/core/gauge-lang/src/forward.rs
 module crates/core/gauge-lang/src/forward/tests.rs
@@ -1261,7 +1254,7 @@ module crates/core/gauge-lang/src/legacy.rs pub
 module crates/core/gauge-lang/src/lex.rs
 module crates/core/gauge-lang/src/lib.rs
 module crates/core/gauge-lang/src/making.rs
-module crates/core/gauge-lang/src/preset.rs pub lines=2160
+module crates/core/gauge-lang/src/preset.rs pub lines=2143
 module crates/core/gauge-lang/src/reference.rs
 module crates/core/gauge-lang/src/script.rs
 module crates/core/gauge-lang/src/script/edits.rs
@@ -1289,7 +1282,7 @@ module crates/core/gauge-model/src/lib.rs
 module crates/core/gauge-model/src/making.rs pub
 module crates/core/gauge-model/src/merkle.rs pub
 module crates/core/gauge-model/src/model.rs pub
-module crates/core/gauge-model/src/ops.rs pub lines=1621
+module crates/core/gauge-model/src/ops.rs pub
 module crates/core/gauge-model/src/ops/clip.rs
 module crates/core/gauge-model/src/ops/follow.rs
 module crates/core/gauge-model/src/ops/lookup.rs
@@ -1301,7 +1294,7 @@ module crates/core/gauge-model/src/path.rs
 module crates/core/gauge-model/src/program.rs pub
 module crates/core/gauge-model/src/speed.rs pub
 module crates/core/gauge-model/src/time_map.rs pub
-module crates/core/gauge-model/src/validate.rs pub lines=1921
+module crates/core/gauge-model/src/validate.rs pub lines=1686
 module crates/core/gauge-model/src/value.rs pub
 module crates/core/gauge-model/src/world.rs pub
 module crates/core/gauge-paths/src/canonical.rs
@@ -1326,6 +1319,7 @@ module crates/core/gauge-sidecar/src/lib.rs
 module crates/core/gauge-sidecar/src/run.rs
 module crates/core/gauge-spacetime/src/lib.rs
 module crates/core/gauge-spacetime/src/physics.rs pub
+module crates/core/gauge-spacetime/src/physics/annotations.rs
 module crates/core/gauge-spacetime/src/recent.rs pub
 module crates/core/gauge-spacetime/src/time.rs pub
 module crates/core/gauge-spacetime/src/time_warp.rs pub
@@ -1352,7 +1346,7 @@ module crates/engine/gauge-compose/src/draw/geometry.rs
 module crates/engine/gauge-compose/src/draw/gpu.rs lines=4140
 module crates/engine/gauge-compose/src/draw/heard.rs
 module crates/engine/gauge-compose/src/draw/ids.rs
-module crates/engine/gauge-compose/src/draw/kernel.rs lines=1670
+module crates/engine/gauge-compose/src/draw/kernel.rs lines=1658
 module crates/engine/gauge-compose/src/draw/kernel/transition.rs
 module crates/engine/gauge-compose/src/draw/output.rs
 module crates/engine/gauge-compose/src/draw/output/optical.rs
@@ -1436,7 +1430,7 @@ module crates/engine/gauge-render/src/sections.rs pub
 module crates/engine/gauge-render/src/still.rs pub
 module crates/engine/gauge-solve/src/adjoint_fit.rs pub lines=3092
 module crates/engine/gauge-solve/src/cage_fit.rs pub
-module crates/engine/gauge-solve/src/camera_track.rs pub lines=1676
+module crates/engine/gauge-solve/src/camera_track.rs pub lines=1674
 module crates/engine/gauge-solve/src/eye.rs pub
 module crates/engine/gauge-solve/src/flicker.rs pub
 module crates/engine/gauge-solve/src/follows.rs pub

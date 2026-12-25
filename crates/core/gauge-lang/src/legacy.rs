@@ -320,13 +320,11 @@ fn pose_key(key: &Json) -> Option<PoseKey> {
 
 /// A world as JSON, for a program that reads a document's world through the engine (`world`
 /// of a sequence in `gauge check --view`): `frame`, `clock_strata`, `fps`, `seconds`,
-/// `base_camera`, `auto_lights`, `light_order`, `object_order`, `objects`, and `physics`,
-/// each only where the world says it.
+/// `base_camera`, `auto_lights`, `light_order`, `object_order`, `objects`, `physics`, and
+/// `output`, each where the world says it.
 pub fn world_json(world: &World) -> Json {
     let mut out = Map::new();
-    if world.frame.is_metric_y_up() {
-        out.insert("frame".into(), world.frame.id().into());
-    }
+    out.insert("frame".into(), world.frame.id().into());
     if let Some(strata) = world.clock_strata.as_deref() {
         out.insert("clock_strata".into(), clock_strata_json(strata));
     }
@@ -391,6 +389,9 @@ pub fn world_json(world: &World) -> Json {
     }
     if let Some(physics) = world.physics.as_deref() {
         out.insert("physics".into(), physics_json(physics));
+    }
+    if let Some(output) = world.output.as_deref() {
+        out.insert("output".into(), output_json(output));
     }
     Json::Object(out)
 }
@@ -484,6 +485,58 @@ fn physics_json(phys: &PhysicsSystem) -> Json {
         .collect();
     out.insert("emitters".into(), Json::Array(emitters));
 
+    let lights: Vec<Json> = phys
+        .lights
+        .iter()
+        .map(|l| {
+            let mut m = Map::new();
+            m.insert("id".into(), l.id.as_str().into());
+            m.insert("kind".into(), l.kind.id().into());
+            m.insert("pos".into(), json!(l.pose.trans));
+            m.insert(
+                "q_wxyz".into(),
+                json!([l.pose.rot.w, l.pose.rot.x, l.pose.rot.y, l.pose.rot.z]),
+            );
+            m.insert("color_rgb".into(), json!(l.color_rgb));
+            m.insert("intensity".into(), l.intensity.into());
+            if let Some(r) = l.radius_m {
+                m.insert("radius_m".into(), r.into());
+            }
+            if let Some(deg) = l.spot_cone_deg {
+                m.insert("spot_cone_deg".into(), deg.into());
+            }
+            m.insert("shadow".into(), l.shadow.into());
+            if let Some(env_path) = &l.environment_path {
+                m.insert("environment_path".into(), env_path.as_str().into());
+            }
+            Json::Object(m)
+        })
+        .collect();
+    if !lights.is_empty() {
+        out.insert("lights".into(), Json::Array(lights));
+    }
+
+    let media_sources: Vec<Json> = phys
+        .media_sources
+        .iter()
+        .map(|ms| {
+            json!({
+                "id": ms.id,
+                "kind": ms.kind.id(),
+                "media_path": ms.media_path,
+                "pos": ms.pose.trans,
+                "q_wxyz": [ms.pose.rot.w, ms.pose.rot.x, ms.pose.rot.y, ms.pose.rot.z],
+                "size_m": ms.size_m,
+                "start_flicks": ms.start_flicks,
+                "rate_scale": ms.rate_scale,
+                "gain_db": ms.gain_db,
+            })
+        })
+        .collect();
+    if !media_sources.is_empty() {
+        out.insert("media_sources".into(), Json::Array(media_sources));
+    }
+
     let annotations: Vec<Json> = phys
         .annotations
         .iter()
@@ -516,6 +569,73 @@ fn physics_json(phys: &PhysicsSystem) -> Json {
     out.insert("annotations".into(), Json::Array(annotations));
 
     Json::Object(out)
+}
+
+fn output_json(output: &gauge_model::OutputGraph) -> Json {
+    let cuts: Vec<Json> = output
+        .cuts
+        .iter()
+        .map(|c| {
+            let mut m = Map::new();
+            m.insert("id".into(), c.id.as_str().into());
+            m.insert("observer_id".into(), c.observer_id.as_str().into());
+            m.insert("out_start_flicks".into(), c.out_start_flicks.into());
+            m.insert("duration_flicks".into(), c.duration_flicks.into());
+            m.insert("world_start_flicks".into(), c.world_start_flicks.into());
+            m.insert("time_scale".into(), c.time_scale.into());
+            if let Some(tr) = &c.transition {
+                m.insert("transition".into(), tr.as_str().into());
+            }
+            if c.transition_flicks != 0 {
+                m.insert("transition_flicks".into(), c.transition_flicks.into());
+            }
+            Json::Object(m)
+        })
+        .collect();
+    let op_json = |op: &gauge_model::OutputKernelOp| -> Json {
+        let mut m = Map::new();
+        m.insert("id".into(), op.id.as_str().into());
+        m.insert("kind".into(), op.kind.as_str().into());
+        m.insert("enabled".into(), op.enabled.into());
+        if let Some(a) = &op.asset_path {
+            m.insert("asset_path".into(), a.as_str().into());
+        }
+        if !op.params.is_empty() {
+            m.insert("params".into(), json!(op.params));
+        }
+        Json::Object(m)
+    };
+    let optical_ops: Vec<Json> = output.optical_ops.iter().map(op_json).collect();
+    let audio_ops: Vec<Json> = output.audio_ops.iter().map(op_json).collect();
+    let overlays: Vec<Json> = output
+        .overlays
+        .iter()
+        .map(|ov| {
+            let mut m = Map::new();
+            m.insert("id".into(), ov.id.as_str().into());
+            m.insert("kind".into(), ov.kind.id().into());
+            m.insert("start_flicks".into(), ov.start_flicks.into());
+            m.insert("duration_flicks".into(), ov.duration_flicks.into());
+            m.insert("rect_norm".into(), json!(ov.rect_norm));
+            m.insert("opacity".into(), ov.opacity.into());
+            if let Some(t) = &ov.text {
+                m.insert("text".into(), t.as_str().into());
+            }
+            if let Some(a) = &ov.asset_path {
+                m.insert("asset_path".into(), a.as_str().into());
+            }
+            if !ov.style.is_empty() {
+                m.insert("style".into(), json!(ov.style));
+            }
+            Json::Object(m)
+        })
+        .collect();
+    json!({
+        "cuts": cuts,
+        "optical_ops": optical_ops,
+        "audio_ops": audio_ops,
+        "overlays": overlays,
+    })
 }
 
 fn physics_domain_json(domain: &PhysicsDomainSpec) -> Json {
@@ -856,6 +976,40 @@ fn physics_domain_json(domain: &PhysicsDomainSpec) -> Json {
                     .unwrap_or_else(|_| Json::String(graph_json.clone())),
             );
         }
+        PhysicsDomainSpec::VisualMesh {
+            id,
+            asset_path,
+            geo_graph,
+            pose,
+            scale,
+            is_environment_shell,
+            material_override,
+        } => {
+            m.insert("kind".into(), "visual_mesh".into());
+            m.insert("id".into(), id.as_str().into());
+            m.insert("pos".into(), json!(pose.trans));
+            m.insert(
+                "q_wxyz".into(),
+                json!([pose.rot.w, pose.rot.x, pose.rot.y, pose.rot.z]),
+            );
+            m.insert("scale".into(), json!(scale));
+            m.insert(
+                "is_environment_shell".into(),
+                (*is_environment_shell).into(),
+            );
+            if let Some(asset) = asset_path {
+                m.insert("asset_path".into(), asset.as_str().into());
+            }
+            if let Some(mat) = material_override {
+                m.insert("material_override".into(), mat.as_str().into());
+            }
+            if let Some(g) = geo_graph {
+                m.insert(
+                    "graph".into(),
+                    serde_json::to_value(g).unwrap_or_else(|_| json!({})),
+                );
+            }
+        }
     }
     Json::Object(m)
 }
@@ -1107,6 +1261,8 @@ mod tests {
                 radius: Some(0.1),
                 freq_hz: Some(220.0),
             }],
+            lights: Vec::new(),
+            media_sources: Vec::new(),
             annotations: vec![ControlAnnotation {
                 id: "bow0".into(),
                 domain: "cello".into(),
@@ -1167,10 +1323,11 @@ mod tests {
         assert_eq!(v["physics"]["annotations"][0]["tags"]["phrase"], "A");
         assert_eq!(v["physics"]["annotations"][0]["value"]["kind"], "curve");
 
-        // Legacy default world omits `frame`, `clock_strata`, and `physics`.
-        let legacy = world_json(&World::default());
-        assert!(legacy.get("frame").is_none());
-        assert!(legacy.get("clock_strata").is_none());
-        assert!(legacy.get("physics").is_none());
+        // Canonical default world reports `metric_y_up` frame and omits optional blocks.
+        let default_w = world_json(&World::default());
+        assert_eq!(default_w["frame"], "metric_y_up");
+        assert!(default_w.get("clock_strata").is_none());
+        assert!(default_w.get("physics").is_none());
+        assert!(default_w.get("output").is_none());
     }
 }

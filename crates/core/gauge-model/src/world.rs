@@ -19,12 +19,15 @@
 pub use gauge_spacetime::physics;
 
 pub use physics::{
-    AnnotationInterpolation, AnnotationOrigin, AnnotationTable, AnnotationValue, ColliderDecl,
-    ControlAnnotation, DiracCouplingKind, DiracPortDecl, EmitterDecl, EmitterKind,
-    FluidAdvectionDecl, FluidMultiphaseDecl, FluidTurbulenceDecl, MpmIntegratorDecl,
-    MpmMaterialDecl, MultirateClockStrata, PhysicsDomainSpec, PhysicsSystem, SensorDecl,
-    SensorKind, SpatialFrame,
+    AnnotationInterpolation, AnnotationOrigin, AnnotationTable, AnnotationValue,
+    BezierAnnotationKey, ColliderDecl, ControlAnnotation, DiracCouplingKind, DiracPortDecl,
+    EmitterDecl, EmitterKind, FluidAdvectionDecl, FluidMultiphaseDecl, FluidTurbulenceDecl,
+    LightDecl, LightKind, MediaSourceDecl, MediaSourceKind, MpmIntegratorDecl, MpmMaterialDecl,
+    MultirateClockStrata, PhysicsDomainSpec, PhysicsSystem, SensorDecl, SensorKind, SpatialFrame,
 };
+
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
 
 use crate::clock::ClockMorphism;
 use crate::id::Id;
@@ -153,18 +156,22 @@ impl Clip {
 pub const LEGACY_SHELL_PREFIX: &str = "bg_shell";
 
 /// What a world keeps that its clips do not say, plus canonical Layer-1 spatial frame,
-/// multirate `Flicks` clock strata, and declarative [`PhysicsSystem`].
+/// multirate `Flicks` clock strata, declarative Layer-P [`PhysicsSystem`], and thin functional
+/// Layer-E [`OutputGraph`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct World {
-    /// Coordinate basis and length unit of this world (defaults to legacy Y-down frame heights
-    /// when omitted from `gauge 1` documents; new 4D worlds use [`SpatialFrame::MetricYUp`]).
+    /// Coordinate basis and length unit of this world (defaults to canonical [`SpatialFrame::MetricYUp`]
+    /// in Right-Handed Y-up SI meters; legacy `gauge 1` documents write `frame=legacy_y_down`).
     pub frame: SpatialFrame,
     /// Optional multirate `Flicks` clock strata unifying optical, macro mechanics, acoustic, and
     /// micro chip/EM scheduling on exact integer flick divisors.
     pub clock_strata: Option<Box<MultirateClockStrata>>,
     /// Optional declarative Exterior-GENERIC multi-physics system (domains, Dirac ports, sensors,
-    /// emitters) shared across `CompiledWorldsheet` and `SimEnv`.
+    /// emitters, lights, media sources, annotations) shared across `CompiledWorldsheet` and `SimEnv`.
     pub physics: Option<Box<PhysicsSystem>>,
+    /// Optional thin Layer-E post-observer view and finishing DAG (observer cuts, optical/audio
+    /// finishing kernels, screen-space overlays) with strictly zero feedback into Layer P.
+    pub output: Option<Box<OutputGraph>>,
     /// The world's exact frame rate, where the sequence's rate is not it.
     pub fps: Option<f64>,
     /// The world's exact length in seconds, where its clips' length in frames is not it.
@@ -199,6 +206,12 @@ impl World {
     pub fn physics_mut(&mut self) -> &mut PhysicsSystem {
         self.physics
             .get_or_insert_with(|| Box::new(PhysicsSystem::default()))
+    }
+
+    /// Ensure this world carries a thin Layer-E [`OutputGraph`] and return a mutable reference.
+    pub fn output_mut(&mut self) -> &mut OutputGraph {
+        self.output
+            .get_or_insert_with(|| Box::new(OutputGraph::default()))
     }
 
     /// Register or replace a Layer-P [`PhysicsDomainSpec`] EPHS box by its domain `id`.
@@ -250,6 +263,233 @@ impl World {
             pose,
             graph_json: graph_json.into(),
         })
+    }
+
+    /// Register or replace a Layer-P [`PhysicsDomainSpec::VisualMesh`] geometry/environment domain.
+    pub fn add_visual_mesh(
+        &mut self,
+        id: impl Into<String>,
+        pose: physics::Se3,
+        asset_path: Option<String>,
+        geo_graph: Option<physics::GeoGraphSpec>,
+        is_environment_shell: bool,
+    ) -> &mut Self {
+        self.add_domain(PhysicsDomainSpec::VisualMesh {
+            id: id.into(),
+            asset_path,
+            geo_graph,
+            pose,
+            scale: [1.0, 1.0, 1.0],
+            is_environment_shell,
+            material_override: None,
+        })
+    }
+
+    /// Register or replace a Layer-P physically-based [`LightDecl`] by `id`.
+    pub fn add_light(&mut self, light: LightDecl) -> &mut Self {
+        let lights = &mut self.physics_mut().lights;
+        if let Some(existing) = lights.iter_mut().find(|l| l.id == light.id) {
+            *existing = light;
+        } else {
+            lights.push(light);
+        }
+        self
+    }
+
+    /// Register or replace an in-world Layer-P [`MediaSourceDecl`] by `id`.
+    pub fn add_media_source(&mut self, source: MediaSourceDecl) -> &mut Self {
+        let sources = &mut self.physics_mut().media_sources;
+        if let Some(existing) = sources.iter_mut().find(|s| s.id == source.id) {
+            *existing = source;
+        } else {
+            sources.push(source);
+        }
+        self
+    }
+
+    /// Register or replace a Layer-E [`ObserverCut`] in this world's [`OutputGraph`] by `id`.
+    pub fn add_observer_cut(&mut self, cut: ObserverCut) -> &mut Self {
+        let cuts = &mut self.output_mut().cuts;
+        if let Some(existing) = cuts.iter_mut().find(|c| c.id == cut.id) {
+            *existing = cut;
+        } else {
+            cuts.push(cut);
+        }
+        self
+    }
+
+    /// Register or replace a Layer-E optical finishing kernel [`OutputKernelOp`] by `id`.
+    pub fn add_optical_op(&mut self, op: OutputKernelOp) -> &mut Self {
+        let ops = &mut self.output_mut().optical_ops;
+        if let Some(existing) = ops.iter_mut().find(|o| o.id == op.id) {
+            *existing = op;
+        } else {
+            ops.push(op);
+        }
+        self
+    }
+
+    /// Register or replace a Layer-E audio finishing kernel [`OutputKernelOp`] by `id`.
+    pub fn add_audio_op(&mut self, op: OutputKernelOp) -> &mut Self {
+        let ops = &mut self.output_mut().audio_ops;
+        if let Some(existing) = ops.iter_mut().find(|o| o.id == op.id) {
+            *existing = op;
+        } else {
+            ops.push(op);
+        }
+        self
+    }
+
+    /// Register or replace a Layer-E screen-space [`OutputOverlay`] by `id`.
+    pub fn add_overlay(&mut self, overlay: OutputOverlay) -> &mut Self {
+        let overlays = &mut self.output_mut().overlays;
+        if let Some(existing) = overlays.iter_mut().find(|o| o.id == overlay.id) {
+            *existing = overlay;
+        } else {
+            overlays.push(overlay);
+        }
+        self
+    }
+
+    /// Deterministic domain-separated SHA-256 structural digest over every Layer-P and Layer-E
+    /// field of this [`World`], independent of Rust `Debug` formatting and canonicalizing `-0.0`.
+    pub fn structural_digest(&self) -> [u8; 32] {
+        let mut h = WorldDigest::new(b"gauge.world.structural.v2");
+        h.str(self.frame.id());
+        match &self.clock_strata {
+            Some(s) => {
+                h.u8(1);
+                h.u32(s.optical_hz);
+                h.u32(s.macro_hz);
+                h.u32(s.acoustic_hz);
+                h.opt_u32(s.micro_hz);
+            }
+            None => h.u8(0),
+        }
+        match &self.physics {
+            Some(p) => {
+                h.u8(1);
+                hash_physics_system(&mut h, p);
+            }
+            None => h.u8(0),
+        }
+        match &self.output {
+            Some(o) => {
+                h.u8(1);
+                hash_output_graph(&mut h, o);
+            }
+            None => h.u8(0),
+        }
+        h.opt_f64(self.fps);
+        h.opt_f64(self.seconds);
+        h.usize(self.base_camera.len());
+        for k in &self.base_camera {
+            h.f64(k.t);
+            for v in k.lens() {
+                h.f64(v);
+            }
+        }
+        h.usize(self.auto_lights.len());
+        for l in &self.auto_lights {
+            h.str(l.id.as_str());
+            match &l.said {
+                Some(s) => {
+                    h.u8(1);
+                    h.str(&s.kind);
+                    h.f64_arr(&s.at);
+                    h.str(&s.color);
+                    h.f64(s.intensity);
+                    h.f64(s.shadow);
+                    h.opt_f64(s.size);
+                    h.opt_str(s.image.as_deref());
+                    match &s.sh {
+                        Some(sh) => {
+                            h.u8(1);
+                            h.f64_arr(sh);
+                        }
+                        None => h.u8(0),
+                    }
+                }
+                None => h.u8(0),
+            }
+        }
+        h.usize(self.light_order.len());
+        for id in &self.light_order {
+            h.str(id.as_str());
+        }
+        h.usize(self.object_order.len());
+        for id in &self.object_order {
+            h.str(id.as_str());
+        }
+        h.usize(self.entities.len());
+        for e in &self.entities {
+            h.str(e.id.as_str());
+            match e.retime {
+                Some(r) => {
+                    h.u8(1);
+                    h.f64_arr(&r);
+                }
+                None => h.u8(0),
+            }
+            match &e.parent {
+                None => h.u8(0),
+                Some(None) => h.u8(1),
+                Some(Some(pid)) => {
+                    h.u8(2);
+                    h.str(pid.as_str());
+                }
+            }
+            for opt_v in [e.mid, e.min, e.max] {
+                match opt_v {
+                    Some(v) => {
+                        h.u8(1);
+                        h.f64_arr(&v);
+                    }
+                    None => h.u8(0),
+                }
+            }
+            h.usize(e.base.len());
+            for pk in &e.base {
+                h.f64(pk.t);
+                h.f64_arr(&pk.at);
+                match pk.turn {
+                    Some(t) => {
+                        h.u8(1);
+                        h.f64_arr(&t);
+                    }
+                    None => h.u8(0),
+                }
+                match pk.q {
+                    Some(q) => {
+                        h.u8(1);
+                        h.f64_arr(&q);
+                    }
+                    None => h.u8(0),
+                }
+            }
+            for kv in [&e.has, &e.said] {
+                h.usize(kv.len());
+                for (k, v) in kv {
+                    h.str(k);
+                    match v {
+                        Said::None => h.u8(0),
+                        Said::Bool(b) => {
+                            h.u8(1);
+                            h.bool(*b);
+                        }
+                        Said::Number(n) => {
+                            h.u8(2);
+                            h.f64(*n);
+                        }
+                        Said::Text(t) => {
+                            h.u8(3);
+                            h.str(t);
+                        }
+                    }
+                }
+            }
+        }
+        h.finish()
     }
 
     pub fn entity(&self, id: &str) -> Option<&Entity> {
@@ -445,6 +685,833 @@ pub fn place_in_document([x, y, z]: [f64; 3], aspect: f64) -> [f64; 3] {
     [x / aspect, y, z]
 }
 
+/// One Flicks-indexed observation cut in a Layer-E [`OutputGraph`].
+///
+/// Strictly read-only with respect to Layer P: selects a time window starting at
+/// `world_start_flicks` from an observer (`SensorDecl` camera/mic or world observer `observer_id`)
+/// and maps it into final deliverable output time `[out_start_flicks, out_start_flicks + duration_flicks)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObserverCut {
+    pub id: String,
+    pub observer_id: String,
+    pub out_start_flicks: i64,
+    pub duration_flicks: i64,
+    pub world_start_flicks: i64,
+    pub time_scale: f64,
+    pub transition: Option<String>,
+    pub transition_flicks: i64,
+}
+
+impl ObserverCut {
+    #[inline]
+    pub const fn out_end_flicks(&self) -> i64 {
+        self.out_start_flicks.saturating_add(self.duration_flicks)
+    }
+}
+
+/// Pure functional post-observer optical or audio finishing kernel in a Layer-E [`OutputGraph`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputKernelOp {
+    pub id: String,
+    pub kind: String,
+    pub params: BTreeMap<String, f64>,
+    pub asset_path: Option<String>,
+    pub enabled: bool,
+}
+
+/// Screen-space 2D overlay category in a Layer-E [`OutputGraph`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OverlayKind {
+    #[default]
+    Title,
+    Subtitle,
+    Hud,
+    Graphic,
+    Vector,
+}
+
+impl OverlayKind {
+    pub const ALL: [Self; 5] = [
+        Self::Title,
+        Self::Subtitle,
+        Self::Hud,
+        Self::Graphic,
+        Self::Vector,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Subtitle => "subtitle",
+            Self::Hud => "hud",
+            Self::Graphic => "graphic",
+            Self::Vector => "vector",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.id() == id)
+    }
+}
+
+/// Screen-space 2D overlay (titles, subtitles, HUD, graphics) composited strictly in Layer E.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputOverlay {
+    pub id: String,
+    pub kind: OverlayKind,
+    pub start_flicks: i64,
+    pub duration_flicks: i64,
+    pub text: Option<String>,
+    pub asset_path: Option<String>,
+    /// Normalized screen-space rectangle `[x, y, width, height]`.
+    pub rect_norm: [f64; 4],
+    pub opacity: f64,
+    pub style: BTreeMap<String, String>,
+}
+
+/// Thin Layer-E post-observer view and finishing DAG attached to a [`World`].
+///
+/// Consumes frozen Layer-P sensor observations (`cuts`) and applies pure functional optical/audio
+/// post-kernels (`optical_ops`, `audio_ops`) and screen-space overlays (`overlays`) with strictly
+/// zero feedback into Layer-P state or simulation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OutputGraph {
+    pub cuts: Vec<ObserverCut>,
+    pub optical_ops: Vec<OutputKernelOp>,
+    pub audio_ops: Vec<OutputKernelOp>,
+    pub overlays: Vec<OutputOverlay>,
+}
+
+impl OutputGraph {
+    pub fn is_empty(&self) -> bool {
+        self.cuts.is_empty()
+            && self.optical_ops.is_empty()
+            && self.audio_ops.is_empty()
+            && self.overlays.is_empty()
+    }
+
+    pub fn numbers(&self) -> Vec<f64> {
+        let mut out = Vec::new();
+        for c in &self.cuts {
+            out.push(c.time_scale);
+        }
+        for op in self.optical_ops.iter().chain(&self.audio_ops) {
+            out.extend(op.params.values().copied());
+        }
+        for ov in &self.overlays {
+            out.extend(ov.rect_norm);
+            out.push(ov.opacity);
+        }
+        out
+    }
+
+    pub fn referenced_files(&self) -> impl Iterator<Item = &str> {
+        self.optical_ops
+            .iter()
+            .chain(&self.audio_ops)
+            .filter_map(|op| op.asset_path.as_deref())
+            .chain(
+                self.overlays
+                    .iter()
+                    .filter_map(|ov| ov.asset_path.as_deref()),
+            )
+    }
+
+    /// Validate Layer-E structural invariants (unique IDs, positive durations, non-overlapping cuts).
+    pub fn validate_issues(&self, seq_id: &str) -> Vec<(&'static str, String)> {
+        let mut issues = Vec::new();
+        let mut seen = HashSet::<&str>::new();
+        let mut req = |ok: bool, code: &'static str, msg: String| {
+            if !ok {
+                issues.push((code, msg));
+            }
+        };
+        for c in &self.cuts {
+            req(
+                !c.id.trim().is_empty() && !c.observer_id.trim().is_empty(),
+                "world.output.cut",
+                format!(
+                    "sequence `{seq_id}` output cut `{}` requires non-empty id and observer_id",
+                    c.id
+                ),
+            );
+            req(
+                seen.insert(c.id.as_str()),
+                "world.output.duplicate",
+                format!("sequence `{seq_id}` output graph defines `{}` twice", c.id),
+            );
+            req(
+                c.out_start_flicks >= 0 && c.duration_flicks > 0 && c.world_start_flicks >= 0,
+                "world.output.cut",
+                format!(
+                    "sequence `{seq_id}` output cut `{}` requires non-negative starts and duration_flicks > 0",
+                    c.id
+                ),
+            );
+            req(
+                c.time_scale.is_finite() && c.time_scale != 0.0,
+                "world.output.cut",
+                format!(
+                    "sequence `{seq_id}` output cut `{}` requires finite non-zero time_scale",
+                    c.id
+                ),
+            );
+            req(
+                c.transition_flicks >= 0 && c.transition_flicks <= c.duration_flicks,
+                "world.output.cut",
+                format!(
+                    "sequence `{seq_id}` output cut `{}` transition_flicks must lie in [0, duration_flicks]",
+                    c.id
+                ),
+            );
+        }
+        let mut ordered: Vec<&ObserverCut> = self.cuts.iter().collect();
+        ordered.sort_by_key(|c| (c.out_start_flicks, c.out_end_flicks()));
+        for pair in ordered.windows(2) {
+            req(
+                pair[0].out_end_flicks() <= pair[1].out_start_flicks,
+                "world.output.cut_overlap",
+                format!(
+                    "sequence `{seq_id}` output cuts `{}` and `{}` overlap in output time",
+                    pair[0].id, pair[1].id
+                ),
+            );
+        }
+        for op in self.optical_ops.iter().chain(&self.audio_ops) {
+            req(
+                !op.id.trim().is_empty() && !op.kind.trim().is_empty(),
+                "world.output.op",
+                format!(
+                    "sequence `{seq_id}` output op `{}` requires non-empty id and kind",
+                    op.id
+                ),
+            );
+            req(
+                seen.insert(op.id.as_str()),
+                "world.output.duplicate",
+                format!("sequence `{seq_id}` output graph defines `{}` twice", op.id),
+            );
+        }
+        for ov in &self.overlays {
+            req(
+                !ov.id.trim().is_empty(),
+                "world.output.overlay",
+                format!("sequence `{seq_id}` output overlay requires non-empty id"),
+            );
+            req(
+                seen.insert(ov.id.as_str()),
+                "world.output.duplicate",
+                format!("sequence `{seq_id}` output graph defines `{}` twice", ov.id),
+            );
+            req(
+                ov.start_flicks >= 0 && ov.duration_flicks > 0,
+                "world.output.overlay",
+                format!(
+                    "sequence `{seq_id}` output overlay `{}` requires start_flicks >= 0 and duration_flicks > 0",
+                    ov.id
+                ),
+            );
+            req(
+                ov.opacity.is_finite() && (0.0..=1.0).contains(&ov.opacity),
+                "world.output.overlay",
+                format!(
+                    "sequence `{seq_id}` output overlay `{}` requires opacity in [0, 1]",
+                    ov.id
+                ),
+            );
+            req(
+                ov.rect_norm[2] >= 0.0 && ov.rect_norm[3] >= 0.0,
+                "world.output.overlay",
+                format!(
+                    "sequence `{seq_id}` output overlay `{}` requires non-negative width/height",
+                    ov.id
+                ),
+            );
+        }
+        issues
+    }
+}
+
+struct WorldDigest(Sha256);
+
+impl WorldDigest {
+    fn new(domain: &[u8]) -> Self {
+        let mut h = Sha256::new();
+        h.update(domain);
+        h.update([0u8]);
+        Self(h)
+    }
+
+    fn u8(&mut self, v: u8) {
+        self.0.update([v]);
+    }
+    fn bool(&mut self, v: bool) {
+        self.u8(u8::from(v));
+    }
+    fn u16(&mut self, v: u16) {
+        self.0.update(v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.update(v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.update(v.to_le_bytes());
+    }
+    fn i64(&mut self, v: i64) {
+        self.0.update(v.to_le_bytes());
+    }
+    fn usize(&mut self, v: usize) {
+        self.u64(v as u64);
+    }
+    fn f32(&mut self, v: f32) {
+        let bits = if v == 0.0 {
+            0.0_f32.to_bits()
+        } else {
+            v.to_bits()
+        };
+        self.0.update(bits.to_le_bytes());
+    }
+    fn f64(&mut self, v: f64) {
+        let bits = if v == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            v.to_bits()
+        };
+        self.0.update(bits.to_le_bytes());
+    }
+    fn f64_arr(&mut self, vs: &[f64]) {
+        self.usize(vs.len());
+        for &v in vs {
+            self.f64(v);
+        }
+    }
+    fn str(&mut self, s: &str) {
+        self.usize(s.len());
+        self.0.update(s.as_bytes());
+    }
+    fn opt_str(&mut self, s: Option<&str>) {
+        match s {
+            Some(v) => {
+                self.u8(1);
+                self.str(v);
+            }
+            None => self.u8(0),
+        }
+    }
+    fn opt_u32(&mut self, v: Option<u32>) {
+        match v {
+            Some(x) => {
+                self.u8(1);
+                self.u32(x);
+            }
+            None => self.u8(0),
+        }
+    }
+    fn opt_f64(&mut self, v: Option<f64>) {
+        match v {
+            Some(x) => {
+                self.u8(1);
+                self.f64(x);
+            }
+            None => self.u8(0),
+        }
+    }
+    fn opt_i64(&mut self, v: Option<i64>) {
+        match v {
+            Some(x) => {
+                self.u8(1);
+                self.i64(x);
+            }
+            None => self.u8(0),
+        }
+    }
+    fn se3(&mut self, p: &physics::Se3) {
+        self.f64_arr(&p.trans);
+        self.f64_arr(&[p.rot.w, p.rot.x, p.rot.y, p.rot.z]);
+    }
+    fn finish(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+}
+
+fn hash_physics_system(h: &mut WorldDigest, p: &PhysicsSystem) {
+    h.f64_arr(&p.gravity);
+    h.opt_f64(p.ground_y);
+    h.u32(p.substeps);
+    h.usize(p.domains.len());
+    for d in &p.domains {
+        hash_physics_domain(h, d);
+    }
+    h.usize(p.ports.len());
+    for port in &p.ports {
+        h.str(&port.id);
+        h.str(&port.endpoint_a);
+        h.str(&port.endpoint_b);
+        h.str(port.kind.id());
+        h.f64(port.z0_impedance);
+        h.opt_u32(port.multirate_substeps);
+    }
+    h.usize(p.sensors.len());
+    for s in &p.sensors {
+        h.str(&s.id);
+        h.str(s.kind.id());
+        h.se3(&s.pose);
+        h.opt_str(s.mount_domain.as_deref());
+        h.opt_u32(s.width);
+        h.opt_u32(s.height);
+        h.opt_f64(s.fov_y_deg);
+    }
+    h.usize(p.emitters.len());
+    for e in &p.emitters {
+        h.str(&e.id);
+        h.str(e.kind.id());
+        h.f64_arr(&e.position);
+        h.f64_arr(&e.velocity);
+        h.f64(e.intensity);
+        h.opt_f64(e.radius);
+        h.opt_f64(e.freq_hz);
+    }
+    h.usize(p.lights.len());
+    for l in &p.lights {
+        h.str(&l.id);
+        h.str(l.kind.id());
+        h.se3(&l.pose);
+        h.f64_arr(&l.color_rgb);
+        h.f64(l.intensity);
+        h.opt_f64(l.radius_m);
+        h.opt_f64(l.spot_cone_deg);
+        h.bool(l.shadow);
+        h.opt_str(l.environment_path.as_deref());
+    }
+    h.usize(p.media_sources.len());
+    for ms in &p.media_sources {
+        h.str(&ms.id);
+        h.str(ms.kind.id());
+        h.str(&ms.media_path);
+        h.se3(&ms.pose);
+        h.f64_arr(&ms.size_m);
+        h.i64(ms.start_flicks);
+        h.f64(ms.rate_scale);
+        h.f64(ms.gain_db);
+    }
+    h.usize(p.annotations.len());
+    for ann in &p.annotations {
+        hash_annotation(h, ann);
+    }
+}
+
+fn hash_physics_domain(h: &mut WorldDigest, d: &PhysicsDomainSpec) {
+    match d {
+        PhysicsDomainSpec::RigidBody {
+            id,
+            pose,
+            linear_vel,
+            angular_vel,
+            mass,
+            restitution,
+            friction,
+            collider,
+            color,
+            is_static,
+        } => {
+            h.u8(0);
+            h.str(id);
+            h.se3(pose);
+            h.f64_arr(linear_vel);
+            h.f64_arr(angular_vel);
+            h.f64(*mass);
+            h.f64(*restitution);
+            h.f64(*friction);
+            h.str(&collider.format_spec());
+            for &c in color {
+                h.f32(c);
+            }
+            h.bool(*is_static);
+        }
+        PhysicsDomainSpec::Fracture {
+            id,
+            graph,
+            density,
+            glue_strength,
+            restitution,
+            friction,
+        } => {
+            h.u8(1);
+            h.str(id);
+            h.u64(graph.canonical_hash());
+            h.f64(*density);
+            h.f64(*glue_strength);
+            h.f64(*restitution);
+            h.f64(*friction);
+        }
+        PhysicsDomainSpec::Cloth {
+            id,
+            graph,
+            stretch_stiffness,
+            bending_stiffness,
+            damping,
+            use_ipc,
+            pinned_vertices,
+            area_density,
+            contact_margin,
+            self_collision,
+        } => {
+            h.u8(2);
+            h.str(id);
+            h.u64(graph.canonical_hash());
+            h.f64(*stretch_stiffness);
+            h.f64(*bending_stiffness);
+            h.f64(*damping);
+            h.bool(*use_ipc);
+            h.usize(pinned_vertices.len());
+            for &v in pinned_vertices {
+                h.usize(v);
+            }
+            h.opt_f64(*area_density);
+            h.opt_f64(*contact_margin);
+            h.bool(*self_collision);
+        }
+        PhysicsDomainSpec::TetFem {
+            id,
+            graph,
+            youngs_modulus,
+            poisson_ratio,
+            density,
+            damping,
+            pinned_vertices,
+        } => {
+            h.u8(3);
+            h.str(id);
+            h.u64(graph.canonical_hash());
+            h.f64(*youngs_modulus);
+            h.f64(*poisson_ratio);
+            h.f64(*density);
+            h.opt_f64(*damping);
+            h.usize(pinned_vertices.len());
+            for &v in pinned_vertices {
+                h.usize(v);
+            }
+        }
+        PhysicsDomainSpec::Mpm {
+            id,
+            graph,
+            material,
+            dims,
+            voxel_size,
+            origin,
+            density,
+            field_wrangle,
+            particle_spacing,
+            initial_velocity,
+            integrator,
+            flip_ratio,
+            boundary_friction,
+            cfl,
+        } => {
+            h.u8(4);
+            h.str(id);
+            h.u64(graph.canonical_hash());
+            h.str(&material.format_spec());
+            for &n in dims {
+                h.usize(n);
+            }
+            h.f64(*voxel_size);
+            h.f64_arr(origin);
+            h.f64(*density);
+            h.opt_str(field_wrangle.as_deref());
+            h.opt_f64(*particle_spacing);
+            h.f64_arr(initial_velocity);
+            h.str(&integrator.format_spec());
+            h.f64(*flip_ratio);
+            h.opt_f64(*boundary_friction);
+            h.opt_f64(*cfl);
+        }
+        PhysicsDomainSpec::Fluid {
+            id,
+            dims,
+            voxel_size,
+            origin,
+            buoyancy_beta,
+            vorticity_confinement,
+            field_wrangle,
+            advection,
+            turbulence,
+            open_top,
+            use_mgpcg,
+            density_dissipation,
+            temperature_cooling,
+            multiphase,
+        } => {
+            h.u8(5);
+            h.str(id);
+            for &n in dims {
+                h.usize(n);
+            }
+            h.f64(*voxel_size);
+            h.f64_arr(origin);
+            h.f64(*buoyancy_beta);
+            h.f64(*vorticity_confinement);
+            h.opt_str(field_wrangle.as_deref());
+            h.str(&advection.format_spec());
+            h.str(&turbulence.format_spec());
+            h.bool(*open_top);
+            h.bool(*use_mgpcg);
+            h.opt_f64(*density_dissipation);
+            h.opt_f64(*temperature_cooling);
+            match multiphase {
+                Some(mp) => {
+                    h.u8(1);
+                    h.str(&mp.format_spec());
+                }
+                None => h.u8(0),
+            }
+        }
+        PhysicsDomainSpec::Articulation {
+            id,
+            urdf_xml,
+            base_pose,
+            initial_q,
+            use_hydroelastic,
+            enable_self_collision,
+            hydroelastic_modulus,
+        } => {
+            h.u8(6);
+            h.str(id);
+            h.opt_str(urdf_xml.as_deref());
+            h.se3(base_pose);
+            h.f64_arr(initial_q);
+            h.bool(*use_hydroelastic);
+            h.bool(*enable_self_collision);
+            h.opt_f64(*hydroelastic_modulus);
+        }
+        PhysicsDomainSpec::CosseratRod {
+            id,
+            points,
+            radius,
+            density,
+            stretch_compliance,
+            bend_compliance,
+            twist_compliance,
+            pinned_nodes,
+        } => {
+            h.u8(7);
+            h.str(id);
+            h.usize(points.len());
+            for pt in points {
+                h.f64_arr(pt);
+            }
+            h.f64(*radius);
+            h.f64(*density);
+            h.f64(*stretch_compliance);
+            h.f64(*bend_compliance);
+            h.f64(*twist_compliance);
+            h.usize(pinned_nodes.len());
+            for &n in pinned_nodes {
+                h.usize(n);
+            }
+        }
+        PhysicsDomainSpec::AcousticCavity {
+            id,
+            dims,
+            voxel_size,
+            origin,
+            speed_of_sound,
+            air_density,
+            absorption,
+            material,
+        } => {
+            h.u8(8);
+            h.str(id);
+            for &n in dims {
+                h.usize(n);
+            }
+            h.f64(*voxel_size);
+            h.f64_arr(origin);
+            h.f64(*speed_of_sound);
+            h.f64(*air_density);
+            h.opt_f64(*absorption);
+            h.opt_str(material.as_deref());
+        }
+        PhysicsDomainSpec::ChipCochainField {
+            id,
+            axiom_mask,
+            dims,
+            voxel_size,
+            origin,
+        } => {
+            h.u8(9);
+            h.str(id);
+            h.u16(*axiom_mask);
+            for &n in dims {
+                h.usize(n);
+            }
+            h.f64(*voxel_size);
+            h.f64_arr(origin);
+        }
+        PhysicsDomainSpec::AcousticBody {
+            id,
+            pose,
+            graph_json,
+            material,
+        } => {
+            h.u8(10);
+            h.str(id);
+            h.se3(pose);
+            h.str(graph_json);
+            h.str(material);
+        }
+        PhysicsDomainSpec::AnalogCircuit {
+            id,
+            pose,
+            graph_json,
+        } => {
+            h.u8(11);
+            h.str(id);
+            h.se3(pose);
+            h.str(graph_json);
+        }
+        PhysicsDomainSpec::VisualMesh {
+            id,
+            asset_path,
+            geo_graph,
+            pose,
+            scale,
+            is_environment_shell,
+            material_override,
+        } => {
+            h.u8(12);
+            h.str(id);
+            h.opt_str(asset_path.as_deref());
+            match geo_graph {
+                Some(g) => {
+                    h.u8(1);
+                    h.u64(g.canonical_hash());
+                }
+                None => h.u8(0),
+            }
+            h.se3(pose);
+            h.f64_arr(scale);
+            h.bool(*is_environment_shell);
+            h.opt_str(material_override.as_deref());
+        }
+    }
+}
+
+fn hash_annotation(h: &mut WorldDigest, ann: &ControlAnnotation) {
+    h.str(&ann.id);
+    h.str(&ann.domain);
+    h.str(&ann.port);
+    h.i64(ann.t_flicks);
+    h.opt_i64(ann.duration_flicks);
+    h.str(ann.interpolation.id());
+    h.str(ann.origin.id());
+    match &ann.value {
+        AnnotationValue::Scalar(v) => {
+            h.u8(0);
+            h.f64(*v);
+        }
+        AnnotationValue::Vec(vs) => {
+            h.u8(1);
+            h.f64_arr(vs);
+        }
+        AnnotationValue::Map(m) => {
+            h.u8(2);
+            h.usize(m.len());
+            for (k, v) in m {
+                h.str(k);
+                h.f64(*v);
+            }
+        }
+        AnnotationValue::Curve(pts) => {
+            h.u8(3);
+            h.usize(pts.len());
+            for (t, vs) in pts {
+                h.i64(*t);
+                h.f64_arr(vs);
+            }
+        }
+        AnnotationValue::Se3Spline(pts) => {
+            h.u8(4);
+            h.usize(pts.len());
+            for (t, p) in pts {
+                h.i64(*t);
+                h.se3(p);
+            }
+        }
+        AnnotationValue::Bool(b) => {
+            h.u8(5);
+            h.bool(*b);
+        }
+        AnnotationValue::Symbol(s) => {
+            h.u8(6);
+            h.str(s);
+        }
+        AnnotationValue::Color(rgba) => {
+            h.u8(7);
+            h.f64_arr(rgba);
+        }
+        AnnotationValue::BezierCurve(keys) => {
+            h.u8(8);
+            h.usize(keys.len());
+            for k in keys {
+                h.i64(k.t_flicks);
+                h.f64_arr(&k.values);
+                h.f64_arr(&k.out_tangent);
+                h.f64_arr(&k.in_tangent);
+            }
+        }
+    }
+    h.usize(ann.tags.len());
+    for (k, v) in &ann.tags {
+        h.str(k);
+        h.str(v);
+    }
+}
+
+fn hash_output_graph(h: &mut WorldDigest, o: &OutputGraph) {
+    h.usize(o.cuts.len());
+    for c in &o.cuts {
+        h.str(&c.id);
+        h.str(&c.observer_id);
+        h.i64(c.out_start_flicks);
+        h.i64(c.duration_flicks);
+        h.i64(c.world_start_flicks);
+        h.f64(c.time_scale);
+        h.opt_str(c.transition.as_deref());
+        h.i64(c.transition_flicks);
+    }
+    for ops in [&o.optical_ops, &o.audio_ops] {
+        h.usize(ops.len());
+        for op in ops {
+            h.str(&op.id);
+            h.str(&op.kind);
+            h.usize(op.params.len());
+            for (k, v) in &op.params {
+                h.str(k);
+                h.f64(*v);
+            }
+            h.opt_str(op.asset_path.as_deref());
+            h.bool(op.enabled);
+        }
+    }
+    h.usize(o.overlays.len());
+    for ov in &o.overlays {
+        h.str(&ov.id);
+        h.str(ov.kind.id());
+        h.i64(ov.start_flicks);
+        h.i64(ov.duration_flicks);
+        h.opt_str(ov.text.as_deref());
+        h.opt_str(ov.asset_path.as_deref());
+        h.f64_arr(&ov.rect_norm);
+        h.f64(ov.opacity);
+        h.usize(ov.style.len());
+        for (k, v) in &ov.style {
+            h.str(k);
+            h.str(v);
+        }
+    }
+}
+
 /// Every number a world holds, for a check that each is finite.
 pub(crate) fn numbers(world: &World) -> impl Iterator<Item = f64> + '_ {
     let header = world.fps.into_iter().chain(world.seconds);
@@ -492,11 +1559,17 @@ pub(crate) fn numbers(world: &World) -> impl Iterator<Item = f64> + '_ {
         .as_deref()
         .map(PhysicsSystem::numbers)
         .unwrap_or_default();
+    let output_nums: Vec<f64> = world
+        .output
+        .as_deref()
+        .map(OutputGraph::numbers)
+        .unwrap_or_default();
     header
         .chain(camera)
         .chain(lights)
         .chain(entities)
         .chain(physics_nums)
+        .chain(output_nums)
 }
 
 #[cfg(test)]
@@ -525,6 +1598,34 @@ mod tests {
             .add_acoustic_body("cello", physics::Se3::IDENTITY, "{}", "spruce")
             .add_circuit("ladder", physics::Se3::IDENTITY, "{}")
             .add_acoustic_body("cello", physics::Se3::IDENTITY, "{}", "maple")
+            .add_visual_mesh(
+                "stage",
+                physics::Se3::IDENTITY,
+                Some("assets/stage.glb".into()),
+                None,
+                true,
+            )
+            .add_light(LightDecl {
+                id: "key".into(),
+                kind: LightKind::Directional,
+                pose: physics::Se3::from_translation([0.0, 5.0, 2.0]),
+                color_rgb: [1.0, 0.95, 0.9],
+                intensity: 3.0,
+                radius_m: None,
+                spot_cone_deg: None,
+                shadow: true,
+                environment_path: None,
+            })
+            .add_media_source(MediaSourceDecl {
+                id: "screen".into(),
+                kind: MediaSourceKind::VideoScreen,
+                media_path: "media/plate.mp4".into(),
+                pose: physics::Se3::from_translation([0.0, 1.5, -2.0]),
+                size_m: [3.2, 1.8],
+                start_flicks: 0,
+                rate_scale: 1.0,
+                gain_db: 0.0,
+            })
             .annotate(ControlAnnotation {
                 id: "ann_bow_1".into(),
                 domain: "cello".into(),
@@ -534,10 +1635,10 @@ mod tests {
                 value: AnnotationValue::Scalar(0.4),
                 interpolation: AnnotationInterpolation::StepZoh,
                 origin: AnnotationOrigin::UserControl,
-                tags: std::collections::BTreeMap::new(),
+                tags: BTreeMap::new(),
             });
         let physics = world.physics.as_deref().expect("physics initialized");
-        assert_eq!(physics.domains.len(), 2);
+        assert_eq!(physics.domains.len(), 3);
         assert!(matches!(
             &physics.domains[0],
             PhysicsDomainSpec::AcousticBody { id, material, .. }
@@ -547,7 +1648,85 @@ mod tests {
             &physics.domains[1],
             PhysicsDomainSpec::AnalogCircuit { id, .. } if id == "ladder"
         ));
+        assert!(matches!(
+            &physics.domains[2],
+            PhysicsDomainSpec::VisualMesh { id, is_environment_shell: true, .. } if id == "stage"
+        ));
+        assert_eq!(physics.lights.len(), 1);
+        assert_eq!(physics.media_sources.len(), 1);
         assert_eq!(physics.annotations.len(), 1);
-        assert_eq!(physics.annotations[0].domain, "cello");
+    }
+
+    #[test]
+    fn output_graph_validation_and_structural_digest_determinism() {
+        let mut w1 = World::metric_y_up();
+        w1.add_observer_cut(ObserverCut {
+            id: "cut_a".into(),
+            observer_id: "cam_main".into(),
+            out_start_flicks: 0,
+            duration_flicks: 705_600_000,
+            world_start_flicks: 0,
+            time_scale: 1.0,
+            transition: None,
+            transition_flicks: 0,
+        })
+        .add_observer_cut(ObserverCut {
+            id: "cut_b".into(),
+            observer_id: "cam_side".into(),
+            out_start_flicks: 705_600_000,
+            duration_flicks: 705_600_000,
+            world_start_flicks: 352_800_000,
+            time_scale: 1.0,
+            transition: Some("dissolve".into()),
+            transition_flicks: 11_760_000,
+        })
+        .add_optical_op(OutputKernelOp {
+            id: "grade".into(),
+            kind: "lut_3d".into(),
+            params: BTreeMap::from([("mix".into(), 0.85)]),
+            asset_path: Some("luts/film.cube".into()),
+            enabled: true,
+        })
+        .add_audio_op(OutputKernelOp {
+            id: "master".into(),
+            kind: "lufs_norm".into(),
+            params: BTreeMap::from([("target_lufs".into(), -14.0)]),
+            asset_path: None,
+            enabled: true,
+        })
+        .add_overlay(OutputOverlay {
+            id: "title_1".into(),
+            kind: OverlayKind::Title,
+            start_flicks: 0,
+            duration_flicks: 352_800_000,
+            text: Some("GAUGE".into()),
+            asset_path: None,
+            rect_norm: [0.1, 0.8, 0.8, 0.1],
+            opacity: 1.0,
+            style: BTreeMap::new(),
+        });
+        assert!(w1
+            .output
+            .as_deref()
+            .unwrap()
+            .validate_issues("main")
+            .is_empty());
+
+        let mut w2 = w1.clone();
+        // Canonicalizes -0.0 vs +0.0 identically.
+        w2.fps = Some(-0.0);
+        w1.fps = Some(0.0);
+        assert_eq!(w1.structural_digest(), w2.structural_digest());
+
+        // Perturbing any Layer-E field changes the structural digest.
+        w2.output_mut().optical_ops[0].enabled = false;
+        assert_ne!(w1.structural_digest(), w2.structural_digest());
+
+        // Overlapping cuts are rejected.
+        w2.output_mut().cuts[1].out_start_flicks = 500_000_000;
+        let issues = w2.output.as_deref().unwrap().validate_issues("main");
+        assert!(issues
+            .iter()
+            .any(|(code, _)| *code == "world.output.cut_overlap"));
     }
 }

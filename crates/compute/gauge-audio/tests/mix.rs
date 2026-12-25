@@ -90,15 +90,12 @@ fn sources() -> Arc<dyn Library> {
 }
 
 /// Everything the mixer does, at once: keyframed gain and pan, a crossfade, every effect, a
-/// speed ramp, a reversed clip, a clip at another speed, and a nested sequence whose bus
-/// compresses it, under a program bus that limits.
+/// speed ramp, a reversed clip, a clip at another speed, and a nested sequence with track FX.
 const EVERYTHING: &str = "\
 sequence s1 rate=24 size=64x36 audio=48000
-  bus master_fx
-    fx audio.limiter limit_db=-3 release_ms=80
-  bus verb to=master_fx
+  track A1 audio
     fx audio.reverb size=0.6 mix=0.3
-  track A1 audio bus=verb
+    fx audio.limiter limit_db=-3 release_ms=80
     clip a1 media=a src=0s at=0s dur=2s
       set gain={0f:-12 12f:0:0.42,0,0.58,1 30f:-6:ease} pan={0f:-1 48f:1:ease-in}
       fx audio.eq3 low=4 mid=-2 high=3
@@ -118,11 +115,10 @@ sequence s1 rate=24 size=64x36 audio=48000
       set gain=-3
       fx audio.eq lowcut_hz=120 presence_db=2
 sequence inner rate=24 size=64x36 audio=48000
-  bus squash
+  track B1 audio
     fx audio.compressor threshold_db=-24 ratio=6 attack_ms=2 release_ms=150 makeup_db=6
-  track B1 audio bus=squash
     clip i1 media=c src=0s at=0s dur=3s
-  track B2 audio bus=squash
+  track B2 audio
     clip i2 media=b src=2s at=0.5s dur=2s speed=0.75
 ";
 
@@ -162,15 +158,14 @@ fn a_mix_is_the_same_every_time() {
 }
 
 /// Where nothing holds what it heard (placing, trimming, gain and pan however they move,
-/// crossfades, playing backward, buses' levels, nested sequences), a mix started anywhere, as
+/// crossfades, playing backward, track levels, nested sequences), a mix started anywhere, as
 /// playback starts one where it seeks, is the rest of one started earlier, sample for sample.
 #[test]
 fn a_mix_started_anywhere_is_the_rest_of_one_started_before() {
     let project = project(
         "\
 sequence s1 rate=24 size=64x36 audio=48000
-  bus b gain=-3 pan=0.2
-  track A1 audio bus=b
+  track A1 audio gain=-3 pan=0.2
     clip a1 media=a src=0s at=0s dur=2s
       set gain={0f:-12 12f:0:ease 40f:-6} pan={0f:-1 48f:1:ease-in}
     clip a2 media=b src=1s at=2s dur=2s
@@ -180,8 +175,7 @@ sequence s1 rate=24 size=64x36 audio=48000
     clip n1 seq=inner src=0.5s at=2s dur=2s
       set gain=-2
 sequence inner rate=24 size=64x36 audio=48000
-  bus ib gain=-4
-  track B1 audio bus=ib
+  track B1 audio gain=-4
     clip i1 media=c src=0s at=0s dur=3s
   track B2 audio
     clip i2 media=a src=0s at=1s dur=2s
@@ -216,17 +210,16 @@ fn rms(samples: impl Iterator<Item = f32>) -> f64 {
 }
 
 #[test]
-fn a_linear_bus_mixes_two_clips_as_the_sum_of_each_alone() {
+fn a_linear_mix_of_two_tracks_is_the_sum_of_each_alone() {
     let both = "\
 sequence s1 rate=24 size=64x36 audio=48000
-  bus room gain={0f:-2 48f:1} pan=0.3
+  track A1 audio gain={0f:-2 48f:1} pan=0.3
     fx audio.eq3 low=5 mid=-3 high=2
     fx audio.delay time_ms=90 feedback=0.6 mix=0.5
     fx audio.reverb size=0.8 mix=0.4
-  track A1 audio bus=room
     clip a1 media=a src=0s at=0s dur=3s
       set gain=-4 pan={0f:-0.5 72f:0.5}
-  track A2 audio bus=room
+  track A2 audio
     clip b1 media=b src=0s at=0.5s dur=2s
       fx audio.eq lowcut_hz=150 presence_db=-4
 ";
@@ -250,31 +243,28 @@ sequence s1 rate=24 size=64x36 audio=48000
 }
 
 #[test]
-fn a_compressor_on_a_nested_bus_hears_the_submix() {
-    let nested = |inner: &str| {
-        format!(
-            "sequence s1 rate=24 size=64x36 audio=48000
-  track A1 audio
-    clip n1 seq=inner src=0s at=0s dur=4s
-{inner}"
-        )
-    };
+fn a_compressor_on_a_nested_sequence_clip_hears_the_submix() {
     let compressor =
         "fx audio.compressor threshold_db=-30 ratio=8 attack_ms=1 release_ms=200 makeup_db=0";
-    // Two clips summed on a bus that compresses them.
-    let on_the_bus = nested(&format!(
-        "sequence inner rate=24 size=64x36 audio=48000
-  bus squash
-    {compressor}
-  track B1 audio bus=squash
+    // Two tracks summed in a nested sequence, compressed by the outer clip.
+    let on_the_nested = format!(
+        "sequence s1 rate=24 size=64x36 audio=48000
+  track A1 audio
+    clip n1 seq=inner src=0s at=0s dur=4s
+      {compressor}
+sequence inner rate=24 size=64x36 audio=48000
+  track B1 audio
     clip i1 media=a src=0s at=0s dur=4s
-  track B2 audio bus=squash
+  track B2 audio
     clip i2 media=b src=0s at=0s dur=4s
 "
-    ));
-    // The same compressor on each clip, which is what pushing it down onto them would play.
-    let on_each_clip = nested(&format!(
-        "sequence inner rate=24 size=64x36 audio=48000
+    );
+    // The same compressor on each clip independently.
+    let on_each_clip = format!(
+        "sequence s1 rate=24 size=64x36 audio=48000
+  track A1 audio
+    clip n1 seq=inner src=0s at=0s dur=4s
+sequence inner rate=24 size=64x36 audio=48000
   track B1 audio
     clip i1 media=a src=0s at=0s dur=4s
       {compressor}
@@ -282,28 +272,28 @@ fn a_compressor_on_a_nested_bus_hears_the_submix() {
     clip i2 media=b src=0s at=0s dur=4s
       {compressor}
 "
-    ));
+    );
     // The submix itself as one file, through the compressor.
-    let on_the_sum = nested(&format!(
-        "sequence inner rate=24 size=64x36 audio=48000
-  track B1 audio
+    let on_the_sum = format!(
+        "sequence s1 rate=24 size=64x36 audio=48000
+  track A1 audio
     clip i1 media=c src=0s at=0s dur=4s
       {compressor}
 "
-    ));
+    );
     let (a, b) = (tone(440.0, 0.5), noise(7, 0.8));
     let sum: Vec<f32> = a.iter().zip(&b).map(|(a, b)| a + b).collect();
     let media = library(&[("a", a), ("b", b), ("c", sum)]);
     let frames = 4 * RATE as usize;
-    let bus = program(&project(&on_the_bus)).render(media.clone(), 0, frames);
+    let submix = program(&project(&on_the_nested)).render(media.clone(), 0, frames);
     let each = program(&project(&on_each_clip)).render(media.clone(), 0, frames);
     let summed = program(&project(&on_the_sum)).render(media, 0, frames);
-    let level = rms(bus.iter().copied());
-    let to_sum = rms(bus.iter().zip(&summed).map(|(a, b)| a - b)) / level;
-    let to_each = rms(bus.iter().zip(&each).map(|(a, b)| a - b)) / level;
+    let level = rms(submix.iter().copied());
+    let to_sum = rms(submix.iter().zip(&summed).map(|(a, b)| a - b)) / level;
+    let to_each = rms(submix.iter().zip(&each).map(|(a, b)| a - b)) / level;
     assert!(
         to_sum < 1e-6,
-        "the bus is {to_sum:e} off its submix compressed"
+        "the nested submix is {to_sum:e} off its compressed sum"
     );
     assert!(
         to_each > 0.1,
@@ -484,11 +474,10 @@ sequence s1 rate=24 size=64x36 audio=48000
 }
 
 #[test]
-fn a_track_alone_is_what_it_feeds_its_bus() {
+fn a_track_alone_renders_its_own_stem() {
     let text = "\
 sequence s1 rate=24 size=64x36 audio=48000
-  bus loud gain=12
-  track A1 audio bus=loud
+  track A1 audio
     clip a1 media=a src=0s at=0s dur=2s
       set gain=-6
   track A2 audio
@@ -510,14 +499,10 @@ sequence s1 rate=24 size=64x36 audio=48000
 fn no_sample_leaves_a_limiter_over_its_limit() {
     let text = "\
 sequence s1 rate=24 size=64x36 audio=48000
-  bus top
+  track A1 audio
     fx audio.limiter limit_db=-6 release_ms=50
-  track A1 audio bus=top
     clip a1 media=a src=0s at=0s dur=4s
       set gain=12
-  track A2 audio bus=top
-    clip b1 media=b src=0s at=1s dur=3s
-      set gain=6
 ";
     let mixed = program(&project(text)).render(sources(), 0, 4 * RATE as usize);
     let limit = 10f32.powf(-6.0 / 20.0);
@@ -561,20 +546,18 @@ sequence s1 rate=24 size=64x36 audio=48000
 
 /// A parameter that is not a number (which a document's expressions never give, but a model
 /// made or edited in code can hold) silences the clip whose gain it is, centres the clip whose
-/// pan it is, and leaves an effect in its range; nothing else hears it, not even the filters on
-/// the bus all of them feed.
+/// pan it is, and leaves an effect in its range; nothing else hears it.
 #[test]
 fn a_parameter_that_is_not_a_number_stays_where_it_is() {
-    const BUS: &str = "\
+    const BASE: &str = "\
 sequence s1 rate=24 size=64x36 audio=48000
-  bus b
+  track A1 audio
     fx audio.eq3 low=4 high=-3
     fx audio.compressor threshold_db=-20 ratio=4
-  track A1 audio bus=b
     clip a1 media=a src=0s at=0s dur=3s
 ";
     let three = format!(
-        "{BUS}  track A2 audio bus=b\n    clip a2 media=b src=0s at=0s dur=3s\n  track A3 audio bus=b\n    clip a3 media=c src=0s at=0s dur=3s\n      fx audio.delay time_ms=90 feedback=0.5 mix=0.4\n"
+        "{BASE}  track A2 audio\n    clip a2 media=b src=0s at=0s dur=3s\n  track A3 audio\n    clip a3 media=c src=0s at=0s dur=3s\n      fx audio.delay time_ms=90 feedback=0.5 mix=0.4\n"
     );
     let nan = || Param::Static(Value::Number(f64::NAN));
     let mut odd = project(&three);
@@ -587,7 +570,7 @@ sequence s1 rate=24 size=64x36 audio=48000
     let mixed = program(&odd).render(sources(), 0, 3 * RATE as usize);
     // `a1` in the centre, `a2` silent, `a3`'s delay as short as it goes.
     let expected = program(&project(&format!(
-        "{BUS}  track A3 audio bus=b\n    clip a3 media=c src=0s at=0s dur=3s\n      fx audio.delay time_ms=1 feedback=0.5 mix=0.4\n"
+        "{BASE}  track A3 audio\n    clip a3 media=c src=0s at=0s dur=3s\n      fx audio.delay time_ms=1 feedback=0.5 mix=0.4\n"
     )))
     .render(sources(), 0, 3 * RATE as usize);
     assert!(rms(expected.iter().copied()) > 0.05, "it sounds");
@@ -619,9 +602,8 @@ sequence s1 rate=24 size=64x36 audio=48000
   track A1 audio
     clip n1 seq=inner src=0s at=0s dur=3s speed=-1
 sequence inner rate=24 size=64x36 audio=48000
-  bus squash
+  track B1 audio
     fx audio.compressor threshold_db=-24 ratio=6 attack_ms=2 release_ms=150 makeup_db=6
-  track B1 audio bus=squash
     clip i1 media=b src=0s at=0s dur=3s
 ",
     );
@@ -647,40 +629,36 @@ sequence inner rate=24 size=64x36 audio=48000
     );
 }
 
-/// Parallel routing DAG with asymmetric lookahead latencies (direct path latency 0 + aux bus
-/// carrying `audio.limiter` with non-zero lookahead) must align BOTH paths to the exact same
-/// sample via Leiserson–Saxe longest-path retiming (`DelayFifo` edge slack).
+/// Parallel tracks with asymmetric insert lookahead latencies (direct track latency 0 + second
+/// track carrying `audio.limiter` with non-zero lookahead) must align BOTH tracks to the exact
+/// same sample via track-level lookahead PDC.
 #[test]
-fn parallel_aux_send_dag_aligns_direct_and_delayed_bus_to_exact_sample() {
+fn parallel_tracks_with_lookahead_limiter_align_to_exact_sample() {
     let impulse_sample = 2048usize;
     let total_frames = 8192usize;
     let mut impulse = vec![0.0f32; total_frames * 2];
-    // Below limiter threshold (-1 dBFS ≈ 0.891) so limiter acts as a pure unity-gain lookahead
-    // delay line without altering amplitude.
     impulse[impulse_sample * 2] = 0.25;
     impulse[impulse_sample * 2 + 1] = 0.25;
     let lib = library(&[("a", impulse)]);
 
     let doc = "\
 sequence s1 rate=24 size=64x36 audio=48000
-  bus aux_lim
-    fx audio.limiter limit_db=-1 release_ms=50
   track A1 audio
-    send aux_lim level=0
     clip c1 media=a src=0s at=0s dur=1s
+  track A2 audio
+    fx audio.limiter limit_db=-1 release_ms=50
+    clip c2 media=a src=0s at=0s dur=1s
 ";
     let proj = project(doc);
     let prog = program(&proj);
     let mut mixer = Mixer::new(&prog, lib.clone(), 0);
     assert!(
         mixer.pdc_latency_samples() > 0,
-        "aux bus limiter must report positive lookahead PDC latency"
+        "track limiter must report positive lookahead PDC latency"
     );
     let mut out = vec![0.0f32; total_frames * 2];
     mixer.pull(&mut out);
 
-    // Direct (0.25) + latency-compensated aux_lim (0.25) must constructively sum to 0.50 on
-    // the exact sample `impulse_sample`, with zero smeared twin peak elsewhere.
     let peak_l = out[impulse_sample * 2];
     let peak_r = out[impulse_sample * 2 + 1];
     assert!(
@@ -699,10 +677,10 @@ sequence s1 rate=24 size=64x36 audio=48000
     }
 }
 
-/// Unified Layer-E DAG carrying `tempo`, pre/post aux sends, track insert FX, `audio.atomic`,
-/// and `audio.foley` must be bit-for-bit chunk-size invariant across arbitrary block cuts.
+/// Tracks carrying track insert FX, `audio.atomic`, and `audio.foley` must be bit-for-bit
+/// chunk-size invariant across arbitrary block cuts.
 #[test]
-fn unified_atomic_and_foley_dag_is_chunk_size_invariant() {
+fn unified_atomic_and_foley_tracks_are_chunk_size_invariant() {
     let graph_json = serde_json::to_string(&gauge_audio::atomic::atomic_snare_spec(
         185.0, 1.35, 1.0, 0.25, 5.0,
     ))
@@ -710,18 +688,13 @@ fn unified_atomic_and_foley_dag_is_chunk_size_invariant() {
     let doc = format!(
         "\
 sequence s1 rate=24 size=64x36 audio=48000
-  tempo bpm=120
-  bus master
-    fx audio.limiter limit_db=-2 release_ms=60
-  bus room to=master gain=-3
-    fx audio.reverb size=0.6 mix=0.7
-  track A1 audio bus=master gain=-2 pan=-0.2
+  track A1 audio gain=-2 pan=-0.2
     fx audio.eq3 low=1 mid=0 high=2
-    send room level=-6 pre=true
+    fx audio.limiter limit_db=-2 release_ms=60
     clip a1 gen=audio.atomic@1 at=0s dur=1s
       set graph={graph_json:?}
-  track A2 audio bus=master gain=-3
-    send room level=-9
+  track A2 audio gain=-3
+    fx audio.reverb size=0.6 mix=0.35
     clip f1 gen=audio.foley@1 at=0s dur=1s
       set material=metal scale=0.9
 "
@@ -732,7 +705,7 @@ sequence s1 rate=24 size=64x36 audio=48000
     let whole = prog.render(sources(), 0, frames);
     assert!(
         rms(whole.iter().copied()) > 0.005,
-        "unified Atomic+Foley+Layer-E FX DAG must emit audible stereo signal"
+        "unified Atomic+Foley+track FX must emit audible stereo signal"
     );
     for block in [1usize, 13, 257, 1024] {
         let mut mixer = Mixer::new(&prog, sources(), 0);
@@ -745,20 +718,19 @@ sequence s1 rate=24 size=64x36 audio=48000
         }
         assert_eq!(
             whole, cut,
-            "unified audio DAG diverged at block size {block}"
+            "unified audio mix diverged at block size {block}"
         );
     }
 }
 
 /// Programmable `audio.kernel` (`KernelDomain::Audio`) must evaluate `left`/`right`/`phase`/`p0`
-/// analytically in the streaming DAG and stay bit-for-bit invariant across arbitrary block sizes.
+/// analytically in streaming playback and stay bit-for-bit invariant across arbitrary block sizes.
 #[test]
 fn audio_kernel_effect_matches_analytic_dsp_and_is_chunk_size_invariant() {
     let doc = r#"
 sequence s1 rate=24 size=64x36 audio=48000
-  bus master
+  track A1 audio
     fx audio.kernel code="vec2(left * p0 + 0.25 * sin(phase), right * p0 - 0.25 * sin(phase))" freq=220 p0=0.5 mix=1.0
-  track A1 audio bus=master
     clip f1 gen=audio.foley@1 at=0s dur=1s
       set material=metal scale=0.4
 "#;

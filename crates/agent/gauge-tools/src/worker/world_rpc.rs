@@ -496,6 +496,11 @@ fn extract_world_graph_and_wrangle(
                     return (None, field_wrangle.clone());
                 }
             }
+            PhysicsDomainSpec::VisualMesh { geo_graph, .. } => {
+                if let Some(graph) = geo_graph {
+                    return (serde_json::to_value(graph).ok(), None);
+                }
+            }
             PhysicsDomainSpec::RigidBody { .. }
             | PhysicsDomainSpec::Articulation { .. }
             | PhysicsDomainSpec::CosseratRod { .. }

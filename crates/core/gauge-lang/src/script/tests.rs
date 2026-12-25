@@ -255,24 +255,17 @@ fn batched_multi_line_script_matches_line_by_line_and_attributes_validation_erro
 }
 
 #[test]
-fn phase4_tempo_warp_and_audio_channel_scripts_round_trip() {
+fn phase4_warp_and_audio_track_scripts_round_trip() {
     let project = base();
     let script = concat!(
         "use s1\n",
-        "bus add B1 gain=-2\n",
-        "bus add B2 to=B1\n",
-        "bus fx B2 add audio.kernel@1 code=\"vec2(left, right)\"\n",
-        "bus send B2 set B1 level=-9 pre=true\n",
         "track add A2 audio solo=true gain=-3 pan=0.25\n",
         "track fx A2 add audio.kernel@1 code=\"vec2(left * 0.5, right * 0.5)\"\n",
-        "track send A2 set B1 level=-6 pre=true\n",
-        "tempo points={0:120 8:136}\n",
         "warp knots={0f->0f 24f->12f@smoothstep}\n",
         "warp compose knots={0f->0f 24f->24f} after=0.5\n",
     );
     let ran = run(&project, script);
     let seq = &ran.project.sequences[0];
-    assert!(seq.tempo.is_some());
     assert!(matches!(
         seq.warp,
         Some(gauge_model::TimeWarp::Composed { .. })
@@ -280,8 +273,6 @@ fn phase4_tempo_warp_and_audio_channel_scripts_round_trip() {
     let a2 = seq.track("A2").expect("A2 added");
     assert!(a2.solo);
     assert_eq!(a2.effects.len(), 1);
-    assert_eq!(a2.sends.len(), 1);
-    assert!(a2.sends[0].pre_fader);
 
     let printed = print_ops(&project, Catalog::builtin(), &ran.ops);
     let replayed = run(&project, &printed);

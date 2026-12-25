@@ -42,13 +42,13 @@ pub use merkle::{
     SequenceMerkle, TrackMerkle,
 };
 pub use model::{
-    track_role, Align, AudioInfo, AudioSend, Bus, Clip, ClipAt, Content, Effect, Marker,
-    MarkerColor, Mask, MaskMode, MaskShape, Media, OutlineKey, Params, Project, Retime, Sequence,
-    Synced, TempoPoint, TempoSpec, Track, TrackKind, Transition, VideoInfo, TRACK_ROLES,
+    track_role, Align, AudioInfo, Clip, ClipAt, Content, Effect, Marker, MarkerColor, Mask,
+    MaskMode, MaskShape, Media, OutlineKey, Params, Project, Retime, Sequence, Synced, Track,
+    TrackKind, Transition, VideoInfo, TRACK_ROLES,
 };
 pub use ops::{
-    apply, BusChange, BusFx, ClipChange, Edge, MarkerChange, NewClip, Op, Rejected, Report,
-    SendChange, SendTarget, SequenceChange, Steps, TrackChange, TrackRoleChange,
+    apply, ChannelFx, ClipChange, Edge, MarkerChange, NewClip, Op, Rejected, Report,
+    SequenceChange, Steps, TrackChange, TrackRoleChange,
 };
 pub use path::{parse_moves, parse_path_points, parse_points, MotionPath, PathPoint};
 pub use recent::Recent;
@@ -57,7 +57,10 @@ pub use time::{Rate, Ratio, Time, TimeError};
 pub use time_map::TimeMap;
 pub use time_warp::{Preimage, Stratum, StratumKind, TimeWarp, WarpInterp, WarpKnot};
 pub use validate::validate;
-pub use world::{EntityRole, Physics, World};
+pub use world::{
+    EntityRole, ObserverCut, OutputGraph, OutputKernelOp, OutputOverlay, OverlayKind, Physics,
+    World,
+};
 
 /// The effect that gives a `gen=shape` clip another outline. It draws no pass of its own: the shape
 /// reads it where it draws.

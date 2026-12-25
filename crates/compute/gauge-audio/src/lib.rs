@@ -1,4 +1,4 @@
-//! 48 kHz Layer-E Editorial Audio Mixer, Bus Graph, PDC, Mastering FX & PCM I/O (`gauge-audio`).
+//! 48 kHz Layer-E Editorial Audio Mixer, Mastering FX & PCM I/O (`gauge-audio`).
 //!
 //! All physical acoustics (5-Atom Exterior-GENERIC sound physics, DEC modal compilers,
 //! 3-Band Hybrid Room Acoustics, Flicks-exact Multirate Dirac coupling, and real-body foley)

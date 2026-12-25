@@ -254,10 +254,9 @@ fn a_plan_mixes_what_the_mixer_plans_of_its_document() {
                 media b path=\"/media/b.wav\" rate=24 dur=96f audio=2ch@48000\n";
     let picture_fx = "fx audio.eq3 low=6";
     let bodies = [
-        // Mixed whole, through buses, a crossfade, and a sequence nested twice.
+        // Mixed whole, with track gain, a crossfade, and a sequence nested twice.
         "sequence s1 rate=24 size=160x90 audio=48000\n\
-         \x20 bus mix1 gain=-3\n\
-         \x20 track A1 audio bus=mix1\n\
+         \x20 track A1 audio gain=-3\n\
          \x20   clip a1 media=a src=0f at=0f dur=24f\n\
          \x20   clip a2 media=b src=12f at=24f dur=24f\n\
          \x20   transition t1 from=a1 to=a2 fx=crossfade dur=6f\n\

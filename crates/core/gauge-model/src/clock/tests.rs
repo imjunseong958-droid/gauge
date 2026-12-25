@@ -537,12 +537,10 @@ fn edited() -> Project {
         color: Default::default(),
         start: Time::ZERO,
         metres: None,
-        buses: Vec::new(),
         tracks: vec![track, cameras],
         markers: Vec::new(),
         world: None,
         warp: None,
-        tempo: None,
     });
     project
 }

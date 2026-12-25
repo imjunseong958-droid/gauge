@@ -135,8 +135,6 @@ pub struct Sequence {
     /// How many metres a frame height of its world is ([`Sequence::metres_per_frame_height`]);
     /// none for a sequence that does not say.
     pub metres: Option<f64>,
-    /// Where sound tracks are mixed before the sequence's own mix.
-    pub buses: Vec<Bus>,
     pub tracks: Vec<Track>,
     pub markers: Vec<Marker>,
     /// What the 4D world its clips are keeps beyond what they say ([`crate::world`]); none
@@ -145,187 +143,6 @@ pub struct Sequence {
     /// Optional non-monotone stratified observer-to-world time warp (bullet-time freeze, rewind,
     /// or piecewise speed ramp) authored directly on the sequence.
     pub warp: Option<crate::TimeWarp>,
-    /// Optional musical tempo map (`beat -> Time` / `Flicks`) aligning MIDI clips and beat-synced
-    /// automation onto the sequence's exact integer `Flicks` clock.
-    pub tempo: Option<TempoSpec>,
-}
-
-/// One piecewise-constant tempo point on a musical [`TempoSpec`] (`beat >= 0`, `bpm > 0`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TempoPoint {
-    pub beat: f64,
-    pub bpm: f64,
-}
-
-/// Musical tempo clock on a [`Sequence`], bridging quarter-note beats to exact `Flicks` (`Time`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct TempoSpec {
-    pub points: Vec<TempoPoint>,
-}
-
-impl Default for TempoSpec {
-    fn default() -> Self {
-        Self::constant(120.0)
-    }
-}
-
-impl TempoSpec {
-    pub fn constant(bpm: f64) -> Self {
-        Self {
-            points: vec![TempoPoint {
-                beat: 0.0,
-                bpm: if bpm.is_finite() && bpm > 0.0 {
-                    bpm
-                } else {
-                    120.0
-                },
-            }],
-        }
-    }
-
-    /// Sorted, deduplicated positive tempo points starting at beat 0.
-    pub fn normalized(&self) -> Vec<TempoPoint> {
-        let mut pts: Vec<TempoPoint> = self
-            .points
-            .iter()
-            .copied()
-            .filter(|p| p.beat.is_finite() && p.bpm.is_finite() && p.bpm > 0.0 && p.beat >= 0.0)
-            .collect();
-        pts.sort_by(|a, b| a.beat.total_cmp(&b.beat));
-        let mut dedup: Vec<TempoPoint> = Vec::with_capacity(pts.len().max(1));
-        for pt in pts {
-            if let Some(last) = dedup.last_mut()
-                && (last.beat - pt.beat).abs() <= 1e-12
-            {
-                last.bpm = pt.bpm;
-                continue;
-            }
-            dedup.push(pt);
-        }
-        if dedup.is_empty() {
-            dedup.push(TempoPoint {
-                beat: 0.0,
-                bpm: 120.0,
-            });
-        } else if dedup[0].beat > 0.0 {
-            let first_bpm = dedup[0].bpm;
-            dedup.insert(
-                0,
-                TempoPoint {
-                    beat: 0.0,
-                    bpm: first_bpm,
-                },
-            );
-        }
-        dedup
-    }
-
-    /// Convert a musical beat position into elapsed seconds from sequence start.
-    pub fn beat_to_seconds(&self, beat: f64) -> f64 {
-        if !beat.is_finite() || beat <= 0.0 {
-            return 0.0;
-        }
-        let pts = self.normalized();
-        let mut acc_sec = 0.0;
-        for i in 0..pts.len() {
-            let cur = pts[i];
-            let next_beat = pts.get(i + 1).map_or(f64::INFINITY, |p| p.beat);
-            if beat <= next_beat {
-                acc_sec += (beat - cur.beat) * (60.0 / cur.bpm);
-                return acc_sec;
-            }
-            acc_sec += (next_beat - cur.beat) * (60.0 / cur.bpm);
-        }
-        acc_sec
-    }
-
-    /// Convert a musical beat position into exact `Flicks` (`Time`).
-    pub fn beat_to_time(&self, beat: f64) -> Time {
-        Time::from_seconds(self.beat_to_seconds(beat)).unwrap_or(Time::ZERO)
-    }
-
-    /// Invert elapsed seconds back into musical quarter-note beats.
-    pub fn seconds_to_beat(&self, seconds: f64) -> f64 {
-        if !seconds.is_finite() || seconds <= 0.0 {
-            return 0.0;
-        }
-        let pts = self.normalized();
-        let mut acc_sec = 0.0;
-        for i in 0..pts.len() {
-            let cur = pts[i];
-            if let Some(next) = pts.get(i + 1) {
-                let seg_sec = (next.beat - cur.beat) * (60.0 / cur.bpm);
-                if seconds <= acc_sec + seg_sec {
-                    return cur.beat + (seconds - acc_sec) * (cur.bpm / 60.0);
-                }
-                acc_sec += seg_sec;
-            } else {
-                return cur.beat + (seconds - acc_sec) * (cur.bpm / 60.0);
-            }
-        }
-        0.0
-    }
-
-    /// Invert a `Time` offset into musical quarter-note beats.
-    pub fn time_to_beat(&self, time: Time) -> f64 {
-        self.seconds_to_beat(time.seconds())
-    }
-}
-
-/// Auxiliary send from a sound track or bus into another bus (parallel routing, e.g. reverb/delay).
-#[derive(Clone, Debug, PartialEq)]
-pub struct AudioSend {
-    pub to: Id,
-    /// Send level in dB (`-96..=24`), keyframed from the sequence's start.
-    pub level: Param,
-    /// When true, taps the source signal before its own gain/pan fader.
-    pub pre_fader: bool,
-}
-
-impl AudioSend {
-    pub fn new(to: Id, level_db: f64) -> Self {
-        Self {
-            to,
-            level: Param::Static(Value::Number(level_db)),
-            pre_fader: false,
-        }
-    }
-
-    pub fn pre(to: Id, level_db: f64) -> Self {
-        Self {
-            to,
-            level: Param::Static(Value::Number(level_db)),
-            pre_fader: true,
-        }
-    }
-}
-
-/// Sound tracks mixed together, then through gain, pan, and effects of their own, on to another bus
-/// or the sequence's mix.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Bus {
-    pub id: Id,
-    pub name: Option<String>,
-    /// The bus it feeds; `None` for the sequence's mix.
-    pub to: Option<Id>,
-    /// Parallel auxiliary sends into other buses.
-    pub sends: Vec<AudioSend>,
-    /// Gain and pan (`Catalog::props(Domain::Audio)`), keyframed from the sequence's start.
-    pub params: Params,
-    pub effects: Vec<Effect>,
-}
-
-impl Bus {
-    pub fn new(id: Id) -> Self {
-        Self {
-            id,
-            name: None,
-            to: None,
-            sends: Vec::new(),
-            params: Params::new(),
-            effects: Vec::new(),
-        }
-    }
 }
 
 impl Sequence {
@@ -451,31 +268,6 @@ impl Sequence {
         self.tracks.iter().find(|track| track.id == id)
     }
 
-    pub fn bus(&self, id: &str) -> Option<&Bus> {
-        self.buses.iter().find(|bus| bus.id == id)
-    }
-
-    /// Its buses in topological order — every bus before every bus it feeds via `to` or `sends`.
-    /// Any buses participating in a cycle (which validation refuses) come last.
-    pub fn buses_in_order(&self) -> Vec<&Bus> {
-        let mut order: Vec<&Bus> = Vec::with_capacity(self.buses.len());
-        let mut left: Vec<&Bus> = self.buses.iter().collect();
-        while !left.is_empty() {
-            let (ready, rest): (Vec<&Bus>, Vec<&Bus>) = left.iter().partition(|bus| {
-                !left.iter().any(|other| {
-                    other.to.as_ref() == Some(&bus.id) || other.sends.iter().any(|s| s.to == bus.id)
-                })
-            });
-            if ready.is_empty() {
-                order.extend(rest);
-                break;
-            }
-            order.extend(ready);
-            left = rest;
-        }
-        order
-    }
-
     pub fn marker(&self, id: &str) -> Option<&Marker> {
         self.markers.iter().find(|marker| marker.id == id)
     }
@@ -530,13 +322,9 @@ pub struct Track {
     /// in sync with them. Off, the track holds still unless the edit is on
     /// it. Absent from a document means on.
     pub sync_locked: bool,
-    /// The bus a sound track feeds; `None` for the sequence's mix.
-    pub bus: Option<Id>,
-    /// Parallel auxiliary sends from a sound track into named buses.
-    pub sends: Vec<AudioSend>,
     /// Track-level intrinsic audio properties (`gain`, `pan`), keyframed from sequence start.
     pub params: Params,
-    /// Track-level insert audio effects applied to the sum of the track's clips before sends/bus.
+    /// Track-level insert audio effects applied to the sum of the track's clips.
     pub effects: Vec<Effect>,
     /// Ordered by start and never overlapping.
     pub clips: Vec<Clip>,
@@ -578,8 +366,6 @@ impl Track {
             solo: false,
             role: None,
             sync_locked: true,
-            bus: None,
-            sends: Vec::new(),
             params: Params::new(),
             effects: Vec::new(),
             clips: Vec::new(),
@@ -1527,11 +1313,6 @@ impl Project {
                     {
                         resolve(image);
                     }
-                }
-            }
-            for bus in &mut sequence.buses {
-                for effect in &mut bus.effects {
-                    resolve_fx(effect);
                 }
             }
             for track in &mut sequence.tracks {

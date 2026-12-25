@@ -14,9 +14,10 @@ pub mod time;
 pub mod time_warp;
 
 pub use physics::{
-    AnnotationInterpolation, AnnotationOrigin, AnnotationTable, AnnotationValue, ColliderDecl,
-    ControlAnnotation, DiracCouplingKind, DiracPortDecl, EmitterDecl, EmitterKind,
-    FluidAdvectionDecl, FluidMultiphaseDecl, FluidTurbulenceDecl, GeoGraphSpec, MpmIntegratorDecl,
+    AnnotationInterpolation, AnnotationOrigin, AnnotationTable, AnnotationValue,
+    BezierAnnotationKey, ColliderDecl, ControlAnnotation, DiracCouplingKind, DiracPortDecl,
+    EmitterDecl, EmitterKind, FluidAdvectionDecl, FluidMultiphaseDecl, FluidTurbulenceDecl,
+    GeoGraphSpec, LightDecl, LightKind, MediaSourceDecl, MediaSourceKind, MpmIntegratorDecl,
     MpmMaterialDecl, MultirateClockStrata, PhysicsDomainSpec, PhysicsSystem, Quat, Se3, SensorDecl,
     SensorKind, SpatialFrame,
 };

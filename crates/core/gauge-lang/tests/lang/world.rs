@@ -528,14 +528,15 @@ fn a_split_object_is_the_same_thing_of_the_world_and_a_deleted_one_is_forgotten(
 }
 
 #[test]
-fn metric_y_up_world_and_clock_strata_round_trip_while_legacy_omits_frame() {
+fn metric_y_up_world_is_default_and_legacy_frame_round_trips() {
     let base = read(WORLD);
     let metric = run(
         &base,
         "world set frame=metric_y_up strata=60,240,48000 seconds=4\n  object hero mid=0,1,0",
     );
     let text = printed(&metric);
-    assert!(text.contains("frame=metric_y_up"));
+    // MetricYUp is canonical default so `frame=` is omitted on print.
+    assert!(!text.contains("frame="));
     assert!(text.contains("strata=60,240,48000"));
     let parsed = read(&text);
     assert_eq!(parsed, metric);
@@ -548,9 +549,14 @@ fn metric_y_up_world_and_clock_strata_round_trip_while_legacy_omits_frame() {
             .acoustic_substeps_per_macro(),
         Some(200)
     );
-    // Legacy world without frame= omits frame= on print for exact backward compatibility.
-    let legacy = run(&base, "world set seconds=4\n  object hero mid=0,1,0");
-    assert!(!printed(&legacy).contains("frame="));
+    // Legacy Y-down worlds print `frame=legacy_y_down` explicitly and round-trip losslessly.
+    let legacy = run(
+        &base,
+        "world set frame=legacy_y_down seconds=4\n  object hero mid=0,1,0",
+    );
+    let legacy_text = printed(&legacy);
+    assert!(legacy_text.contains("frame=legacy_y_down"));
+    assert_eq!(read(&legacy_text), legacy);
 }
 
 #[test]
@@ -668,6 +674,8 @@ fn physics_system_round_trips_losslessly_in_gauge_document() {
             radius: None,
             freq_hz: Some(220.0),
         }],
+        lights: Vec::new(),
+        media_sources: Vec::new(),
         annotations: Vec::new(),
     }));
     project.sequences[0].world = Some(w);
@@ -941,4 +949,154 @@ sequence s1 rate=24 size=160x90 audio=48000
     assert!(text.contains("annotate a_cam domain=cam0 port=se3_pose t=0 dur=705600000 interp=se3_lie_spline origin=auto_recorded_event"));
     let parsed = read(&text);
     assert_eq!(parsed, project);
+}
+
+#[test]
+fn unified_layer_p_and_layer_e_output_graph_round_trip() {
+    use gauge_model::world::physics::Se3;
+    use gauge_model::world::{
+        AnnotationInterpolation, AnnotationOrigin, AnnotationValue, BezierAnnotationKey,
+        ControlAnnotation, LightDecl, LightKind, MediaSourceDecl, MediaSourceKind,
+    };
+    use gauge_model::{ObserverCut, OutputKernelOp, OutputOverlay, OverlayKind};
+    use std::collections::BTreeMap;
+
+    let mut project = read(WORLD);
+    let mut w = gauge_model::World::metric_y_up();
+    w.add_visual_mesh(
+        "stage",
+        Se3::from_translation([0.0, 0.0, -2.0]),
+        Some("assets/stage.glb".into()),
+        None,
+        true,
+    )
+    .add_light(LightDecl {
+        id: "sun".into(),
+        kind: LightKind::Directional,
+        pose: Se3::from_translation([1.0, 6.0, 2.0]),
+        color_rgb: [1.0, 0.96, 0.9],
+        intensity: 3.2,
+        radius_m: Some(0.25),
+        spot_cone_deg: None,
+        shadow: true,
+        environment_path: None,
+    })
+    .add_media_source(MediaSourceDecl {
+        id: "screen0".into(),
+        kind: MediaSourceKind::VideoScreen,
+        media_path: "media/clip.mp4".into(),
+        pose: Se3::from_translation([0.0, 1.5, -3.0]),
+        size_m: [3.2, 1.8],
+        start_flicks: 705_600_000,
+        rate_scale: 1.0,
+        gain_db: -3.0,
+    })
+    .annotate(ControlAnnotation {
+        id: "fade".into(),
+        domain: "sun".into(),
+        port: "intensity".into(),
+        t_flicks: 0,
+        duration_flicks: Some(705_600_000),
+        value: AnnotationValue::BezierCurve(vec![
+            BezierAnnotationKey {
+                t_flicks: 0,
+                values: vec![0.0],
+                out_tangent: [0.42, 0.0],
+                in_tangent: [0.0, 0.0],
+            },
+            BezierAnnotationKey {
+                t_flicks: 705_600_000,
+                values: vec![1.0],
+                out_tangent: [1.0, 1.0],
+                in_tangent: [0.58, 1.0],
+            },
+        ]),
+        interpolation: AnnotationInterpolation::Bezier,
+        origin: AnnotationOrigin::UserControl,
+        tags: BTreeMap::new(),
+    })
+    .annotate(ControlAnnotation {
+        id: "gate".into(),
+        domain: "sun".into(),
+        port: "enabled".into(),
+        t_flicks: 0,
+        duration_flicks: None,
+        value: AnnotationValue::Bool(true),
+        interpolation: AnnotationInterpolation::StepZoh,
+        origin: AnnotationOrigin::UserControl,
+        tags: BTreeMap::new(),
+    })
+    .annotate(ControlAnnotation {
+        id: "mat".into(),
+        domain: "stage".into(),
+        port: "material".into(),
+        t_flicks: 0,
+        duration_flicks: None,
+        value: AnnotationValue::Symbol("obsidian".into()),
+        interpolation: AnnotationInterpolation::StepZoh,
+        origin: AnnotationOrigin::UserControl,
+        tags: BTreeMap::new(),
+    })
+    .annotate(ControlAnnotation {
+        id: "tint".into(),
+        domain: "sun".into(),
+        port: "color".into(),
+        t_flicks: 0,
+        duration_flicks: Some(705_600_000),
+        value: AnnotationValue::Color([1.0, 0.8, 0.6, 1.0]),
+        interpolation: AnnotationInterpolation::MinimumJerk,
+        origin: AnnotationOrigin::UserControl,
+        tags: BTreeMap::new(),
+    })
+    .add_observer_cut(ObserverCut {
+        id: "cut0".into(),
+        observer_id: "cam0".into(),
+        out_start_flicks: 0,
+        duration_flicks: 705_600_000,
+        world_start_flicks: 0,
+        time_scale: 1.0,
+        transition: Some("dissolve".into()),
+        transition_flicks: 11_760_000,
+    })
+    .add_optical_op(OutputKernelOp {
+        id: "lut0".into(),
+        kind: "lut_3d".into(),
+        params: BTreeMap::from([("mix".into(), 0.75)]),
+        asset_path: Some("luts/cinema.cube".into()),
+        enabled: true,
+    })
+    .add_audio_op(OutputKernelOp {
+        id: "norm0".into(),
+        kind: "lufs_norm".into(),
+        params: BTreeMap::from([("target".into(), -14.0)]),
+        asset_path: None,
+        enabled: false,
+    })
+    .add_overlay(OutputOverlay {
+        id: "ov0".into(),
+        kind: OverlayKind::Title,
+        start_flicks: 0,
+        duration_flicks: 352_800_000,
+        text: Some("UNIFIED".into()),
+        asset_path: None,
+        rect_norm: [0.1, 0.8, 0.8, 0.1],
+        opacity: 0.9,
+        style: BTreeMap::from([("font".into(), "Inter".into())]),
+    });
+
+    project.sequences[0].world = Some(w);
+    let text = printed(&project);
+    assert!(text.contains("visual_mesh stage"));
+    assert!(text.contains("light sun kind=directional"));
+    assert!(text.contains("media_source screen0 kind=video_screen"));
+    assert!(text.contains("interp=bezier"));
+    assert!(text.contains("interp=minimum_jerk"));
+    assert!(text.contains("  output\n"));
+    assert!(text.contains("cut cut0 observer=cam0"));
+    assert!(text.contains("optical_op lut0 kind=lut_3d"));
+    assert!(text.contains("audio_op norm0 kind=lufs_norm enabled=false"));
+    assert!(text.contains("overlay ov0 kind=title"));
+    let parsed = read(&text);
+    assert_eq!(parsed, project);
+    assert_eq!(printed(&parsed), text);
 }

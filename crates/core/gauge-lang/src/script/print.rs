@@ -8,9 +8,9 @@ use crate::doc::{
 use crate::making::print_step;
 use crate::text::{number, print_fx_ref, print_speed, quote, Clock};
 use gauge_model::{
-    apply, Align, Bus, BusChange, BusFx, Catalog, ClipChange, Content, Domain, Edge, Effect, Id,
-    MarkerChange, MarkerColor, Mask, MaskMode, MaskShape, Media, NewClip, Op, Param, Params,
-    Project, Rate, SequenceChange, Steps, Time, TrackChange, TrackKind, TrackRoleChange,
+    apply, Align, Catalog, ChannelFx, ClipChange, Content, Edge, Effect, Id, MarkerChange,
+    MarkerColor, Mask, MaskMode, MaskShape, Media, NewClip, Op, Param, Params, Project, Rate,
+    SequenceChange, Steps, Time, TrackChange, TrackKind, TrackRoleChange,
 };
 use std::fmt::Write as _;
 
@@ -61,13 +61,10 @@ pub fn print_ops(project: &Project, catalog: &Catalog, ops: &[Op]) -> String {
 /// The sequence an operation acts in through the script's `use` context.
 fn context_of(op: &Op) -> Option<&Id> {
     match op {
-        Op::SetSequence { sequence, change } if change.tempo.is_some() || change.warp.is_some() => {
-            Some(sequence)
-        }
+        Op::SetSequence { sequence, change } if change.warp.is_some() => Some(sequence),
         Op::AddTrack { sequence, .. }
         | Op::SetTrack { sequence, .. }
         | Op::TrackFx { sequence, .. }
-        | Op::SetSend { sequence, .. }
         | Op::SetTrackRole { sequence, .. }
         | Op::RemoveTrack { sequence, .. }
         | Op::Insert { sequence, .. }
@@ -75,10 +72,6 @@ fn context_of(op: &Op) -> Option<&Id> {
         | Op::Lift { sequence, .. }
         | Op::Extract { sequence, .. }
         | Op::Blade { sequence, .. }
-        | Op::AddBus { sequence, .. }
-        | Op::SetBus { sequence, .. }
-        | Op::RemoveBus { sequence, .. }
-        | Op::BusFx { sequence, .. }
         | Op::AddMarker { sequence, .. }
         | Op::SetWorld { sequence, .. } => Some(sequence),
         _ => None,
@@ -141,28 +134,11 @@ fn op_line(project: &Project, steps: Option<&Steps<'_>>, catalog: &Catalog, op: 
             kind,
             index,
         } => add_track_line(project, sequence, id, kind, index),
-        Op::AddBus { sequence, bus } => add_bus_line(project, catalog, sequence, bus),
-        Op::SetBus {
-            sequence,
-            bus,
-            change,
-        } => set_bus_line(project, sequence, bus, change),
-        Op::RemoveBus { bus, .. } => format!("bus remove {bus}"),
-        Op::BusFx {
-            sequence,
-            bus,
-            change,
-        } => channel_fx_line(project, catalog, sequence, "bus", bus, change),
         Op::TrackFx {
             sequence,
             track,
             change,
-        } => channel_fx_line(project, catalog, sequence, "track", track, change),
-        Op::SetSend {
-            sequence,
-            target,
-            change,
-        } => set_send_line(project, sequence, target, change),
+        } => track_fx_line(project, catalog, sequence, track, change),
         Op::SetTrack {
             sequence,
             track,
@@ -359,7 +335,7 @@ fn add_media_line(media: &Media) -> String {
     text
 }
 
-/// `sequence set …`, plus `tempo …` and `warp …` lines when set.
+/// `sequence set …`, plus `warp …` lines when set.
 fn set_sequence_line(project: &Project, sequence: &Id, change: &SequenceChange) -> String {
     let mut lines: Vec<String> = Vec::new();
     let has_head = change.name.is_some()
@@ -369,7 +345,7 @@ fn set_sequence_line(project: &Project, sequence: &Id, change: &SequenceChange) 
         || change.color.is_some()
         || change.start.is_some()
         || change.metres.is_some();
-    if has_head || (change.tempo.is_none() && change.warp.is_none()) {
+    if has_head || change.warp.is_none() {
         let mut text = format!("sequence set {sequence}");
         if let Some(name) = &change.name {
             write!(text, " name={}", quote(name)).expect("writing to a String cannot fail");
@@ -404,12 +380,6 @@ fn set_sequence_line(project: &Project, sequence: &Id, change: &SequenceChange) 
                 .expect("writing to a String cannot fail");
         }
         lines.push(text);
-    }
-    if let Some(tempo) = &change.tempo {
-        match tempo {
-            Some(spec) => lines.push(crate::doc::print_tempo_command(spec)),
-            None => lines.push("tempo remove".to_owned()),
-        }
     }
     if let Some(warp) = &change.warp {
         match warp {
@@ -453,69 +423,19 @@ fn add_track_line(
     text
 }
 
-/// `bus add …`.
-fn add_bus_line(project: &Project, catalog: &Catalog, sequence: &Id, bus: &Bus) -> String {
-    let rate = sequence_clock(project, sequence).unwrap_or(FALLBACK).rate;
-    let mut text = format!("bus add {}", bus.id);
-    if let Some(name) = &bus.name {
-        write!(text, " name={}", quote(name)).expect("writing to a String cannot fail");
-    }
-    if let Some(to) = &bus.to {
-        write!(text, " to={to}").expect("writing to a String cannot fail");
-    }
-    text.push_str(&params_text(
-        &bus.params,
-        catalog.props(Domain::Audio),
-        rate,
-    ));
-    text
-}
-
-/// `bus set …`.
-fn set_bus_line(project: &Project, sequence: &Id, bus: &Id, change: &BusChange) -> String {
-    let rate = sequence_clock(project, sequence).unwrap_or(FALLBACK).rate;
-    let mut text = format!("bus set {bus}");
-    if let Some(name) = &change.name {
-        write!(text, " name={}", quote(name.as_deref().unwrap_or_default()))
-            .expect("writing to a String cannot fail");
-    }
-    match &change.to {
-        Some(Some(to)) => write!(text, " to={to}").expect("writing to a String cannot fail"),
-        Some(None) => text.push_str(" to=\"\""),
-        None => {}
-    }
-    let resets: Vec<&str> = change
-        .params
-        .iter()
-        .filter(|(_, value)| value.is_none())
-        .map(|(name, _)| name.as_str())
-        .collect();
-    if !resets.is_empty() {
-        write!(text, " reset={}", resets.join(",")).expect("writing to a String cannot fail");
-    }
-    for (name, value) in &change.params {
-        if let Some(value) = value {
-            write!(text, " {name}={}", crate::text::print_param(value, rate))
-                .expect("writing to a String cannot fail");
-        }
-    }
-    text
-}
-
-/// `<bus|track> fx <id> add|set|remove …`.
-fn channel_fx_line(
+/// `track fx <id> add|set|remove …`.
+fn track_fx_line(
     project: &Project,
     catalog: &Catalog,
     sequence: &Id,
-    kind_word: &str,
-    owner: &Id,
-    change: &BusFx,
+    track: &Id,
+    change: &ChannelFx,
 ) -> String {
     let rate = sequence_clock(project, sequence).unwrap_or(FALLBACK).rate;
     match change {
-        gauge_model::BusFx::Add { effect, index } => {
+        ChannelFx::Add { effect, index } => {
             let mut text = format!(
-                "{kind_word} fx {owner} add {}",
+                "track fx {track} add {}",
                 print_fx_ref(&effect.fx, effect.version)
             );
             if let Some(index) = index {
@@ -529,12 +449,12 @@ fn channel_fx_line(
             }
             text
         }
-        gauge_model::BusFx::Set {
+        ChannelFx::Set {
             index,
             enabled,
             params,
         } => {
-            let mut text = format!("{kind_word} fx {owner} set {}", index + 1);
+            let mut text = format!("track fx {track} set {}", index + 1);
             if let Some(enabled) = enabled {
                 write!(text, " enabled={enabled}").expect("writing to a String cannot fail");
             }
@@ -555,38 +475,7 @@ fn channel_fx_line(
             }
             text
         }
-        gauge_model::BusFx::Remove { index } => {
-            format!("{kind_word} fx {owner} remove {}", index + 1)
-        }
-    }
-}
-
-/// `<bus|track> send <id> set|remove|clear …`.
-fn set_send_line(
-    project: &Project,
-    sequence: &Id,
-    target: &gauge_model::SendTarget,
-    change: &gauge_model::SendChange,
-) -> String {
-    let rate = sequence_clock(project, sequence).unwrap_or(FALLBACK).rate;
-    let (kind_word, owner) = match target {
-        gauge_model::SendTarget::Track(id) => ("track", id),
-        gauge_model::SendTarget::Bus(id) => ("bus", id),
-    };
-    match change {
-        gauge_model::SendChange::Set(send) => {
-            let mut text = format!(
-                "{kind_word} send {owner} set {} level={}",
-                send.to,
-                crate::text::print_param(&send.level, rate)
-            );
-            if send.pre_fader {
-                text.push_str(" pre=true");
-            }
-            text
-        }
-        gauge_model::SendChange::Remove(to) => format!("{kind_word} send {owner} remove {to}"),
-        gauge_model::SendChange::Clear => format!("{kind_word} send {owner} clear"),
+        ChannelFx::Remove { index } => format!("track fx {track} remove {}", index + 1),
     }
 }
 
@@ -594,11 +483,6 @@ fn set_send_line(
 fn set_track_line(project: &Project, sequence: &Id, track: &Id, change: &TrackChange) -> String {
     let rate = sequence_clock(project, sequence).unwrap_or(FALLBACK).rate;
     let mut text = format!("track set {track}");
-    match &change.bus {
-        Some(Some(bus)) => write!(text, " bus={bus}").expect("writing to a String cannot fail"),
-        Some(None) => text.push_str(" bus=\"\""),
-        None => {}
-    }
     if let Some(name) = &change.name {
         write!(text, " name={}", quote(name.as_deref().unwrap_or_default()))
             .expect("writing to a String cannot fail");

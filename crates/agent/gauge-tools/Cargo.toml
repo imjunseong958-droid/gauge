@@ -16,8 +16,6 @@ gauge-engine = { path = "../../engine/gauge-engine", default-features = false }
 # What reaches the person's models: the providers of their generation.json.
 gauge-generate = { path = "../gauge-generate" }
 gauge-geom = { path = "../../core/gauge-geom" }
-# The timeline files `render` hands another editor.
-gauge-interchange = { path = "../../core/gauge-interchange" }
 gauge-kernel = { path = "../../compute/gauge-kernel" }
 gauge-lang = { path = "../../core/gauge-lang" }
 gauge-model = { path = "../../core/gauge-model" }

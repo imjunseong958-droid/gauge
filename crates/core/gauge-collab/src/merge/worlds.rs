@@ -178,6 +178,13 @@ fn merge_world(
             &theirs.physics,
             clashes,
         ),
+        output: pick(
+            "output",
+            &base.output,
+            &ours.output,
+            &theirs.output,
+            clashes,
+        ),
         fps: pick("fps", &base.fps, &ours.fps, &theirs.fps, clashes),
         seconds: pick(
             "seconds",

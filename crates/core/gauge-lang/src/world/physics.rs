@@ -4,10 +4,11 @@ use super::{name, numbers, places, read_number, read_numbers, Step};
 use crate::text::{number, quote, Fields};
 use gauge_model::world::physics::{GeoGraphSpec, Quat, Se3};
 use gauge_model::world::{
-    AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ColliderDecl, ControlAnnotation,
-    DiracCouplingKind, DiracPortDecl, EmitterDecl, EmitterKind, FluidAdvectionDecl,
-    FluidMultiphaseDecl, FluidTurbulenceDecl, MpmIntegratorDecl, MpmMaterialDecl,
-    PhysicsDomainSpec as D, PhysicsSystem, SensorDecl, SensorKind,
+    AnnotationInterpolation, AnnotationOrigin, AnnotationValue, BezierAnnotationKey, ColliderDecl,
+    ControlAnnotation, DiracCouplingKind, DiracPortDecl, EmitterDecl, EmitterKind,
+    FluidAdvectionDecl, FluidMultiphaseDecl, FluidTurbulenceDecl, LightDecl, LightKind,
+    MediaSourceDecl, MediaSourceKind, MpmIntegratorDecl, MpmMaterialDecl, PhysicsDomainSpec as D,
+    PhysicsSystem, SensorDecl, SensorKind,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -402,6 +403,33 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
                     quote(graph_json)
                 );
             }
+            D::VisualMesh {
+                id,
+                asset_path,
+                geo_graph,
+                pose,
+                scale,
+                is_environment_shell,
+                material_override,
+            } => {
+                let _ = write!(out, "{p2}visual_mesh {} {}", name(id), fmt_pose(pose));
+                if *scale != [1.0, 1.0, 1.0] {
+                    let _ = write!(out, " scale={}", numbers(scale));
+                }
+                if *is_environment_shell {
+                    let _ = write!(out, " shell=true");
+                }
+                if let Some(asset) = asset_path {
+                    let _ = write!(out, " asset={}", quote(asset));
+                }
+                if let Some(mat) = material_override {
+                    let _ = write!(out, " material={}", quote(mat));
+                }
+                if let Some(g) = geo_graph {
+                    let _ = write!(out, " graph={}", gj(g));
+                }
+                out.push('\n');
+            }
         }
     }
     for p in &phys.ports {
@@ -453,6 +481,51 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
         }
         if let Some(f) = e.freq_hz {
             let _ = write!(out, " freq={}", number(f));
+        }
+        out.push('\n');
+    }
+    for l in &phys.lights {
+        let _ = write!(
+            out,
+            "{p2}light {} kind={} {} color={} intensity={}",
+            name(&l.id),
+            l.kind.id(),
+            fmt_pose(&l.pose),
+            numbers(&l.color_rgb),
+            number(l.intensity)
+        );
+        if let Some(r) = l.radius_m {
+            let _ = write!(out, " radius={}", number(r));
+        }
+        if let Some(deg) = l.spot_cone_deg {
+            let _ = write!(out, " cone={}", number(deg));
+        }
+        if !l.shadow {
+            let _ = write!(out, " shadow=false");
+        }
+        if let Some(env_path) = &l.environment_path {
+            let _ = write!(out, " env={}", quote(env_path));
+        }
+        out.push('\n');
+    }
+    for ms in &phys.media_sources {
+        let _ = write!(
+            out,
+            "{p2}media_source {} kind={} media={} {} size={}",
+            name(&ms.id),
+            ms.kind.id(),
+            quote(&ms.media_path),
+            fmt_pose(&ms.pose),
+            numbers(&ms.size_m)
+        );
+        if ms.start_flicks != 0 {
+            let _ = write!(out, " start={}", ms.start_flicks);
+        }
+        if (ms.rate_scale - 1.0).abs() > 0.0 {
+            let _ = write!(out, " rate={}", number(ms.rate_scale));
+        }
+        if ms.gain_db != 0.0 {
+            let _ = write!(out, " gain={}", number(ms.gain_db));
         }
         out.push('\n');
     }
@@ -802,6 +875,83 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
                 graph_json,
             });
         }
+        "visual_mesh" => {
+            let pose = read_pose(&mut f)?;
+            let scale = f
+                .take_with("scale", places::<3>)?
+                .unwrap_or([1.0, 1.0, 1.0]);
+            let is_environment_shell = f.take_text("shell")?.is_some_and(|s| s == "true");
+            let asset_path = f.take_text("asset")?.map(str::to_owned);
+            let material_override = f.take_text("material")?.map(str::to_owned);
+            let geo_graph = match f.take_text("graph")? {
+                Some(raw) => Some(
+                    serde_json::from_str(raw)
+                        .map_err(|e| line.error(1, format!("invalid graph JSON: {e}")))?,
+                ),
+                None => None,
+            };
+            f.finish(2)?;
+            phys.domains.push(D::VisualMesh {
+                id,
+                asset_path,
+                geo_graph,
+                pose,
+                scale,
+                is_environment_shell,
+                material_override,
+            });
+        }
+        "light" => {
+            let ks = f.take_text("kind")?.unwrap_or("directional");
+            let kind = LightKind::from_id(ks)
+                .ok_or_else(|| line.error(1, format!("unknown light kind `{ks}`")))?;
+            let pose = read_pose(&mut f)?;
+            let color_rgb = f
+                .take_with("color", places::<3>)?
+                .unwrap_or([1.0, 1.0, 1.0]);
+            let intensity = f.take_with("intensity", read_number)?.unwrap_or(1.0);
+            let radius_m = f.take_with("radius", read_number)?;
+            let spot_cone_deg = f.take_with("cone", read_number)?;
+            let shadow = f.take_text("shadow")?.is_none_or(|s| s != "false");
+            let environment_path = f.take_text("env")?.map(str::to_owned);
+            f.finish(2)?;
+            phys.lights.push(LightDecl {
+                id,
+                kind,
+                pose,
+                color_rgb,
+                intensity,
+                radius_m,
+                spot_cone_deg,
+                shadow,
+                environment_path,
+            });
+        }
+        "media_source" => {
+            let ks = f.take_text("kind")?.unwrap_or("video_screen");
+            let kind = MediaSourceKind::from_id(ks)
+                .ok_or_else(|| line.error(1, format!("unknown media_source kind `{ks}`")))?;
+            let media_path = f
+                .take_text("media")?
+                .ok_or_else(|| line.error(1, "media_source requires `media=`"))?
+                .to_owned();
+            let pose = read_pose(&mut f)?;
+            let size_m = f.take_with("size", places::<2>)?.unwrap_or([1.6, 0.9]);
+            let start_flicks = f.take_with("start", read_i64)?.unwrap_or(0);
+            let rate_scale = f.take_with("rate", read_number)?.unwrap_or(1.0);
+            let gain_db = f.take_with("gain", read_number)?.unwrap_or(0.0);
+            f.finish(2)?;
+            phys.media_sources.push(MediaSourceDecl {
+                id,
+                kind,
+                media_path,
+                pose,
+                size_m,
+                start_flicks,
+                rate_scale,
+                gain_db,
+            });
+        }
         "annotate" => {
             let domain = f
                 .take_text("domain")?
@@ -1006,6 +1156,51 @@ fn parse_annotation_value_json(raw: &str) -> Result<AnnotationValue, String> {
                 pts.push((t, Se3::new(Quat::new(q4[0], q4[1], q4[2], q4[3]), trans)));
             }
             Ok(AnnotationValue::Se3Spline(pts))
+        }
+        "bool" => {
+            Ok(AnnotationValue::Bool(data.as_bool().ok_or_else(|| {
+                "annotation bool data must be boolean".to_owned()
+            })?))
+        }
+        "symbol" => Ok(AnnotationValue::Symbol(
+            data.as_str()
+                .ok_or_else(|| "annotation symbol data must be string".to_owned())?
+                .to_owned(),
+        )),
+        "color" => {
+            let v = as_f64_vec(data)?;
+            let rgba = <[f64; 4]>::try_from(v.as_slice())
+                .map_err(|_| "annotation color data must have 4 floats [r,g,b,a]".to_owned())?;
+            Ok(AnnotationValue::Color(rgba))
+        }
+        "bezier_curve" => {
+            let arr = data
+                .as_array()
+                .ok_or_else(|| "annotation bezier_curve data must be JSON array".to_owned())?;
+            let mut keys = Vec::with_capacity(arr.len());
+            for item in arr {
+                let quad = item.as_array().filter(|a| a.len() == 4).ok_or_else(|| {
+                    "bezier_curve keyframe must be `[t_flicks, [values...], [ox,oy], [ix,iy]]`"
+                        .to_owned()
+                })?;
+                let t_flicks = quad[0]
+                    .as_i64()
+                    .ok_or_else(|| "bezier_curve timestamp must be integer flicks".to_owned())?;
+                let values = as_f64_vec(&quad[1])?;
+                let out_v = as_f64_vec(&quad[2])?;
+                let in_v = as_f64_vec(&quad[3])?;
+                let out_tangent = <[f64; 2]>::try_from(out_v.as_slice())
+                    .map_err(|_| "bezier_curve out_tangent must have 2 floats".to_owned())?;
+                let in_tangent = <[f64; 2]>::try_from(in_v.as_slice())
+                    .map_err(|_| "bezier_curve in_tangent must have 2 floats".to_owned())?;
+                keys.push(BezierAnnotationKey {
+                    t_flicks,
+                    values,
+                    out_tangent,
+                    in_tangent,
+                });
+            }
+            Ok(AnnotationValue::BezierCurve(keys))
         }
         other => Err(format!("unknown annotation value kind `{other}`")),
     }

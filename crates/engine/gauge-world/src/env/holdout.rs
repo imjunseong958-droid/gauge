@@ -932,6 +932,11 @@ fn apply_light_annotation(
                 ov.light_intensity = Some(v);
             }
         }
+        "enabled" | "light_enabled" => {
+            if ev.as_scalar() <= 0.0 {
+                ov.light_intensity = Some(0.0);
+            }
+        }
         "light_dir" | "direction" => {
             let v = ev.to_vec();
             if v.len() >= 3 && v[..3].iter().all(|x| x.is_finite()) {

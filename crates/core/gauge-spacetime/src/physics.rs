@@ -5,8 +5,12 @@
 //! Y-up SI meters ($SE(3)$) while preserving 100% compatibility with legacy `gauge 1` documents
 //! (`SpatialFrame::LegacyFrameHeightsYDown`) and pure 2D video-editing projects (`world: None`).
 
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
+mod annotations;
+
+pub use annotations::{
+    AnnotationInterpolation, AnnotationOrigin, AnnotationTable, AnnotationValue,
+    BezierAnnotationKey, ControlAnnotation,
+};
 
 use crate::time::FLICKS_PER_SECOND;
 pub use gauge_geom::graph::GeoGraphSpec;
@@ -17,10 +21,10 @@ pub use gauge_geom::lie::{Quat, Se3};
 pub enum SpatialFrame {
     /// Canonical Layer-1 4D world frame: Right-Handed `+X` right, `+Y` up, `-Z` forward,
     /// in SI meters ($SE(3)$). Y-down screen projection lives strictly at the camera/view layer.
+    #[default]
     MetricYUp,
     /// Legacy NLE 2.5D frame: `+X` right, `+Y` down, `+Z` away from the viewer, in frame heights
-    /// (default when reading legacy `gauge 1` documents omitting `frame=metric_y_up`).
-    #[default]
+    /// (retained only when an older `gauge 1` document explicitly writes `frame=legacy_y_down`).
     LegacyFrameHeightsYDown,
 }
 
@@ -135,9 +139,9 @@ impl MultirateClockStrata {
 
 /// Declarative Layer-1 multi-physics & Exterior-GENERIC system specification attached to [`super::World`].
 ///
-/// Absorbs the declarative intent of `gauge-world::sim_graph::SimSolverSpec` and `EnvSpec` into
-/// Layer-1 IR (zero solver runtime types, zero `gauge-sim` dependency) so both execution surfaces
-/// (`CompiledWorldsheet` for Cinema/DAW and `SimEnv` for Physical AI) lower from the same source.
+/// Absorbs all physical, geometric, lighting, media-source, and control declarations into
+/// Layer-1 IR (zero solver runtime types, zero Layer-E NLE/DAW dependencies) so every execution
+/// surface (`CompiledWorldsheet` and `SimEnv`) lowers from the same unified spacetime world.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PhysicsSystem {
     /// Gravity vector in SI $\text{m}/\text{s}^2$ (canonical Y-up default: `[0.0, -9.81, 0.0]`).
@@ -146,8 +150,8 @@ pub struct PhysicsSystem {
     pub ground_y: Option<f64>,
     /// Default physics substeps per optical frame.
     pub substeps: u32,
-    /// Participating physical domains (rigid, fracture, cloth, TetFEM, MPM, fluid, articulation,
-    /// Cosserat rod, acoustic cavity, chip/EM cochain field).
+    /// Participating physical and visual domains (rigid, fracture, cloth, TetFEM, MPM, fluid,
+    /// articulation, Cosserat rod, acoustic cavity/body, analog circuit, chip/EM, visual mesh).
     pub domains: Vec<PhysicsDomainSpec>,
     /// Power-conjugate Exterior-GENERIC Dirac coupling ports with $Z_0$ characteristic impedance.
     pub ports: Vec<DiracPortDecl>,
@@ -155,8 +159,12 @@ pub struct PhysicsSystem {
     pub sensors: Vec<SensorDecl>,
     /// World-space physical emitters (fluid/smoke emitters, acoustic sources).
     pub emitters: Vec<EmitterDecl>,
+    /// Physically-based lights anchored in $SE(3)$ world space (SI meters & radiant flux).
+    pub lights: Vec<LightDecl>,
+    /// In-world recorded media sources (screens, backdrop plates, acoustic transducers) in $SE(3)$.
+    pub media_sources: Vec<MediaSourceDecl>,
     /// Unified Flicks-indexed spatiotemporal [`ControlAnnotation`] boundary port excitations &
-    /// auto-recorded physical events (Post-DAW: replaces MIDI/piano-roll tracks across all domains).
+    /// auto-recorded physical events (Post-DAW/Post-NLE single control stream across all domains).
     pub annotations: Vec<ControlAnnotation>,
 }
 
@@ -170,6 +178,8 @@ impl Default for PhysicsSystem {
             ports: Vec::new(),
             sensors: Vec::new(),
             emitters: Vec::new(),
+            lights: Vec::new(),
+            media_sources: Vec::new(),
             annotations: Vec::new(),
         }
     }
@@ -179,19 +189,24 @@ impl PhysicsSystem {
     /// Validate structural invariants of this physics system, returning `(code, message)` errors.
     pub fn validate_issues(&self, seq_id: &str) -> Vec<(&'static str, String)> {
         let mut issues = Vec::new();
-        if self.substeps == 0 {
-            issues.push((
-                "world.physics",
-                format!("sequence `{seq_id}` physics requires substeps >= 1"),
-            ));
-        }
-        for port in &self.ports {
-            if !port.z0_impedance.is_finite() || port.z0_impedance <= 0.0 {
-                issues.push((
-                    "world.physics.port",
-                    format!("Dirac port `{}` requires z0_impedance > 0", port.id),
-                ));
+        let mut req = |ok: bool, code: &'static str, msg: String| {
+            if !ok {
+                issues.push((code, msg));
             }
+        };
+        let pos = |v: f64| v.is_finite() && v > 0.0;
+        let nonneg = |v: f64| v.is_finite() && v >= 0.0;
+        req(
+            self.substeps > 0,
+            "world.physics",
+            format!("sequence `{seq_id}` physics requires substeps >= 1"),
+        );
+        for p in &self.ports {
+            req(
+                pos(p.z0_impedance),
+                "world.physics.port",
+                format!("Dirac port `{}` requires z0_impedance > 0", p.id),
+            );
         }
         for domain in &self.domains {
             match domain {
@@ -201,22 +216,16 @@ impl PhysicsSystem {
                     contact_margin,
                     ..
                 } => {
-                    if let Some(rho) = area_density
-                        && (!rho.is_finite() || *rho <= 0.0)
-                    {
-                        issues.push((
-                            "world.physics.cloth",
-                            format!("cloth `{id}` requires area_density > 0"),
-                        ));
-                    }
-                    if let Some(margin) = contact_margin
-                        && (!margin.is_finite() || *margin <= 0.0)
-                    {
-                        issues.push((
-                            "world.physics.cloth",
-                            format!("cloth `{id}` requires contact_margin > 0"),
-                        ));
-                    }
+                    req(
+                        area_density.is_none_or(pos),
+                        "world.physics.cloth",
+                        format!("cloth `{id}` requires area_density > 0"),
+                    );
+                    req(
+                        contact_margin.is_none_or(pos),
+                        "world.physics.cloth",
+                        format!("cloth `{id}` requires contact_margin > 0"),
+                    );
                 }
                 PhysicsDomainSpec::Mpm {
                     id,
@@ -226,33 +235,26 @@ impl PhysicsSystem {
                     cfl,
                     ..
                 } => {
-                    if let Some(sp) = particle_spacing
-                        && (!sp.is_finite() || *sp <= 0.0)
-                    {
-                        issues.push((
-                            "world.physics.mpm",
-                            format!("mpm `{id}` requires particle_spacing > 0"),
-                        ));
-                    }
-                    if !flip_ratio.is_finite() || !(0.0..=1.0).contains(flip_ratio) {
-                        issues.push((
-                            "world.physics.mpm",
-                            format!("mpm `{id}` requires flip_ratio in [0, 1]"),
-                        ));
-                    }
-                    if let Some(mu) = boundary_friction
-                        && (!mu.is_finite() || *mu < 0.0)
-                    {
-                        issues.push((
-                            "world.physics.mpm",
-                            format!("mpm `{id}` requires boundary_friction >= 0"),
-                        ));
-                    }
-                    if let Some(c) = cfl
-                        && (!c.is_finite() || *c <= 0.0)
-                    {
-                        issues.push(("world.physics.mpm", format!("mpm `{id}` requires cfl > 0")));
-                    }
+                    req(
+                        particle_spacing.is_none_or(pos),
+                        "world.physics.mpm",
+                        format!("mpm `{id}` requires particle_spacing > 0"),
+                    );
+                    req(
+                        flip_ratio.is_finite() && (0.0..=1.0).contains(flip_ratio),
+                        "world.physics.mpm",
+                        format!("mpm `{id}` requires flip_ratio in [0, 1]"),
+                    );
+                    req(
+                        boundary_friction.is_none_or(nonneg),
+                        "world.physics.mpm",
+                        format!("mpm `{id}` requires boundary_friction >= 0"),
+                    );
+                    req(
+                        cfl.is_none_or(pos),
+                        "world.physics.mpm",
+                        format!("mpm `{id}` requires cfl > 0"),
+                    );
                 }
                 PhysicsDomainSpec::Fluid {
                     id,
@@ -261,119 +263,155 @@ impl PhysicsSystem {
                     multiphase,
                     ..
                 } => {
-                    if let Some(d) = density_dissipation
-                        && (!d.is_finite() || *d < 0.0)
-                    {
-                        issues.push((
-                            "world.physics.fluid",
-                            format!("fluid `{id}` requires density_dissipation >= 0"),
-                        ));
-                    }
-                    if let Some(c) = temperature_cooling
-                        && (!c.is_finite() || *c < 0.0)
-                    {
-                        issues.push((
-                            "world.physics.fluid",
-                            format!("fluid `{id}` requires temperature_cooling >= 0"),
-                        ));
-                    }
+                    req(
+                        density_dissipation.is_none_or(nonneg),
+                        "world.physics.fluid",
+                        format!("fluid `{id}` requires density_dissipation >= 0"),
+                    );
+                    req(
+                        temperature_cooling.is_none_or(nonneg),
+                        "world.physics.fluid",
+                        format!("fluid `{id}` requires temperature_cooling >= 0"),
+                    );
                     if let Some(mp) = multiphase {
-                        if !(mp.rho_heavy.is_finite() && mp.rho_heavy > 0.0)
-                            || !(mp.rho_light.is_finite() && mp.rho_light > 0.0)
-                        {
-                            issues.push((
-                                "world.physics.fluid",
-                                format!("fluid `{id}` multiphase requires rho_heavy > 0 and rho_light > 0"),
-                            ));
-                        }
-                        if !(mp.surface_tension_sigma.is_finite()
-                            && mp.surface_tension_sigma >= 0.0)
-                        {
-                            issues.push((
-                                "world.physics.fluid",
-                                format!(
-                                    "fluid `{id}` multiphase requires surface_tension_sigma >= 0"
-                                ),
-                            ));
-                        }
+                        req(
+                            pos(mp.rho_heavy) && pos(mp.rho_light),
+                            "world.physics.fluid",
+                            format!(
+                                "fluid `{id}` multiphase requires rho_heavy > 0 and rho_light > 0"
+                            ),
+                        );
+                        req(
+                            nonneg(mp.surface_tension_sigma),
+                            "world.physics.fluid",
+                            format!("fluid `{id}` multiphase requires surface_tension_sigma >= 0"),
+                        );
                     }
                 }
                 PhysicsDomainSpec::AcousticCavity { id, absorption, .. } => {
-                    if let Some(a) = absorption
-                        && (!a.is_finite() || !(0.0..=1.0).contains(a))
-                    {
-                        issues.push((
-                            "world.physics.cavity",
-                            format!("cavity `{id}` requires absorption in [0, 1]"),
-                        ));
-                    }
+                    req(
+                        absorption.is_none_or(|a| a.is_finite() && (0.0..=1.0).contains(&a)),
+                        "world.physics.cavity",
+                        format!("cavity `{id}` requires absorption in [0, 1]"),
+                    );
                 }
                 PhysicsDomainSpec::Articulation {
                     id,
                     hydroelastic_modulus,
                     ..
                 } => {
-                    if let Some(e) = hydroelastic_modulus
-                        && (!e.is_finite() || *e <= 0.0)
-                    {
-                        issues.push((
-                            "world.physics.articulation",
-                            format!("articulation `{id}` requires hydroelastic_modulus > 0"),
-                        ));
-                    }
+                    req(
+                        hydroelastic_modulus.is_none_or(pos),
+                        "world.physics.articulation",
+                        format!("articulation `{id}` requires hydroelastic_modulus > 0"),
+                    );
                 }
                 PhysicsDomainSpec::TetFem { id, damping, .. } => {
-                    if let Some(d) = damping
-                        && (!d.is_finite() || *d < 0.0)
-                    {
-                        issues.push((
-                            "world.physics.tet_fem",
-                            format!("tet_fem `{id}` requires damping >= 0"),
-                        ));
-                    }
+                    req(
+                        damping.is_none_or(nonneg),
+                        "world.physics.tet_fem",
+                        format!("tet_fem `{id}` requires damping >= 0"),
+                    );
+                }
+                PhysicsDomainSpec::VisualMesh { id, scale, .. } => {
+                    req(
+                        !id.trim().is_empty() && scale.iter().copied().all(pos),
+                        "world.physics.visual_mesh",
+                        format!("visual_mesh `{id}` requires non-empty id and positive scale"),
+                    );
                 }
                 _ => {}
             }
         }
+        for l in &self.lights {
+            req(
+                !l.id.trim().is_empty() && nonneg(l.intensity),
+                "world.physics.light",
+                format!("light `{}` requires non-empty id and intensity >= 0", l.id),
+            );
+            req(
+                l.radius_m.is_none_or(pos),
+                "world.physics.light",
+                format!("light `{}` requires radius_m > 0", l.id),
+            );
+            req(
+                l.spot_cone_deg
+                    .is_none_or(|d| d.is_finite() && d > 0.0 && d <= 180.0),
+                "world.physics.light",
+                format!("light `{}` requires spot_cone_deg in (0, 180]", l.id),
+            );
+        }
+        for ms in &self.media_sources {
+            req(
+                !ms.id.trim().is_empty() && !ms.media_path.trim().is_empty(),
+                "world.physics.media_source",
+                format!(
+                    "media_source `{}` requires non-empty id and media_path",
+                    ms.id
+                ),
+            );
+            req(
+                ms.size_m.iter().copied().all(pos) && pos(ms.rate_scale),
+                "world.physics.media_source",
+                format!(
+                    "media_source `{}` requires positive size_m and rate_scale",
+                    ms.id
+                ),
+            );
+        }
         for ann in &self.annotations {
-            if ann.id.trim().is_empty()
-                || ann.domain.trim().is_empty()
-                || ann.port.trim().is_empty()
-            {
-                issues.push((
+            req(
+                !ann.id.trim().is_empty()
+                    && !ann.domain.trim().is_empty()
+                    && !ann.port.trim().is_empty(),
+                "world.physics.annotate",
+                format!(
+                    "annotation `{}` requires non-empty id, domain, and port",
+                    ann.id
+                ),
+            );
+            req(
+                ann.duration_flicks.is_none_or(|d| d >= 0),
+                "world.physics.annotate",
+                format!("annotation `{}` requires duration_flicks >= 0", ann.id),
+            );
+            match &ann.value {
+                AnnotationValue::Curve(pts) => req(
+                    !pts.windows(2).any(|w| w[1].0 < w[0].0),
                     "world.physics.annotate",
                     format!(
-                        "annotation `{}` requires non-empty id, domain, and port",
+                        "annotation `{}` curve keyframes must have non-decreasing t_flicks",
                         ann.id
                     ),
-                ));
-            }
-            if let Some(dur) = ann.duration_flicks
-                && dur < 0
-            {
-                issues.push((
+                ),
+                AnnotationValue::Se3Spline(pts) => req(
+                    !pts.windows(2).any(|w| w[1].0 < w[0].0),
                     "world.physics.annotate",
-                    format!("annotation `{}` requires duration_flicks >= 0", ann.id),
-                ));
-            }
-            match &ann.value {
-                AnnotationValue::Curve(pts) if pts.windows(2).any(|w| w[1].0 < w[0].0) => {
-                    issues.push((
+                    format!(
+                        "annotation `{}` se3_spline keyframes must have non-decreasing t_flicks",
+                        ann.id
+                    ),
+                ),
+                AnnotationValue::BezierCurve(keys) => {
+                    req(
+                        !keys.windows(2).any(|w| w[1].t_flicks < w[0].t_flicks),
                         "world.physics.annotate",
                         format!(
-                            "annotation `{}` curve keyframes must have non-decreasing t_flicks",
+                            "annotation `{}` bezier keyframes must have non-decreasing t_flicks",
                             ann.id
                         ),
-                    ));
-                }
-                AnnotationValue::Se3Spline(pts) if pts.windows(2).any(|w| w[1].0 < w[0].0) => {
-                    issues.push((
+                    );
+                    req(
+                        keys.iter().all(|k| {
+                            (0.0..=1.0).contains(&k.out_tangent[0])
+                                && (0.0..=1.0).contains(&k.in_tangent[0])
+                        }),
                         "world.physics.annotate",
                         format!(
-                            "annotation `{}` se3_spline keyframes must have non-decreasing t_flicks",
+                            "annotation `{}` bezier handle x coordinates must lie in [0, 1]",
                             ann.id
                         ),
-                    ));
+                    );
                 }
                 _ => {}
             }
@@ -381,12 +419,14 @@ impl PhysicsSystem {
         issues
     }
 
-    /// Whether no domains, ports, sensors, emitters, or annotations are declared.
+    /// Whether no domains, ports, sensors, emitters, lights, media sources, or annotations are declared.
     pub fn is_empty(&self) -> bool {
         self.domains.is_empty()
             && self.ports.is_empty()
             && self.sensors.is_empty()
             && self.emitters.is_empty()
+            && self.lights.is_empty()
+            && self.media_sources.is_empty()
             && self.annotations.is_empty()
     }
 
@@ -394,9 +434,7 @@ impl PhysicsSystem {
     pub fn numbers(&self) -> Vec<f64> {
         let mut out = Vec::new();
         out.extend(self.gravity);
-        if let Some(gy) = self.ground_y {
-            out.push(gy);
-        }
+        out.extend(self.ground_y);
         for d in &self.domains {
             d.push_numbers(&mut out);
         }
@@ -404,28 +442,38 @@ impl PhysicsSystem {
             out.push(p.z0_impedance);
         }
         for s in &self.sensors {
-            out.extend(s.pose.trans);
-            out.extend([s.pose.rot.w, s.pose.rot.x, s.pose.rot.y, s.pose.rot.z]);
-            if let Some(fov) = s.fov_y_deg {
-                out.push(fov);
-            }
+            push_se3(&mut out, &s.pose);
+            out.extend(s.fov_y_deg);
         }
         for e in &self.emitters {
             out.extend(e.position);
             out.extend(e.velocity);
             out.push(e.intensity);
-            if let Some(r) = e.radius {
-                out.push(r);
-            }
-            if let Some(f) = e.freq_hz {
-                out.push(f);
-            }
+            out.extend(e.radius);
+            out.extend(e.freq_hz);
+        }
+        for l in &self.lights {
+            push_se3(&mut out, &l.pose);
+            out.extend(l.color_rgb);
+            out.push(l.intensity);
+            out.extend(l.radius_m);
+            out.extend(l.spot_cone_deg);
+        }
+        for ms in &self.media_sources {
+            push_se3(&mut out, &ms.pose);
+            out.extend(ms.size_m);
+            out.extend([ms.rate_scale, ms.gain_db]);
         }
         for a in &self.annotations {
             a.value.push_numbers(&mut out);
         }
         out
     }
+}
+
+fn push_se3(out: &mut Vec<f64>, p: &Se3) {
+    out.extend(p.trans);
+    out.extend([p.rot.w, p.rot.x, p.rot.y, p.rot.z]);
 }
 
 /// Declarative collider shape for Layer-1 rigid-body domains (in SI meters).
@@ -675,6 +723,17 @@ pub enum PhysicsDomainSpec {
         pose: Se3,
         graph_json: String,
     },
+    /// Visual/environment geometry domain anchored in Right-Handed Y-up SI meters ($SE(3)$)
+    /// without requiring an NLE clip wrapper.
+    VisualMesh {
+        id: String,
+        asset_path: Option<String>,
+        geo_graph: Option<GeoGraphSpec>,
+        pose: Se3,
+        scale: [f64; 3],
+        is_environment_shell: bool,
+        material_override: Option<String>,
+    },
 }
 
 impl PhysicsDomainSpec {
@@ -691,7 +750,8 @@ impl PhysicsDomainSpec {
             | Self::AcousticCavity { id, .. }
             | Self::ChipCochainField { id, .. }
             | Self::AcousticBody { id, .. }
-            | Self::AnalogCircuit { id, .. } => id,
+            | Self::AnalogCircuit { id, .. }
+            | Self::VisualMesh { id, .. } => id,
         }
     }
 
@@ -707,8 +767,7 @@ impl PhysicsDomainSpec {
                 collider,
                 ..
             } => {
-                out.extend(pose.trans);
-                out.extend([pose.rot.w, pose.rot.x, pose.rot.y, pose.rot.z]);
+                push_se3(out, pose);
                 out.extend(linear_vel);
                 out.extend(angular_vel);
                 out.extend([*mass, *restitution, *friction]);
@@ -744,12 +803,8 @@ impl PhysicsDomainSpec {
                 ..
             } => {
                 out.extend([*stretch_stiffness, *bending_stiffness, *damping]);
-                if let Some(rho) = area_density {
-                    out.push(*rho);
-                }
-                if let Some(margin) = contact_margin {
-                    out.push(*margin);
-                }
+                out.extend(*area_density);
+                out.extend(*contact_margin);
             }
             Self::TetFem {
                 youngs_modulus,
@@ -759,9 +814,7 @@ impl PhysicsDomainSpec {
                 ..
             } => {
                 out.extend([*youngs_modulus, *poisson_ratio, *density]);
-                if let Some(d) = damping {
-                    out.push(*d);
-                }
+                out.extend(*damping);
             }
             Self::Mpm {
                 voxel_size,
@@ -780,15 +833,9 @@ impl PhysicsDomainSpec {
                 out.push(*density);
                 out.extend(initial_velocity);
                 out.push(*flip_ratio);
-                if let Some(sp) = particle_spacing {
-                    out.push(*sp);
-                }
-                if let Some(mu) = boundary_friction {
-                    out.push(*mu);
-                }
-                if let Some(c) = cfl {
-                    out.push(*c);
-                }
+                out.extend(*particle_spacing);
+                out.extend(*boundary_friction);
+                out.extend(*cfl);
                 if let MpmIntegratorDecl::ImplicitCg { tol, .. } = integrator {
                     out.push(*tol);
                 }
@@ -807,12 +854,8 @@ impl PhysicsDomainSpec {
                 out.push(*voxel_size);
                 out.extend(origin);
                 out.extend([*buoyancy_beta, *vorticity_confinement]);
-                if let Some(d) = density_dissipation {
-                    out.push(*d);
-                }
-                if let Some(c) = temperature_cooling {
-                    out.push(*c);
-                }
+                out.extend(*density_dissipation);
+                out.extend(*temperature_cooling);
                 if let Some(mp) = multiphase {
                     out.extend([
                         mp.rho_heavy,
@@ -843,17 +886,9 @@ impl PhysicsDomainSpec {
                 hydroelastic_modulus,
                 ..
             } => {
-                out.extend(base_pose.trans);
-                out.extend([
-                    base_pose.rot.w,
-                    base_pose.rot.x,
-                    base_pose.rot.y,
-                    base_pose.rot.z,
-                ]);
+                push_se3(out, base_pose);
                 out.extend(initial_q.iter().copied());
-                if let Some(e) = hydroelastic_modulus {
-                    out.push(*e);
-                }
+                out.extend(*hydroelastic_modulus);
             }
             Self::CosseratRod {
                 points,
@@ -886,9 +921,7 @@ impl PhysicsDomainSpec {
                 out.push(*voxel_size);
                 out.extend(origin);
                 out.extend([*speed_of_sound, *air_density]);
-                if let Some(a) = absorption {
-                    out.push(*a);
-                }
+                out.extend(*absorption);
             }
             Self::ChipCochainField {
                 voxel_size, origin, ..
@@ -897,8 +930,11 @@ impl PhysicsDomainSpec {
                 out.extend(origin);
             }
             Self::AcousticBody { pose, .. } | Self::AnalogCircuit { pose, .. } => {
-                out.extend(pose.trans);
-                out.extend([pose.rot.w, pose.rot.x, pose.rot.y, pose.rot.z]);
+                push_se3(out, pose);
+            }
+            Self::VisualMesh { pose, scale, .. } => {
+                push_se3(out, pose);
+                out.extend(scale);
             }
         }
     }
@@ -970,6 +1006,93 @@ pub struct EmitterDecl {
     pub intensity: f64,
     pub radius: Option<f64>,
     pub freq_hz: Option<f64>,
+}
+
+/// Physically-based light source type anchored in Layer-P world space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LightKind {
+    Directional,
+    Point,
+    Spot,
+    Area,
+    EnvironmentIbl,
+}
+
+impl LightKind {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Directional => "directional",
+            Self::Point => "point",
+            Self::Spot => "spot",
+            Self::Area => "area",
+            Self::EnvironmentIbl => "environment_ibl",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s {
+            "directional" => Some(Self::Directional),
+            "point" => Some(Self::Point),
+            "spot" => Some(Self::Spot),
+            "area" => Some(Self::Area),
+            "environment_ibl" | "ibl" => Some(Self::EnvironmentIbl),
+            _ => None,
+        }
+    }
+}
+
+/// Declarative physically-based light placed in Right-Handed Y-up SI meters ($SE(3)$).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LightDecl {
+    pub id: String,
+    pub kind: LightKind,
+    pub pose: Se3,
+    pub color_rgb: [f64; 3],
+    pub intensity: f64,
+    pub radius_m: Option<f64>,
+    pub spot_cone_deg: Option<f64>,
+    pub shadow: bool,
+    pub environment_path: Option<String>,
+}
+
+/// Modality of an in-world recorded media source anchored in Layer-P spacetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MediaSourceKind {
+    VideoScreen,
+    BackdropPlate,
+    AcousticTransducer,
+}
+
+impl MediaSourceKind {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::VideoScreen => "video_screen",
+            Self::BackdropPlate => "backdrop_plate",
+            Self::AcousticTransducer => "acoustic_transducer",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s {
+            "video_screen" => Some(Self::VideoScreen),
+            "backdrop_plate" => Some(Self::BackdropPlate),
+            "acoustic_transducer" => Some(Self::AcousticTransducer),
+            _ => None,
+        }
+    }
+}
+
+/// Declarative recorded video/audio media source living physically inside Layer P ($SE(3)$ + Flicks).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaSourceDecl {
+    pub id: String,
+    pub kind: MediaSourceKind,
+    pub media_path: String,
+    pub pose: Se3,
+    pub size_m: [f64; 2],
+    pub start_flicks: i64,
+    pub rate_scale: f64,
+    pub gain_db: f64,
 }
 
 impl ColliderDecl {
@@ -1354,300 +1477,6 @@ impl EmitterKind {
     }
 }
 
-/// Temporal interpolation semantics for a Flicks-indexed [`ControlAnnotation`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum AnnotationInterpolation {
-    /// Impulse-invariant excitation ($\bar{u} = I_k / \Delta t$ across multirate strata).
-    Impulse,
-    /// Zero-order hold (stepped digital clocks, gates, triggers).
-    StepZoh,
-    /// Continuous $C^0$ piecewise-linear trajectory (default).
-    #[default]
-    Linear,
-    /// Monotonicity-preserving $C^1$ Fritsch–Carlson PCHIP spline (forces, voltages, pressures).
-    Pchip,
-    /// Cumulative cubic B-spline on $SE(3)$ (Kim–Kim–Shin 1995) yielding $C^2$ pose + body twist.
-    Se3LieSpline,
-}
-
-impl AnnotationInterpolation {
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::Impulse => "impulse",
-            Self::StepZoh => "step_zoh",
-            Self::Linear => "linear",
-            Self::Pchip => "pchip",
-            Self::Se3LieSpline => "se3_lie_spline",
-        }
-    }
-
-    pub fn from_id(id: &str) -> Option<Self> {
-        match id {
-            "impulse" => Some(Self::Impulse),
-            "step_zoh" | "step" | "zoh" => Some(Self::StepZoh),
-            "linear" => Some(Self::Linear),
-            "pchip" => Some(Self::Pchip),
-            "se3_lie_spline" | "se3" => Some(Self::Se3LieSpline),
-            _ => None,
-        }
-    }
-}
-
-/// Provenance of a [`ControlAnnotation`] record (user/code/adjoint input vs Layer-P auto-recorded event).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum AnnotationOrigin {
-    /// Authored by code combinators, interactive control, or differentiable adjoint optimizer.
-    #[default]
-    UserControl,
-    /// Automatically emitted back into [`AnnotationTable`] by Layer-P simulation sensors/events
-    /// (impacts, fractures, acoustic energy peaks, optical state transitions).
-    AutoRecordedEvent,
-}
-
-impl AnnotationOrigin {
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::UserControl => "user_control",
-            Self::AutoRecordedEvent => "auto_recorded_event",
-        }
-    }
-
-    pub fn from_id(id: &str) -> Option<Self> {
-        match id {
-            "user_control" => Some(Self::UserControl),
-            "auto_recorded_event" => Some(Self::AutoRecordedEvent),
-            _ => None,
-        }
-    }
-}
-
-/// Typed boundary excitation or recorded physical observation payload carried by a [`ControlAnnotation`].
-#[derive(Clone, Debug, PartialEq)]
-pub enum AnnotationValue {
-    Scalar(f64),
-    Vec(Vec<f64>),
-    Map(BTreeMap<String, f64>),
-    /// Flicks-indexed multi-channel trajectory `[(t_flicks, [v0, v1, ...])]`.
-    Curve(Vec<(i64, Vec<f64>)>),
-    /// Flicks-indexed $SE(3)$ pose spline `[(t_flicks, Se3)]`.
-    Se3Spline(Vec<(i64, Se3)>),
-}
-
-impl AnnotationValue {
-    pub(crate) fn push_numbers(&self, out: &mut Vec<f64>) {
-        match self {
-            Self::Scalar(v) => out.push(*v),
-            Self::Vec(vs) => out.extend(vs.iter().copied()),
-            Self::Map(m) => out.extend(m.values().copied()),
-            Self::Curve(pts) => {
-                for (_, vs) in pts {
-                    out.extend(vs.iter().copied());
-                }
-            }
-            Self::Se3Spline(pts) => {
-                for (_, p) in pts {
-                    out.extend(p.trans);
-                    out.extend([p.rot.w, p.rot.x, p.rot.y, p.rot.z]);
-                }
-            }
-        }
-    }
-
-    /// Canonical compact JSON encoding matching `gauge-lang` `world_json` (`{"kind":...,"data":...}`).
-    pub fn to_json(&self) -> String {
-        let mut out = String::new();
-        match self {
-            Self::Scalar(v) => {
-                let _ = write!(out, "{{\"kind\":\"scalar\",\"data\":{}}}", json_f64(*v));
-            }
-            Self::Vec(vs) => {
-                out.push_str("{\"kind\":\"vec\",\"data\":[");
-                write_f64_list(&mut out, vs);
-                out.push_str("]}");
-            }
-            Self::Map(m) => {
-                out.push_str("{\"kind\":\"map\",\"data\":{");
-                for (i, (k, v)) in m.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    write_json_str(&mut out, k);
-                    let _ = write!(out, ":{}", json_f64(*v));
-                }
-                out.push_str("}}");
-            }
-            Self::Curve(pts) => {
-                out.push_str("{\"kind\":\"curve\",\"data\":[");
-                for (i, (t, vs)) in pts.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    let _ = write!(out, "[{t},[");
-                    write_f64_list(&mut out, vs);
-                    out.push_str("]]");
-                }
-                out.push_str("]}");
-            }
-            Self::Se3Spline(pts) => {
-                out.push_str("{\"kind\":\"se3_spline\",\"data\":[");
-                for (i, (t, p)) in pts.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    let _ = write!(out, "[{t},{{\"pos\":[");
-                    write_f64_list(&mut out, &p.trans);
-                    out.push_str("],\"q_wxyz\":[");
-                    write_f64_list(&mut out, &[p.rot.w, p.rot.x, p.rot.y, p.rot.z]);
-                    out.push_str("]}]");
-                }
-                out.push_str("]}");
-            }
-        }
-        out
-    }
-}
-
-/// Unified Flicks-indexed spatiotemporal control excitation or auto-recorded physical event.
-///
-/// Post-DAW architecture: robot joint torques, cello bow forces, analog circuit CV/audio voltages,
-/// chip VDD pulses, fluid nozzles, camera $SE(3)$ trajectories, and auto-recorded impacts/fractures
-/// all share this single typed boundary-port record (`FLICKS_PER_SECOND = 705_600_000`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct ControlAnnotation {
-    pub id: String,
-    pub domain: String,
-    pub port: String,
-    pub t_flicks: i64,
-    pub duration_flicks: Option<i64>,
-    pub value: AnnotationValue,
-    pub interpolation: AnnotationInterpolation,
-    pub origin: AnnotationOrigin,
-    pub tags: BTreeMap<String, String>,
-}
-
-impl ControlAnnotation {
-    /// Canonical compact JSON object matching `gauge-lang` `world_json` (`physics.annotations[*]`).
-    pub fn to_json(&self) -> String {
-        let mut out = String::from("{");
-        out.push_str("\"id\":");
-        write_json_str(&mut out, &self.id);
-        out.push_str(",\"domain\":");
-        write_json_str(&mut out, &self.domain);
-        out.push_str(",\"port\":");
-        write_json_str(&mut out, &self.port);
-        let _ = write!(out, ",\"t_flicks\":{}", self.t_flicks);
-        if let Some(dur) = self.duration_flicks {
-            let _ = write!(out, ",\"duration_flicks\":{dur}");
-        }
-        out.push_str(",\"interpolation\":");
-        write_json_str(&mut out, self.interpolation.id());
-        out.push_str(",\"origin\":");
-        write_json_str(&mut out, self.origin.id());
-        out.push_str(",\"value\":");
-        out.push_str(&self.value.to_json());
-        if !self.tags.is_empty() {
-            out.push_str(",\"tags\":{");
-            for (i, (k, v)) in self.tags.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_json_str(&mut out, k);
-                out.push(':');
-                write_json_str(&mut out, v);
-            }
-            out.push('}');
-        }
-        out.push('}');
-        out
-    }
-}
-
-/// Ordered Flicks-indexed table of [`ControlAnnotation`] records (for dataset export, agent
-/// inspection, and Layer-P -> Layer-E read-only auto-annotation back-recording).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AnnotationTable {
-    pub records: Vec<ControlAnnotation>,
-}
-
-impl AnnotationTable {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn push(&mut self, record: ControlAnnotation) {
-        self.records.push(record);
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.records.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
-    }
-
-    pub fn to_json(&self) -> String {
-        let mut out = String::from("[");
-        for (i, rec) in self.records.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str(&rec.to_json());
-        }
-        out.push(']');
-        out
-    }
-
-    pub fn to_jsonl(&self) -> String {
-        let mut out = String::new();
-        for rec in &self.records {
-            out.push_str(&rec.to_json());
-            out.push('\n');
-        }
-        out
-    }
-}
-
-fn json_f64(v: f64) -> String {
-    if !v.is_finite() {
-        return "0".to_owned();
-    }
-    if v == 0.0 {
-        return "0".to_owned();
-    }
-    let s = format!("{v}");
-    s
-}
-
-fn write_f64_list(out: &mut String, vs: &[f64]) {
-    for (i, &v) in vs.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&json_f64(v));
-    }
-}
-
-fn write_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
 fn parse_f64_csv(text: &str) -> Result<Vec<f64>, String> {
     text.split(',')
         .map(|p| {
@@ -1662,6 +1491,7 @@ fn parse_f64_csv(text: &str) -> Result<Vec<f64>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn multirate_clock_strata_has_exact_flicks_divisors_and_integer_substeps() {
@@ -1674,16 +1504,80 @@ mod tests {
     }
 
     #[test]
-    fn spatial_frame_roundtrips_ids_and_defaults_to_legacy_compat() {
-        assert_eq!(
-            SpatialFrame::default(),
-            SpatialFrame::LegacyFrameHeightsYDown
-        );
+    fn spatial_frame_roundtrips_ids_and_defaults_to_metric_y_up() {
+        assert_eq!(SpatialFrame::default(), SpatialFrame::MetricYUp);
         for frame in SpatialFrame::ALL {
             assert_eq!(SpatialFrame::from_id(frame.id()), Some(frame));
         }
         assert!(SpatialFrame::MetricYUp.is_metric_y_up());
         assert!(!SpatialFrame::LegacyFrameHeightsYDown.is_metric_y_up());
+    }
+
+    #[test]
+    fn layer_p_lights_media_sources_visual_mesh_and_extended_annotations_validate() {
+        let mut sys = PhysicsSystem::default();
+        sys.domains.push(PhysicsDomainSpec::VisualMesh {
+            id: "stage".to_owned(),
+            asset_path: Some("assets/stage.glb".to_owned()),
+            geo_graph: None,
+            pose: Se3::IDENTITY,
+            scale: [1.0, 1.0, 1.0],
+            is_environment_shell: true,
+            material_override: None,
+        });
+        sys.lights.push(LightDecl {
+            id: "sun".to_owned(),
+            kind: LightKind::Directional,
+            pose: Se3::from_translation([0.0, 10.0, 4.0]),
+            color_rgb: [1.0, 0.96, 0.9],
+            intensity: 3.5,
+            radius_m: None,
+            spot_cone_deg: None,
+            shadow: true,
+            environment_path: None,
+        });
+        sys.media_sources.push(MediaSourceDecl {
+            id: "screen0".to_owned(),
+            kind: MediaSourceKind::VideoScreen,
+            media_path: "media/clip.mp4".to_owned(),
+            pose: Se3::from_translation([0.0, 1.5, -3.0]),
+            size_m: [3.2, 1.8],
+            start_flicks: 0,
+            rate_scale: 1.0,
+            gain_db: 0.0,
+        });
+        sys.annotations.push(ControlAnnotation {
+            id: "fade".to_owned(),
+            domain: "sun".to_owned(),
+            port: "intensity".to_owned(),
+            t_flicks: 0,
+            duration_flicks: Some(FLICKS_PER_SECOND),
+            value: AnnotationValue::BezierCurve(vec![
+                BezierAnnotationKey {
+                    t_flicks: 0,
+                    values: vec![0.0],
+                    out_tangent: [0.42, 0.0],
+                    in_tangent: [0.0, 0.0],
+                },
+                BezierAnnotationKey {
+                    t_flicks: FLICKS_PER_SECOND,
+                    values: vec![1.0],
+                    out_tangent: [1.0, 1.0],
+                    in_tangent: [0.58, 1.0],
+                },
+            ]),
+            interpolation: AnnotationInterpolation::Bezier,
+            origin: AnnotationOrigin::UserControl,
+            tags: BTreeMap::new(),
+        });
+        assert!(!sys.is_empty());
+        assert!(sys.validate_issues("main").is_empty());
+        assert_eq!(sys.annotations[0].at_time(), crate::Time::ZERO);
+        assert_eq!(
+            sys.annotations[0].duration_time(),
+            Some(crate::Time::from_flicks(FLICKS_PER_SECOND))
+        );
+        assert!(sys.annotations[0].to_json().contains("\"bezier_curve\""));
     }
 
     #[test]

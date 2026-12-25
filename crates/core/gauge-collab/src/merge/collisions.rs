@@ -153,32 +153,17 @@ impl Renames {
                     }
                 }
             };
-            let rename_send = |send: &mut gauge_model::AudioSend| {
-                self.rename_param_expr(&mut send.level, tracks);
-            };
             for marker in &mut sequence.markers {
                 rename(&mut marker.id);
             }
             if let Some(world) = &mut sequence.world {
                 world.ids_mut().for_each(rename);
             }
-            for bus in &mut sequence.buses {
-                params(&mut bus.params, catalog.props(gauge_model::Domain::Audio));
-                for send in &mut bus.sends {
-                    rename_send(send);
-                }
-                for effect in &mut bus.effects {
-                    rename_effect(effect);
-                }
-            }
             for track in &mut sequence.tracks {
                 if let Some(new) = tracks.and_then(|tracks| tracks.get(&track.id)) {
                     track.id = new.clone();
                 }
                 params(&mut track.params, catalog.props(gauge_model::Domain::Audio));
-                for send in &mut track.sends {
-                    rename_send(send);
-                }
                 for effect in &mut track.effects {
                     rename_effect(effect);
                 }

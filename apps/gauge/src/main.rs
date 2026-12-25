@@ -29,7 +29,7 @@ use agent::{finish_renders, print_skills, run_prompt, run_repl};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use editor::{editor_project, run_gui};
-use files::{export_format, run_export, run_preset};
+use files::run_preset;
 use gauge_collab::scaffold::{GitHubRepository, NewProject, Template};
 use gauge_mcp::inbound;
 use gauge_providers::{AgentSession, AgentSessionOptions};
@@ -301,22 +301,6 @@ enum Command {
         /// Print JSON: `{"rejected", "revision"}`.
         #[arg(long)]
         json: bool,
-    },
-    /// Write a sequence as a timeline file another editor opens, and list what the file
-    /// does not carry: .otio for DaVinci Resolve and Premiere Pro, .fcpxml for Final Cut
-    /// Pro and DaVinci Resolve. No Python or daemon needed.
-    Export {
-        /// Output file (`.otio`/`.fcpxml`), or `.gauge` document/directory when `--out` is given.
-        target: Option<PathBuf>,
-        /// Output `.otio` or `.fcpxml` file path (allows passing a `.gauge` project path positionally).
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// otio or fcpxml, for a file whose extension does not say.
-        #[arg(long)]
-        format: Option<String>,
-        /// The sequence to write, by its id; the first when absent.
-        #[arg(long)]
-        sequence: Option<String>,
     },
     /// Draw a single frame (or G-buffer pass: clay, depth, normals, ids, motion) directly to PNG. No daemon needed.
     Frame(direct::FrameArgs),
@@ -676,32 +660,6 @@ fn run() -> Result<()> {
         Some(Command::Preset { action }) => {
             let directory = resolve_directory(&requested.unwrap_or_else(current))?;
             return run_preset(action, &directory, args.gauged.as_deref());
-        }
-        Some(Command::Export {
-            target,
-            out,
-            format,
-            sequence,
-        }) => {
-            let (project_arg, file): (Option<&Path>, &Path) = match (target.as_deref(), out.as_deref()) {
-                (proj, Some(out_file)) => (proj, out_file),
-                (Some(out_file), None) => (None, out_file),
-                (None, None) => bail!("export requires an output file (`gauge export out.otio` or `gauge export project.gauge --out out.otio`)"),
-            };
-            let format = export_format(file, format.as_deref())?;
-            let directory = if project_arg.is_some() {
-                requested.unwrap_or_else(current)
-            } else {
-                resolve_directory(&requested.unwrap_or_else(current))?
-            };
-            return run_export(
-                project_arg,
-                &directory,
-                args.gauged.as_deref(),
-                file,
-                format,
-                sequence.as_deref(),
-            );
         }
         Some(Command::Frame(frame)) => return direct::run_frame(frame, requested.as_deref()),
         Some(Command::Render(render)) => return direct::run_render(render, requested.as_deref()),

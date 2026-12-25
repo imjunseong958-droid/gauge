@@ -87,7 +87,6 @@ fn scene() -> Project {
         sync: None,
     });
     project.sequences.push(Sequence {
-        buses: Vec::new(),
         id: id("s1"),
         name: "Main".into(),
         rate: Rate::FPS_24,
@@ -124,7 +123,6 @@ fn scene() -> Project {
         markers: Vec::new(),
         world: None,
         warp: None,
-        tempo: None,
     });
     assert_eq!(validate(&project, Catalog::builtin()), vec![]);
     project
@@ -2090,7 +2088,6 @@ fn incremental_indexes_handle_remove_sequence_ripple_followed_links_overlaps_and
     use gauge_model::Transition;
     let catalog = Catalog::builtin();
     let make_seq = |seq_id: &str, name: &str| Sequence {
-        buses: Vec::new(),
         id: id(seq_id),
         name: name.into(),
         rate: Rate::FPS_24,
@@ -2105,7 +2102,6 @@ fn incremental_indexes_handle_remove_sequence_ripple_followed_links_overlaps_and
         markers: Vec::new(),
         world: None,
         warp: None,
-        tempo: None,
     };
 
     // 1. RemoveSequence on empty s2 must not emit spurious refollow notes for live followers in s1.
@@ -2505,12 +2501,11 @@ fn kernel_stdlib_validation_rejects_unknown_and_wrong_kind() {
 fn phase4_validation_and_channel_ops() {
     let catalog = Catalog::builtin();
     let mut base = scene();
-    let bus_id = id("B1");
     let seq_id = id("s1");
     let a1 = id("A1");
     let v1 = id("V1");
 
-    // 1. Add bus, configure sequence tempo + warp, audio track solo/params, track fx, and track/bus sends.
+    // 1. Configure sequence warp, audio track solo/params, and track fx.
     let warp = gauge_model::TimeWarp::piecewise(
         vec![
             gauge_model::WarpKnot::new(Time::ZERO, Time::ZERO, gauge_model::WarpInterp::Linear),
@@ -2535,14 +2530,9 @@ fn phase4_validation_and_channel_ops() {
         &base,
         catalog,
         &[
-            Op::AddBus {
-                sequence: seq_id.clone(),
-                bus: gauge_model::Bus::new(bus_id.clone()),
-            },
             Op::SetSequence {
                 sequence: seq_id.clone(),
                 change: SequenceChange {
-                    tempo: Some(Some(gauge_model::TempoSpec::constant(128.0))),
                     warp: Some(Some(warp.clone())),
                     ..SequenceChange::default()
                 },
@@ -2559,26 +2549,16 @@ fn phase4_validation_and_channel_ops() {
             Op::TrackFx {
                 sequence: seq_id.clone(),
                 track: a1.clone(),
-                change: gauge_model::BusFx::Add {
+                change: gauge_model::ChannelFx::Add {
                     effect: audio_fx.clone(),
                     index: None,
                 },
             },
-            Op::SetSend {
-                sequence: seq_id.clone(),
-                target: gauge_model::SendTarget::Track(a1.clone()),
-                change: gauge_model::SendChange::Set(gauge_model::AudioSend {
-                    to: bus_id.clone(),
-                    level: Param::Static(Value::Number(-6.0)),
-                    pre_fader: true,
-                }),
-            },
         ],
     )
-    .expect("phase 4 sequence/track/send/fx ops should apply cleanly");
+    .expect("phase 4 sequence/track/fx ops should apply cleanly");
     assert!(validate(&after, catalog).iter().all(|d| !d.is_error()));
     let seq = &after.sequences[0];
-    assert_eq!(seq.tempo, Some(gauge_model::TempoSpec::constant(128.0)));
     assert_eq!(seq.warp, Some(warp));
     let track_a1 = seq.track("A1").unwrap();
     assert!(track_a1.solo);
@@ -2587,8 +2567,6 @@ fn phase4_validation_and_channel_ops() {
         Some(&Param::Static(Value::Number(-3.0)))
     );
     assert_eq!(track_a1.effects.len(), 1);
-    assert_eq!(track_a1.sends.len(), 1);
-    assert!(track_a1.sends[0].pre_fader);
 
     // 2. Non-audio tracks reject solo, audio params, and track effects.
     let mut bad_video = after.clone();
@@ -2603,7 +2581,7 @@ fn phase4_validation_and_channel_ops() {
         .map(|d| d.code)
         .collect();
     assert!(
-        video_errs.iter().filter(|c| **c == "bus.track").count() >= 3,
+        video_errs.iter().filter(|c| **c == "track.audio").count() >= 3,
         "{video_errs:?}"
     );
     let _ = v1;
@@ -2633,7 +2611,7 @@ fn phase4_validation_and_channel_ops() {
         });
     let mut empty_ak = Params::new();
     empty_ak.insert("code".into(), Param::Static(Value::Text("   ".into())));
-    broken.sequences[0].buses[0]
+    broken.sequences[0].tracks[1]
         .effects
         .push(gauge_model::Effect {
             fx: id("audio.kernel"),
@@ -2641,8 +2619,10 @@ fn phase4_validation_and_channel_ops() {
             enabled: true,
             params: empty_ak,
         });
-    broken.sequences[0].tracks[1].sends[0].level =
-        Param::Expr(gauge_model::expr::Expression::parse("audio(NO_SUCH_TRACK)").unwrap());
+    broken.sequences[0].tracks[1].params.insert(
+        "gain".into(),
+        Param::Expr(gauge_model::expr::Expression::parse("audio(NO_SUCH_TRACK)").unwrap()),
+    );
     let codes: Vec<_> = validate(&broken, catalog)
         .into_iter()
         .filter(|d| d.is_error())

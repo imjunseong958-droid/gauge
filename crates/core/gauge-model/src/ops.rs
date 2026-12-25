@@ -12,8 +12,8 @@ use crate::diag::Diagnostic;
 use crate::id::{Id, IdGen};
 use crate::making::Step;
 use crate::model::{
-    Align, AudioSend, Clip, ClipAt, Content, Effect, MarkerColor, Mask, MaskMode, MaskShape, Media,
-    Params, Project, Sequence, Synced, TempoSpec, TrackKind, Transition,
+    Align, Clip, ClipAt, Content, Effect, MarkerColor, Mask, MaskMode, MaskShape, Media, Params,
+    Project, Sequence, Synced, TrackKind, Transition,
 };
 use crate::speed::Speed;
 use crate::time::{Rate, Time};
@@ -85,8 +85,6 @@ pub struct SequenceChange {
     pub start: Option<(Time, bool)>,
     /// How many metres a frame height is; `Some(None)` leaves it unsaid.
     pub metres: Option<Option<f64>>,
-    /// Musical tempo map (`Some(None)` clears it).
-    pub tempo: Option<Option<TempoSpec>>,
     /// Non-linear observer-to-world time warp (`Some(None)` clears it).
     pub warp: Option<Option<TimeWarp>>,
 }
@@ -98,25 +96,13 @@ pub struct TrackChange {
     pub locked: Option<bool>,
     pub muted: Option<bool>,
     pub solo: Option<bool>,
-    /// `Some(None)` sends it to the sequence's mix.
-    pub bus: Option<Option<Id>>,
     /// Track-level audio properties (`gain`, `pan`); `None` resets a property.
     pub params: Vec<(String, Option<Param>)>,
 }
 
-/// What [`Op::SetBus`] changes.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct BusChange {
-    pub name: Option<Option<String>>,
-    /// `Some(None)` sends it to the sequence's mix.
-    pub to: Option<Option<Id>>,
-    /// `None` resets a property.
-    pub params: Vec<(String, Option<Param>)>,
-}
-
-/// A change to a bus's or audio track's insert effects, with [`Op::BusFx`] or [`Op::TrackFx`].
+/// A change to an audio track's insert effects, with [`Op::TrackFx`].
 #[derive(Clone, Debug, PartialEq)]
-pub enum BusFx {
+pub enum ChannelFx {
     Add {
         effect: Effect,
         index: Option<usize>,
@@ -129,24 +115,6 @@ pub enum BusFx {
     Remove {
         index: usize,
     },
-}
-
-/// Which mixer channel owns an auxiliary send mutated by [`Op::SetSend`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SendTarget {
-    Track(Id),
-    Bus(Id),
-}
-
-/// A change to a track's or bus's auxiliary sends, with [`Op::SetSend`].
-#[derive(Clone, Debug, PartialEq)]
-pub enum SendChange {
-    /// Add or replace the auxiliary send targeting `send.to`.
-    Set(AudioSend),
-    /// Remove the auxiliary send targeting `to`.
-    Remove(Id),
-    /// Clear all auxiliary sends on the target.
-    Clear,
 }
 
 /// A track's role and sync lock, set with [`Op::SetTrackRole`].
@@ -225,36 +193,11 @@ pub enum Op {
         sequence: Id,
         world: Option<crate::world::World>,
     },
-    AddBus {
-        sequence: Id,
-        bus: crate::model::Bus,
-    },
-    SetBus {
-        sequence: Id,
-        bus: Id,
-        change: BusChange,
-    },
-    /// Remove a bus. What fed it goes to where it went.
-    RemoveBus {
-        sequence: Id,
-        bus: Id,
-    },
-    BusFx {
-        sequence: Id,
-        bus: Id,
-        change: BusFx,
-    },
-    /// Edit insert audio effects on a sound track (reusing [`BusFx`]).
+    /// Edit insert audio effects on a sound track.
     TrackFx {
         sequence: Id,
         track: Id,
-        change: BusFx,
-    },
-    /// Add, update, remove, or clear parallel auxiliary sends on a sound track or bus.
-    SetSend {
-        sequence: Id,
-        target: SendTarget,
-        change: SendChange,
+        change: ChannelFx,
     },
     AddTrack {
         sequence: Id,
@@ -1333,28 +1276,11 @@ impl Editor<'_> {
                 track,
                 change,
             } => self.set_track(sequence, track, change),
-            Op::AddBus { sequence, bus } => self.add_bus(sequence, bus),
-            Op::SetBus {
-                sequence,
-                bus,
-                change,
-            } => self.set_bus(sequence, bus, change),
-            Op::RemoveBus { sequence, bus } => self.remove_bus(sequence, bus),
-            Op::BusFx {
-                sequence,
-                bus,
-                change,
-            } => self.bus_fx(sequence, bus, change),
             Op::TrackFx {
                 sequence,
                 track,
                 change,
             } => self.track_fx(sequence, track, change),
-            Op::SetSend {
-                sequence,
-                target,
-                change,
-            } => self.set_send(sequence, target, change),
             Op::SetTrackRole {
                 sequence,
                 track,

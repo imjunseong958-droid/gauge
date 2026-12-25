@@ -25,9 +25,13 @@ mod physics;
 
 use crate::lex::{Arg, Atom, Line};
 use crate::text::{number, quote, Fields};
-use gauge_model::world::{AutoLight, Entity, LensKey, LightSaid, PoseKey, Said};
+use gauge_model::world::{
+    AutoLight, Entity, LensKey, LightSaid, ObserverCut, OutputGraph, OutputKernelOp, OutputOverlay,
+    OverlayKind, PoseKey, Said,
+};
 use gauge_model::{Diagnostic, Id, World};
 use physics::{print_physics, read_physics_entry, read_physics_header};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 type Step<T = ()> = Result<T, Diagnostic>;
@@ -140,6 +144,9 @@ pub(crate) fn print_world(out: &mut String, world: &World, depth: usize) {
     if let Some(physics) = world.physics.as_deref() {
         print_physics(out, physics, depth + 1);
     }
+    if let Some(output) = world.output.as_deref() {
+        print_output(out, output, depth + 1);
+    }
 }
 
 /// The script command that gives a sequence `world`: `world set`, with the lines of the world
@@ -168,7 +175,7 @@ pub(crate) fn read_world(line: &Line, from: usize, body: &[Line]) -> Step<World>
 /// The fields of a `world` line after its word, each with a space before it.
 fn header_fields(world: &World) -> String {
     let mut out = String::new();
-    if world.frame.is_metric_y_up() {
+    if !world.frame.is_metric_y_up() {
         write!(out, " frame={}", world.frame.id()).expect("writing to a String cannot fail");
     }
     if let Some(strata) = world.clock_strata.as_deref() {
@@ -293,14 +300,16 @@ pub(crate) fn read_header(line: &Line, from: usize) -> Step<World> {
     Ok(world)
 }
 
-/// What a world reads of the lines under its own: `camera`, `light`, `object`, and `physics`
-/// one level down, and `key`, `has`, `said` (under `object`) or physics entries (under `physics`).
+/// What a world reads of the lines under its own: `camera`, `light`, `object`, `physics`, and
+/// `output` one level down, and their nested entries two levels down.
 #[derive(Default)]
 pub(crate) struct Body {
     /// The object the lines two levels down are of.
     object: Option<usize>,
     /// Whether lines two levels down belong to the `physics` block.
     in_physics: bool,
+    /// Whether lines two levels down belong to the Layer-E `output` block.
+    in_output: bool,
     /// Whether that object's `has` and its `said` line have been read: each is one line.
     has: bool,
     said: bool,
@@ -313,33 +322,46 @@ impl Body {
         let head = fields.word(0, "what the world keeps")?;
         match (below, head) {
             (1, "camera") => {
-                (self.object, self.in_physics) = (None, false);
+                (self.object, self.in_physics, self.in_output) = (None, false, false);
                 world.base_camera.push(read_camera(fields)?);
                 Ok(())
             }
             (1, "light") => {
-                (self.object, self.in_physics) = (None, false);
+                (self.object, self.in_physics, self.in_output) = (None, false, false);
                 world.auto_lights.push(read_light(fields)?);
                 Ok(())
             }
             (1, "object") => {
                 world.entities.push(read_object(fields)?);
-                (self.object, self.in_physics) = (Some(world.entities.len() - 1), false);
+                (self.object, self.in_physics, self.in_output) =
+                    (Some(world.entities.len() - 1), false, false);
                 (self.has, self.said) = (false, false);
                 Ok(())
             }
             (1, "physics") => {
-                (self.object, self.in_physics) = (None, true);
+                (self.object, self.in_physics, self.in_output) = (None, true, false);
                 world.physics = Some(Box::new(read_physics_header(fields)?));
+                Ok(())
+            }
+            (1, "output") => {
+                (self.object, self.in_physics, self.in_output) = (None, false, true);
+                fields.finish(1)?;
+                world.output = Some(Box::new(OutputGraph::default()));
                 Ok(())
             }
             (1, other) => Err(line.error(
                 1,
-                format!("under a world come camera, light, object, and physics, not `{other}`"),
+                format!(
+                    "under a world come camera, light, object, physics, and output, not `{other}`"
+                ),
             )),
             (2, word) if self.in_physics => {
                 let phys = world.physics.get_or_insert_with(Default::default);
                 read_physics_entry(phys, word, fields)
+            }
+            (2, word) if self.in_output => {
+                let output = world.output.get_or_insert_with(Default::default);
+                read_output_entry(output, word, fields)
             }
             (2, word) => {
                 let Some(entity) = self.object.and_then(|at| world.entities.get_mut(at)) else {
@@ -381,6 +403,172 @@ impl Body {
             _ => Err(line.error(1, "too deeply indented")),
         }
     }
+}
+
+fn print_output(out: &mut String, output: &OutputGraph, depth: usize) {
+    let (p1, p2) = ("  ".repeat(depth), "  ".repeat(depth + 1));
+    let _ = writeln!(out, "{p1}output");
+    for c in &output.cuts {
+        let _ = write!(
+            out,
+            "{p2}cut {} observer={} out={} dur={} world={}",
+            name(&c.id),
+            name(&c.observer_id),
+            c.out_start_flicks,
+            c.duration_flicks,
+            c.world_start_flicks
+        );
+        if (c.time_scale - 1.0).abs() > 0.0 {
+            let _ = write!(out, " scale={}", number(c.time_scale));
+        }
+        if let Some(tr) = &c.transition {
+            let _ = write!(out, " transition={}", name(tr));
+        }
+        if c.transition_flicks != 0 {
+            let _ = write!(out, " trans_dur={}", c.transition_flicks);
+        }
+        out.push('\n');
+    }
+    for (kw, ops) in [
+        ("optical_op", &output.optical_ops),
+        ("audio_op", &output.audio_ops),
+    ] {
+        for op in ops {
+            let _ = write!(out, "{p2}{kw} {} kind={}", name(&op.id), name(&op.kind));
+            if let Some(asset) = &op.asset_path {
+                let _ = write!(out, " asset={}", quote(asset));
+            }
+            if !op.enabled {
+                let _ = write!(out, " enabled=false");
+            }
+            if !op.params.is_empty() {
+                let pj = serde_json::to_string(&op.params).unwrap_or_else(|_| "{}".to_owned());
+                let _ = write!(out, " params={}", quote(&pj));
+            }
+            out.push('\n');
+        }
+    }
+    for ov in &output.overlays {
+        let _ = write!(
+            out,
+            "{p2}overlay {} kind={} start={} dur={} rect={}",
+            name(&ov.id),
+            ov.kind.id(),
+            ov.start_flicks,
+            ov.duration_flicks,
+            numbers(&ov.rect_norm)
+        );
+        if (ov.opacity - 1.0).abs() > 0.0 {
+            let _ = write!(out, " opacity={}", number(ov.opacity));
+        }
+        if let Some(text) = &ov.text {
+            let _ = write!(out, " text={}", quote(text));
+        }
+        if let Some(asset) = &ov.asset_path {
+            let _ = write!(out, " asset={}", quote(asset));
+        }
+        if !ov.style.is_empty() {
+            let sj = serde_json::to_string(&ov.style).unwrap_or_else(|_| "{}".to_owned());
+            let _ = write!(out, " style={}", quote(&sj));
+        }
+        out.push('\n');
+    }
+}
+
+fn read_output_entry(output: &mut OutputGraph, word: &str, mut f: Fields<'_>) -> Step {
+    let line = f.line();
+    let id = f.word(1, "an output entry id")?.to_owned();
+    let parse_i64 = |text: &str| {
+        text.parse::<i64>()
+            .map_err(|_| format!("`{text}` is not an integer"))
+    };
+    match word {
+        "cut" => {
+            let observer_id = f
+                .take_text("observer")?
+                .ok_or_else(|| line.error(1, "cut requires `observer=`"))?
+                .to_owned();
+            let out_start_flicks = f.take_with("out", parse_i64)?.unwrap_or(0);
+            let duration_flicks = f
+                .take_with("dur", parse_i64)?
+                .ok_or_else(|| line.error(1, "cut requires `dur=`"))?;
+            let world_start_flicks = f.take_with("world", parse_i64)?.unwrap_or(0);
+            let time_scale = f.take_with("scale", read_number)?.unwrap_or(1.0);
+            let transition = f.take_text("transition")?.map(str::to_owned);
+            let transition_flicks = f.take_with("trans_dur", parse_i64)?.unwrap_or(0);
+            f.finish(2)?;
+            output.cuts.push(ObserverCut {
+                id,
+                observer_id,
+                out_start_flicks,
+                duration_flicks,
+                world_start_flicks,
+                time_scale,
+                transition,
+                transition_flicks,
+            });
+        }
+        "optical_op" | "audio_op" => {
+            let kind = f
+                .take_text("kind")?
+                .ok_or_else(|| line.error(1, format!("{word} requires `kind=`")))?
+                .to_owned();
+            let asset_path = f.take_text("asset")?.map(str::to_owned);
+            let enabled = f.take_text("enabled")?.is_none_or(|s| s != "false");
+            let params: BTreeMap<String, f64> = match f.take_text("params")? {
+                Some(raw) => serde_json::from_str(raw)
+                    .map_err(|e| line.error(1, format!("invalid output params JSON: {e}")))?,
+                None => BTreeMap::new(),
+            };
+            f.finish(2)?;
+            let op = OutputKernelOp {
+                id,
+                kind,
+                params,
+                asset_path,
+                enabled,
+            };
+            if word == "optical_op" {
+                output.optical_ops.push(op);
+            } else {
+                output.audio_ops.push(op);
+            }
+        }
+        "overlay" => {
+            let ks = f.take_text("kind")?.unwrap_or("title");
+            let kind = OverlayKind::from_id(ks)
+                .ok_or_else(|| line.error(1, format!("unknown overlay kind `{ks}`")))?;
+            let start_flicks = f.take_with("start", parse_i64)?.unwrap_or(0);
+            let duration_flicks = f
+                .take_with("dur", parse_i64)?
+                .ok_or_else(|| line.error(1, "overlay requires `dur=`"))?;
+            let rect_norm = f
+                .take_with("rect", places::<4>)?
+                .unwrap_or([0.0, 0.0, 1.0, 1.0]);
+            let opacity = f.take_with("opacity", read_number)?.unwrap_or(1.0);
+            let text = f.take_text("text")?.map(str::to_owned);
+            let asset_path = f.take_text("asset")?.map(str::to_owned);
+            let style: BTreeMap<String, String> = match f.take_text("style")? {
+                Some(raw) => serde_json::from_str(raw)
+                    .map_err(|e| line.error(1, format!("invalid overlay style JSON: {e}")))?,
+                None => BTreeMap::new(),
+            };
+            f.finish(2)?;
+            output.overlays.push(OutputOverlay {
+                id,
+                kind,
+                start_flicks,
+                duration_flicks,
+                text,
+                asset_path,
+                rect_norm,
+                opacity,
+                style,
+            });
+        }
+        other => return Err(line.error(1, format!("unknown output entry `{other}`"))),
+    }
+    Ok(())
 }
 
 fn read_camera(mut fields: Fields<'_>) -> Step<LensKey> {

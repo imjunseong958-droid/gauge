@@ -716,6 +716,214 @@ pub struct AtomicGraphSpec {
     pub soft_clip: bool,
 }
 
+impl AtomicGraphSpec {
+    /// Lift this acoustic graph's discrete events and continuous automation curves (`f64` seconds)
+    /// onto GAUGE's unified Flicks-indexed [`gauge_spacetime::physics::ControlAnnotation`] stream.
+    pub fn to_control_annotations(
+        &self,
+        domain_id: &str,
+    ) -> Vec<gauge_spacetime::physics::ControlAnnotation> {
+        use gauge_spacetime::physics::{
+            AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ControlAnnotation,
+        };
+        use gauge_spacetime::time::FLICKS_PER_SECOND;
+        use std::collections::BTreeMap;
+
+        let sec_to_flicks = |sec: f64| -> i64 {
+            if sec.is_finite() {
+                (sec * FLICKS_PER_SECOND as f64).round() as i64
+            } else {
+                0
+            }
+        };
+
+        let mut out = Vec::with_capacity(self.events.len() + self.curves.len());
+        for (i, ev) in self.events.iter().enumerate() {
+            let t_flicks = sec_to_flicks(ev.time_sec());
+            let (port, value, interpolation) = match ev {
+                AtomicEventSpec::Strike {
+                    storage_id,
+                    velocity,
+                    contact_id,
+                    reset_disp,
+                    ..
+                } => {
+                    let mut m = BTreeMap::from([("velocity".to_owned(), *velocity)]);
+                    if let Some(cid) = contact_id {
+                        m.insert("contact_id".to_owned(), *cid as f64);
+                    }
+                    if let Some(d) = reset_disp {
+                        m.insert("reset_disp".to_owned(), *d);
+                    }
+                    (
+                        format!("strike:{storage_id}"),
+                        AnnotationValue::Map(m),
+                        AnnotationInterpolation::Impulse,
+                    )
+                }
+                AtomicEventSpec::SetFlowSource {
+                    port_law_id, value, ..
+                } => (
+                    format!("flow_source:{port_law_id}"),
+                    AnnotationValue::Scalar(*value),
+                    AnnotationInterpolation::StepZoh,
+                ),
+                AtomicEventSpec::SetStorageScale {
+                    storage_id, scale, ..
+                } => (
+                    format!("storage_scale:{storage_id}"),
+                    AnnotationValue::Scalar(*scale),
+                    AnnotationInterpolation::StepZoh,
+                ),
+                AtomicEventSpec::SetModalPitchRatio {
+                    modal_id, ratio, ..
+                } => (
+                    format!("modal_pitch_ratio:{modal_id}"),
+                    AnnotationValue::Scalar(*ratio),
+                    AnnotationInterpolation::StepZoh,
+                ),
+                AtomicEventSpec::SetBow {
+                    port_law_id,
+                    v_bow,
+                    f_normal,
+                    ..
+                } => (
+                    format!("bow:{port_law_id}"),
+                    AnnotationValue::Map(BTreeMap::from([
+                        ("v_bow".to_owned(), *v_bow),
+                        ("f_normal".to_owned(), *f_normal),
+                    ])),
+                    AnnotationInterpolation::StepZoh,
+                ),
+                AtomicEventSpec::SetValve {
+                    port_law_id,
+                    p_supply,
+                    y_mod,
+                    ..
+                } => (
+                    format!("valve:{port_law_id}"),
+                    AnnotationValue::Map(BTreeMap::from([
+                        ("p_supply".to_owned(), *p_supply),
+                        ("y_mod".to_owned(), *y_mod),
+                    ])),
+                    AnnotationInterpolation::StepZoh,
+                ),
+                AtomicEventSpec::SetJfetCtrl {
+                    port_law_id, ctrl, ..
+                } => (
+                    format!("jfet_ctrl:{port_law_id}"),
+                    AnnotationValue::Scalar(*ctrl),
+                    AnnotationInterpolation::StepZoh,
+                ),
+                AtomicEventSpec::SetGyrator { junction_id, g, .. } => (
+                    format!("gyrator:{junction_id}"),
+                    AnnotationValue::Scalar(*g),
+                    AnnotationInterpolation::StepZoh,
+                ),
+                AtomicEventSpec::SetWaveLineDelay {
+                    waveline_id,
+                    delay_samples,
+                    ..
+                } => (
+                    format!("waveline_delay:{waveline_id}"),
+                    AnnotationValue::Scalar(*delay_samples),
+                    AnnotationInterpolation::StepZoh,
+                ),
+                AtomicEventSpec::SetOptoSidechain {
+                    port_law_id,
+                    sidechain_drive,
+                    ..
+                } => (
+                    format!("opto_sidechain:{port_law_id}"),
+                    AnnotationValue::Scalar(*sidechain_drive),
+                    AnnotationInterpolation::StepZoh,
+                ),
+                AtomicEventSpec::SetWaveLineAreas {
+                    waveline_id, areas, ..
+                } => (
+                    format!("waveline_areas:{waveline_id}"),
+                    AnnotationValue::Vec(areas.clone()),
+                    AnnotationInterpolation::StepZoh,
+                ),
+            };
+            out.push(ControlAnnotation {
+                id: format!("{domain_id}_ev_{i}"),
+                domain: domain_id.to_owned(),
+                port,
+                t_flicks,
+                duration_flicks: None,
+                value,
+                interpolation,
+                origin: AnnotationOrigin::UserControl,
+                tags: BTreeMap::from([("source".to_owned(), "atomic_graph_event".to_owned())]),
+            });
+        }
+
+        for (i, curve) in self.curves.iter().enumerate() {
+            if curve.points.is_empty() {
+                continue;
+            }
+            let port = match curve.target {
+                AtomicAutomationTarget::FlowSource { port_law_id } => {
+                    format!("flow_source:{port_law_id}")
+                }
+                AtomicAutomationTarget::StorageScale { storage_id } => {
+                    format!("storage_scale:{storage_id}")
+                }
+                AtomicAutomationTarget::ModalPitchRatio { modal_id } => {
+                    format!("modal_pitch_ratio:{modal_id}")
+                }
+                AtomicAutomationTarget::BowVelocity { port_law_id } => {
+                    format!("bow_velocity:{port_law_id}")
+                }
+                AtomicAutomationTarget::BowForce { port_law_id } => {
+                    format!("bow_force:{port_law_id}")
+                }
+                AtomicAutomationTarget::ValvePressure { port_law_id } => {
+                    format!("valve_pressure:{port_law_id}")
+                }
+                AtomicAutomationTarget::ValveOpening { port_law_id } => {
+                    format!("valve_opening:{port_law_id}")
+                }
+                AtomicAutomationTarget::JfetCtrl { port_law_id } => {
+                    format!("jfet_ctrl:{port_law_id}")
+                }
+                AtomicAutomationTarget::GyratorG { junction_id } => {
+                    format!("gyrator:{junction_id}")
+                }
+                AtomicAutomationTarget::WaveLineDelay { waveline_id } => {
+                    format!("waveline_delay:{waveline_id}")
+                }
+                AtomicAutomationTarget::OptoSidechain { port_law_id } => {
+                    format!("opto_sidechain:{port_law_id}")
+                }
+            };
+            let mut pts: Vec<(i64, Vec<f64>)> = curve
+                .points
+                .iter()
+                .map(|&(t, v)| (sec_to_flicks(t), vec![v]))
+                .collect();
+            pts.sort_by_key(|(t, _)| *t);
+            let t0 = pts[0].0;
+            let t_last = pts[pts.len() - 1].0;
+            out.push(ControlAnnotation {
+                id: format!("{domain_id}_curve_{i}"),
+                domain: domain_id.to_owned(),
+                port,
+                t_flicks: t0,
+                duration_flicks: Some((t_last - t0).max(0)),
+                value: AnnotationValue::Curve(pts),
+                interpolation: AnnotationInterpolation::Linear,
+                origin: AnnotationOrigin::UserControl,
+                tags: BTreeMap::from([("source".to_owned(), "atomic_graph_curve".to_owned())]),
+            });
+        }
+
+        out.sort_by(|a, b| a.t_flicks.cmp(&b.t_flicks).then_with(|| a.id.cmp(&b.id)));
+        out
+    }
+}
+
 fn default_one() -> f64 {
     1.0
 }
@@ -751,4 +959,47 @@ fn default_qav_grid() -> usize {
 }
 fn default_qav_channels() -> usize {
     16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gauge_spacetime::physics::{AnnotationInterpolation, AnnotationValue};
+    use gauge_spacetime::time::FLICKS_PER_SECOND;
+
+    #[test]
+    fn atomic_graph_spec_lifts_events_and_curves_to_flicks_control_annotations() {
+        let spec = AtomicGraphSpec {
+            num_nodes: 2,
+            oversample: 1,
+            storages: vec![],
+            wavelines: vec![],
+            modals: vec![],
+            port_laws: vec![],
+            junctions: vec![],
+            outputs: vec![],
+            events: vec![AtomicEventSpec::SetBow {
+                time_sec: 0.5,
+                port_law_id: 0,
+                v_bow: 0.25,
+                f_normal: 1.5,
+            }],
+            curves: vec![AtomicAutomationCurve {
+                target: AtomicAutomationTarget::BowForce { port_law_id: 0 },
+                points: vec![(0.0, 0.5), (1.0, 2.0)],
+            }],
+            output_gain: 1.0,
+            soft_clip: false,
+        };
+        let anns = spec.to_control_annotations("cello");
+        assert_eq!(anns.len(), 2);
+        assert_eq!(anns[0].domain, "cello");
+        assert_eq!(anns[0].port, "bow_force:0");
+        assert_eq!(anns[0].t_flicks, 0);
+        assert_eq!(anns[0].duration_flicks, Some(FLICKS_PER_SECOND));
+        assert!(matches!(anns[0].value, AnnotationValue::Curve(ref pts) if pts.len() == 2));
+        assert_eq!(anns[1].port, "bow:0");
+        assert_eq!(anns[1].t_flicks, FLICKS_PER_SECOND / 2);
+        assert_eq!(anns[1].interpolation, AnnotationInterpolation::StepZoh);
+    }
 }

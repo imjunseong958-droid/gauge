@@ -1299,7 +1299,6 @@ dependencies = [
  "gauge-collab",
  "gauge-engine",
  "gauge-generate",
- "gauge-interchange",
  "gauge-lang",
  "gauge-mcp-server",
  "gauge-model",
@@ -1544,11 +1543,7 @@ version = "0.1.9"
 dependencies = [
  "gauge-color",
  "gauge-geom",
- "gauge-lang",
- "gauge-model",
  "roxmltree",
- "serde",
- "serde_json",
  "tempfile",
 ]
 
@@ -1924,7 +1919,6 @@ dependencies = [
  "gauge-engine",
  "gauge-generate",
  "gauge-geom",
- "gauge-interchange",
  "gauge-kernel",
  "gauge-lang",
  "gauge-model",

@@ -341,12 +341,7 @@ impl Place<'_> {
             | Op::AddSequence(_)
             | Op::SetSequence { .. }
             | Op::RemoveSequence { .. }
-            | Op::AddBus { .. }
-            | Op::SetBus { .. }
-            | Op::RemoveBus { .. }
-            | Op::BusFx { .. }
             | Op::TrackFx { .. }
-            | Op::SetSend { .. }
             | Op::AddTrack { .. }
             | Op::SetTrack { .. }
             | Op::RemoveTrack { .. }
@@ -642,7 +637,6 @@ enum Key {
     Media(Id),
     Sequence(Id),
     Track(Id, Id),
-    Bus(Id, Id),
     Marker(Id),
     Transition(Id),
     /// Where a clip plays and what of its source ([`Placed`]).
@@ -668,7 +662,6 @@ impl Key {
             Self::Media(id) => format!("media `{id}`"),
             Self::Sequence(id) => format!("sequence `{id}`"),
             Self::Track(_, id) => format!("track {id}"),
-            Self::Bus(_, id) => format!("bus `{id}`"),
             Self::Marker(id) => format!("marker `{id}`"),
             Self::Transition(id) => format!("transition `{id}`"),
             Self::Placed(id) => format!("clip `{id}`"),
@@ -683,7 +676,6 @@ impl Key {
             Self::Media(id)
             | Self::Sequence(id)
             | Self::Track(_, id)
-            | Self::Bus(_, id)
             | Self::Marker(id)
             | Self::Transition(id)
             | Self::Placed(id)
@@ -730,9 +722,7 @@ enum Part {
         muted: bool,
         role: Option<String>,
         sync_locked: bool,
-        bus: Option<Id>,
     },
-    Bus(gauge_model::Bus),
     Marker {
         sequence: Id,
         duration: Time,
@@ -789,12 +779,6 @@ fn parts(project: &Project, names: &Names) -> Parts {
                 }),
             },
         );
-        for bus in &sequence.buses {
-            parts.insert(
-                Key::Bus(sequence.id.clone(), bus.id.clone()),
-                Part::Bus(bus.clone()),
-            );
-        }
         for marker in &sequence.markers {
             parts.insert(
                 Key::Marker(names.now(&marker.id)),
@@ -818,7 +802,6 @@ fn parts(project: &Project, names: &Names) -> Parts {
                     muted: track.muted,
                     role: track.role.clone(),
                     sync_locked: track.sync_locked,
-                    bus: track.bus.clone(),
                 },
             );
             for transition in &track.transitions {

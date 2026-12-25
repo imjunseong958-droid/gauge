@@ -87,9 +87,7 @@ link c3 cap1 as=L9
 unlink c3
 track add V3 video before=V1 name="Overlay"
 track set V3 locked=true name="Top"
-bus add b1 name="Music" gain=-3
-track set A1 bus=b1
-bus fx b1 add audio.eq3 low=-6
+track fx A1 add audio.eq3 low=-6
 sequence add s2 rate=24 size=1280x720 name="Nested"
 use s2
 track add V1 video
@@ -119,7 +117,7 @@ ripple-delete c1 c4b
 lift from=01:00:00:00 to=01:00:00:06 tracks=V2
 extract from=01:00:20:00 to=01:00:20:12
 media relink m3 path="wide2.mov"
-bus set b1 pan=0.2
+track set A1 pan=0.2
 sequence remove s2
 "#;
 

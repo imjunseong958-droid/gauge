@@ -74,45 +74,21 @@ impl std::fmt::Debug for Program {
     }
 }
 
-/// A sequence's sound: its tracks heard and its topologically ordered buses.
+/// A sequence's sound: its heard tracks.
 #[derive(Debug)]
 pub(crate) struct SeqPlan {
     pub tracks: Vec<TrackPlan>,
-    /// Each before every bus it feeds (via primary `to` or auxiliary `sends`).
-    pub buses: Vec<BusPlan>,
     pub duration: Time,
-}
-
-/// Parallel auxiliary send from a track or bus into a target bus index in [`SeqPlan::buses`].
-#[derive(Clone, Debug)]
-pub(crate) struct SendPlan {
-    pub bus: usize,
-    pub level: Param,
-    pub pre_fader: bool,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct TrackPlan {
     pub id: Id,
-    /// The bus it feeds, by place in [`SeqPlan::buses`]; `None` for the mix. `Some` of a place
-    /// past the buses for a bus that is not there, which nothing hears.
-    pub to: Option<usize>,
-    /// Parallel auxiliary sends into buses in [`SeqPlan::buses`].
-    pub sends: Vec<SendPlan>,
     pub gain: Param,
     pub pan: Param,
     pub effects: Vec<EffectPlan>,
     /// By where they are first heard.
     pub voices: Vec<VoicePlan>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct BusPlan {
-    pub to: Option<usize>,
-    pub sends: Vec<SendPlan>,
-    pub gain: Param,
-    pub pan: Param,
-    pub effects: Vec<EffectPlan>,
 }
 
 /// Planned physics-synchronized modal foley generator voice.
@@ -396,13 +372,6 @@ impl Program {
     /// score sidecars), nested sequences included, in deterministic sorted order.
     pub fn external_files(&self) -> Vec<PathBuf> {
         fn walk(plan: &SeqPlan, into: &mut std::collections::BTreeSet<PathBuf>) {
-            for bus in &plan.buses {
-                for fx in &bus.effects {
-                    if let Some(path) = fx.external_file() {
-                        into.insert(path);
-                    }
-                }
-            }
             for track in &plan.tracks {
                 for fx in &track.effects {
                     if let Some(path) = fx.external_file() {
@@ -468,19 +437,13 @@ impl Program {
         self.sequence.tracks.iter().map(|track| track.id.as_str())
     }
 
-    /// Track `track` alone, as it feeds its bus: its clips and insert effects with all they do to
-    /// their sound, and none of the buses or sends. `None` for a track that is not heard. It
-    /// shares the mixes this program keeps.
+    /// Track `track` alone: its clips and insert effects with all they do to their sound.
+    /// `None` for a track that is not heard. It shares the mixes this program keeps.
     pub fn track(&self, track: &str) -> Option<Self> {
         let plan = self.sequence.tracks.iter().find(|plan| plan.id == track)?;
         Some(Self {
             sequence: Arc::new(SeqPlan {
-                tracks: vec![TrackPlan {
-                    to: None,
-                    sends: Vec::new(),
-                    ..plan.clone()
-                }],
-                buses: Vec::new(),
+                tracks: vec![plan.clone()],
                 duration: self.sequence.duration,
             }),
             held: self.held.clone(),
@@ -502,9 +465,7 @@ impl Program {
     /// widened by `margin_samples` on both sides to accommodate lookahead PDC, grain stretch
     /// windows, and stateful FX tails. Recurses through [`SourcePlan::Nested`] sequences.
     ///
-    /// Track and bus DAG indices are preserved intact so every surviving track/bus/send path
-    /// mixes bit-identically over `[from, to)`. Returns `(pruned_program, retained_voices,
-    /// pruned_voices)`.
+    /// Returns `(pruned_program, retained_voices, pruned_voices)`.
     pub fn window(&self, from: Time, to: Time, margin_samples: i64) -> (Self, usize, usize) {
         fn prune_seq(
             plan: &SeqPlan,
@@ -554,7 +515,6 @@ impl Program {
                 .collect();
             Arc::new(SeqPlan {
                 tracks,
-                buses: plan.buses.clone(),
                 duration: plan.duration,
             })
         }
@@ -716,46 +676,6 @@ impl<'a> Planner<'a> {
         sequence: &'a Sequence,
         angle: Option<&Id>,
     ) -> Result<(Arc<SeqPlan>, usize), PlanError> {
-        let order = sequence.buses_in_order();
-        let place = |id: &Id| order.iter().position(|bus| bus.id == *id);
-        let lost = order.len();
-        let mut buses = Vec::with_capacity(order.len());
-        for bus in &order {
-            let mut effects = Vec::new();
-            for effect in bus.effects.iter().filter(|effect| effect.enabled) {
-                match EffectPlan::lower_with_acoustic(
-                    self.catalog,
-                    effect,
-                    Some(&self.base_dir),
-                    sequence.id.as_str(),
-                    self.acoustic_provider.clone(),
-                ) {
-                    Some(plan) => effects.push(plan),
-                    None => {
-                        let what = format!("effect `{}` on sound", effect.fx);
-                        self.leave::<()>(unsupported(&bus.id, what), false)?;
-                    }
-                }
-            }
-            let sends = bus
-                .sends
-                .iter()
-                .filter_map(|send| {
-                    place(&send.to).map(|bus_idx| SendPlan {
-                        bus: bus_idx,
-                        level: send.level.clone(),
-                        pre_fader: send.pre_fader,
-                    })
-                })
-                .collect();
-            buses.push(BusPlan {
-                to: bus.to.as_ref().map(|to| place(to).unwrap_or(lost)),
-                sends,
-                gain: self.prop(&bus.params, "gain"),
-                pan: self.prop(&bus.params, "pan"),
-                effects,
-            });
-        }
         let any_solo = sequence
             .tracks
             .iter()
@@ -801,21 +721,8 @@ impl<'a> Planner<'a> {
                     }
                 }
             }
-            let sends = track
-                .sends
-                .iter()
-                .filter_map(|send| {
-                    place(&send.to).map(|bus_idx| SendPlan {
-                        bus: bus_idx,
-                        level: send.level.clone(),
-                        pre_fader: send.pre_fader,
-                    })
-                })
-                .collect();
             tracks.push(TrackPlan {
                 id: track.id.clone(),
-                to: track.bus.as_ref().map(|to| place(to).unwrap_or(lost)),
-                sends,
                 gain: self.prop(&track.params, "gain"),
                 pan: self.prop(&track.params, "pan"),
                 effects: track_effects,
@@ -846,8 +753,6 @@ impl<'a> Planner<'a> {
                 let voice_dur = crate::time_of(hi);
                 tracks.push(TrackPlan {
                     id: world_track_id,
-                    to: None,
-                    sends: Vec::new(),
                     gain: Param::Static(Value::Number(0.0)),
                     pan: Param::Static(Value::Number(0.0)),
                     effects: Vec::new(),
@@ -868,11 +773,7 @@ impl<'a> Planner<'a> {
                 });
             }
         }
-        let plan = SeqPlan {
-            tracks,
-            buses,
-            duration,
-        };
+        let plan = SeqPlan { tracks, duration };
         Ok((Arc::new(plan), depth))
     }
 

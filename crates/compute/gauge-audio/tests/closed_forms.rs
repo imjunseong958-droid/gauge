@@ -238,19 +238,16 @@ fn gain_and_pan_are_the_decibel_and_cosine_laws() {
     });
     assert!(worst < 1e-6, "two tracks: {worst:e}");
 
-    // A bus into a bus: the first's level and pan on its track, the second's level on both.
+    // Track gain and pan apply over clips on each track.
     let made = mixed(
-        "  bus b1 gain=-2 pan=0.2 to=b2\n  bus b2 gain=3\n  track A1 audio bus=b1\n    clip c1 media=m src=0s at=0s dur=3s\n  track A2 audio bus=b2\n    clip c2 media=h src=0s at=0s dur=3s\n",
+        "  track A1 audio gain=-2 pan=0.2\n    clip c1 media=m src=0s at=0s dur=3s\n  track A2 audio gain=3\n    clip c2 media=h src=0s at=0s dur=3s\n",
     );
-    let (inner, outer, [left, right]) = (amplitude(-2.0), amplitude(3.0), pan(0.2));
+    let (g1, g2, [left, right]) = (amplitude(-2.0), amplitude(3.0), pan(0.2));
     let worst = off(&made, |n| {
         let ([ml, mr], [hl, hr]) = (frame(&m, n as i64), frame(&h, n as i64));
-        [
-            outer * (inner * left * ml + hl),
-            outer * (inner * right * mr + hr),
-        ]
+        [g1 * left * ml + g2 * hl, g1 * right * mr + g2 * hr]
     });
-    assert!(worst < 1e-6, "buses into buses: {worst:e}");
+    assert!(worst < 1e-6, "track gain/pan: {worst:e}");
 }
 
 /// A crossfade plays both clips across the cut, each from its handle: over the fade's length
@@ -287,16 +284,15 @@ fn a_crossfade_is_its_curve_on_both_clips_across_the_cut() {
     }
 }
 
-/// A clip of a nested sequence is that sequence's own mix, its buses and all, placed and trimmed
-/// as a clip of media is.
+/// A clip of a nested sequence is that sequence's own mix, placed and trimmed as a clip of media is.
 #[test]
 fn a_nested_sequence_is_its_own_mix_placed_as_a_clip() {
     let (m, h) = (music(), hiss());
     let made = mixed(
         "  track A1 audio\n    clip n1 seq=inner src=0.5s at=0.25s dur=2s\n      set gain=-2\n\
-         sequence inner rate=24 size=64x36 audio=48000\n  bus ib gain=-3\n  track B1 audio bus=ib\n    clip i1 media=m src=0s at=0s dur=3s\n  track B2 audio\n    clip i2 media=h src=0s at=1s dur=2s\n",
+         sequence inner rate=24 size=64x36 audio=48000\n  track B1 audio gain=-3\n    clip i1 media=m src=0s at=0s dur=3s\n  track B2 audio\n    clip i2 media=h src=0s at=1s dur=2s\n",
     );
-    let (outer, bus) = (amplitude(-2.0), amplitude(-3.0));
+    let (outer, inner_gain) = (amplitude(-2.0), amplitude(-3.0));
     let worst = off(&made, |n| {
         if n < R / 4 {
             return [0.0; 2];
@@ -305,8 +301,8 @@ fn a_nested_sequence_is_its_own_mix_placed_as_a_clip() {
         let inner = (n - R / 4 + R / 2) as i64;
         let (first, second) = (frame(&m, inner), frame(&h, inner - R as i64));
         [
-            outer * (bus * first[0] + second[0]),
-            outer * (bus * first[1] + second[1]),
+            outer * (inner_gain * first[0] + second[0]),
+            outer * (inner_gain * first[1] + second[1]),
         ]
     });
     assert!(worst < 1e-6, "{worst:e}");
@@ -511,18 +507,19 @@ fn the_equalizers_have_the_cookbooks_transfer_functions() {
     assert!(level("audio.eq lowcut_hz=180", 0.0) < -80.0);
 }
 
-/// An effect on a bus that one track feeds is that effect on the track's clip: the same filter,
-/// the same echoes, heard from the same sample.
+/// An insert effect on a track carrying one clip matches the same effect on the clip directly.
 #[test]
-fn an_effect_on_a_bus_is_the_effect_on_what_feeds_it() {
+fn an_effect_on_a_track_matches_the_effect_on_its_clip() {
     for fx in [
         "audio.eq3 low=-3 high=4",
         "audio.delay time_ms=60",
         "audio.reverb size=0.7 mix=0.35",
     ] {
-        let on_bus = mixed(&format!("  bus b\n    fx {fx}\n  track A1 audio bus=b\n    clip c1 media=m src=0s at=0s dur=3s\n"));
+        let on_track = mixed(&format!(
+            "  track A1 audio\n    fx {fx}\n    clip c1 media=m src=0s at=0s dur=3s\n"
+        ));
         let on_clip = mixed(&with(fx));
-        let worst = off(&on_bus, |n| frame(&on_clip, n as i64));
+        let worst = off(&on_track, |n| frame(&on_clip, n as i64));
         assert!(worst < 1e-6, "{fx}: {worst:e}");
     }
 }

@@ -157,59 +157,27 @@ impl GaugeMcpRouter {
         Ok((job, output))
     }
 
-    /// Write a sequence of the project, or of what a pending proposal would
-    /// make, as a timeline file another editor opens, and say what the file
-    /// does not carry.
+    /// Write a sequence's captions, or what a pending proposal would make of
+    /// them, as subtitles (`srt` or `vtt`) in `deliveries/`.
     fn handoff(
         &self,
         format: &str,
         sequence: Option<&str>,
         proposal: Option<&str>,
     ) -> Result<Value, McpError> {
-        if let "srt" | "vtt" = format {
-            return self.captions_file(format, sequence, proposal);
+        match format {
+            "srt" | "vtt" => self.captions_file(format, sequence, proposal),
+            "otio" | "fcpxml" => Err(McpError::new(
+                McpCode::InvalidArguments,
+                format!(
+                    "handoff `{format}` has been retired with legacy NLE timeline interchange; use `srt` or `vtt` for captions, or `export_gpb2`/`world.bake` for 4D World export"
+                ),
+            )),
+            _ => Err(McpError::new(
+                McpCode::InvalidArguments,
+                format!("handoff `{format}` is not srt or vtt"),
+            )),
         }
-        let format = gauge_interchange::Format::ALL
-            .into_iter()
-            .find(|known| known.name() == format)
-            .ok_or_else(|| {
-                McpError::new(
-                    McpCode::InvalidArguments,
-                    format!("handoff `{format}` is not otio, fcpxml, srt or vtt"),
-                )
-            })?;
-        let (revision, mut project) = self.project_at(proposal)?;
-        let sequence = program(&project, sequence)?;
-        let (id, name) = (sequence.id.to_string(), sequence.name.clone());
-        // Another editor finds a file by where it is, not by where the project is.
-        let catalog = self.catalog();
-        let directory = self.runtime.directory();
-        gauge_runtime::resolve_media_paths_with_catalog(&mut project, &catalog, directory);
-        let output = directory.join("deliveries").join(format!(
-            "{}.{}",
-            file_stem(&name, &id),
-            format.name()
-        ));
-        let written = gauge_interchange::export(&project, Some(&id), &output, format)
-            .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
-        let listed = |issues: &[gauge_interchange::InterchangeIssue]| -> Vec<Value> {
-            issues
-                .iter()
-                .map(|issue| json!({"code": issue.code, "at": issue.path, "what": issue.message}))
-                .collect()
-        };
-        let mut result = json!({
-            "output": written.output_path,
-            "handoff": format.name(),
-            "sequence": id,
-            "revision": revision,
-            "notCarried": listed(&written.report.losses),
-            "check": listed(&written.report.warnings),
-        });
-        if let Some(proposal) = proposal {
-            result["proposal"] = json!(proposal);
-        }
-        Ok(result)
     }
 
     /// Write a sequence's captions, or what a pending proposal would make of
@@ -420,7 +388,7 @@ impl GaugeMcpRouter {
             {
                 return Err(McpError::new(
                     McpCode::InvalidArguments,
-                    "`handoff` writes the whole sequence as a timeline file; it takes no job, quality, range, glint, or geode",
+                    "`handoff` writes captions (`srt` or `vtt`) directly; it takes no job, quality, range, glint, or geode",
                 ));
             }
             return self.handoff(format, input.sequence.as_deref(), input.proposal.as_deref());

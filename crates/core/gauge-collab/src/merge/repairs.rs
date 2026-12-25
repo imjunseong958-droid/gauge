@@ -4,8 +4,8 @@
 
 use super::collisions::prefix;
 use super::elements::{
-    bus_reads, clip_reads, expr_track_reads, landings, param_landings, track_extra_reads,
-    track_reads, world_mic_emitter, Flat, Placed,
+    clip_reads, expr_track_reads, landings, param_landings, track_extra_reads, track_reads,
+    world_mic_emitter, Flat, Placed,
 };
 use super::Conflict;
 use gauge_model::{Catalog, Clip, Content, Id, IdGen, Project, Track, Transition};
@@ -84,13 +84,6 @@ fn restore_used(
                 .into_iter()
                 .map(move |read_track| (sequence.clone(), read_track))
         }))
-        .chain(flat.sequences.iter().flat_map(|(sequence, seq)| {
-            seq.buses.iter().flat_map(move |bus| {
-                bus_reads(catalog, bus)
-                    .into_iter()
-                    .map(move |read_track| (sequence.clone(), read_track))
-            })
-        }))
         .filter(|key| !merged_tracks.contains(key))
         .collect();
     for key in read {
@@ -113,11 +106,6 @@ fn restore_used(
                 .iter()
                 .flat_map(|(_, track)| track.effects.iter().filter_map(world_mic_emitter)),
         )
-        .chain(flat.sequences.iter().flat_map(|(_, seq)| {
-            seq.buses
-                .iter()
-                .flat_map(|bus| bus.effects.iter().filter_map(world_mic_emitter))
-        }))
         .collect();
     for id in emitter_clips {
         let path = || {
@@ -221,14 +209,6 @@ fn restore_used(
                 .iter()
                 .flat_map(move |effect| landings(catalog, effect))
                 .map(move |marker| (sequence.clone(), marker))
-        }))
-        .chain(flat.sequences.iter().flat_map(|(sequence, seq)| {
-            seq.buses.iter().flat_map(move |bus| {
-                bus.effects
-                    .iter()
-                    .flat_map(move |effect| landings(catalog, effect))
-                    .map(move |marker| (sequence.clone(), marker))
-            })
         }))
         .collect();
     for key in markers {
@@ -643,123 +623,9 @@ pub(super) fn repair_transitions(
     }
 }
 
-/// Restore any mixing bus removed on one side while the merged tracks or buses still route to it,
-/// clear any remaining dangling bus/send targets, and clear any dangling `audio.world_mic`
-/// `emitter` clip references.
-pub(super) fn repair_buses_and_audio(
-    project: &mut Project,
-    [ours, theirs]: [&Project; 2],
-    conflicts: &mut Vec<Conflict>,
-) {
+/// Clear any dangling `audio.world_mic` `emitter` clip references after 3-way merge.
+pub(super) fn repair_audio(project: &mut Project, conflicts: &mut Vec<Conflict>) {
     for sequence in &mut project.sequences {
-        let ours_seq = ours.sequence(sequence.id.as_str());
-        let theirs_seq = theirs.sequence(sequence.id.as_str());
-        // Fixed-point restore of buses still named by tracks or other buses.
-        loop {
-            let have: HashSet<Id> = sequence.buses.iter().map(|b| b.id.clone()).collect();
-            let mut needed: BTreeSet<Id> = BTreeSet::new();
-            for track in &sequence.tracks {
-                if let Some(bus) = &track.bus
-                    && !have.contains(bus)
-                {
-                    needed.insert(bus.clone());
-                }
-                for send in &track.sends {
-                    if !have.contains(&send.to) {
-                        needed.insert(send.to.clone());
-                    }
-                }
-            }
-            for bus in &sequence.buses {
-                if let Some(to) = &bus.to
-                    && !have.contains(to)
-                {
-                    needed.insert(to.clone());
-                }
-                for send in &bus.sends {
-                    if !have.contains(&send.to) {
-                        needed.insert(send.to.clone());
-                    }
-                }
-            }
-            let mut restored_any = false;
-            for missing_id in needed {
-                let candidate = ours_seq
-                    .and_then(|s| s.bus(missing_id.as_str()))
-                    .map(|b| (b.clone(), "removed there, used here; restored", "ours"))
-                    .or_else(|| {
-                        theirs_seq
-                            .and_then(|s| s.bus(missing_id.as_str()))
-                            .map(|b| (b.clone(), "removed here, used there; restored", "theirs"))
-                    });
-                if let Some((bus, what, kept)) = candidate {
-                    sequence.buses.push(bus);
-                    conflicts.push(Conflict {
-                        path: format!("{}/bus {missing_id}", sequence.id),
-                        what: what.to_owned(),
-                        kept,
-                    });
-                    restored_any = true;
-                }
-            }
-            if !restored_any {
-                break;
-            }
-        }
-
-        // Clear any still-dangling bus targets / sends that neither side has.
-        let have: HashSet<Id> = sequence.buses.iter().map(|b| b.id.clone()).collect();
-        for track in &mut sequence.tracks {
-            if let Some(bus) = track.bus.clone()
-                && !have.contains(&bus)
-            {
-                track.bus = None;
-                conflicts.push(Conflict {
-                    path: format!("{}/{}", sequence.id, track.id),
-                    what: format!("bus {bus} is gone; routed to mix"),
-                    kept: "ours",
-                });
-            }
-            track.sends.retain(|send| {
-                if have.contains(&send.to) {
-                    true
-                } else {
-                    conflicts.push(Conflict {
-                        path: format!("{}/{}", sequence.id, track.id),
-                        what: format!("send to missing bus {} removed", send.to),
-                        kept: "ours",
-                    });
-                    false
-                }
-            });
-        }
-        for bus in &mut sequence.buses {
-            if let Some(to) = bus.to.clone()
-                && !have.contains(&to)
-            {
-                bus.to = None;
-                conflicts.push(Conflict {
-                    path: format!("{}/bus {}", sequence.id, bus.id),
-                    what: format!("target bus {to} is gone; routed to mix"),
-                    kept: "ours",
-                });
-            }
-            let bid = bus.id.clone();
-            bus.sends.retain(|send| {
-                if have.contains(&send.to) {
-                    true
-                } else {
-                    conflicts.push(Conflict {
-                        path: format!("{}/bus {bid}", sequence.id),
-                        what: format!("send to missing bus {} removed", send.to),
-                        kept: "ours",
-                    });
-                    false
-                }
-            });
-        }
-
-        // Clear any dangling `audio.world_mic` `emitter` clip reference.
         let clip_ids: HashSet<Id> = sequence
             .tracks
             .iter()
@@ -781,9 +647,6 @@ pub(super) fn repair_buses_and_audio(
                 }
             }
         };
-        for bus in &mut sequence.buses {
-            clean_world_mic(format!("{}/bus {}", sequence.id, bus.id), &mut bus.effects);
-        }
         for track in &mut sequence.tracks {
             clean_world_mic(format!("{}/{}", sequence.id, track.id), &mut track.effects);
             for clip in &mut track.clips {

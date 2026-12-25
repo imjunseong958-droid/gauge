@@ -1334,6 +1334,10 @@ mod tests {
         let layer_p_core = [
             ("gauge-spacetime", "crates/core/gauge-spacetime/Cargo.toml"),
             ("gauge-geom", "crates/core/gauge-geom/Cargo.toml"),
+            (
+                "gauge-interchange",
+                "crates/core/gauge-interchange/Cargo.toml",
+            ),
             ("gauge-sim", "crates/compute/gauge-sim/Cargo.toml"),
             ("gauge-geode", "crates/compute/gauge-geode/Cargo.toml"),
         ];

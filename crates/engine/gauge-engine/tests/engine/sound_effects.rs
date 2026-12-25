@@ -220,7 +220,7 @@ fn a_de_esser_takes_down_highs_and_leaves_lows() {
 }
 
 #[test]
-fn buses_add_up_and_their_gains_stack() {
+fn track_gains_and_keyframes_scale_audio() {
     let dir = tempfile::tempdir().expect("a folder");
     let path = source(dir.path(), "tone.wav", TONE, 4.0);
     let media = [("m", path.as_str())];
@@ -230,23 +230,13 @@ fn buses_add_up_and_their_gains_stack() {
         3.0,
     ));
     let through = |body: &str| rms(seconds(&mixed(dir.path(), &media, body), 1.0, 3.0));
-    // Each bus takes 6 dB.
-    let one = through(&format!("  bus b gain=-6\n  track A1 audio bus=b\n{CLIP}"));
+    let one = through(&format!("  track A1 audio gain=-6\n{CLIP}"));
     assert!((one / plain - 0.501).abs() < 0.01, "{plain} {one}");
-    let two = through(&format!(
-        "  bus a gain=-6 to=b\n  bus b gain=-6\n  track A1 audio bus=a\n{CLIP}"
-    ));
-    assert!((two / plain - 0.251).abs() < 0.01, "{plain} {two}");
-    // The same in the other order in the document: a bus is mixed before what it feeds.
-    let reordered = through(&format!(
-        "  bus b gain=-6\n  bus a gain=-6 to=b\n  track A1 audio bus=a\n{CLIP}"
-    ));
-    assert!((reordered - two).abs() < 1e-3, "{two} {reordered}");
     // A gain that moves is read from the sequence's start.
     let moving = mixed(
         dir.path(),
         &media,
-        &format!("  bus b gain={{0f:0 96f:-12}}\n  track A1 audio bus=b\n{CLIP}"),
+        &format!("  track A1 audio gain={{0f:0 96f:-12}}\n{CLIP}"),
     );
     let (early, late) = (
         rms(seconds(&moving, 0.0, 0.2)),
@@ -257,37 +247,21 @@ fn buses_add_up_and_their_gains_stack() {
 }
 
 #[test]
-fn a_bus_hears_the_sum_of_what_feeds_it() {
+fn track_insert_compressor_hears_clip_audio() {
     let dir = tempfile::tempdir().expect("a folder");
-    let (a, b) = (
-        source(dir.path(), "a.wav", "0.2*sin(2*PI*300*t)", 4.0),
-        source(dir.path(), "b.wav", "0.2*sin(2*PI*450*t)", 4.0),
-    );
-    let media = [("a", a.as_str()), ("b", b.as_str())];
-    let clip = |id: &str, m: &str| format!("    clip {id} media={m} src=0f at=0f dur=192f\n");
-    let fx = "audio.compressor threshold_db=-14 ratio=20 attack_ms=2 release_ms=50";
-    // On each clip, neither alone reaches the threshold by much; together they go well past it.
-    let each = mixed(
+    let a = source(dir.path(), "a.wav", "0.5*sin(2*PI*300*t)", 4.0);
+    let media = [("a", a.as_str())];
+    let clip = "    clip c1 media=a src=0f at=0f dur=192f\n";
+    let fx = "audio.compressor threshold_db=-24 ratio=20 attack_ms=2 release_ms=50";
+    let dry = mixed(dir.path(), &media, &format!("  track A1 audio\n{clip}"));
+    let compressed = mixed(
         dir.path(),
         &media,
-        &format!(
-            "  track A1 audio\n{}      fx {fx}\n  track A2 audio\n{}      fx {fx}\n",
-            clip("c1", "a"),
-            clip("c2", "b")
-        ),
+        &format!("  track A1 audio\n    fx {fx}\n{clip}"),
     );
-    let summed = mixed(
-        dir.path(),
-        &media,
-        &format!(
-            "  bus b\n    fx {fx}\n  track A1 audio bus=b\n{}  track A2 audio bus=b\n{}",
-            clip("c1", "a"),
-            clip("c2", "b")
-        ),
+    let (before, after) = (
+        rms(seconds(&dry, 1.0, 3.0)),
+        rms(seconds(&compressed, 1.0, 3.0)),
     );
-    let (apart, together) = (
-        rms(seconds(&each, 1.0, 3.0)),
-        rms(seconds(&summed, 1.0, 3.0)),
-    );
-    assert!(together < apart * 0.9, "{apart} against {together}");
+    assert!(after < before * 0.7, "{before} against {after}");
 }

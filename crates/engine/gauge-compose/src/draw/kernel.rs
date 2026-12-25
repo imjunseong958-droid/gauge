@@ -1615,18 +1615,6 @@ pub fn validate_kernels(project: &gauge_model::Project) -> Vec<KernelCompileErro
 
     let mut errors = Vec::new();
     for sequence in &project.sequences {
-        for bus in &sequence.buses {
-            for (index, effect) in bus.effects.iter().enumerate() {
-                check_audio_kernel(
-                    &mut errors,
-                    sequence.id.as_str(),
-                    &format!("bus `{}`", bus.id),
-                    bus.id.as_str(),
-                    index,
-                    effect,
-                );
-            }
-        }
         for track in &sequence.tracks {
             if !track.enabled {
                 continue;

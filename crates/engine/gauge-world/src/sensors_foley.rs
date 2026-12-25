@@ -1426,9 +1426,7 @@ pub(crate) fn deserialize_annotations<'de, D: serde::Deserializer<'de>>(
 }
 
 fn parse_annotation_value_from_json(val: Option<&serde_json::Value>) -> Option<AnnotationValue> {
-    let v = val?;
-    let kind = v.get("kind")?.as_str()?;
-    let data = v.get("data")?;
+    let (kind, data) = (val?.get("kind")?.as_str()?, val?.get("data")?);
     let f64_vec = |a: &serde_json::Value| -> Option<Vec<f64>> {
         a.as_array()?
             .iter()
@@ -1438,41 +1436,56 @@ fn parse_annotation_value_from_json(val: Option<&serde_json::Value>) -> Option<A
     match kind {
         "scalar" => Some(AnnotationValue::Scalar(data.as_f64()?)),
         "vec" => Some(AnnotationValue::Vec(f64_vec(data)?)),
-        "map" => {
-            let mut m = BTreeMap::new();
-            for (k, val) in data.as_object()? {
-                m.insert(k.clone(), val.as_f64()?);
-            }
-            Some(AnnotationValue::Map(m))
-        }
-        "curve" => {
-            let mut pts = Vec::new();
-            for item in data.as_array()? {
-                let pair = item.as_array()?;
-                if pair.len() == 2 {
-                    pts.push((pair[0].as_i64()?, f64_vec(&pair[1])?));
-                }
-            }
-            Some(AnnotationValue::Curve(pts))
-        }
-        "se3_spline" => {
-            let mut pts = Vec::new();
-            for item in data.as_array()? {
-                let pair = item.as_array()?;
-                if pair.len() == 2 {
-                    let t = pair[0].as_i64()?;
-                    let pos = f64_vec(pair[1].get("pos").or_else(|| pair[1].get("trans"))?)?;
-                    let q = f64_vec(pair[1].get("q_wxyz").or_else(|| pair[1].get("q"))?)?;
-                    if pos.len() == 3 && q.len() == 4 {
-                        pts.push((
-                            t,
-                            Se3::new(Quat::new(q[0], q[1], q[2], q[3]), [pos[0], pos[1], pos[2]]),
-                        ));
-                    }
-                }
-            }
-            Some(AnnotationValue::Se3Spline(pts))
-        }
+        "bool" => Some(AnnotationValue::Bool(data.as_bool()?)),
+        "symbol" => Some(AnnotationValue::Symbol(data.as_str()?.to_owned())),
+        "color" => <[f64; 4]>::try_from(f64_vec(data)?)
+            .ok()
+            .map(AnnotationValue::Color),
+        "map" => Some(AnnotationValue::Map(
+            data.as_object()?
+                .iter()
+                .map(|(k, val)| Some((k.clone(), val.as_f64()?)))
+                .collect::<Option<_>>()?,
+        )),
+        "curve" => Some(AnnotationValue::Curve(
+            data.as_array()?
+                .iter()
+                .filter_map(|it| it.as_array().filter(|p| p.len() == 2))
+                .map(|p| Some((p[0].as_i64()?, f64_vec(&p[1])?)))
+                .collect::<Option<_>>()?,
+        )),
+        "se3_spline" => Some(AnnotationValue::Se3Spline(
+            data.as_array()?
+                .iter()
+                .filter_map(|it| it.as_array().filter(|p| p.len() == 2))
+                .filter_map(|p| {
+                    let pos: [f64; 3] = f64_vec(p[1].get("pos").or_else(|| p[1].get("trans"))?)?
+                        .try_into()
+                        .ok()?;
+                    let q: [f64; 4] = f64_vec(p[1].get("q_wxyz").or_else(|| p[1].get("q"))?)?
+                        .try_into()
+                        .ok()?;
+                    Some((
+                        p[0].as_i64()?,
+                        Se3::new(Quat::new(q[0], q[1], q[2], q[3]), pos),
+                    ))
+                })
+                .collect(),
+        )),
+        "bezier_curve" => Some(AnnotationValue::BezierCurve(
+            data.as_array()?
+                .iter()
+                .filter_map(|it| it.as_array().filter(|q| q.len() == 4))
+                .filter_map(|q| {
+                    Some(gauge_model::world::BezierAnnotationKey {
+                        t_flicks: q[0].as_i64()?,
+                        values: f64_vec(&q[1])?,
+                        out_tangent: f64_vec(&q[2])?.try_into().ok()?,
+                        in_tangent: f64_vec(&q[3])?.try_into().ok()?,
+                    })
+                })
+                .collect(),
+        )),
         _ => None,
     }
 }
@@ -1569,6 +1582,11 @@ pub(crate) fn resolved_acoustic_sources_and_listener(
     let mul3 = |a: [f64; 3], s: f64| [a[0] * s, a[1] * s, a[2] * s];
     let len3 = |a: [f64; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
 
+    let fps = if env.spec.fps.is_finite() && env.spec.fps > 0.0 {
+        env.spec.fps
+    } else {
+        24.0
+    };
     let mic_poses = resolved_mic_poses(env);
     let (listener_pose, listener_vel) = if let Some(&mic_pose) = mic_poses.first() {
         // Compute true velocity for an AcousticMic: if mounted on a link of an articulation,
@@ -1580,26 +1598,17 @@ pub(crate) fn resolved_acoustic_sources_and_listener(
             .acoustic_mics
             .first()
             .and_then(|m| {
-                let link_idx = m.mount_link?;
-                let art = env.articulation_at(m.articulation_index)?;
-                art.link_twists().get(link_idx).map(|tw| tw.v)
+                env.articulation_at(m.articulation_index)?
+                    .link_twists()
+                    .get(m.mount_link?)
+                    .map(|tw| tw.v)
             })
             .unwrap_or([0.0; 3]);
         (mic_pose, mic_vel)
     } else {
         let lp = primary_listener_pose(env, camera_idx);
         let prev_cam_pose = env.prev_cam_poses.get(camera_idx).copied().unwrap_or(lp);
-        let fps_v = if env.spec.fps.is_finite() && env.spec.fps > 0.0 {
-            env.spec.fps
-        } else {
-            24.0
-        };
-        (lp, mul3(sub3(lp.trans, prev_cam_pose.trans), fps_v))
-    };
-    let fps = if env.spec.fps.is_finite() && env.spec.fps > 0.0 {
-        env.spec.fps
-    } else {
-        24.0
+        (lp, mul3(sub3(lp.trans, prev_cam_pose.trans), fps))
     };
     let listener = gauge_geom::acoustics::AcousticListener::new(listener_pose, listener_vel);
 
@@ -1696,15 +1705,10 @@ pub(crate) fn solve_acoustic_frame_transfers(
 ) {
     let mesh = env.cached_acoustic_bvh_mesh();
     let mut scene = gauge_geom::acoustics::AcousticScene::new(&mesh.bvh, &mesh.normals);
-    if !mesh.materials.is_empty() {
-        scene.tri_materials = Some(&mesh.materials);
-    }
-    if !mesh.entity_ids.is_empty() {
-        scene.tri_entity_ids = Some(&mesh.entity_ids);
-    }
-    if !mesh.diffracting_edges.is_empty() {
-        scene.diffracting_edges = Some(&mesh.diffracting_edges);
-    }
+    scene.tri_materials = (!mesh.materials.is_empty()).then_some(&mesh.materials);
+    scene.tri_entity_ids = (!mesh.entity_ids.is_empty()).then_some(&mesh.entity_ids);
+    scene.diffracting_edges =
+        (!mesh.diffracting_edges.is_empty()).then_some(&mesh.diffracting_edges);
     scene.ground_y = Some(env.spec.ground_y);
 
     let (listener, raw_sources) = resolved_acoustic_sources_and_listener(env, camera_idx);
@@ -2241,6 +2245,8 @@ mod tests {
                 fov_y_deg: Some(50.0),
             }],
             emitters: Vec::new(),
+            lights: Vec::new(),
+            media_sources: Vec::new(),
             annotations: vec![
                 ControlAnnotation {
                     id: "cam_fov".to_owned(),

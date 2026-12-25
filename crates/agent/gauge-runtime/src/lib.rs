@@ -33,15 +33,15 @@ mod timeline;
 /// For a client's own names to read as gauged's do: one this build does not know is kept.
 pub use gauge_protocol::named;
 pub use gauge_protocol::{
-    validate_actor, Author, AuthorKind, EditKey, EditOp, EditParam, EditTempo, EditWarp,
-    EditWarpKnot, ErrorCode, FileChange, GeneratorSpec, Interp, MaskOutline, PendingProposal,
-    Preimage, ProjectionStatus, ProposalEntry, ProposalFreshness, ProposalStatus, ProposalVersion,
-    RateSpec, RenderCodec, RenderJob, RenderQuality, RenderRange, RenderStatus, RequestEnvelope,
+    validate_actor, Author, AuthorKind, EditKey, EditOp, EditParam, EditWarp, EditWarpKnot,
+    ErrorCode, FileChange, GeneratorSpec, Interp, MaskOutline, PendingProposal, Preimage,
+    ProjectionStatus, ProposalEntry, ProposalFreshness, ProposalStatus, ProposalVersion, RateSpec,
+    RenderCodec, RenderJob, RenderQuality, RenderRange, RenderStatus, RequestEnvelope,
     RuntimeError, RuntimeRequest, RuntimeResponse, SpeedKeySpec, StartRenderOptions, StateSnapshot,
-    TimelineView, TrimSide, ViewBus, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask,
-    ViewOutline, ViewOutlineKey, ViewParam, ViewParamDef, ViewSend, ViewSequence, ViewSource,
-    ViewSpeedKey, ViewTake, ViewTempo, ViewTempoPoint, ViewTrack, ViewTrackKind, ViewTransition,
-    ViewWarp, ViewWarpKnot, MAX_PROPOSALS, MAX_RENDER_RANGE_SECONDS,
+    TimelineView, TrimSide, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewOutline,
+    ViewOutlineKey, ViewParam, ViewParamDef, ViewSequence, ViewSource, ViewSpeedKey, ViewTake,
+    ViewTrack, ViewTrackKind, ViewTransition, ViewWarp, ViewWarpKnot, MAX_PROPOSALS,
+    MAX_RENDER_RANGE_SECONDS,
 };
 #[cfg(unix)]
 pub use ipc::{

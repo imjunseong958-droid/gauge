@@ -9,7 +9,7 @@
 use crate::catalog::Catalog;
 use crate::id::Id;
 use crate::model::{
-    Bus, Clip, Content, Effect, Marker, Mask, MaskShape, Media, Params, Project, Sequence, Track,
+    Clip, Content, Effect, Marker, Mask, MaskShape, Media, Params, Project, Sequence, Track,
     TrackKind, Transition,
 };
 use crate::speed::Speed;
@@ -298,10 +298,36 @@ pub fn referenced_files(project: &Project, catalog: &Catalog) -> Vec<String> {
                     paths.insert(image.to_owned());
                 }
             }
-        }
-        for bus in &seq.buses {
-            for fx in &bus.effects {
-                collect_params(&mut paths, fx.fx.as_str(), &fx.params);
+            if let Some(physics) = &world.physics {
+                for domain in &physics.domains {
+                    if let crate::world::PhysicsDomainSpec::VisualMesh {
+                        asset_path: Some(path),
+                        ..
+                    } = domain
+                        && !path.is_empty()
+                    {
+                        paths.insert(path.clone());
+                    }
+                }
+                for light in &physics.lights {
+                    if let Some(env_path) = light.environment_path.as_deref()
+                        && !env_path.is_empty()
+                    {
+                        paths.insert(env_path.to_owned());
+                    }
+                }
+                for ms in &physics.media_sources {
+                    if !ms.media_path.is_empty() {
+                        paths.insert(ms.media_path.clone());
+                    }
+                }
+            }
+            if let Some(output) = &world.output {
+                for path in output.referenced_files() {
+                    if !path.is_empty() {
+                        paths.insert(path.to_owned());
+                    }
+                }
             }
         }
         for track in &seq.tracks {
@@ -409,10 +435,6 @@ fn compute_sequence_entry(
     h.str(seq.color.id());
     hash_time(&mut h, seq.start);
     h.opt_f64(seq.metres);
-    h.usize(seq.buses.len());
-    for bus in &seq.buses {
-        h.hash(hash_bus(bus));
-    }
     h.usize(seq.tracks.len());
     for track in &seq.tracks {
         let tm = hash_track(track, media, out, visiting);
@@ -427,8 +449,7 @@ fn compute_sequence_entry(
     match &seq.world {
         Some(world) => {
             h.u8(1);
-            let dbg = format!("{world:?}");
-            h.str(&dbg);
+            h.bytes(&world.structural_digest());
         }
         None => h.u8(0),
     }
@@ -437,17 +458,6 @@ fn compute_sequence_entry(
             h.u8(1);
             let dbg = format!("{warp:?}");
             h.str(&dbg);
-        }
-        None => h.u8(0),
-    }
-    match &seq.tempo {
-        Some(tempo) => {
-            h.u8(1);
-            h.usize(tempo.points.len());
-            for pt in &tempo.points {
-                h.f64(pt.beat);
-                h.f64(pt.bpm);
-            }
         }
         None => h.u8(0),
     }
@@ -502,29 +512,6 @@ fn hash_media(media: &Media) -> MerkleHash {
     h.finish()
 }
 
-fn hash_sends(h: &mut Hasher, sends: &[crate::AudioSend]) {
-    h.usize(sends.len());
-    for send in sends {
-        h.str(send.to.as_str());
-        hash_param(h, &send.level);
-        h.bool(send.pre_fader);
-    }
-}
-
-fn hash_bus(bus: &Bus) -> MerkleHash {
-    let mut h = Hasher::new(b"gauge.merkle.bus.v1");
-    h.str(bus.id.as_str());
-    h.opt_str(bus.name.as_deref());
-    h.opt_str(bus.to.as_ref().map(Id::as_str));
-    hash_sends(&mut h, &bus.sends);
-    hash_params(&mut h, &bus.params);
-    h.usize(bus.effects.len());
-    for fx in &bus.effects {
-        hash_effect(&mut h, fx);
-    }
-    h.finish()
-}
-
 fn hash_marker(marker: &Marker) -> MerkleHash {
     let mut h = Hasher::new(b"gauge.merkle.marker.v1");
     h.str(marker.id.as_str());
@@ -558,8 +545,6 @@ fn hash_track(
     h.bool(track.solo);
     h.opt_str(track.role.as_deref());
     h.bool(track.sync_locked);
-    h.opt_str(track.bus.as_ref().map(Id::as_str));
-    hash_sends(&mut h, &track.sends);
     hash_params(&mut h, &track.params);
     h.usize(track.effects.len());
     for fx in &track.effects {
@@ -955,12 +940,10 @@ mod tests {
             color: crate::ColorSpace::Rec709,
             start: Time::ZERO,
             metres: None,
-            buses: Vec::new(),
             tracks: Vec::new(),
             markers: Vec::new(),
             world: None,
             warp: None,
-            tempo: None,
         };
         let mut v1 = Track::new(Id::new("V1").unwrap(), TrackKind::Video);
         let mut c1 = Clip::new(

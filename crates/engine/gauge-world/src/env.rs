@@ -285,7 +285,7 @@ pub struct DiffusionMetadata {
 /// Backwards-compatible JSON deserialization via [`from_world::EnvSpecWire`] merges legacy
 /// single-field keys (`urdf_xml`, `skeleton`, `mpm`, `fluid`, `cloth`, bare `rods`) into the
 /// canonical `Vec<NamedDomain<T>>` domain lists.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(from = "from_world::EnvSpecWire")]
 pub struct EnvSpec {
     pub name: String,

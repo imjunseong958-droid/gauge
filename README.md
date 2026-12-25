@@ -118,6 +118,7 @@ cargo test --workspace                                # fast local suite (skips 
 cargo test --workspace -- --ignored --skip crash_on_purpose --skip real_keychain --skip real_footage_roto_under_a_shutter
 GAUGE_BIN="$PWD/target/debug/gauge" GAUGED_BIN="$PWD/target/debug/gauged" \
   python3 -m unittest discover -s sdk/python/tests -t sdk/python
+(cd lean && lake build && lake test)
 ```
 
 Heavy FFmpeg render, multi-second daemon, and 3D solver E2E tests are marked `#[ignore = "slow ..."]` so local `cargo test` stays fast while CI runs both the fast and slow/E2E suites.

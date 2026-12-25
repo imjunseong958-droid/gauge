@@ -1658,10 +1658,7 @@ mod tests {
             "x64",
         )
         .unwrap();
-        assert_eq!(
-            win_inst.package.name,
-            "GAUGE-0.2.0-windows-x64-setup.exe"
-        );
+        assert_eq!(win_inst.package.name, "GAUGE-0.2.0-windows-x64-setup.exe");
         assert_eq!(
             win_inst.sha256.name,
             "GAUGE-0.2.0-windows-x64-setup.exe.sha256"
@@ -1676,10 +1673,7 @@ mod tests {
             "arm64",
         )
         .unwrap();
-        assert_eq!(
-            mac_arm.package.name,
-            "GAUGE-0.2.0-macos-arm64.zip"
-        );
+        assert_eq!(mac_arm.package.name, "GAUGE-0.2.0-macos-arm64.zip");
 
         let mac_intel = pick_asset_for(
             &found.assets,
@@ -1690,10 +1684,7 @@ mod tests {
             "x86_64",
         )
         .unwrap();
-        assert_eq!(
-            mac_intel.package.name,
-            "GAUGE-0.2.0-macos-x86_64.zip"
-        );
+        assert_eq!(mac_intel.package.name, "GAUGE-0.2.0-macos-x86_64.zip");
 
         let linux_portable = pick_asset_for(
             &found.assets,
@@ -1703,10 +1694,7 @@ mod tests {
             "x64",
         )
         .unwrap();
-        assert_eq!(
-            linux_portable.package.name,
-            "GAUGE-0.2.0-linux-x64.tar.xz"
-        );
+        assert_eq!(linux_portable.package.name, "GAUGE-0.2.0-linux-x64.tar.xz");
 
         let linux_deb = pick_asset_for(
             &found.assets,
@@ -1717,10 +1705,7 @@ mod tests {
             "x64",
         )
         .unwrap();
-        assert_eq!(
-            linux_deb.package.name,
-            "GAUGE-0.2.0-linux-x64.deb"
-        );
+        assert_eq!(linux_deb.package.name, "GAUGE-0.2.0-linux-x64.deb");
 
         assert!(pick_asset_for(&found.assets, &InstallKind::Development, "x64").is_none());
     }
@@ -1836,10 +1821,7 @@ mod tests {
     fn parses_sha256_formats_and_rejects_bad_ones() {
         let valid = "7157177b8a6cb2174c1650ba8c71b363f2c78cba5330f88c4c02cf5b2b880646";
         assert_eq!(
-            parse_sha256(&format!(
-                "{}  GAUGE-0.2.0.tar.xz\n",
-                valid.to_uppercase()
-            )),
+            parse_sha256(&format!("{}  GAUGE-0.2.0.tar.xz\n", valid.to_uppercase())),
             Some(valid.to_owned())
         );
         assert_eq!(parse_sha256("not-a-hash  file"), None);

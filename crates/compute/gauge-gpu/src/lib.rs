@@ -523,7 +523,7 @@ fn carries(device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
     // wgpu's own handlers panic. Whoever keeps the device sets its own after this.
     device.on_uncaptured_error(Arc::new(|_| {}));
     device.set_device_lost_callback(|_, _| {});
-    const SENT: [u8; 9] = *b"gauge-gpu";
+    const SENT: [u8; 8] = *b"gaugegpu";
     let from = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("gauge-trial"),
         contents: &SENT,

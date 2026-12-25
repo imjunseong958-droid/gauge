@@ -12,6 +12,8 @@ name: Verify release
 # Verify release > Run workflow) it checks the tag given, or the newest release; a
 # pull request that changes it checks the newest release. The checks look for
 # gauge-editor, so the tag has to be v0.1.5 or later.
+# Desktop GUI release verification moved to `imjunseong958-droid/grain`;
+# keep manual/reusable triggers only so PRs do not test legacy pre-split Industrial-Kerf releases.
 on:
   workflow_dispatch:
     inputs:
@@ -24,16 +26,6 @@ on:
       tag:
         type: string
         required: true
-  pull_request:
-    paths:
-      - ".github/workflows/verify-release.yml"
-      - "scripts/check-gauge-windows.ps1"
-      - "scripts/check-gauge-windows-installer.ps1"
-      - "scripts/gauge-windows-icon.ps1"
-      - "scripts/check-gauge-macos.sh"
-      - "scripts/check-gauge-linux.sh"
-      - "scripts/check-gauge-linux-deb.sh"
-      - "scripts/gauge-linux-desktop.sh"
 
 permissions:
   contents: read

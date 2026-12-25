@@ -12,6 +12,8 @@ name: Package
 # A v<version> tag publishes all four as a GitHub release, with the notes GitHub generates
 # from what was merged since the last one; none is signed.
 # Then verify-release.yml downloads the release onto fresh runners and runs it.
+# Desktop GUI packaging moved to the standalone `imjunseong958-droid/grain` repository;
+# keep this legacy workflow manual-only until headless GAUGE engine release archives are configured.
 on:
   workflow_dispatch:
     inputs:
@@ -19,62 +21,6 @@ on:
         description: "Publish a release of main as v<version> (the tag is made for it)"
         type: boolean
         default: false
-  pull_request:
-    paths:
-      - "scripts/package-gauge-windows.ps1"
-      - "scripts/package-gauge-macos.sh"
-      - "scripts/build-ffmpeg-macos-lgpl.sh"
-      - "scripts/collect-gauge-macos-sources.sh"
-      - "scripts/collect-gauge-windows-sources.sh"
-      - "scripts/check-gauge-windows.ps1"
-      - "scripts/check-gauge-windows-installer.ps1"
-      - "scripts/gauge-windows-icon.ps1"
-      - "scripts/check-gauge-macos.sh"
-      - "scripts/package-gauge-linux.sh"
-      - "scripts/check-gauge-linux.sh"
-      - "scripts/package-gauge-linux-deb.sh"
-      - "scripts/check-gauge-linux-deb.sh"
-      - "scripts/package-gauge-linux-rpm.sh"
-      - "scripts/check-gauge-linux-rpm.sh"
-      - "scripts/gauge-linux-desktop.sh"
-      - "scripts/collect-gauge-linux-sources.sh"
-      - "scripts/bundle-gauge-macos.sh"
-      - "apps/gauge-editor/packaging/**"
-      - "apps/gauge-editor/assets/icon/**"
-      - "apps/gauge-editor/Cargo.toml"
-      - "apps/gauge-editor/crates/*/Cargo.toml"
-      - "apps/gauge-editor/build.rs"
-      - "rust-toolchain.toml"
-      - ".github/workflows/package.yml"
-  push:
-    tags: ["v*"]
-    branches: [main]
-    paths:
-      - "scripts/package-gauge-windows.ps1"
-      - "scripts/package-gauge-macos.sh"
-      - "scripts/build-ffmpeg-macos-lgpl.sh"
-      - "scripts/collect-gauge-macos-sources.sh"
-      - "scripts/collect-gauge-windows-sources.sh"
-      - "scripts/check-gauge-windows.ps1"
-      - "scripts/check-gauge-windows-installer.ps1"
-      - "scripts/gauge-windows-icon.ps1"
-      - "scripts/check-gauge-macos.sh"
-      - "scripts/package-gauge-linux.sh"
-      - "scripts/check-gauge-linux.sh"
-      - "scripts/package-gauge-linux-deb.sh"
-      - "scripts/check-gauge-linux-deb.sh"
-      - "scripts/package-gauge-linux-rpm.sh"
-      - "scripts/check-gauge-linux-rpm.sh"
-      - "scripts/gauge-linux-desktop.sh"
-      - "scripts/collect-gauge-linux-sources.sh"
-      - "scripts/bundle-gauge-macos.sh"
-      - "apps/gauge-editor/packaging/**"
-      - "apps/gauge-editor/assets/icon/**"
-      - "apps/gauge-editor/Cargo.toml"
-      - "apps/gauge-editor/crates/*/Cargo.toml"
-      - "apps/gauge-editor/build.rs"
-      - "rust-toolchain.toml"
-      - ".github/workflows/package.yml"
 
 # A newer push supersedes the builds still running for the one before it, on a
 # pull request and on main alike. A release, from a v<version> tag or run by

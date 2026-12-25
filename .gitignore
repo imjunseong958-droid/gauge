@@ -27,6 +27,7 @@ __pycache__/
 .gauge-runtime.*
 .gauged.sock
 .gauge-render-*
-project.gauge
+/project.gauge
 .gauge/runtime/
 .gauge/native-project/
+lean/.lake/

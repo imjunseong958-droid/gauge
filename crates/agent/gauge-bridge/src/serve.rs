@@ -47,7 +47,7 @@
 //! reads the first line out and checks it itself need send none.
 //!
 //! What is spoken is [`WIRE_VERSION`](crate::WIRE_VERSION) and nothing else: every command
-//! and event is one filed in `fixtures/protocol/bridge-v2`, in an envelope. Playback's
+//! and event is one filed in `fixtures/protocol/bridge-v3`, in an envelope. Playback's
 //! frames are pixels, kept beside the events for a window in this process
 //! ([`Bridge::frame`]), and are not on this wire.
 //!

@@ -34,14 +34,13 @@ mod timeline;
 pub use gauge_protocol::named;
 pub use gauge_protocol::{
     validate_actor, Author, AuthorKind, EditKey, EditOp, EditParam, EditWarp, EditWarpKnot,
-    ErrorCode, FileChange, GeneratorSpec, Interp, MaskOutline, PendingProposal, Preimage,
-    ProjectionStatus, ProposalEntry, ProposalFreshness, ProposalStatus, ProposalVersion, RateSpec,
-    RenderCodec, RenderJob, RenderQuality, RenderRange, RenderStatus, RequestEnvelope,
-    RuntimeError, RuntimeRequest, RuntimeResponse, SpeedKeySpec, StartRenderOptions, StateSnapshot,
-    TimelineView, TrimSide, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewObserverCut,
-    ViewOutline, ViewOutlineKey, ViewOutputGraph, ViewOutputKernelOp, ViewOutputOverlay, ViewParam,
-    ViewParamDef, ViewSequence, ViewSource, ViewSpeedKey, ViewTake, ViewTrack, ViewTrackKind,
-    ViewTransition, ViewWarp, ViewWarpKnot, ViewWorld, MAX_PROPOSALS, MAX_RENDER_RANGE_SECONDS,
+    ErrorCode, FileChange, GeneratorSpec, Interp, PendingProposal, Preimage, ProjectionStatus,
+    ProposalEntry, ProposalFreshness, ProposalStatus, ProposalVersion, RateSpec, RenderCodec,
+    RenderJob, RenderQuality, RenderRange, RenderStatus, RequestEnvelope, RuntimeError,
+    RuntimeRequest, RuntimeResponse, StartRenderOptions, StateSnapshot, TimelineView, ViewClip,
+    ViewEffect, ViewKey, ViewObserverCut, ViewOutputGraph, ViewOutputKernelOp, ViewOutputOverlay,
+    ViewParam, ViewSequence, ViewSource, ViewTake, ViewTrack, ViewTrackKind, ViewTransition,
+    ViewWarp, ViewWarpKnot, ViewWorld, MAX_PROPOSALS, MAX_RENDER_RANGE_SECONDS,
 };
 #[cfg(unix)]
 pub use ipc::{

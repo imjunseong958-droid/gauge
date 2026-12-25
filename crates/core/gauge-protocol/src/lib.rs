@@ -38,10 +38,7 @@ pub const FORMER_TOOL_NAMES: &[&str] = &[
 
 pub use author::{Author, AuthorKind};
 pub use canonical::{canonical_json, canonicalize_json, to_canonical_json_string};
-pub use edit::{
-    EditKey, EditOp, EditParam, EditWarp, EditWarpKnot, GeneratorSpec, MaskOutline, RateSpec,
-    SpeedKeySpec, TrimSide,
-};
+pub use edit::{EditKey, EditOp, EditParam, EditWarp, EditWarpKnot, GeneratorSpec, RateSpec};
 pub use error::{ErrorCode, RuntimeError};
 /// A keyframe's ease ([`ViewKey::interp`], [`EditKey::interp`]), the model's own.
 pub use gauge_model::Interp;
@@ -54,8 +51,7 @@ pub use state::{
 };
 pub use status::{ProjectionStatus, ProposalStatus, RenderCodec, RenderQuality, RenderStatus};
 pub use view::{
-    TimelineView, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewObserverCut,
-    ViewOutline, ViewOutlineKey, ViewOutputGraph, ViewOutputKernelOp, ViewOutputOverlay, ViewParam,
-    ViewParamDef, ViewSequence, ViewSource, ViewSpeedKey, ViewTake, ViewTrack, ViewTrackKind,
-    ViewTransition, ViewWarp, ViewWarpKnot, ViewWorld,
+    TimelineView, ViewClip, ViewEffect, ViewKey, ViewObserverCut, ViewOutputGraph,
+    ViewOutputKernelOp, ViewOutputOverlay, ViewParam, ViewSequence, ViewSource, ViewTake,
+    ViewTrack, ViewTrackKind, ViewTransition, ViewWarp, ViewWarpKnot, ViewWorld,
 };

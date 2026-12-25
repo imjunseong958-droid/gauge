@@ -910,7 +910,7 @@ module crates/agent/gauge-runtime/src/crash/native.rs
 module crates/agent/gauge-runtime/src/crash/native.rs::unix
 module crates/agent/gauge-runtime/src/crash/native.rs::windows
 module crates/agent/gauge-runtime/src/ipc.rs lines=2220
-module crates/agent/gauge-runtime/src/kernel.rs lines=2041
+module crates/agent/gauge-runtime/src/kernel.rs
 module crates/agent/gauge-runtime/src/kernel/output.rs
 module crates/agent/gauge-runtime/src/lib.rs
 module crates/agent/gauge-runtime/src/logging.rs pub

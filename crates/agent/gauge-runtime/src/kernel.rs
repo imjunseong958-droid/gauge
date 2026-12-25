@@ -6,21 +6,17 @@
 
 mod output;
 
-use crate::{
-    EditOp, EditParam, EditWarp, ErrorCode, GeneratorSpec, MaskOutline, RateSpec, RuntimeError,
-    SpeedKeySpec, TrimSide,
-};
+use crate::{EditOp, EditParam, EditWarp, ErrorCode, GeneratorSpec, RateSpec, RuntimeError};
 use gauge_engine::ProbeInfo;
 use gauge_lang::{
     apply_script_with, bring_forward, parse_document, print_document, print_ops, Breaks, Facts,
     NoFacts, PrintOptions, Sound, Speech,
 };
 use gauge_model::{
-    apply, track_role, Align, AudioInfo, Catalog, ChannelFx, ClipChange, ColorSpace, Content,
-    Diagnostic, Domain, Edge, Effect, FxDef, FxKind, Id, Interp, Keyframe, MarkerChange,
-    MarkerColor, Mask, MaskMode, MaskShape, Media, NewClip, Op, Param, ParamDef, ParamType,
-    Project, RampKey, Rate, Ratio, Rejected, Retime, Sequence, SequenceChange, Speed, Time,
-    TimeWarp, TrackChange, TrackKind, TrackRoleChange, Value, WarpInterp, WarpKnot,
+    apply, Align, AudioInfo, Catalog, ClipChange, ColorSpace, Content, Diagnostic, Domain, Effect,
+    FxDef, FxKind, Id, Interp, Keyframe, Media, NewClip, Op, Param, ParamDef, ParamType, Project,
+    Rate, Ratio, Rejected, Retime, Sequence, SequenceChange, Time, TimeWarp, TrackChange,
+    TrackKind, Value, WarpInterp, WarpKnot,
 };
 use serde::Serialize;
 use serde_json::Value as Json;
@@ -964,104 +960,6 @@ fn spec_rate(spec: &RateSpec) -> Result<Rate, RuntimeError> {
     .map_err(|error| invalid(format!("frame rate: {error}")))
 }
 
-/// The outline a [`MaskOutline`] gives, or `None` when it gives none.
-fn outline_shape(outline: &MaskOutline) -> Result<Option<MaskShape>, RuntimeError> {
-    let given = [
-        outline.rect.is_some(),
-        outline.ellipse.is_some(),
-        outline.points.is_some(),
-    ];
-    if given.into_iter().filter(|given| *given).count() > 1 {
-        return Err(invalid("a mask has one outline: rect, ellipse, or points"));
-    }
-    if (outline.closed.is_some() || outline.soft.is_some()) && outline.points.is_none() {
-        return Err(invalid("`closed` and `soft` go with `points`"));
-    }
-    Ok(match (outline.rect, outline.ellipse, &outline.points) {
-        (Some(rect), _, _) => Some(MaskShape::Rect(rect)),
-        (_, Some(ellipse), _) => Some(MaskShape::Ellipse(ellipse)),
-        (_, _, Some(points)) => Some(MaskShape::Polygon {
-            points: points.clone(),
-            closed: outline.closed.unwrap_or(true),
-            soft: outline.soft.clone().unwrap_or_default(),
-        }),
-        _ => None,
-    })
-}
-
-/// `shape` for a mask being given new corners without a word of how soft they are, as dragging them
-/// does: as soft as they were, if there are as many as there were.
-fn kept_soft(
-    project: &Project,
-    clip: &str,
-    name: &str,
-    outline: &MaskOutline,
-    shape: MaskShape,
-) -> MaskShape {
-    let was = project
-        .sequences
-        .iter()
-        .flat_map(|sequence| &sequence.tracks)
-        .flat_map(|track| &track.clips)
-        .filter(|found| found.id.as_str() == clip)
-        .flat_map(|found| &found.masks)
-        .find(|mask| mask.name.as_str() == name);
-    match (shape, was.map(|mask| &mask.shape), &outline.soft) {
-        (
-            MaskShape::Polygon { points, closed, .. },
-            Some(MaskShape::Polygon {
-                points: before,
-                soft,
-                ..
-            }),
-            None,
-        ) if points.len() == before.len() => MaskShape::Polygon {
-            points,
-            closed,
-            soft: soft.clone(),
-        },
-        (shape, _, _) => shape,
-    }
-}
-
-fn mask_mode(mode: &Option<String>) -> Result<Option<MaskMode>, RuntimeError> {
-    mode.as_deref()
-        .map(|mode| {
-            MaskMode::parse(mode).ok_or_else(|| invalid(format!("`{mode}` is not a mask mode")))
-        })
-        .transpose()
-}
-
-/// A mask's properties, as `fx_params` reads an effect's.
-/// Keyframes count frames of `rate`, the rate of the clip's sequence.
-fn mask_params(
-    catalog: &Catalog,
-    params: &BTreeMap<String, EditParam>,
-    rate: Option<Rate>,
-) -> Result<Vec<(String, Option<Param>)>, RuntimeError> {
-    params
-        .iter()
-        .map(|(name, value)| {
-            let def = catalog
-                .mask_prop(name)
-                .ok_or_else(|| invalid(format!("a mask has no property `{name}`")))?;
-            Ok((name.clone(), param_value(name, def, value, rate)?))
-        })
-        .collect()
-}
-
-/// The first of `k1`, `k2`, … that none of the clip's masks is named.
-fn new_mask_name(project: &Project, clip: &str) -> Result<Id, RuntimeError> {
-    let target = project
-        .clip(clip)
-        .ok_or_else(|| invalid(format!("no clip `{clip}`")))?;
-    let name = (1..)
-        .map(|n| format!("k{n}"))
-        .find(|name| target.mask(name).is_none())
-        .expect("a clip has finitely many masks, so some `k<n>` is free");
-    edit_id(&name)
-}
-
 fn invalid(message: impl Into<String>) -> RuntimeError {
     RuntimeError::new(ErrorCode::InvalidEdit, message)
 }
@@ -1093,82 +991,18 @@ pub fn lower_ops(
 }
 
 /// Lower one typed operation, read against `project`. Most lower to one
-/// kernel operation; `set-track` and `add-track` may lower to two.
+/// kernel operation; `add-track` may lower to two.
 fn lower(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
     Ok(vec![match op {
-        EditOp::Trim {
-            clip,
-            edge,
-            frames,
-            ripple,
-        } => Op::Trim {
-            clip: edit_id(clip)?,
-            edge: match edge {
-                TrimSide::In => Edge::In,
-                TrimSide::Out => Edge::Out,
-            },
-            delta: clip_rate(project, clip)?.time_of(*frames),
-            ripple: *ripple,
-        },
-        EditOp::Roll {
-            clip,
-            frames,
-            alone,
-        } => Op::Roll {
-            clip: edit_id(clip)?,
-            delta: clip_rate(project, clip)?.time_of(*frames),
-            alone: *alone,
-        },
-        EditOp::Slip { clip, frames } => Op::Slip {
-            clip: edit_id(clip)?,
-            delta: clip_rate(project, clip)?.time_of(*frames),
-        },
-        EditOp::Slide { clip, frames } => Op::Slide {
-            clip: edit_id(clip)?,
-            delta: clip_rate(project, clip)?.time_of(*frames),
-        },
-        EditOp::Move {
-            clip,
-            frames,
-            track,
-        } => Op::Move {
-            clip: edit_id(clip)?,
-            track: track.as_deref().map(edit_id).transpose()?,
-            delta: clip_rate(project, clip)?.time_of(*frames),
-        },
         EditOp::Split { clip, at, tail } => Op::Split {
             clip: edit_id(clip)?,
             at: clip_rate(project, clip)?.time_of(*at),
             tail: tail.as_deref().map(edit_id).transpose()?,
         },
-        EditOp::Blade {
-            at,
-            tracks,
-            sequence: id,
-        } => lower_blade(sequence_or_first(project, id)?, *at, tracks)?,
         EditOp::Delete { clips } => Op::Delete {
             clips: edit_ids(clips)?,
         },
-        EditOp::RippleDelete { clips } => Op::RippleDelete {
-            clips: edit_ids(clips)?,
-        },
-        EditOp::Extract { clips } => lower_extract(project, clips)?,
-        EditOp::Lift {
-            from,
-            to,
-            tracks,
-            sequence: id,
-        } => {
-            let seq = sequence_or_first(project, id)?;
-            Op::Lift {
-                sequence: seq.id.clone(),
-                from: seq.rate.time_of(*from),
-                to: seq.rate.time_of(*to),
-                tracks: tracks.as_deref().map(edit_ids).transpose()?,
-            }
-        }
         EditOp::Set { .. } => lower_set(project, catalog, op)?,
-        EditOp::Speed { clip, speed, ramp } => lower_speed(project, clip, speed, ramp)?,
         EditOp::FxAdd {
             clip,
             fx,
@@ -1181,94 +1015,13 @@ fn lower(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Vec<Op>, R
             enabled,
             params,
         } => lower_fx_set(project, catalog, clip, *index, *enabled, params)?,
-        EditOp::FxRemove { clip, index } => Op::FxRemove {
-            clip: edit_id(clip)?,
-            index: *index,
-        },
-        EditOp::FxMove { clip, index, to } => Op::FxMove {
-            clip: edit_id(clip)?,
-            index: *index,
-            to: *to,
-        },
-        EditOp::TransitionAdd { .. } => lower_transition_add(project, catalog, op)?,
         EditOp::TransitionSet {
             id,
             frames,
             align,
             params,
         } => lower_transition_set(project, catalog, id, *frames, align, params)?,
-        EditOp::TransitionRemove { id } => Op::RemoveTransition { id: edit_id(id)? },
-        EditOp::TrackFxAdd {
-            track,
-            fx,
-            params,
-            index,
-            sequence: seq_id,
-        } => lower_track_fx_add(
-            sequence_or_first(project, seq_id)?,
-            catalog,
-            track,
-            fx,
-            params,
-            *index,
-        )?,
-        EditOp::TrackFxSet {
-            track,
-            index,
-            enabled,
-            params,
-            sequence: seq_id,
-        } => lower_track_fx_set(
-            sequence_or_first(project, seq_id)?,
-            catalog,
-            track,
-            *index,
-            *enabled,
-            params,
-        )?,
-        EditOp::TrackFxRemove {
-            track,
-            index,
-            sequence: seq_id,
-        } => Op::TrackFx {
-            sequence: sequence_or_first(project, seq_id)?.id.clone(),
-            track: edit_id(track)?,
-            change: ChannelFx::Remove { index: *index },
-        },
-        // Outlines and values are checked with the rest of the project.
-        EditOp::MaskAdd { .. } => lower_mask_add(project, catalog, op)?,
-        EditOp::MaskSet {
-            clip,
-            name,
-            outline,
-            mode,
-            inverted,
-            params,
-        } => Op::MaskSet {
-            clip: edit_id(clip)?,
-            name: edit_id(name)?,
-            shape: outline_shape(outline)?
-                .map(|shape| kept_soft(project, clip, name, outline, shape)),
-            mode: mask_mode(mode)?,
-            inverted: *inverted,
-            params: mask_params(catalog, params, rate_of(project, clip))?,
-        },
-        EditOp::MaskRemove { clip, name } => Op::MaskRemove {
-            clip: edit_id(clip)?,
-            name: edit_id(name)?,
-        },
-        EditOp::Insert {
-            media,
-            source_in,
-            generator,
-            frames,
-            at,
-            tracks,
-            ids,
-            sequence: id,
-            mode,
-        }
-        | EditOp::Overwrite {
+        EditOp::Overwrite {
             media,
             source_in,
             generator,
@@ -1294,60 +1047,12 @@ fn lower(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Vec<Op>, R
             let overwrite = overwrites(op, mode)?;
             lower_placement(sequence, overwrite, content, tracks, ids, *at, *frames)?
         }
-        EditOp::AddMarker {
-            at,
-            frames,
-            id,
-            name,
-            color,
-            note,
-            sequence: sequence_id,
-        } => lower_add_marker(
-            sequence_or_first(project, sequence_id)?,
-            *at,
-            *frames,
-            id,
-            name,
-            color,
-            note,
-        )?,
-        EditOp::SetMarker {
-            marker,
-            at,
-            frames,
-            name,
-            note,
-            color,
-        } => lower_set_marker(project, marker, *at, *frames, name, note, color)?,
-        EditOp::RemoveMarker { id } => Op::RemoveMarker { id: edit_id(id)? },
-        EditOp::Link { clips } => Op::Link {
-            clips: edit_ids(clips)?,
-            group: None,
-        },
-        EditOp::Unlink { clips } => Op::Unlink {
-            clips: edit_ids(clips)?,
-        },
-        EditOp::Attach { clips, to } => Op::Attach {
-            clips: edit_ids(clips)?,
-            to: edit_id(to)?,
-        },
-        EditOp::Detach { clips } => Op::Detach {
-            clips: edit_ids(clips)?,
-        },
-        EditOp::SetTrack { .. } => return lower_set_track(project, catalog, op),
         EditOp::AddTrack {
             kind,
             id,
             name,
             sequence: sequence_id,
         } => return lower_add_track(sequence_or_first(project, sequence_id)?, kind, id, name),
-        EditOp::RemoveTrack {
-            track,
-            sequence: seq_id,
-        } => Op::RemoveTrack {
-            sequence: sequence_or_first(project, seq_id)?.id.clone(),
-            track: edit_id(track)?,
-        },
         EditOp::AddSequence { .. } => lower_add_sequence(project, op)?,
         EditOp::SetSequence { .. } => lower_set_sequence(project, op)?,
         EditOp::RemoveSequence { sequence } => Op::RemoveSequence {
@@ -1389,46 +1094,6 @@ fn sequence_or_first<'a>(
             .first()
             .ok_or_else(|| invalid("the project has no sequence")),
     }
-}
-
-/// Lower `EditOp::Blade` on `sequence`, the one it names or the first.
-fn lower_blade(
-    sequence: &Sequence,
-    at: i64,
-    tracks: &Option<Vec<String>>,
-) -> Result<Op, RuntimeError> {
-    Ok(Op::Blade {
-        sequence: sequence.id.clone(),
-        at: sequence.rate.time_of(at),
-        tracks: tracks.as_deref().map(edit_ids).transpose()?,
-    })
-}
-
-/// Lower `EditOp::Extract`: the span `clips` cover, from the earliest start
-/// among them to the latest end. They must be in one sequence.
-fn lower_extract(project: &Project, clips: &[String]) -> Result<Op, RuntimeError> {
-    let mut range: Option<(usize, Time, Time)> = None;
-    for clip in clips {
-        let at = project
-            .locate(clip)
-            .ok_or_else(|| invalid(format!("no clip `{clip}`")))?;
-        let found = project.clip_at(at);
-        let (start, end) = (found.start, found.end());
-        range = Some(match range {
-            None => (at.sequence, start, end),
-            Some((sequence, _, _)) if sequence != at.sequence => {
-                return Err(invalid("extract takes clips of one sequence"));
-            }
-            Some((sequence, from, to)) => (sequence, from.min(start), to.max(end)),
-        });
-    }
-    let (sequence, from, to) = range.ok_or_else(|| invalid("extract needs a clip"))?;
-    Ok(Op::Extract {
-        sequence: project.sequences[sequence].id.clone(),
-        from,
-        to,
-        tracks: None,
-    })
 }
 
 /// Lower `EditOp::Set`: each of `props` is a property of the clip's track
@@ -1502,86 +1167,6 @@ fn lower_set(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Op, Ru
     })
 }
 
-/// Lower `EditOp::Speed`: either a constant ratio string or a keyframed speed ramp.
-fn lower_speed(
-    project: &Project,
-    clip: &str,
-    speed: &str,
-    ramp: &Option<Vec<SpeedKeySpec>>,
-) -> Result<Op, RuntimeError> {
-    let parsed = if let Some(keys) = ramp {
-        let rate = clip_rate(project, clip)?;
-        let ramp_keys: Vec<RampKey> = keys
-            .iter()
-            .map(|k| {
-                let ratio = Ratio::parse(&k.speed).map_err(|e| invalid(e.to_string()))?;
-                let interp = match k.interp.as_deref() {
-                    None => Interp::Linear,
-                    Some(name) => Interp::parse(name)
-                        .ok_or_else(|| invalid(format!("`{name}` is not an interpolation")))?,
-                };
-                Ok(RampKey {
-                    at: rate.time_of(k.at),
-                    speed: ratio,
-                    interp,
-                })
-            })
-            .collect::<Result<Vec<_>, RuntimeError>>()?;
-        Speed::ramp(ramp_keys).map_err(invalid)?
-    } else {
-        Ratio::parse(speed)
-            .map_err(|error| invalid(error.to_string()))?
-            .into()
-    };
-    Ok(Op::Speed {
-        clip: edit_id(clip)?,
-        speed: parsed,
-    })
-}
-
-fn lower_transition_add(
-    project: &Project,
-    catalog: &Catalog,
-    op: &EditOp,
-) -> Result<Op, RuntimeError> {
-    let EditOp::TransitionAdd {
-        id,
-        from,
-        to,
-        fx,
-        frames,
-        align,
-        params,
-    } = op
-    else {
-        return Err(invalid("expected TransitionAdd"));
-    };
-    let rate = clip_rate(project, from)?;
-    let def = catalog
-        .fx(fx)
-        .filter(|def| def.kind == FxKind::Transition)
-        .ok_or_else(|| invalid(format!("no transition `{fx}`")))?;
-    let align = match align.as_deref().map(str::trim) {
-        None | Some("") => Align::Center,
-        Some(text) => Align::parse(text)
-            .ok_or_else(|| invalid(format!("`{text}` is not a transition alignment")))?,
-    };
-    let params = fx_params(def, params, Some(rate))?
-        .into_iter()
-        .filter_map(|(name, param)| param.map(|param| (name, param)))
-        .collect();
-    Ok(Op::AddTransition {
-        id: id.as_deref().map(edit_id).transpose()?,
-        from: edit_id(from)?,
-        to: edit_id(to)?,
-        fx: def.id.clone(),
-        version: def.version,
-        duration: rate.time_of(*frames),
-        align,
-        params,
-    })
-}
-
 fn lower_transition_set(
     project: &Project,
     catalog: &Catalog,
@@ -1615,62 +1200,6 @@ fn lower_transition_set(
         duration: frames.map(|f| sequence.rate.time_of(f)),
         align,
         params: fx_params(def, params, Some(sequence.rate))?,
-    })
-}
-
-fn lower_track_fx_add(
-    sequence: &Sequence,
-    catalog: &Catalog,
-    track: &str,
-    fx: &str,
-    params: &BTreeMap<String, EditParam>,
-    index: Option<usize>,
-) -> Result<Op, RuntimeError> {
-    let def = catalog
-        .fx(fx)
-        .ok_or_else(|| invalid(format!("no effect `{fx}`")))?;
-    let params = fx_params(def, params, Some(sequence.rate))?
-        .into_iter()
-        .filter_map(|(name, param)| param.map(|param| (name, param)))
-        .collect();
-    Ok(Op::TrackFx {
-        sequence: sequence.id.clone(),
-        track: edit_id(track)?,
-        change: ChannelFx::Add {
-            effect: Effect {
-                fx: def.id.clone(),
-                version: def.version,
-                enabled: true,
-                params,
-            },
-            index,
-        },
-    })
-}
-
-fn lower_track_fx_set(
-    sequence: &Sequence,
-    catalog: &Catalog,
-    track: &str,
-    index: usize,
-    enabled: Option<bool>,
-    params: &BTreeMap<String, EditParam>,
-) -> Result<Op, RuntimeError> {
-    let effect = sequence
-        .track(track)
-        .and_then(|found| found.effects.get(index))
-        .ok_or_else(|| invalid(format!("track `{track}` has no effect {index}")))?;
-    let def = catalog
-        .fx(effect.fx.as_str())
-        .ok_or_else(|| invalid(format!("no effect `{}`", effect.fx)))?;
-    Ok(Op::TrackFx {
-        sequence: sequence.id.clone(),
-        track: edit_id(track)?,
-        change: ChannelFx::Set {
-            index,
-            enabled,
-            params: fx_params(def, params, Some(sequence.rate))?,
-        },
     })
 }
 
@@ -1723,44 +1252,6 @@ fn lower_fx_set(
         index,
         enabled,
         params: fx_params(def, params, rate_of(project, clip))?,
-    })
-}
-
-/// Lower `EditOp::MaskAdd`: the mask added to `clip`, with its mode,
-/// inversion, and properties, else their defaults.
-fn lower_mask_add(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Op, RuntimeError> {
-    let EditOp::MaskAdd {
-        clip,
-        name,
-        outline,
-        mode,
-        inverted,
-        params,
-        index,
-    } = op
-    else {
-        return Err(invalid("expected MaskAdd"));
-    };
-    let name = match name {
-        Some(name) => edit_id(name)?,
-        None => new_mask_name(project, clip)?,
-    };
-    let shape =
-        outline_shape(outline)?.ok_or_else(|| invalid("a mask needs rect, ellipse, or points"))?;
-    let mask = Mask {
-        name,
-        shape,
-        mode: mask_mode(mode)?.unwrap_or_default(),
-        inverted: inverted.unwrap_or(false),
-        params: mask_params(catalog, params, rate_of(project, clip))?
-            .into_iter()
-            .filter_map(|(name, param)| param.map(|param| (name, param)))
-            .collect(),
-    };
-    Ok(Op::MaskAdd {
-        clip: edit_id(clip)?,
-        mask,
-        index: *index,
     })
 }
 
@@ -1848,145 +1339,6 @@ fn lower_placement(
             targets,
         }
     })
-}
-
-/// Lower `EditOp::AddMarker` on `sequence`, the one it names or the first.
-fn lower_add_marker(
-    sequence: &Sequence,
-    at: i64,
-    frames: i64,
-    id: &Option<String>,
-    name: &Option<String>,
-    color: &Option<String>,
-    note: &Option<String>,
-) -> Result<Op, RuntimeError> {
-    Ok(Op::AddMarker {
-        sequence: sequence.id.clone(),
-        id: id.as_deref().map(edit_id).transpose()?,
-        at: sequence.rate.time_of(at),
-        duration: sequence.rate.time_of(frames),
-        name: name.clone(),
-        color: color
-            .as_deref()
-            .map(|color| {
-                MarkerColor::parse(color)
-                    .ok_or_else(|| invalid(format!("`{color}` is not a marker color")))
-            })
-            .transpose()?,
-        note: note.clone(),
-    })
-}
-
-/// Lower `EditOp::SetMarker` on `marker`, in the sequence that holds it.
-fn lower_set_marker(
-    project: &Project,
-    marker: &str,
-    at: Option<i64>,
-    frames: Option<i64>,
-    name: &Option<String>,
-    note: &Option<String>,
-    color: &Option<String>,
-) -> Result<Op, RuntimeError> {
-    let sequence = project
-        .sequences
-        .iter()
-        .find(|sequence| sequence.marker(marker).is_some())
-        .ok_or_else(|| invalid(format!("no marker `{marker}`")))?;
-    // Blank text clears; absent text leaves what is there.
-    let text = |text: &Option<String>| {
-        text.as_ref()
-            .map(|text| (!text.trim().is_empty()).then(|| text.clone()))
-    };
-    let color = match color.as_deref().map(str::trim) {
-        None => None,
-        Some("") => Some(None),
-        Some(color) => {
-            Some(Some(MarkerColor::parse(color).ok_or_else(|| {
-                invalid(format!("`{color}` is not a marker color"))
-            })?))
-        }
-    };
-    Ok(Op::SetMarker {
-        id: edit_id(marker)?,
-        change: MarkerChange {
-            at: at.map(|at| sequence.rate.time_of(at)),
-            duration: frames.map(|frames| sequence.rate.time_of(frames)),
-            name: text(name),
-            color,
-            note: text(note),
-        },
-    })
-}
-
-/// Lower `EditOp::SetTrack` on `track` of `sequence`: its switches, name,
-/// solo, audio params, and its role and sync lock, are kernel operations of their own.
-fn lower_set_track(
-    project: &Project,
-    catalog: &Catalog,
-    op: &EditOp,
-) -> Result<Vec<Op>, RuntimeError> {
-    let EditOp::SetTrack {
-        track,
-        sequence: id,
-        name,
-        enabled,
-        locked,
-        muted,
-        solo,
-        params,
-        role,
-        sync_locked,
-    } = op
-    else {
-        return Err(invalid("expected SetTrack"));
-    };
-    let sequence = sequence_or_first(project, id)?;
-    let (seq_id, rate) = (sequence.id.clone(), sequence.rate);
-    let track_id = edit_id(track)?;
-    let parsed_name = name
-        .as_deref()
-        .map(|s| (!s.trim().is_empty()).then(|| s.trim().to_owned()));
-    let mut parsed_params = Vec::new();
-    for (key, value) in params {
-        let def = catalog
-            .prop(Domain::Audio, key)
-            .ok_or_else(|| invalid(format!("audio track `{track}` has no property `{key}`")))?;
-        let param = param_value(key, def, value, Some(rate))?;
-        parsed_params.push((key.clone(), param));
-    }
-    let switches = TrackChange {
-        name: parsed_name,
-        enabled: *enabled,
-        locked: *locked,
-        muted: *muted,
-        solo: *solo,
-        params: parsed_params,
-    };
-    let roles = TrackRoleChange {
-        role: role
-            .as_deref()
-            .map(|role| track_role(role).map_err(invalid))
-            .transpose()?,
-        sync_locked: *sync_locked,
-    };
-    let mut ops = Vec::new();
-    // An op that names nothing to change still names the track,
-    // which must exist, as `set-track` always has.
-    if switches != TrackChange::default() || roles == TrackRoleChange::default() {
-        ops.push(Op::SetTrack {
-            sequence: seq_id.clone(),
-            track: track_id.clone(),
-            change: switches,
-        });
-    }
-    if roles != TrackRoleChange::default() {
-        ops.push(Op::SetTrackRole {
-            sequence: seq_id,
-            track: track_id,
-            change: roles,
-        });
-    }
-    Ok(ops)
 }
 
 /// Lower `EditOp::AddTrack` to `sequence`, and the name it gives the track.

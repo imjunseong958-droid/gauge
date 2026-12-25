@@ -1696,7 +1696,7 @@ pub struct GroupSummary {
 }
 
 /// Complete 4-class Geometry Spreadsheet view (Detail / Primitive / Point / Vertex) of a
-/// [`GeoTable`], suitable for MCP `observe`, `gpy`, and the `gauge-editor` Inspector.
+/// [`GeoTable`], suitable for MCP `observe`, `gpy`, and the GRAIN Inspector.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GeoSpreadsheet {
     pub point_count: usize,

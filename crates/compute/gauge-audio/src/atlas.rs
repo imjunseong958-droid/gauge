@@ -1,7 +1,7 @@
 //! Perceptual Acoustic Fingerprinting (24-band ERB scalogram + 3-scale temporal modulation
 //! scattering + 1D Wasserstein-1 ERB Optimal Transport) and multi-candidate Audio Contact Sheets.
 //!
-//! Used by Gauge's pure-code Sound Physics Engine, multi-track DAW mixer, and physics foley
+//! Used by Gauge's Post-DAW 5-Atom Sound Physics Engine, Layer-E audio mixer, and physics foley
 //! diagnostics so both humans and multimodal agents can measure spectral balance, ERB masking
 //! overlap, stereo width, and loudness, or audition up to 8 pure-code sound design variations
 //! side-by-side in context over a backing mix in a single stereo WAV.

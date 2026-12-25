@@ -6,7 +6,7 @@
 # applies to them.
 version: 2
 updates:
-  # Single unified Cargo workspace (runtime, CLI, MCP, and GPUI editor share one Cargo.lock).
+  # Single unified Cargo workspace for the GAUGE 4D engine (runtime, CLI, bridge, MCP).
   #
   # GitHub's docs say Dependabot reads every version as major.minor.patch, which
   # makes going from 0.13 to 0.14 "minor", where Cargo counts it as breaking, as
@@ -32,28 +32,6 @@ updates:
         applies-to: version-updates
         patterns: ["*"]
         update-types: [patch]
-    # The editor takes image, the objc2 crates, raw-window-handle and x11rb at
-    # the versions gpui brings, so gpui chooses them: a release of theirs that
-    # Cargo counts as breaking would come in as a second copy beside gpui's, not
-    # in its place. gpui's own breaking release moves them and the editor's code
-    # along with it, a change a person makes.
-    ignore:
-      - dependency-name: gpui
-        update-types: ["version-update:semver-minor", "version-update:semver-major"]
-      - dependency-name: gpui_platform
-        update-types: ["version-update:semver-minor", "version-update:semver-major"]
-      - dependency-name: image
-        update-types: ["version-update:semver-minor", "version-update:semver-major"]
-      - dependency-name: objc2
-        update-types: ["version-update:semver-minor", "version-update:semver-major"]
-      - dependency-name: objc2-foundation
-        update-types: ["version-update:semver-minor", "version-update:semver-major"]
-      - dependency-name: objc2-app-kit
-        update-types: ["version-update:semver-minor", "version-update:semver-major"]
-      - dependency-name: raw-window-handle
-        update-types: ["version-update:semver-minor", "version-update:semver-major"]
-      - dependency-name: x11rb
-        update-types: ["version-update:semver-minor", "version-update:semver-major"]
 
   # The actions the workflows use, and those the composite actions under
   # .github/actions use: "/" alone reads only .github/workflows (and an

@@ -66,7 +66,7 @@ pub enum LinuxPackageFormat {
     Rpm,
 }
 
-/// How this running copy of `gauge-editor` is installed, which decides which release asset it
+/// How this running copy of `gauge` is installed, which decides which release asset it
 /// downloads and how it replaces itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallKind {
@@ -76,7 +76,7 @@ pub enum InstallKind {
     WindowsPortable { dir: PathBuf },
     /// macOS `GAUGE.app` bundle.
     MacOsBundle { app_bundle: PathBuf, writable: bool },
-    /// Unpacked Linux portable `tar.xz` folder (`<dir>/bin/gauge-editor`, `<dir>/lib`).
+    /// Unpacked Linux portable `tar.xz` folder (`<dir>/bin/gauge`, `<dir>/lib`).
     LinuxPortable { dir: PathBuf },
     /// System-installed Linux `.deb` or `.rpm` package under `/opt/gauge`.
     LinuxSystemPackage {
@@ -292,7 +292,7 @@ pub fn newest_release(releases: &Value, current: &str) -> UpdateRelease {
     }
 }
 
-/// Detect how the currently running `gauge-editor` executable is installed.
+/// Detect how the currently running `gauge` executable is installed.
 pub fn detect_install_kind() -> InstallKind {
     let Ok(exe) = std::env::current_exe() else {
         return InstallKind::Development;
@@ -456,7 +456,7 @@ fn detect_install_kind_for(exe: &Path, os: TargetOs, probe: &dyn FsProbe) -> Ins
             InstallKind::Development
         }
         TargetOs::MacOs => {
-            // Expect `<...>/<Name>.app/Contents/MacOS/gauge-editor`.
+            // Expect `<...>/<Name>.app/Contents/MacOS/gauge`.
             let Some(macos_dir) = exe.parent() else {
                 return InstallKind::Development;
             };
@@ -484,7 +484,7 @@ fn detect_install_kind_for(exe: &Path, os: TargetOs, probe: &dyn FsProbe) -> Ins
             }
         }
         TargetOs::Linux => {
-            // Expect `<dir>/bin/gauge-editor` with `<dir>/lib`.
+            // Expect `<dir>/bin/gauge` with `<dir>/lib`.
             let Some(bin_dir) = exe.parent() else {
                 return InstallKind::Development;
             };
@@ -1028,7 +1028,7 @@ fn extract_windows_zip(archive: &Path, into: &Path) -> Result<(), String> {
 }
 
 fn find_linux_portable_root(unpacked_dir: &Path) -> Result<PathBuf, String> {
-    if unpacked_dir.join("bin/gauge-editor").is_file() {
+    if unpacked_dir.join("bin/gauge").is_file() {
         return Ok(unpacked_dir.to_path_buf());
     }
     for entry in fs::read_dir(unpacked_dir)
@@ -1037,11 +1037,11 @@ fn find_linux_portable_root(unpacked_dir: &Path) -> Result<PathBuf, String> {
         let path = entry
             .map_err(|error| format!("could not read unpacked entry: {error}"))?
             .path();
-        if path.is_dir() && path.join("bin/gauge-editor").is_file() {
+        if path.is_dir() && path.join("bin/gauge").is_file() {
             return Ok(path);
         }
     }
-    Err("unpacked Linux update did not contain bin/gauge-editor".into())
+    Err("unpacked Linux update did not contain bin/gauge".into())
 }
 
 fn find_macos_app_bundle(unpacked_dir: &Path) -> Result<PathBuf, String> {
@@ -1055,7 +1055,7 @@ fn find_macos_app_bundle(unpacked_dir: &Path) -> Result<PathBuf, String> {
             && path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-            && path.join("Contents/MacOS/gauge-editor").is_file()
+            && path.join("Contents/MacOS/gauge").is_file()
         {
             return Ok(path);
         }
@@ -1064,7 +1064,7 @@ fn find_macos_app_bundle(unpacked_dir: &Path) -> Result<PathBuf, String> {
 }
 
 fn find_windows_portable_root(unpacked_dir: &Path) -> Result<PathBuf, String> {
-    if unpacked_dir.join("gauge-editor.exe").is_file() {
+    if unpacked_dir.join("gauge.exe").is_file() {
         return Ok(unpacked_dir.to_path_buf());
     }
     for entry in fs::read_dir(unpacked_dir)
@@ -1073,11 +1073,11 @@ fn find_windows_portable_root(unpacked_dir: &Path) -> Result<PathBuf, String> {
         let path = entry
             .map_err(|error| format!("could not read unpacked entry: {error}"))?
             .path();
-        if path.is_dir() && path.join("gauge-editor.exe").is_file() {
+        if path.is_dir() && path.join("gauge.exe").is_file() {
             return Ok(path);
         }
     }
-    Err("unpacked Windows update did not contain gauge-editor.exe".into())
+    Err("unpacked Windows update did not contain gauge.exe".into())
 }
 
 /// POSIX shell helper: waits for the old editor PID to exit (aborting if it never exits), stops
@@ -1168,9 +1168,9 @@ if [ "$MODE" = "macos" ]; then
     fi
 else
     if [ -n "$PROJECT" ]; then
-        nohup "$TARGET/bin/gauge-editor" "$PROJECT" >/dev/null 2>&1 &
+        nohup "$TARGET/bin/gauge" "$PROJECT" >/dev/null 2>&1 &
     else
-        nohup "$TARGET/bin/gauge-editor" >/dev/null 2>&1 &
+        nohup "$TARGET/bin/gauge" >/dev/null 2>&1 &
     fi
 fi
 
@@ -1299,7 +1299,7 @@ Start-Sleep -Milliseconds 250
 $dirArg = '/DIR=' + (Quote-Win32Arg $TargetDir)
 $installerArgs = "/SILENT /SUPPRESSMSGBOXES /CLOSEAPPLICATIONS /NORESTART /SP- $dirArg"
 $proc = Start-Process -FilePath $InstallerPath -ArgumentList $installerArgs -Wait -PassThru
-$editor = Join-Path $TargetDir 'gauge-editor.exe'
+$editor = Join-Path $TargetDir 'gauge.exe'
 if ($proc.ExitCode -eq 0 -and (Test-Path $editor)) {
     if ($ProjectPath) {
         Start-Process -FilePath $editor -ArgumentList (Quote-Win32Arg $ProjectPath)
@@ -1325,7 +1325,7 @@ function Quote-Win32Arg([string]$s) {
     return '"' + $escaped + '"'
 }
 function Relaunch-Editor([string]$dir, [string]$proj) {
-    $editor = Join-Path $dir 'gauge-editor.exe'
+    $editor = Join-Path $dir 'gauge.exe'
     if (Test-Path $editor) {
         if ($proj) {
             Start-Process -FilePath $editor -ArgumentList (Quote-Win32Arg $proj)
@@ -1540,7 +1540,7 @@ fn install_linux_system_package(
     relaunch
         .arg(&script_path)
         .arg(pid.to_string())
-        .arg(install_dir.join("bin/gauge-editor"))
+        .arg(install_dir.join("bin/gauge"))
         .arg(install_dir.join("bin/gauged"))
         .arg(project.map_or_else(|| PathBuf::from(""), Path::to_path_buf))
         .arg(stage_root)
@@ -1720,7 +1720,7 @@ mod tests {
         };
         assert_eq!(
             detect_install_kind_for(
-                Path::new("/repo/target/debug/gauge-editor"),
+                Path::new("/repo/target/debug/gauge"),
                 TargetOs::Linux,
                 &empty
             ),
@@ -1735,7 +1735,7 @@ mod tests {
         };
         assert_eq!(
             detect_install_kind_for(
-                Path::new("/app/gauge-editor.exe"),
+                Path::new("/app/gauge.exe"),
                 TargetOs::Windows,
                 &win_inst_probe
             ),
@@ -1755,7 +1755,7 @@ mod tests {
         };
         assert_eq!(
             detect_install_kind_for(
-                Path::new("/Applications/GAUGE.app/Contents/MacOS/gauge-editor"),
+                Path::new("/Applications/GAUGE.app/Contents/MacOS/gauge"),
                 TargetOs::MacOs,
                 &mac_probe
             ),
@@ -1773,7 +1773,7 @@ mod tests {
         };
         assert_eq!(
             detect_install_kind_for(
-                Path::new("/home/me/gauge/bin/gauge-editor"),
+                Path::new("/home/me/gauge/bin/gauge"),
                 TargetOs::Linux,
                 &linux_portable_probe
             ),
@@ -1791,7 +1791,7 @@ mod tests {
         };
         assert_eq!(
             detect_install_kind_for(
-                Path::new("/usr/local/gauge/bin/gauge-editor"),
+                Path::new("/usr/local/gauge/bin/gauge"),
                 TargetOs::Linux,
                 &readonly_portable_probe
             ),
@@ -1806,7 +1806,7 @@ mod tests {
         };
         assert_eq!(
             detect_install_kind_for(
-                Path::new("/opt/gauge/bin/gauge-editor"),
+                Path::new("/opt/gauge/bin/gauge"),
                 TargetOs::Linux,
                 &linux_sys_probe
             ),
@@ -2025,7 +2025,7 @@ mod tests {
         fs::create_dir_all(new_src.join("bin")).unwrap();
         fs::create_dir_all(new_src.join("lib")).unwrap();
         fs::write(new_src.join("VERSION"), "9.9.9\n").unwrap();
-        let new_editor = new_src.join("bin/gauge-editor");
+        let new_editor = new_src.join("bin/gauge");
         fs::write(
             &new_editor,
             format!("#!/bin/sh\nprintf '%s' \"$1\" > \"{}\"\n", marker.display()),

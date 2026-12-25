@@ -1,6 +1,6 @@
 //! A sequence's sound as the model says it: every clip heard (decoded media, nested sequences,
-//! pure-code Sound Physics instruments, procedural SFX, and physics-synchronized modal foley),
-//! track/clip/bus effects, auxiliary sends, and sample-accurate DAG routing.
+//! 5-Atom Sound Physics graphs, and physics-synchronized modal foley), track/clip/bus effects,
+//! auxiliary sends, and sample-accurate DAG routing.
 //!
 //! Made once; a [`Mixer`](crate::Mixer) plays it block by block from any sample on with exact
 //! chunk-size invariance and topological longest-path delay compensation.

@@ -177,9 +177,7 @@ jobs:
           shared-key: linux
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Built in a step of its own, so the run's page says how long the
-      # build took and how long the tests did. Exclude the GPUI editor crates
-      # here (they are built, smoked on Xvfb, and tested in `linux-editor` using
-      # the same unified Cargo.lock).
+      # build took and how long the tests did.
       - name: Build workspace tests
         run: cargo nextest run --workspace --no-run
       - name: Test workspace (shard 1/2 + docs)
@@ -408,8 +406,7 @@ jobs:
 
   # The rest of the checks README.md's Verification names. Clippy checks
   # rather than builds, so it shares nothing with the tests' build and
-  # waits on none of it. The editor crates are linted in `linux-editor`
-  # against its GPUI cache so GPUI is not cold-compiled in two caches.
+  # waits on none of it.
   linux-lint:
     needs: changes
     if: ${{ needs.changes.outputs.workspace == 'true' }}

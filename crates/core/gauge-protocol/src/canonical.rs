@@ -1,6 +1,6 @@
 //! Canonical JSON key ordering, invariant to `serde_json`'s `preserve_order` feature.
 //!
-//! When `serde_json/preserve_order` is enabled across a unified workspace (for GPUI),
+//! When `serde_json/preserve_order` is enabled by any downstream consumer,
 //! `serde_json::Map` switches from `BTreeMap` to `IndexMap`, so `Value::Object` fields serialize
 //! in insertion order instead of lexicographical order. Canonicalizing any `Value` before hashing
 //! or fingerprinting guarantees bit-for-bit identical JSON bytes regardless of feature flags.

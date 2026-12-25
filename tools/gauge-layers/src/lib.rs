@@ -1327,4 +1327,36 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn core_layer_p_physics_crates_never_depend_on_layer_e() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let layer_p_core = [
+            ("gauge-spacetime", "crates/core/gauge-spacetime/Cargo.toml"),
+            ("gauge-geom", "crates/core/gauge-geom/Cargo.toml"),
+            ("gauge-sim", "crates/compute/gauge-sim/Cargo.toml"),
+            ("gauge-geode", "crates/compute/gauge-geode/Cargo.toml"),
+        ];
+        let layer_e = [
+            "gauge-model",
+            "gauge-compose",
+            "gauge-kernel",
+            "gauge-audio",
+        ];
+        let mut violations = Vec::new();
+        for (crate_name, rel_manifest) in layer_p_core {
+            let text = fs::read_to_string(root.join(rel_manifest))
+                .unwrap_or_else(|e| panic!("could not read {rel_manifest}: {e}"));
+            let manifest: Table = toml::from_str(&text)
+                .unwrap_or_else(|e| panic!("could not parse {rel_manifest}: {e}"));
+            for (_, dep, _) in direct_dependencies(&manifest) {
+                if layer_e.contains(&dep.as_str()) {
+                    violations.push(format!(
+                        "Layer P crate `{crate_name}` may not take a non-dev dependency on Layer E crate `{dep}`"
+                    ));
+                }
+            }
+        }
+        assert!(violations.is_empty(), "{}", violations.join("\n"));
+    }
 }

@@ -7,9 +7,9 @@
 # omission (`--no-debug`) for faster local compile/link loops.
 #
 # Examples:
-#   scripts/dev-fast.sh run -p gauge-editor
+#   scripts/dev-fast.sh build -p gauge-cli --bin gauge -p gauged --bin gauged
 #   scripts/dev-fast.sh --no-debug test -p gauge-lang
-#   scripts/dev-fast.sh --cranelift build -p gauge-editor
+#   scripts/dev-fast.sh --cranelift build -p gauge-bridge
 set -euo pipefail
 
 use_cranelift=false

@@ -224,6 +224,8 @@ fn build_unified_metric_project() -> (Project, World) {
             },
         ],
         annotations: Vec::new(),
+        lights: Vec::new(),
+        media_sources: Vec::new(),
     }));
 
     let doc_src = r#"gauge 1
@@ -528,6 +530,8 @@ sequence main rate=24 size=160x90 audio=48000
         sensors: Vec::new(),
         emitters: Vec::new(),
         annotations: Vec::new(),
+        lights: Vec::new(),
+        media_sources: Vec::new(),
     }));
     project.sequences[0].world = Some(world);
     project
@@ -665,6 +669,8 @@ sequence main rate=24 size=160x90 audio=48000
         sensors: Vec::new(),
         emitters: Vec::new(),
         annotations: Vec::new(),
+        lights: Vec::new(),
+        media_sources: Vec::new(),
     }));
     project.sequences[0].world = Some(world);
 
@@ -805,6 +811,8 @@ sequence main rate=24 size=128x72 audio=48000
             freq_hz: Some(330.0),
         }],
         annotations: Vec::new(),
+        lights: Vec::new(),
+        media_sources: Vec::new(),
     }));
     project.sequences[0].world = Some(world);
 

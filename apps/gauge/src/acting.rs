@@ -115,13 +115,6 @@ fn class(command: Option<&Command>, requested: Option<&Path>) -> Class {
             Refused("takes the file on disk as the project, which only the person does")
         }
         Command::Accept { .. } | Command::Reject { .. } => Gated,
-        Command::Export { target, out, .. } => match out {
-            Some(out) => writes(
-                [out.as_path()],
-                target.as_deref().into_iter().chain(requested),
-            ),
-            None => writes(target.as_deref(), requested),
-        },
         Command::Frame(frame) => writes(
             [frame.out.as_path()],
             frame.project.as_deref().into_iter().chain(requested),

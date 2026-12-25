@@ -210,12 +210,10 @@ impl Flat {
             let head = Sequence {
                 id: id.clone(),
                 name: sequence.name.clone(),
-                buses: sequence.buses.clone(),
                 tracks: Vec::new(),
                 markers: Vec::new(),
                 world: sequence.world.clone(),
                 warp: sequence.warp.clone(),
-                tempo: sequence.tempo.clone(),
                 ..*sequence
             };
             flat.sequences.push((id.clone(), head));
@@ -305,8 +303,6 @@ pub(super) fn track_head(track: &Track) -> Track {
         solo: track.solo,
         role: track.role.clone(),
         sync_locked: track.sync_locked,
-        bus: track.bus.clone(),
-        sends: track.sends.clone(),
         params: track.params.clone(),
         effects: track.effects.clone(),
         ..Track::new(track.id.clone(), track.kind)
@@ -376,13 +372,6 @@ pub(super) fn expr_track_reads(params: &Params) -> Vec<Id> {
     raw.into_iter().filter_map(|t| Id::new(&t).ok()).collect()
 }
 
-/// Sound track ids referenced inside a single parameter's audio-reactive expression.
-pub(super) fn param_expr_reads(param: &Param) -> Vec<Id> {
-    let mut raw = Vec::new();
-    param.audio_tracks(&mut raw);
-    raw.into_iter().filter_map(|t| Id::new(&t).ok()).collect()
-}
-
 /// The tracks of its sequence that a clip's properties, masks, effects, and generator read.
 pub(super) fn clip_reads<'a>(
     catalog: &'a Catalog,
@@ -410,26 +399,10 @@ pub(super) fn clip_reads<'a>(
         .chain(exprs)
 }
 
-/// The tracks of its sequence read by a track's own mix params, sends, and insert effects.
+/// The tracks of its sequence read by a track's own mix params and insert effects.
 pub(super) fn track_extra_reads(catalog: &Catalog, track: &Track) -> Vec<Id> {
     let mut out = expr_track_reads(&track.params);
-    for send in &track.sends {
-        out.extend(param_expr_reads(&send.level));
-    }
     for effect in &track.effects {
-        out.extend(expr_track_reads(&effect.params));
-        out.extend(track_reads(catalog, &effect.fx, &effect.params));
-    }
-    out
-}
-
-/// The tracks of its sequence read by a bus's params, sends, and insert effects.
-pub(super) fn bus_reads(catalog: &Catalog, bus: &gauge_model::Bus) -> Vec<Id> {
-    let mut out = expr_track_reads(&bus.params);
-    for send in &bus.sends {
-        out.extend(param_expr_reads(&send.level));
-    }
-    for effect in &bus.effects {
         out.extend(expr_track_reads(&effect.params));
         out.extend(track_reads(catalog, &effect.fx, &effect.params));
     }

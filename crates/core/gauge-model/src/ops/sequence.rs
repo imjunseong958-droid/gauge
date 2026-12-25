@@ -1,31 +1,27 @@
-//! Edits to sequences and what they hold besides clips: their tracks, buses, and markers.
+//! Edits to sequences and what they hold besides clips: their tracks and markers.
 
 use super::{
-    fail, BusChange, BusFx, Editor, MarkerChange, Outcome, SendChange, SendTarget, SequenceChange,
-    TrackChange, TrackRoleChange,
+    fail, ChannelFx, Editor, MarkerChange, Outcome, SequenceChange, TrackChange, TrackRoleChange,
 };
-use crate::diag::Diagnostic;
 use crate::id::Id;
-use crate::model::{
-    AudioSend, Bus, Content, Effect, Marker, MarkerColor, Sequence, Track, TrackKind,
-};
+use crate::model::{Content, Effect, Marker, MarkerColor, Sequence, Track, TrackKind};
 use crate::time::Time;
 use crate::world::World;
 
-/// Apply a [`BusFx`] mutation to any channel's effect stack (shared by buses and audio tracks).
+/// Apply a [`ChannelFx`] mutation to an audio track's effect stack.
 fn apply_fx_change(
     effects: &mut Vec<Effect>,
     owner: &Id,
     code: &'static str,
-    change: &BusFx,
+    change: &ChannelFx,
 ) -> Outcome {
     let missing = |index: &usize| fail(code, format!("`{owner}` has no effect {}", index + 1));
     match change {
-        BusFx::Add { effect, index } => {
+        ChannelFx::Add { effect, index } => {
             let index = index.unwrap_or(effects.len()).min(effects.len());
             effects.insert(index, effect.clone());
         }
-        BusFx::Set {
+        ChannelFx::Set {
             index,
             enabled,
             params,
@@ -39,7 +35,7 @@ fn apply_fx_change(
                 };
             }
         }
-        BusFx::Remove { index } => {
+        ChannelFx::Remove { index } => {
             if *index >= effects.len() {
                 return Err(missing(index));
             }
@@ -47,25 +43,6 @@ fn apply_fx_change(
         }
     }
     Ok(())
-}
-
-/// Apply a [`SendChange`] mutation to a track's or bus's auxiliary send list.
-fn apply_send_change(sends: &mut Vec<AudioSend>, change: &SendChange) {
-    match change {
-        SendChange::Set(send) => {
-            if let Some(existing) = sends.iter_mut().find(|s| s.to == send.to) {
-                *existing = send.clone();
-            } else {
-                sends.push(send.clone());
-            }
-        }
-        SendChange::Remove(to) => {
-            sends.retain(|s| s.to != *to);
-        }
-        SendChange::Clear => {
-            sends.clear();
-        }
-    }
 }
 
 /// A role as a track keeps it ([`crate::model::track_role`]).
@@ -76,11 +53,7 @@ fn track_role(role: Option<&str>) -> Outcome<Option<String>> {
 
 impl Editor<'_> {
     pub(super) fn add_sequence(&mut self, sequence: &Sequence) -> Outcome {
-        if !sequence.tracks.is_empty()
-            || !sequence.markers.is_empty()
-            || !sequence.buses.is_empty()
-            || sequence.world.is_some()
-        {
+        if !sequence.tracks.is_empty() || !sequence.markers.is_empty() || sequence.world.is_some() {
             return Err(fail(
                 "sequence.not_empty",
                 "add the sequence empty, then add tracks",
@@ -136,9 +109,6 @@ impl Editor<'_> {
             target.drop_frame = drop_frame;
         }
         target.metres = change.metres.unwrap_or(target.metres);
-        if let Some(tempo) = &change.tempo {
-            target.tempo.clone_from(tempo);
-        }
         if let Some(warp) = &change.warp {
             target.warp.clone_from(warp);
         }
@@ -201,97 +171,11 @@ impl Editor<'_> {
         Ok(())
     }
 
-    pub(super) fn add_bus(&mut self, sequence: &Id, bus: &Bus) -> Outcome {
-        let s = self.sequence(sequence)?;
-        let found = &mut self.project.sequences[s];
-        if found.bus(bus.id.as_str()).is_some() {
-            return Err(fail(
-                "bus.duplicate",
-                format!("`{sequence}` already has a bus `{}`", bus.id),
-            ));
-        }
-        found.buses.push(bus.clone());
-        Ok(())
-    }
-
-    pub(super) fn set_bus(&mut self, sequence: &Id, bus: &Id, change: &BusChange) -> Outcome {
-        let at = self.bus_at(sequence, bus)?;
-        let found = &mut self.project.sequences[at.0].buses[at.1];
-        if let Some(name) = &change.name {
-            found.name.clone_from(name);
-        }
-        if let Some(to) = &change.to {
-            found.to.clone_from(to);
-        }
-        for (name, value) in &change.params {
-            match value {
-                Some(value) => found.params.insert(name.clone(), value.clone()),
-                None => found.params.remove(name),
-            };
-        }
-        Ok(())
-    }
-
-    pub(super) fn remove_bus(&mut self, sequence: &Id, bus: &Id) -> Outcome {
-        let at = self.bus_at(sequence, bus)?;
-        let found = &mut self.project.sequences[at.0];
-        let gone = found.buses.remove(at.1);
-        for track in &mut found.tracks {
-            if track.bus.as_ref() == Some(bus) {
-                track.bus.clone_from(&gone.to);
-            }
-            track.sends.retain(|send| send.to != *bus);
-        }
-        for other in &mut found.buses {
-            if other.to.as_ref() == Some(bus) {
-                other.to.clone_from(&gone.to);
-            }
-            other.sends.retain(|send| send.to != *bus);
-        }
-        Ok(())
-    }
-
-    pub(super) fn bus_fx(&mut self, sequence: &Id, bus: &Id, change: &BusFx) -> Outcome {
-        let at = self.bus_at(sequence, bus)?;
-        let found = &mut self.project.sequences[at.0].buses[at.1];
-        apply_fx_change(&mut found.effects, bus, "bus.effect", change)
-    }
-
-    pub(super) fn track_fx(&mut self, sequence: &Id, track: &Id, change: &BusFx) -> Outcome {
+    pub(super) fn track_fx(&mut self, sequence: &Id, track: &Id, change: &ChannelFx) -> Outcome {
         let s = self.sequence(sequence)?;
         let t = self.track(s, track)?;
         let found = &mut self.project.sequences[s].tracks[t];
         apply_fx_change(&mut found.effects, track, "track.effect", change)
-    }
-
-    pub(super) fn set_send(
-        &mut self,
-        sequence: &Id,
-        target: &SendTarget,
-        change: &SendChange,
-    ) -> Outcome {
-        match target {
-            SendTarget::Track(track) => {
-                let s = self.sequence(sequence)?;
-                let t = self.track(s, track)?;
-                apply_send_change(&mut self.project.sequences[s].tracks[t].sends, change);
-            }
-            SendTarget::Bus(bus) => {
-                let at = self.bus_at(sequence, bus)?;
-                apply_send_change(&mut self.project.sequences[at.0].buses[at.1].sends, change);
-            }
-        }
-        Ok(())
-    }
-
-    fn bus_at(&mut self, sequence: &Id, bus: &Id) -> Result<(usize, usize), Diagnostic> {
-        let s = self.sequence(sequence)?;
-        let index = self.project.sequences[s]
-            .buses
-            .iter()
-            .position(|found| found.id == *bus)
-            .ok_or_else(|| fail("bus.unknown", format!("`{sequence}` has no bus `{bus}`")))?;
-        Ok((s, index))
     }
 
     pub(super) fn add_track(
@@ -329,9 +213,6 @@ impl Editor<'_> {
         track.locked = change.locked.unwrap_or(track.locked);
         track.muted = change.muted.unwrap_or(track.muted);
         track.solo = change.solo.unwrap_or(track.solo);
-        if let Some(bus) = &change.bus {
-            track.bus.clone_from(bus);
-        }
         for (name, value) in &change.params {
             match value {
                 Some(value) => track.params.insert(name.clone(), value.clone()),

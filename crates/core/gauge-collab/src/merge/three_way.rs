@@ -208,13 +208,10 @@ pub(super) fn merge_sequence(
             &theirs.metres,
             clashes,
         ),
-        // Buses merge as one, since what one feeds depends on the others.
-        buses: pick("buses", &base.buses, &ours.buses, &theirs.buses, clashes),
         // A world merges entry by entry once the clips are merged, which it must agree with
         // (`worlds::merge_worlds`).
         world: ours.world.clone(),
         warp: pick("warp", &base.warp, &ours.warp, &theirs.warp, clashes),
-        tempo: pick("tempo", &base.tempo, &ours.tempo, &theirs.tempo, clashes),
         tracks: Vec::new(),
         markers: Vec::new(),
     }
@@ -246,8 +243,6 @@ pub(super) fn merge_track(
         ),
         muted: pick("muted", &base.muted, &ours.muted, &theirs.muted, clashes),
         solo: pick("solo", &base.solo, &ours.solo, &theirs.solo, clashes),
-        bus: pick("bus", &base.bus, &ours.bus, &theirs.bus, clashes),
-        sends: pick("sends", &base.sends, &ours.sends, &theirs.sends, clashes),
         params: pick(
             "params",
             &base.params,

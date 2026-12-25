@@ -631,14 +631,14 @@ fn a_sound_made_of_kept_pieces_is_the_whole_renders_within_what_aac_differs_from
         "the review copy is {ours:.5} from the whole render's {level:.5}"
     );
 
-    // A bus with an effect, carrying one clip from 67 seconds in, which is in the last piece.
-    // An edit to the bus's effect is heard there and nowhere else: the last piece is encoded
+    // A track with an insert effect carrying one clip from 67 seconds in, which is in the last piece.
+    // An edit to the track's effect is heard there and nowhere else: the last piece is encoded
     // again, the ones before it are kept as the first render made them, and nothing is decoded
     // again.
     let bussed = |low: i32| {
         parse(&format!(
-            "{long_document}  bus b\n    fx audio.eq3 low={low} mid=0 high=0\n  \
-             track A2 audio bus=b\n    clip b0 media=m src=0f at=2010f dur=60f\n"
+            "{long_document}  track A2 audio\n    fx audio.eq3 low={low} mid=0 high=0\n    \
+             clip b0 media=m src=0f at=2010f dur=60f\n"
         ))
     };
     let mut heard = Vec::new();

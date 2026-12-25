@@ -461,7 +461,6 @@ impl Parser<'_> {
         let mut sequence: Option<usize> = None;
         let mut track: Option<usize> = None;
         let mut clip: Option<usize> = None;
-        let mut bus: Option<usize> = None;
         // Whether the lines read are those under the open sequence's world, and how far it has
         // read into them.
         let mut world: Option<crate::world::Body> = None;
@@ -494,7 +493,6 @@ impl Parser<'_> {
                     media = None;
                     track = None;
                     clip = None;
-                    bus = None;
                     Ok(())
                 }
                 (0, "media") => {
@@ -535,55 +533,32 @@ impl Parser<'_> {
                     Some(s) => {
                         clip = None;
                         if self.lenient {
-                            (track, bus) = (None, None);
+                            track = None;
                         }
                         match word {
                             "track" => self.track_line(s, line).map(|t| {
                                 track = Some(t);
-                                bus = None;
-                            }),
-                            "bus" => self.bus_line(s, line).map(|b| {
-                                track = None;
-                                bus = Some(b);
                             }),
                             "marker" => {
                                 track = None;
-                                bus = None;
                                 self.marker_line(s, line)
                             }
                             "world" => {
                                 track = None;
-                                bus = None;
                                 self.world_line(s, line).map(|()| {
                                     world = Some(crate::world::Body::default());
                                 })
                             }
                             "warp" => {
                                 track = None;
-                                bus = None;
                                 self.warp_line(s, line)
-                            }
-                            "tempo" => {
-                                track = None;
-                                bus = None;
-                                self.tempo_line(s, line)
                             }
                             other => Err(line.error(
                                 1,
-                                format!(
-                                    "expected track, bus, marker, world, warp, or tempo, not `{other}`"
-                                ),
+                                format!("expected track, marker, world, or warp, not `{other}`"),
                             )),
                         }
                     }
-                },
-                (2, "fx") if bus.is_some() => match (sequence, bus) {
-                    (Some(s), Some(b)) => self.bus_fx_line(s, b, line),
-                    _ => Err(line.error(1, "fx lines belong under a clip, track, or bus")),
-                },
-                (2, "send") if bus.is_some() => match (sequence, bus) {
-                    (Some(s), Some(b)) => self.bus_send_line(s, b, line),
-                    _ => Err(line.error(1, "send lines belong under a track or bus")),
                 },
                 (2, word) => {
                     if self.lenient {
@@ -596,17 +571,13 @@ impl Parser<'_> {
                                 clip = None;
                                 self.transition_line(s, t, line)
                             }
-                            "send" => {
-                                clip = None;
-                                self.track_send_line(s, t, line)
-                            }
                             "fx" => {
                                 clip = None;
                                 self.track_fx_line(s, t, line)
                             }
                             other => Err(line.error(
                                 1,
-                                format!("expected clip, transition, send, or fx, not `{other}`"),
+                                format!("expected clip, transition, or fx, not `{other}`"),
                             )),
                         },
                         _ => Err(line.error(1, "clips and transitions belong under a track")),
@@ -650,7 +621,6 @@ impl Parser<'_> {
         track.solo = fields.take_bool("solo")?.unwrap_or(false);
         track.role = take_role(&mut fields)?.flatten();
         track.sync_locked = take_sync(&mut fields)?.unwrap_or(true);
-        track.bus = fields.take_id("bus")?;
         if kind == TrackKind::Audio {
             track.params = parse_params(&mut fields, self.catalog.props(Domain::Audio), &id, rate)?;
         }
@@ -658,41 +628,6 @@ impl Parser<'_> {
         let tracks = &mut self.project.sequences[s].tracks;
         tracks.push(track);
         Ok(tracks.len() - 1)
-    }
-
-    fn parse_send_line(&self, s: usize, line: &Line) -> Step<gauge_model::AudioSend> {
-        let rate = self.project.sequences[s].rate;
-        let mut fields = Fields::new(line)?;
-        let to = fields.id(1, "a destination bus id")?;
-        let pre_fader = fields.take_bool("pre")?.unwrap_or(false);
-        let level = if let Some(gain_def) = self.catalog.prop(Domain::Audio, "gain") {
-            let mut single = vec![gain_def.clone()];
-            single[0].name = "level".to_owned();
-            let mut params = parse_params(&mut fields, &single, &to, rate)?;
-            params
-                .remove("level")
-                .unwrap_or_else(|| Param::Static(Value::Number(-12.0)))
-        } else {
-            Param::Static(Value::Number(-12.0))
-        };
-        fields.finish(2)?;
-        Ok(gauge_model::AudioSend {
-            to,
-            level,
-            pre_fader,
-        })
-    }
-
-    fn track_send_line(&mut self, s: usize, t: usize, line: &Line) -> Step {
-        let send = self.parse_send_line(s, line)?;
-        self.project.sequences[s].tracks[t].sends.push(send);
-        Ok(())
-    }
-
-    fn bus_send_line(&mut self, s: usize, b: usize, line: &Line) -> Step {
-        let send = self.parse_send_line(s, line)?;
-        self.project.sequences[s].buses[b].sends.push(send);
-        Ok(())
     }
 
     fn track_fx_line(&mut self, s: usize, t: usize, line: &Line) -> Step {
@@ -711,51 +646,6 @@ impl Parser<'_> {
         let params = parse_params(&mut fields, def.params.as_slice(), &fx, rate)?;
         fields.finish(2)?;
         self.project.sequences[s].tracks[t].effects.push(Effect {
-            fx,
-            version,
-            enabled,
-            params,
-        });
-        Ok(())
-    }
-
-    fn tempo_line(&mut self, s: usize, line: &Line) -> Step {
-        let fields = Fields::new(line)?;
-        let spec = parse_tempo_fields(fields, line)?;
-        self.project.sequences[s].tempo = Some(spec);
-        Ok(())
-    }
-
-    fn bus_line(&mut self, s: usize, line: &Line) -> Step<usize> {
-        let rate = self.project.sequences[s].rate;
-        let mut fields = Fields::new(line)?;
-        let id = fields.id(1, "a bus id")?;
-        let mut bus = gauge_model::Bus::new(id.clone());
-        bus.name = fields.take_text("name")?.map(str::to_owned);
-        bus.to = fields.take_id("to")?;
-        bus.params = parse_params(&mut fields, self.catalog.props(Domain::Audio), &id, rate)?;
-        fields.finish(2)?;
-        let buses = &mut self.project.sequences[s].buses;
-        buses.push(bus);
-        Ok(buses.len() - 1)
-    }
-
-    fn bus_fx_line(&mut self, s: usize, b: usize, line: &Line) -> Step {
-        let rate = self.project.sequences[s].rate;
-        let mut fields = Fields::new(line)?;
-        let (fx, version) = fields.fx_ref(1, "an effect id")?;
-        let def = self.catalog.fx(fx.as_str()).ok_or_else(|| {
-            fields.error(
-                fields.positional()[1],
-                gauge_model::catalog::unknown("effect", fx.as_str()),
-            )
-        })?;
-        let version = pinned(def, version)
-            .map_err(|message| fields.error(fields.positional()[1], message))?;
-        let enabled = fields.take_bool("enabled")?.unwrap_or(true);
-        let params = parse_params(&mut fields, def.params.as_slice(), &fx, rate)?;
-        fields.finish(2)?;
-        self.project.sequences[s].buses[b].effects.push(Effect {
             fx,
             version,
             enabled,
@@ -1544,7 +1434,6 @@ pub(crate) fn sequence_fields(fields: &mut Fields<'_>, id: Id) -> Result<Sequenc
     let metres = fields.take_with("metres", parse_metres)?;
     Ok(Sequence {
         metres,
-        buses: Vec::new(),
         id,
         name,
         rate,
@@ -1558,7 +1447,6 @@ pub(crate) fn sequence_fields(fields: &mut Fields<'_>, id: Id) -> Result<Sequenc
         markers: Vec::new(),
         world: None,
         warp: None,
-        tempo: None,
     })
 }
 
@@ -1968,47 +1856,11 @@ fn print_sequence(
         .expect("writing to a String cannot fail");
     }
     out.push('\n');
-    for bus in &sequence.buses {
-        write!(out, "  bus {}", bus.id).expect("writing to a String cannot fail");
-        if let Some(name) = &bus.name {
-            write!(out, " name={}", quote(name)).expect("writing to a String cannot fail");
-        }
-        if let Some(to) = &bus.to {
-            write!(out, " to={to}").expect("writing to a String cannot fail");
-        }
-        out.push_str(&params_text(
-            &bus.params,
-            catalog.props(Domain::Audio),
-            clock.rate,
-        ));
-        out.push('\n');
-        for effect in &bus.effects {
-            write!(out, "    fx {}", print_fx_ref(&effect.fx, effect.version))
-                .expect("writing to a String cannot fail");
-            if !effect.enabled {
-                out.push_str(" enabled=false");
-            }
-            if let Some(def) = catalog.fx(effect.fx.as_str()) {
-                out.push_str(&params_text(
-                    &effect.params,
-                    def.params.as_slice(),
-                    clock.rate,
-                ));
-            }
-            out.push('\n');
-        }
-        for send in &bus.sends {
-            print_send(out, send, catalog, clock.rate);
-        }
-    }
     if let Some(world) = &sequence.world {
         crate::world::print_world(out, world, 1);
     }
     if let Some(warp) = &sequence.warp {
         print_warp(out, &clock, warp);
-    }
-    if let Some(tempo) = &sequence.tempo {
-        print_tempo(out, tempo);
     }
     for track in &sequence.tracks {
         write!(out, "  track {} {}", track.id, track.kind.name())
@@ -2032,9 +1884,6 @@ fn print_sequence(
         if !track.sync_locked {
             out.push_str(" sync=off");
         }
-        if let Some(bus) = &track.bus {
-            write!(out, " bus={bus}").expect("writing to a String cannot fail");
-        }
         if track.kind == TrackKind::Audio && !track.params.is_empty() {
             out.push_str(&params_text(
                 &track.params,
@@ -2057,9 +1906,6 @@ fn print_sequence(
                 ));
             }
             out.push('\n');
-        }
-        for send in &track.sends {
-            print_send(out, send, catalog, clock.rate);
         }
         let domain = track.kind.domain();
         for clip in &track.clips {
@@ -2128,42 +1974,6 @@ fn print_sequence(
         }
         out.push('\n');
     }
-}
-
-fn print_send(out: &mut String, send: &gauge_model::AudioSend, catalog: &Catalog, rate: Rate) {
-    write!(out, "    send {}", send.to).expect("writing to a String cannot fail");
-    if let Some(gain_def) = catalog.prop(Domain::Audio, "gain") {
-        let mut single = vec![gain_def.clone()];
-        single[0].name = "level".to_owned();
-        let mut params = gauge_model::Params::new();
-        params.insert("level".to_owned(), send.level.clone());
-        out.push_str(&params_text(&params, &single, rate));
-    }
-    if send.pre_fader {
-        out.push_str(" pre=true");
-    }
-    out.push('\n');
-}
-
-pub(crate) fn print_tempo_command(tempo: &gauge_model::TempoSpec) -> String {
-    let pts = tempo.normalized();
-    if pts.len() == 1 && pts[0].beat == 0.0 {
-        format!("tempo bpm={}", pts[0].bpm)
-    } else {
-        let mut out = String::from("tempo points={");
-        for (idx, pt) in pts.iter().enumerate() {
-            if idx > 0 {
-                out.push(' ');
-            }
-            write!(out, "{}:{}", pt.beat, pt.bpm).expect("writing to a String cannot fail");
-        }
-        out.push('}');
-        out
-    }
-}
-
-fn print_tempo(out: &mut String, tempo: &gauge_model::TempoSpec) {
-    writeln!(out, "  {}", print_tempo_command(tempo)).expect("writing to a String cannot fail");
 }
 
 /// Source clock and the `media=`/`seq=` key for a clip's content.
@@ -2372,50 +2182,6 @@ fn print_warp_time(clock: &Clock, time: Time) -> String {
         Some(frames) => format!("{neg}{frames}f"),
         None => format!("{neg}{}fl", time.abs().flicks()),
     }
-}
-
-pub(crate) fn parse_tempo_fields(
-    mut fields: Fields<'_>,
-    line: &Line,
-) -> Result<gauge_model::TempoSpec, Diagnostic> {
-    let mut points = Vec::new();
-    if let Some(bpm) = fields.take_with("bpm", |text| {
-        text.parse::<f64>()
-            .map_err(|_| format!("`{text}` is not a valid BPM"))
-    })? {
-        points.push(gauge_model::TempoPoint { beat: 0.0, bpm });
-    }
-    if let Some(pts_arg) = fields.take("points") {
-        let words = match &pts_arg.value {
-            Atom::Group(words) => words,
-            _ => {
-                return Err(fields.error(
-                    pts_arg,
-                    "`points=` takes a braced list like `{0:120 16:132}`",
-                ));
-            }
-        };
-        for token in words {
-            let (b_str, bpm_str) = token.split_once(':').ok_or_else(|| {
-                fields.error(
-                    pts_arg,
-                    format!("invalid tempo point `{token}`: expected `<beat>:<bpm>`"),
-                )
-            })?;
-            let beat: f64 = b_str.parse().map_err(|_| {
-                fields.error(pts_arg, format!("invalid beat `{b_str}` in tempo point"))
-            })?;
-            let bpm: f64 = bpm_str.parse().map_err(|_| {
-                fields.error(pts_arg, format!("invalid bpm `{bpm_str}` in tempo point"))
-            })?;
-            points.push(gauge_model::TempoPoint { beat, bpm });
-        }
-    }
-    fields.finish(1)?;
-    if points.is_empty() {
-        return Err(line.error(1, "`tempo` requires `bpm=` or `points={...}`"));
-    }
-    Ok(gauge_model::TempoSpec { points })
 }
 
 pub(crate) fn parse_warp_fields(
@@ -2843,46 +2609,36 @@ sequence s1 rate=24 size=1280x720
     }
 
     #[test]
-    fn unified_audio_dag_tempo_sends_and_generators_round_trip() {
+    fn audio_track_fx_and_generators_round_trip() {
         let src = "\
 gauge 1
 project name=\"unified_audio\"
 sequence s1 rate=24 size=1920x1080 audio=48000
-  tempo points={0:128 8:140}
-  bus master
-    fx audio.limiter@1 limit_db=-1
-  bus verb to=master gain=-3 pan=0.1
-    fx audio.reverb@1 size=0.8 mix=0.75
-  bus delay to=master
-    send verb level=-6
-    fx audio.delay@1 time_ms=250 feedback=0.4 mix=0.5
-  track A1 audio solo=true bus=master gain=-2 pan=-0.25
+  track A1 audio solo=true gain=-2 pan=-0.25
     fx audio.eq3@1 low=2 mid=0 high=1
-    send verb level=-12 pre=true
-    send delay level=-9
     clip m1 gen=audio.atomic@1 at=0f dur=48f
       set file=\"graph.json\"
-  track A2 audio bus=master
+  track A2 audio
     clip fol1 gen=audio.foley@1 at=24f dur=24f
       set material=metal scale=1.2
 ";
         let parsed = parse_document(src, Catalog::builtin())
-            .unwrap_or_else(|e| panic!("failed to parse unified audio doc: {e:?}"));
+            .unwrap_or_else(|e| panic!("failed to parse audio doc: {e:?}"));
         let printed = print_document(&parsed.project, Catalog::builtin(), PrintOptions::default());
         let reparsed = parse_document(&printed, Catalog::builtin())
             .unwrap_or_else(|e| panic!("failed to reparse:\n{printed}\n{e:?}"));
         assert_eq!(parsed.project, reparsed.project);
 
-        // Cycle across bus `to` + `send` must be rejected by validation.
-        let cyclic = "\
-gauge 1
-project name=\"cyclic\"
-sequence s1 rate=24 size=1280x720 audio=48000
-  bus b1 to=b2
-  bus b2
-    send b1 level=-6
-";
-        assert!(parse_document(cyclic, Catalog::builtin()).is_err());
+        // Retired DAW bus/tempo syntax is rejected.
+        for retired in [
+            "gauge 1\nproject name=\"b\"\nsequence s1 rate=24 size=1280x720\n  bus b1\n",
+            "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=1280x720\n  tempo bpm=120\n",
+        ] {
+            assert!(
+                parse_document(retired, Catalog::builtin()).is_err(),
+                "{retired}"
+            );
+        }
     }
 
     #[test]

@@ -349,7 +349,6 @@ fn compose_generator(
     let (width_px, height_px) =
         like.map_or((1920, 1080), |sequence| (sequence.width, sequence.height));
     let sequence = Sequence {
-        buses: Vec::new(),
         id: Id::new("preview").ok()?,
         name: String::new(),
         rate,
@@ -364,7 +363,6 @@ fn compose_generator(
         markers: Vec::new(),
         world: None,
         warp: None,
-        tempo: None,
     };
     let project = Project {
         sequences: vec![sequence.clone()],

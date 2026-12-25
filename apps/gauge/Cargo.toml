@@ -17,7 +17,6 @@ gauge-providers = { path = "../../crates/agent/gauge-providers" }
 gauge-collab = { path = "../../crates/core/gauge-collab" }
 gauge-engine = { path = "../../crates/engine/gauge-engine", default-features = false }
 gauge-generate = { path = "../../crates/agent/gauge-generate" }
-gauge-interchange = { path = "../../crates/core/gauge-interchange" }
 gauge-lang = { path = "../../crates/core/gauge-lang" }
 gauge-tools = { path = "../../crates/agent/gauge-tools" }
 gauge-mcp = { package = "gauge-mcp-server", path = "../../crates/agent/gauge-mcp-server" }

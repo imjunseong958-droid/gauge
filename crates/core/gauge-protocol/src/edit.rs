@@ -169,83 +169,6 @@ pub enum EditOp {
     TransitionRemove {
         id: String,
     },
-    /// Add an audio bus to `sequence` (or the first sequence).
-    BusAdd {
-        id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        to: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-    /// Change an audio bus's name, routing (`to`, empty string routes to mix), or audio params.
-    BusSet {
-        bus: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        to: Option<String>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        params: BTreeMap<String, EditParam>,
-    },
-    BusRemove {
-        bus: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-    BusFxAdd {
-        bus: String,
-        fx: String,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        params: BTreeMap<String, EditParam>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        index: Option<usize>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-    BusFxSet {
-        bus: String,
-        index: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        enabled: Option<bool>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        params: BTreeMap<String, EditParam>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-    BusFxRemove {
-        bus: String,
-        index: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-    /// Add or update an auxiliary send from a bus into another bus.
-    BusSendSet {
-        bus: String,
-        to: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        level: Option<EditParam>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pre_fader: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-    /// Remove an auxiliary send from a bus to `to`.
-    BusSendRemove {
-        bus: String,
-        to: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-    /// Remove all auxiliary sends from a bus.
-    BusSendClear {
-        bus: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
     TrackFxAdd {
         track: String,
         fx: String,
@@ -269,30 +192,6 @@ pub enum EditOp {
     TrackFxRemove {
         track: String,
         index: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-    /// Add or update an auxiliary send from a sound track into a bus.
-    TrackSendSet {
-        track: String,
-        to: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        level: Option<EditParam>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pre_fader: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-    /// Remove an auxiliary send from a sound track to `to`.
-    TrackSendRemove {
-        track: String,
-        to: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-    /// Remove all auxiliary sends from a sound track.
-    TrackSendClear {
-        track: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sequence: Option<String>,
     },
@@ -428,10 +327,10 @@ pub enum EditOp {
     Detach {
         clips: Vec<String>,
     },
-    /// `set-track`: a track's switches, name, bus routing, role, sync lock, solo, and audio params.
+    /// `set-track`: a track's switches, name, role, sync lock, solo, and audio params.
     /// `role` is one of `video`, `titles`, `dialogue`, `music`, `effects` (any
     /// case) or other one-line text, and an empty one gives back the
-    /// kind's own; `name` and `bus` clear when empty; `syncLocked` false keeps
+    /// kind's own; `name` clears when empty; `syncLocked` false keeps
     /// ripple edits on other tracks from moving the track.
     SetTrack {
         track: String,
@@ -439,8 +338,6 @@ pub enum EditOp {
         sequence: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        bus: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enabled: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -491,7 +388,7 @@ pub enum EditOp {
         metres: Option<f64>,
     },
     /// A sequence's name, frame size, frame rate, sample rate, color space, start timecode,
-    /// metres to a frame height, musical tempo map, and time warp; what is absent stays as it is.
+    /// metres to a frame height, and time warp; what is absent stays as it is.
     /// `width` and `height` go together.
     /// `rate` (`{"num": 30, "den": 1}`, or text such as `"29.97"`) changes
     /// only while the sequence has no clips or markers, and the start
@@ -514,8 +411,6 @@ pub enum EditOp {
         start: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metres: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tempo: Option<EditTempo>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         warp: Option<EditWarp>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -542,20 +437,11 @@ impl EditOp {
             | Self::FxSet { params, .. }
             | Self::TransitionAdd { params, .. }
             | Self::TransitionSet { params, .. }
-            | Self::BusSet { params, .. }
-            | Self::BusFxAdd { params, .. }
-            | Self::BusFxSet { params, .. }
             | Self::TrackFxAdd { params, .. }
             | Self::TrackFxSet { params, .. }
             | Self::SetTrack { params, .. }
             | Self::MaskAdd { params, .. }
             | Self::MaskSet { params, .. } => canonicalize_map(params),
-            Self::BusSendSet {
-                level: Some(level), ..
-            }
-            | Self::TrackSendSet {
-                level: Some(level), ..
-            } => level.canonicalize_json(),
             Self::Insert {
                 generator: Some(generator),
                 ..
@@ -567,18 +453,6 @@ impl EditOp {
             _ => {}
         }
     }
-}
-
-/// Musical tempo edit specification on [`EditOp::SetSequence`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum EditTempo {
-    /// `{"clear": true}` clears the sequence's tempo map.
-    Clear { clear: bool },
-    /// Constant BPM (`120.0`).
-    Bpm(f64),
-    /// Piecewise tempo points `{"points": [{"beat": 0.0, "bpm": 120.0}]}`.
-    Points { points: Vec<crate::ViewTempoPoint> },
 }
 
 fn default_warp_rate() -> f64 {

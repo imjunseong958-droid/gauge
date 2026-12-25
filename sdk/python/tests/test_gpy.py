@@ -104,7 +104,6 @@ class GpyEngineIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="gpy_seq_") as tmp:
             proj = Project("GpySurface", dir=tmp, rate=24, size=(320, 180))
             seq = proj.sequence("main", metres=2.2, color="rec2100-pq", start="00:00:00:00")
-            seq.bus("B1", name="Mix", gain=-1.5)
             seq.track("V4", kind="video", enabled=False)
             bg = seq.solid("bg", color="#182436", track="V1", at="0f", dur="48f")
             fg = (
@@ -146,9 +145,8 @@ class GpyEngineIntegrationTests(unittest.TestCase):
             self.assertIn("attach prt1 to=bg", script)
             self.assertGreater(script.index("track set V7 locked=true"), script.index("overwrite gen=sound@1"))
 
-            # Verify re-applying against the existing document reconciles bus/mask/marker with `set`.
+            # Verify re-applying against the existing document reconciles mask/marker with `set`.
             reconcile = proj.to_edit_script(existing_doc=doc_text)
-            self.assertIn("bus set B1", reconcile)
             self.assertIn("mask title1 set win", reconcile)
             self.assertIn("marker set mk1", reconcile)
 
@@ -274,20 +272,13 @@ class GpyEngineIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="gpy_phase4_") as tmp:
             proj = Project("GpyPhase4", dir=tmp, rate=24, size=(320, 180))
             seq = proj.sequence("main")
-            seq.tempo(points=[(0, 120), (8, 136)])
             seq.warp([(0, 0), (24, 12, "smoothstep")], after=0.5)
-            seq.bus("VERB", name="Hall", gain=-4.0)
-            seq.bus("STEM", to="VERB", gain=-1.0)
-            seq.bus_fx("STEM", ak)
-            seq.bus_send("STEM", "VERB", level=-9.0, pre=True)
             seq.track(
                 "A1",
                 kind="audio",
                 solo=True,
                 gain=-2.5,
                 pan=0.1,
-                bus="STEM",
-                sends=[("VERB", -6.0, True)],
                 effects=[ak],
             )
             g = gpy.AtomicGraph()
@@ -299,10 +290,8 @@ class GpyEngineIntegrationTests(unittest.TestCase):
             seq.audio_foley("f_step", track="A3", at="0f", dur="24f", material="wood", scale=1.2)
 
             doc_text = proj.to_gauge()
-            self.assertIn("tempo points={0:120 8:136}", doc_text)
             self.assertIn("warp knots={0f->0f 24f->12f@smoothstep} after=0.5", doc_text)
             self.assertIn("solo=true", doc_text)
-            self.assertIn("send VERB level=-6 pre=true", doc_text)
             self.assertIn("fx audio.kernel@1", doc_text)
             self.assertIn("gen=audio.atomic@1", doc_text)
             self.assertIn("gen=audio.foley@1", doc_text)
@@ -311,13 +300,9 @@ class GpyEngineIntegrationTests(unittest.TestCase):
             self.assertTrue(res["ok"], res)
 
             script = proj.to_edit_script(existing_doc='gauge 1\nproject name="GpyPhase4"\n')
-            self.assertIn("tempo points={0:120 8:136}", script)
             self.assertIn("warp knots={0f->0f 24f->12f@smoothstep} after=0.5", script)
-            self.assertIn("bus fx STEM add audio.kernel@1", script)
-            self.assertIn("bus send STEM set VERB level=-9 pre=true", script)
-            self.assertIn("track set A1 solo=true bus=STEM gain=-2.5 pan=0.1", script)
+            self.assertIn("track set A1 solo=true gain=-2.5 pan=0.1", script)
             self.assertIn("track fx A1 add audio.kernel@1", script)
-            self.assertIn("track send A1 set VERB level=-6 pre=true", script)
 
             cc_ok = compile_check(ak, gauge_bin=gauge_bin)
             self.assertTrue(cc_ok["ok"], cc_ok)

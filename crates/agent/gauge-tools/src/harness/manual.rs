@@ -215,16 +215,13 @@ Physics & cinematography solvers returning ready-to-run `tx` scripts (a cloth re
     },
     Topic {
         name: "handoff",
-        summary: "Exporting `.otio` and `.fcpxml` timelines and `.srt`/`.vtt` captions via `produce(op=\"handoff\", handoff=...)`, and `notCarried`.",
+        summary: "Exporting `.srt`/`.vtt` captions via `produce(op=\"handoff\", handoff=...)` (legacy `.otio`/`.fcpxml` timeline interchange is retired).",
         body: "\
-# Timeline Handoff (`produce(op=\"handoff\", handoff=\"otio\"|\"fcpxml\")`)
+# Deliverable Handoff (`produce(op=\"handoff\", handoff=\"srt\"|\"vtt\")`)
 
-- Writes the whole sequence into `deliveries/` with no Python or FFmpeg: `otio` (OpenTimelineIO JSON for DaVinci Resolve & Premiere Pro) or `fcpxml` (FCPXML 1.9 for Final Cut Pro & DaVinci Resolve).
-- Always tell the user what `notCarried` and `check` report:
-  - Generators, titles, and nested sequences arrive as gaps; captions, clip properties, masks, effects, links, and mix are omitted;
-  - Speed ramps export as overall speed and reverse as forward; non-dissolve transitions become dissolves (and in `fcpxml`, off-V1 transitions become cuts and tracks above V1 become connected clips); `otio` carries no frame size.
-- `handoff=\"srt\"|\"vtt\"` writes the sequence's captions beside them, as subtitles a player or a platform reads; a sequence with none is refused.
-- The finished video is `produce(op=\"render\", quality=\"master\")` (ProRes 422 HQ) or `quality=\"review\"` (H.264 to send round), written into `deliveries/` under the sequence's name (`name` for another, `codec` for another codec); poll it with `job` and `wait`, then tell the person where the file is.",
+- Legacy NLE timeline interchange (`otio`, `fcpxml`) is retired in favor of the unified `World + ControlAnnotation + Flicks` model (`export_gpb2` and `world.bake` OpenUSD export).
+- `handoff=\"srt\"|\"vtt\"` writes captions into `deliveries/` as subtitles a player or platform reads; a project with no captions is refused.
+- The finished video is `produce(op=\"render\", quality=\"master\")` (ProRes 422 HQ) or `quality=\"review\"` (H.264 to send round), written into `deliveries/` (`name` for another, `codec` for another codec); poll it with `job` and `wait`, then tell the person where the file is.",
     },
     Topic {
         name: "python",
@@ -393,8 +390,8 @@ Positions and amounts in timeline ops are frames from the sequence start (`at`) 
 - `world-set`: `sequence?`, `fields?` (the `world` line's: `fps=`, `seconds=`, `lights=a,b`, `objects=c,d`), `lines?` (those under it, as a document writes them: `camera t= x= y= z= pan= tilt= roll= fov=`, `light <id> kind= at= color= intensity= shadow=`, `object <id> …` with its `key`/`has`/`said` lines two spaces deeper); `world-remove`: `sequence?`. See `help: \"reference\"`.
 - `set-role`: `clip`, `role` (`foreground`, `shell`: the environment as geometry, `plate`: a flat backdrop).
 - Timeline: `trim` clip edge(`in`|`out`) frames ripple?; `roll` clip frames alone?; `slip` clip frames; `slide` clip frames; `move` clip frames? track?; `split` clip at tail?; `blade` at tracks? sequence?; `delete`/`ripple-delete`/`extract` clips; `lift` from to tracks? sequence?; `set` clip props? name? enabled? parent? retime? angle? caption?; `speed` clip speed? ramp?; `insert`/`overwrite` media?|generator? sourceIn? frames at tracks ids? sequence? mode?; `add-marker` at frames? id? name? color? note? sequence?; `set-marker` marker at? frames? name? note? color?; `remove-marker` id; `link`/`unlink`/`detach` clips; `attach` clips to.
-- Effects, masks, transitions, buses: `fx-add` clip fx params? index?; `fx-set` clip index enabled? params?; `fx-remove` clip index; `fx-move` clip index to; `mask-add` clip name? outline mode? inverted? params? index?; `mask-set` clip name outline mode? inverted? params?; `mask-remove` clip name; `transition-add` id? from to fx frames align? params?; `transition-set` id frames? align? params?; `transition-remove` id; `bus-add` id name? to? sequence?; `bus-set` bus sequence? name? to? params?; `bus-remove` bus sequence?; `bus-fx-add` bus fx params? index? sequence?; `bus-fx-set` bus index enabled? params? sequence?; `bus-fx-remove` bus index sequence?.
-- Tracks and sequences: `add-track` kind id? name? sequence?; `set-track` track sequence? name? bus? enabled? locked? muted? role? syncLocked?; `remove-track` track sequence?; `add-sequence` id? name width height rate sampleRate? color? start? metres?; `set-sequence` width? height? name? rate? sampleRate? color? start? metres? sequence? (`metres`: how many metres a frame height of the sequence's world is, what a render model's lengths are told in); `remove-sequence` sequence.
+- Effects, masks, transitions: `fx-add` clip fx params? index?; `fx-set` clip index enabled? params?; `fx-remove` clip index; `fx-move` clip index to; `mask-add` clip name? outline mode? inverted? params? index?; `mask-set` clip name outline mode? inverted? params?; `mask-remove` clip name; `transition-add` id? from to fx frames align? params?; `transition-set` id frames? align? params?; `transition-remove` id; `track-fx-add` track fx params? index? sequence?; `track-fx-set` track index enabled? params? sequence?; `track-fx-remove` track index sequence?.
+- Tracks and sequences: `add-track` kind id? name? sequence?; `set-track` track sequence? name? enabled? locked? muted? solo? params? role? syncLocked?; `remove-track` track sequence?; `add-sequence` id? name width height rate sampleRate? color? start? metres?; `set-sequence` width? height? name? rate? sampleRate? color? start? metres? warp? sequence? (`metres`: how many metres a frame height of the sequence's world is, what a render model's lengths are told in); `remove-sequence` sequence.
 - A parameter in `props`/`params` is a value, or keys `[{at, value, interp?}]` (`at` in frames from the clip start).
 
 ## Attachments

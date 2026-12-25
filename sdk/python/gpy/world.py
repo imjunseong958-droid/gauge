@@ -118,6 +118,7 @@ from .project import (
     _normalize_annotation_value,
     _normalize_atomic_graph_value,
     _normalize_frame_name,
+    _normalize_output_dict,
     _normalize_physics_dict,
     _read_document_lenient,
     _role_unsaid,
@@ -1951,6 +1952,78 @@ class ClockStrata:
 
 
 @dataclass(frozen=True)
+class ControlAnnotation:
+    """First-class Flicks-indexed Post-DAW/Post-NLE control annotation targeting a Layer-P domain port."""
+
+    domain: str
+    port: str
+    value: Any
+    t_flicks: int = 0
+    duration_flicks: int | None = None
+    interpolation: str = "linear"
+    origin: str = "user_control"
+    tags: dict[str, str] = field(default_factory=dict)
+    id: str | None = None
+
+    @classmethod
+    def at_sec(
+        cls,
+        domain: str,
+        port: str,
+        value: Any,
+        t_sec: float = 0.0,
+        *,
+        duration_sec: float | None = None,
+        interpolation: str = "linear",
+        origin: str = "user_control",
+        tags: dict[str, str] | None = None,
+        id: str | None = None,
+    ) -> ControlAnnotation:
+        return cls(
+            domain=domain,
+            port=port,
+            value=value,
+            t_flicks=round(float(t_sec) * FLICKS_PER_SECOND),
+            duration_flicks=None if duration_sec is None else round(float(duration_sec) * FLICKS_PER_SECOND),
+            interpolation=interpolation,
+            origin=origin,
+            tags=dict(tags or {}),
+            id=id,
+        )
+
+    def to_dict(self, fallback_id: str = "ann_0") -> dict[str, Any]:
+        norm_val = (
+            _normalize_annotation_value(self.value)
+            if isinstance(self.value, dict) and set(self.value.keys()) == {"kind", "data"}
+            else _normalize_annotation_value(
+                {"kind": "bool", "data": self.value}
+                if isinstance(self.value, bool)
+                else {"kind": "symbol", "data": self.value}
+                if isinstance(self.value, str)
+                else {"kind": "scalar", "data": self.value}
+                if isinstance(self.value, (int, float))
+                else {"kind": "map", "data": self.value}
+                if isinstance(self.value, dict)
+                else {"kind": "vec", "data": list(self.value)}
+            )
+        )
+        out: dict[str, Any] = {
+            "id": str(self.id or fallback_id),
+            "domain": str(self.domain),
+            "port": str(self.port),
+            "t_flicks": int(self.t_flicks),
+            "interpolation": _normalize_annotation_interp(self.interpolation),
+            "origin": _normalize_annotation_origin(self.origin),
+            "value": norm_val,
+        }
+        if self.duration_flicks is not None:
+            out["duration_flicks"] = int(self.duration_flicks)
+        if self.tags:
+            out["tags"] = {str(k): str(v) for k, v in sorted(self.tags.items())}
+        return out
+
+
+@dataclass(frozen=True)
 class Collider:
     """Declarative SI-meter rigid-body collider matching `gauge_model::world::ColliderDecl`."""
 
@@ -2440,8 +2513,14 @@ class World:
         self._physics_ports: list[dict[str, Any]] = []
         self._physics_sensors: list[dict[str, Any]] = []
         self._physics_emitters: list[dict[str, Any]] = []
+        self._physics_lights: list[dict[str, Any]] = []
+        self._physics_media_sources: list[dict[str, Any]] = []
         self._physics_annotations: list[dict[str, Any]] = []
         self._mirrored_physics_ids: set[str] = set()
+        self._output_cuts: list[dict[str, Any]] = []
+        self._output_optical_ops: list[dict[str, Any]] = []
+        self._output_audio_ops: list[dict[str, Any]] = []
+        self._output_overlays: list[dict[str, Any]] = []
 
         self.camera: WorldCamera = camera if camera is not None else WorldCamera(aspect=self.aspect)
         self._objects: dict[str, WorldObject] = {}
@@ -2467,10 +2546,12 @@ class World:
             and not self._physics_ports
             and not self._physics_sensors
             and not self._physics_emitters
+            and not self._physics_lights
+            and not self._physics_media_sources
             and not self._physics_annotations
         ):
             return None
-        return {
+        out: dict[str, Any] = {
             "gravity": [float(c) for c in self.gravity],
             "ground_y": self.ground_y,
             "substeps": max(1, int(self.substeps)),
@@ -2480,6 +2561,32 @@ class World:
             "emitters": [dict(e) for e in self._physics_emitters],
             "annotations": [dict(a) for a in self._physics_annotations],
         }
+        if self._physics_lights:
+            out["lights"] = [dict(lt) for lt in self._physics_lights]
+        if self._physics_media_sources:
+            out["media_sources"] = [dict(ms) for ms in self._physics_media_sources]
+        return out
+
+    @property
+    def output(self) -> dict[str, Any] | None:
+        """Return the thin Layer-E `OutputGraph` dictionary, or `None` if empty."""
+        if (
+            not self._output_cuts
+            and not self._output_optical_ops
+            and not self._output_audio_ops
+            and not self._output_overlays
+        ):
+            return None
+        out: dict[str, Any] = {}
+        if self._output_cuts:
+            out["cuts"] = [dict(c) for c in self._output_cuts]
+        if self._output_optical_ops:
+            out["optical_ops"] = [dict(op) for op in self._output_optical_ops]
+        if self._output_audio_ops:
+            out["audio_ops"] = [dict(op) for op in self._output_audio_ops]
+        if self._output_overlays:
+            out["overlays"] = [dict(ov) for ov in self._output_overlays]
+        return out
 
     @property
     def physics_domains(self) -> list[dict[str, Any]]:
@@ -2496,6 +2603,14 @@ class World:
     @property
     def physics_emitters(self) -> list[dict[str, Any]]:
         return list(self._physics_emitters)
+
+    @property
+    def physics_lights(self) -> list[dict[str, Any]]:
+        return list(self._physics_lights)
+
+    @property
+    def physics_media_sources(self) -> list[dict[str, Any]]:
+        return list(self._physics_media_sources)
 
     @property
     def physics_annotations(self) -> list[dict[str, Any]]:
@@ -2521,6 +2636,8 @@ class World:
             and not self._physics_ports
             and not self._physics_sensors
             and not self._physics_emitters
+            and not self._physics_lights
+            and not self._physics_media_sources
             and not self._physics_annotations
         ):
             self._has_physics = False
@@ -2538,6 +2655,8 @@ class World:
             self._physics_ports = []
             self._physics_sensors = []
             self._physics_emitters = []
+            self._physics_lights = []
+            self._physics_media_sources = []
             self._physics_annotations = []
             return
         norm = _normalize_physics_dict(phys)
@@ -2549,6 +2668,8 @@ class World:
         self._physics_ports = norm["ports"]
         self._physics_sensors = norm["sensors"]
         self._physics_emitters = norm["emitters"]
+        self._physics_lights = list(norm.get("lights") or ())
+        self._physics_media_sources = list(norm.get("media_sources") or ())
         self._physics_annotations = norm["annotations"]
         self._explicit_physics = (
             self.gravity != (0.0, -9.81, 0.0)
@@ -2559,10 +2680,26 @@ class World:
                 and not self._physics_ports
                 and not self._physics_sensors
                 and not self._physics_emitters
+                and not self._physics_lights
+                and not self._physics_media_sources
                 and not self._physics_annotations
             )
         )
         self._has_physics = True
+
+    def _apply_output_dict(self, output: dict[str, Any] | None) -> None:
+        """Replace this world's Layer-E `OutputGraph` state from a parsed/normalized dict (or clear it)."""
+        if not isinstance(output, dict):
+            self._output_cuts = []
+            self._output_optical_ops = []
+            self._output_audio_ops = []
+            self._output_overlays = []
+            return
+        norm = _normalize_output_dict(output)
+        self._output_cuts = list(norm.get("cuts") or ())
+        self._output_optical_ops = list(norm.get("optical_ops") or ())
+        self._output_audio_ops = list(norm.get("audio_ops") or ())
+        self._output_overlays = list(norm.get("overlays") or ())
 
     def add_rigid(
         self,
@@ -3077,8 +3214,46 @@ class World:
         )
         return self
 
+    def add_visual_mesh(
+        self,
+        id: str,
+        *,
+        asset_path: str | None = None,
+        geo_graph: Any = None,
+        graph: Any = None,
+        pos: Vec3 | None = None,
+        q_wxyz: Sequence[float] | None = None,
+        pose: SE3 | None = None,
+        scale: Vec3 = (1.0, 1.0, 1.0),
+        is_environment_shell: bool = False,
+        material_override: str | None = None,
+    ) -> World:
+        """Add a Layer-P `VisualMesh` domain (`visual_mesh`) backed by an asset path and/or `Geo` SOP graph."""
+        did = str(id).strip()
+        if not did:
+            raise ValueError("visual_mesh requires a non-empty `id`")
+        eff_pos, eff_q = _resolve_pose_fields(pose, pos, q_wxyz)
+        eff_scale = _vec3_finite(scale, "scale")
+        entry: dict[str, Any] = {
+            "kind": "visual_mesh",
+            "id": did,
+            "pos": list(eff_pos),
+            "q_wxyz": list(eff_q),
+            "scale": list(eff_scale),
+            "is_environment_shell": bool(is_environment_shell),
+        }
+        if asset_path is not None:
+            entry["asset_path"] = str(asset_path)
+        if material_override is not None:
+            entry["material_override"] = str(material_override)
+        eff_graph = geo_graph if geo_graph is not None else graph
+        if eff_graph is not None:
+            entry["graph"] = _graph_to_spec_dict(eff_graph)
+        self._replace_or_append_entry(self._physics_domains, entry)
+        return self
+
     def add_domain(self, kind: str, id: str, *args: Any, **kwargs: Any) -> World:
-        """Unified Layer-1 domain entry point dispatching all 12 `PhysicsDomainSpec` variants."""
+        """Unified Layer-1 domain entry point dispatching all 13 `PhysicsDomainSpec` variants."""
         key = str(kind).strip().lower().replace("-", "_")
         dispatch: dict[str, Any] = {
             "body": self.add_rigid,
@@ -3114,12 +3289,14 @@ class World:
             "resonator": self.add_acoustic_body,
             "circuit": self.add_circuit,
             "analog_circuit": self.add_circuit,
+            "visual_mesh": self.add_visual_mesh,
+            "mesh": self.add_visual_mesh,
         }
         builder = dispatch.get(key)
         if builder is None:
             raise ValueError(
                 f"unknown physics domain kind `{kind}` (expected one of body, fracture, cloth, "
-                "tet_fem, mpm, fluid, articulation, rod, cavity, chip, acoustic_body, circuit)"
+                "tet_fem, mpm, fluid, articulation, rod, cavity, chip, acoustic_body, circuit, visual_mesh)"
             )
         return builder(id, *args, **kwargs)
 
@@ -3216,10 +3393,177 @@ class World:
         self._replace_or_append_entry(self._physics_emitters, entry)
         return self
 
+    def add_physical_light(
+        self,
+        id: str,
+        *,
+        kind: str = "point",
+        pos: Vec3 | None = None,
+        q_wxyz: Sequence[float] | None = None,
+        pose: SE3 | None = None,
+        color_rgb: Vec3 = (1.0, 1.0, 1.0),
+        intensity: float = 1.0,
+        radius_m: float | None = None,
+        spot_cone_deg: float | None = None,
+        shadow: bool = True,
+        environment_path: str | None = None,
+    ) -> World:
+        """Add a Layer-P `LightDecl` (`directional`, `point`, `area`, `spot`, `environment_ibl`)."""
+        lid = str(id).strip()
+        if not lid:
+            raise ValueError("physical light requires a non-empty `id`")
+        eff_pos, eff_q = _resolve_pose_fields(pose, pos, q_wxyz)
+        col = _vec3_finite(color_rgb, "color_rgb")
+        entry: dict[str, Any] = {
+            "id": lid,
+            "kind": str(kind).strip().lower(),
+            "pos": list(eff_pos),
+            "q_wxyz": list(eff_q),
+            "color_rgb": list(col),
+            "intensity": float(intensity),
+            "shadow": bool(shadow),
+        }
+        if radius_m is not None:
+            entry["radius_m"] = float(radius_m)
+        if spot_cone_deg is not None:
+            entry["spot_cone_deg"] = float(spot_cone_deg)
+        if environment_path is not None:
+            entry["environment_path"] = str(environment_path)
+        self._replace_or_append_entry(self._physics_lights, entry)
+        return self
+
+    def add_media_source(
+        self,
+        id: str,
+        media_path: str,
+        *,
+        kind: str = "video_screen",
+        pos: Vec3 | None = None,
+        q_wxyz: Sequence[float] | None = None,
+        pose: SE3 | None = None,
+        size_m: tuple[float, float] = (1.6, 0.9),
+        start_flicks: int = 0,
+        rate_scale: float = 1.0,
+        gain_db: float = 0.0,
+    ) -> World:
+        """Add a Layer-P `MediaSourceDecl` (`video_screen`, `acoustic_transducer`, `image_plate`)."""
+        mid = str(id).strip()
+        if not mid:
+            raise ValueError("media_source requires a non-empty `id`")
+        eff_pos, eff_q = _resolve_pose_fields(pose, pos, q_wxyz)
+        entry: dict[str, Any] = {
+            "id": mid,
+            "kind": str(kind).strip().lower(),
+            "media_path": str(media_path),
+            "pos": list(eff_pos),
+            "q_wxyz": list(eff_q),
+            "size_m": [float(size_m[0]), float(size_m[1])],
+            "start_flicks": int(start_flicks),
+            "rate_scale": float(rate_scale),
+            "gain_db": float(gain_db),
+        }
+        self._replace_or_append_entry(self._physics_media_sources, entry)
+        return self
+
+    def add_observer_cut(
+        self,
+        id: str,
+        observer_id: str,
+        *,
+        out_start_flicks: int = 0,
+        duration_flicks: int,
+        world_start_flicks: int = 0,
+        time_scale: float = 1.0,
+        transition: str | None = None,
+        transition_flicks: int = 0,
+    ) -> World:
+        """Add a Layer-E `ObserverCut` selecting an observer over an exact Flicks window."""
+        entry: dict[str, Any] = {
+            "id": str(id),
+            "observer_id": str(observer_id),
+            "out_start_flicks": int(out_start_flicks),
+            "duration_flicks": int(duration_flicks),
+            "world_start_flicks": int(world_start_flicks),
+            "time_scale": float(time_scale),
+        }
+        if transition is not None:
+            entry["transition"] = str(transition)
+        if int(transition_flicks) != 0:
+            entry["transition_flicks"] = int(transition_flicks)
+        self._output_cuts = [c for c in self._output_cuts if c.get("id") != entry["id"]] + [entry]
+        return self
+
+    def add_optical_op(
+        self,
+        id: str,
+        kind: str,
+        *,
+        params: dict[str, float] | None = None,
+        asset_path: str | None = None,
+        enabled: bool = True,
+    ) -> World:
+        """Add a Layer-E pure functional optical post-processing operator (`OutputKernelOp`)."""
+        entry: dict[str, Any] = {"id": str(id), "kind": str(kind), "enabled": bool(enabled)}
+        if asset_path is not None:
+            entry["asset_path"] = str(asset_path)
+        if params:
+            entry["params"] = {str(k): float(v) for k, v in sorted(params.items())}
+        self._output_optical_ops = [op for op in self._output_optical_ops if op.get("id") != entry["id"]] + [entry]
+        return self
+
+    def add_audio_op(
+        self,
+        id: str,
+        kind: str,
+        *,
+        params: dict[str, float] | None = None,
+        asset_path: str | None = None,
+        enabled: bool = True,
+    ) -> World:
+        """Add a Layer-E pure functional audio mastering operator (`OutputKernelOp`)."""
+        entry: dict[str, Any] = {"id": str(id), "kind": str(kind), "enabled": bool(enabled)}
+        if asset_path is not None:
+            entry["asset_path"] = str(asset_path)
+        if params:
+            entry["params"] = {str(k): float(v) for k, v in sorted(params.items())}
+        self._output_audio_ops = [op for op in self._output_audio_ops if op.get("id") != entry["id"]] + [entry]
+        return self
+
+    def add_overlay(
+        self,
+        id: str,
+        *,
+        kind: str = "title",
+        start_flicks: int = 0,
+        duration_flicks: int,
+        text: str | None = None,
+        asset_path: str | None = None,
+        rect_norm: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
+        opacity: float = 1.0,
+        style: dict[str, str] | None = None,
+    ) -> World:
+        """Add a Layer-E 2D output overlay (`title`, `caption`, `svg`, `image`)."""
+        entry: dict[str, Any] = {
+            "id": str(id),
+            "kind": str(kind).strip().lower(),
+            "start_flicks": int(start_flicks),
+            "duration_flicks": int(duration_flicks),
+            "rect_norm": [float(c) for c in rect_norm],
+            "opacity": float(opacity),
+        }
+        if text is not None:
+            entry["text"] = str(text)
+        if asset_path is not None:
+            entry["asset_path"] = str(asset_path)
+        if style:
+            entry["style"] = {str(k): str(v) for k, v in sorted(style.items())}
+        self._output_overlays = [ov for ov in self._output_overlays if ov.get("id") != entry["id"]] + [entry]
+        return self
+
     def annotate(
         self,
-        domain: str,
-        port: str,
+        domain: str | ControlAnnotation,
+        port: str = "",
         t_flicks: int | None = None,
         t_sec: float | None = None,
         duration_flicks: int | None = None,
@@ -3236,9 +3580,16 @@ class World:
         """Attach a Flicks-indexed Post-DAW `ControlAnnotation` stream to any physical domain port.
 
         Unifies robot `joint_torque`, cello `bow_contact`, circuit `v_in`, chip `vdd_pulse`, fluid
-        nozzles, rigid forces/torques, and camera `se3_pose` trajectories under one Layer-1 schema
-        (`FLICKS_PER_SECOND = 705_600_000`).
+        nozzles, rigid forces/torques, light gates, and camera `se3_pose` trajectories under one
+        Layer-1 schema (`FLICKS_PER_SECOND = 705_600_000`).
         """
+        if isinstance(domain, ControlAnnotation):
+            existing_ids = {str(a.get("id")) for a in self._physics_annotations}
+            idx = len(self._physics_annotations)
+            while f"ann_{idx}" in existing_ids:
+                idx += 1
+            self._replace_or_append_entry(self._physics_annotations, domain.to_dict(fallback_id=f"ann_{idx}"))
+            return self
         dom = str(domain).strip()
         prt = str(port).strip()
         if not dom or not prt:
@@ -3253,6 +3604,18 @@ class World:
             raise ValueError("annotate requires either `value` or `curve`")
         if curve_unit not in ("auto", "flicks", "sec"):
             raise ValueError(f"curve_unit must be 'auto', 'flicks', or 'sec', got {curve_unit!r}")
+
+        _EXPLICIT_KINDS = (
+            "scalar",
+            "vec",
+            "map",
+            "curve",
+            "se3_spline",
+            "bool",
+            "symbol",
+            "color",
+            "bezier_curve",
+        )
 
         def _sec_to_flicks(sec: Any, label: str) -> int:
             if isinstance(sec, bool):
@@ -3328,15 +3691,12 @@ class World:
 
         if curve is not None:
             if isinstance(curve, dict):
-                if (
-                    set(curve.keys()) == {"kind", "data"}
-                    and str(curve["kind"]).lower() in ("scalar", "vec", "map", "curve", "se3_spline")
-                ):
+                if set(curve.keys()) == {"kind", "data"} and str(curve["kind"]).lower() in _EXPLICIT_KINDS:
                     norm_val = _normalize_annotation_value(curve)
                     if eff_t is None:
                         eff_t = (
                             int(norm_val["data"][0][0])
-                            if norm_val["kind"] in ("curve", "se3_spline") and norm_val["data"]
+                            if norm_val["kind"] in ("curve", "se3_spline", "bezier_curve") and norm_val["data"]
                             else 0
                         )
                 else:
@@ -3347,31 +3707,35 @@ class World:
                 norm_val = _coerce_curve(curve)
                 if eff_t is None:
                     eff_t = int(norm_val["data"][0][0])
+        elif isinstance(value, bool):
+            norm_val = _normalize_annotation_value({"kind": "bool", "data": value})
+            if eff_t is None:
+                eff_t = 0
+        elif isinstance(value, str):
+            norm_val = _normalize_annotation_value({"kind": "symbol", "data": value})
+            if eff_t is None:
+                eff_t = 0
         elif isinstance(value, SE3):
             if eff_t is None:
                 eff_t = 0
             norm_val = _normalize_annotation_value({"kind": "se3_spline", "data": [[eff_t, _se3_to_dict(value)]]})
-        elif (
-            isinstance(value, dict)
-            and set(value.keys()) == {"kind", "data"}
-            and str(value["kind"]).lower() in ("scalar", "vec", "map", "curve", "se3_spline")
-        ):
+        elif isinstance(value, dict) and set(value.keys()) == {"kind", "data"} and str(value["kind"]).lower() in _EXPLICIT_KINDS:
             norm_val = _normalize_annotation_value(value)
             if eff_t is None:
                 eff_t = (
                     int(norm_val["data"][0][0])
-                    if norm_val["kind"] in ("curve", "se3_spline") and norm_val["data"]
+                    if norm_val["kind"] in ("curve", "se3_spline", "bezier_curve") and norm_val["data"]
                     else 0
                 )
         elif isinstance(value, dict):
             norm_val = _normalize_annotation_value({"kind": "map", "data": value})
             if eff_t is None:
                 eff_t = 0
-        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        elif isinstance(value, (int, float)):
             norm_val = _normalize_annotation_value({"kind": "scalar", "data": value})
             if eff_t is None:
                 eff_t = 0
-        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        elif isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
             seq_val = list(value)
             if seq_val and all(isinstance(el, (list, tuple)) and len(el) == 2 for el in seq_val):
                 norm_val = _coerce_curve(seq_val)
@@ -3385,7 +3749,14 @@ class World:
             raise TypeError(f"unsupported annotation value type: {type(value).__name__}")
 
         if interpolation is None:
-            eff_interp = "se3_lie_spline" if norm_val["kind"] == "se3_spline" else "linear"
+            if norm_val["kind"] == "se3_spline":
+                eff_interp = "se3_lie_spline"
+            elif norm_val["kind"] == "bezier_curve":
+                eff_interp = "bezier"
+            elif norm_val["kind"] in ("bool", "symbol"):
+                eff_interp = "step_zoh"
+            else:
+                eff_interp = "linear"
         else:
             eff_interp = _normalize_annotation_interp(interpolation)
         eff_origin = _normalize_annotation_origin(origin)
@@ -4804,6 +5175,9 @@ class World:
         phys = self.physics
         if phys is not None:
             pre["physics"] = phys
+        out = self.output
+        if out is not None:
+            pre["output"] = out
         if self.camera.delta_applied:
             pre["camera_base_keys"] = [k.to_dict() for k in self.camera._base_keys]
         if self.objects:
@@ -4847,6 +5221,8 @@ class World:
         if not self.objects:
             meta = dict(pre)
             meta.pop("objects", None)
+            if meta and self.frame == "legacy_y_down":
+                meta["frame"] = "legacy_y_down"
             return meta
         # Loading the document on trial is most of what a save costs, and a save that changes
         # nothing asks for the same load again. What it loads as hangs on the text and on `pre`
@@ -4924,6 +5300,8 @@ class World:
         meta.pop("objects", None)
         if objects:
             meta["objects"] = objects
+        if meta and self.frame == "legacy_y_down":
+            meta["frame"] = "legacy_y_down"
         return meta
 
     # -- saving --------------------------------------------------------------------------------
@@ -5432,7 +5810,8 @@ class World:
             duration = max(1, max(ends) - 1) / fps
         if "duration_s" in meta:
             duration = float(meta["duration_s"])
-        frame = meta.get("frame") or "legacy_y_down"
+        default_frame = "metric_y_up" if parsed.get("world") is not None else "legacy_y_down"
+        frame = meta.get("frame") or default_frame
         phys = meta.get("physics")
         world = cls(
             size=parsed["size"] or (1280, 720),
@@ -5447,6 +5826,8 @@ class World:
         )
         if isinstance(phys, dict):
             world._apply_physics_dict(phys)
+        if isinstance(meta.get("output"), dict):
+            world._apply_output_dict(meta["output"])
         base_keys = meta.get("camera_base_keys")
         if base_keys:
             world.camera = WorldCamera([CameraKey.from_dict(k) for k in base_keys], aspect=world.aspect)
@@ -5467,8 +5848,9 @@ class World:
         (`enabled=false`), material mode (`unlit`), PBR scalars (`roughness`/`metallic`/
         `emissive`), a mesh clip's `role` and `handles`, none of which writes a `.glb`. On a
         full-document sync (or an edit script containing `world set`), the sequence's `world`
-        spatial `frame`, `clock_strata`, and `physics` system are synced too; when a document
-        has no `world` block, this world's `frame`, `clock_strata`, and `physics` stay intact.
+        spatial `frame`, `clock_strata`, `physics` system, and `output` graph are synced too;
+        when a document has no `world` block, this world's `frame`, `clock_strata`, `physics`,
+        and `output` stay intact.
         """
         p = Path(project_path).resolve()
         if p.is_dir():
@@ -5532,9 +5914,10 @@ class World:
         meta = meta or {}
         if not fresh and sync_world and parsed.get("world") is not None:
             world_meta = _meta_of_world(parsed.get("world"))
-            self.frame = world_meta.get("frame") or "legacy_y_down"
+            self.frame = world_meta.get("frame") or "metric_y_up"
             self.clock_strata = ClockStrata.coerce(world_meta.get("clock_strata"))
             self._apply_physics_dict(world_meta.get("physics"))
+            self._apply_output_dict(world_meta.get("output"))
         meta_objs: dict[str, Any] = (meta.get("objects") or {}) if fresh else {}
         fps = self.fps
         doc_size = parsed["size"]
@@ -6767,12 +7150,14 @@ def _world_of_meta(meta: dict[str, Any]) -> dict[str, Any] | None:
     if not meta:
         return None
     world: dict[str, Any] = {}
-    if meta.get("frame") == "metric_y_up":
-        world["frame"] = "metric_y_up"
+    if meta.get("frame") is not None:
+        world["frame"] = _normalize_frame(str(meta["frame"]))
     if meta.get("clock_strata") is not None:
         world["clock_strata"] = dict(meta["clock_strata"])
     if meta.get("physics") is not None:
         world["physics"] = dict(meta["physics"])
+    if meta.get("output") is not None:
+        world["output"] = dict(meta["output"])
     if "fps" in meta:
         world["fps"] = float(meta["fps"])
     if "duration_s" in meta:
@@ -6849,6 +7234,10 @@ def _meta_of_world(world: dict[str, Any] | None) -> dict[str, Any]:
             meta["clock_strata"] = cs.to_dict()
     if world.get("physics") is not None:
         meta["physics"] = _normalize_physics_dict(world["physics"])
+    if world.get("output") is not None:
+        out_norm = _normalize_output_dict(world["output"])
+        if out_norm:
+            meta["output"] = out_norm
     if world.get("fps") is not None:
         meta["fps"] = float(world["fps"])
     if world.get("seconds") is not None:

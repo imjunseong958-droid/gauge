@@ -51,7 +51,7 @@ gauge --terminal --dir ./my-project -p "trim clip to 2s and add a title"
 gauge proposals | gauge accept <id> | gauge reject <id>
 gauge preset save presets/card.gpreset
 gauge preset apply presets/card.gpreset --param headline="Launch" --param accent=#ff3366
-gauge render --dir ./my-project         # or: gauge frame, gauge export cut.otio / cut.fcpxml
+gauge render --dir ./my-project         # or: gauge frame, gauge world sheet
 ```
 
 Set `GAUGE_GPU=opencl` for OpenCL or `GAUGE_GPU=0` for CPU rendering.

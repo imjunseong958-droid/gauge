@@ -22,7 +22,7 @@ const GUIDE: &str = "You edit video in Gauge. A project is a `.gauge` text docum
 ## Tools (Code-First 3-Tool Surface)
 - `observe`: reads state, frames, G-buffers, numeric measures, catalog, manuals, and skills; changes nothing.
 - `python`: runs sandboxed Python with the bundled `gpy` SDK (`Project`, `Sequence`, `World`, `Scene3D`, `Geo`, `Kernel`, `Transition`, `gpy.solve`) and automatically collects the CAS `proposals` it submits (`Project.submit()` / `World.submit()`: accepted where the person allows, else staged; `help: \"python\"`).
-- `produce`: renders video (the finished file too: `render` `quality: \"master\"` or `\"review\"` into `deliveries/`, then `job` with `wait` and say where it is), hands off `.otio`/`.fcpxml` and `.srt`/`.vtt` captions, exports `.gpb2`, saves `.gpreset`, and runs generation `make` steps.
+- `produce`: renders video (the finished file too: `render` `quality: \"master\"` or `\"review\"` into `deliveries/`, then `job` with `wait` and say where it is), hands off `.srt`/`.vtt` captions, exports `.gpb2`, saves `.gpreset`, and runs generation `make` steps.
 
 ## Authoring & manuals
 - Compute edits, curves, 3D `.glb` geometry, 4D `World` scenes, `Kernel`/`Transition` shaders, `.cube` LUTs, and Rust solver passes (`gpy.solve.*`) in Python via `python`, submitting atomically with `Project.submit()` / `World.submit()` (internal `gauge tx` / `gauge look` handles transactions and CAS attachments).
@@ -72,7 +72,7 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
             },
         ),
         "render" => (
-            "Render a sequence (or `from`–`to` range, or `proposal`) to video as an async `job`, write Posterior v2 `.gpb2` packets, or export `.otio`/`.fcpxml` and `.srt`/`.vtt` captions via `handoff` (`look(help=\"handoff\")`).",
+            "Render a sequence (or `from`–`to` range, or `proposal`) to video as an async `job`, write Posterior v2 `.gpb2` packets, or export `.srt`/`.vtt` captions via `handoff` (`look(help=\"handoff\")`).",
             input_schema::<RenderInput>(),
             ToolAnnotations {
                 read_only_hint: Some(false),
@@ -983,8 +983,8 @@ pub(super) struct RenderInput {
     /// With `job`: wait until the render finishes (up to 20 min).
     #[serde(default)]
     pub(super) wait: bool,
-    /// Export timeline file (`otio` or `fcpxml`, reporting `notCarried`) or the captions (`srt` or `vtt`) to `deliveries/` instead of rendering.
-    #[schemars(extend("enum" = ["otio", "fcpxml", "srt", "vtt"]))]
+    /// Export captions (`srt` or `vtt`) to `deliveries/` instead of rendering (legacy `otio`/`fcpxml` timeline interchange is retired).
+    #[schemars(extend("enum" = ["srt", "vtt"]))]
     pub(super) handoff: Option<String>,
     /// Embedded GLINT optical residual mode: `auto` (default), `off` (ZeroModel), or a local `.gmdl` capsule path.
     pub(super) glint: Option<String>,

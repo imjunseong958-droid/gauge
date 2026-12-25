@@ -490,6 +490,8 @@ pub(super) enum AnnotationScalarSlot {
     VecElem(usize),
     MapKey(String),
     CurveElem(usize, usize),
+    BezierElem(usize, usize),
+    ColorElem(usize),
     Se3Pos(usize, usize),
     Se3Quat(usize, usize),
 }
@@ -539,6 +541,21 @@ pub(super) fn collect_annotation_params(
                     }
                 }
             }
+            AnnotationValue::BezierCurve(kfs) => {
+                for (ki, k) in kfs.iter().enumerate() {
+                    for (vi, &v) in k.values.iter().enumerate() {
+                        slots.push(AnnotationScalarSlot::BezierElem(ki, vi));
+                        theta.push(v);
+                    }
+                }
+            }
+            AnnotationValue::Color(rgba) => {
+                for (ci, &v) in rgba.iter().enumerate() {
+                    slots.push(AnnotationScalarSlot::ColorElem(ci));
+                    theta.push(v);
+                }
+            }
+            AnnotationValue::Bool(_) | AnnotationValue::Symbol(_) => {}
             AnnotationValue::Se3Spline(kfs) => {
                 for (ki, (_, pose)) in kfs.iter().enumerate() {
                     for (a, &tv) in pose.trans.iter().enumerate() {
@@ -591,6 +608,18 @@ pub(super) fn apply_annotation_params(
                     if let Some((_, vals)) = kfs.get_mut(*ki)
                         && let Some(s) = vals.get_mut(*vi)
                     {
+                        *s = val;
+                    }
+                }
+                (AnnotationScalarSlot::BezierElem(ki, vi), AnnotationValue::BezierCurve(kfs)) => {
+                    if let Some(k) = kfs.get_mut(*ki)
+                        && let Some(s) = k.values.get_mut(*vi)
+                    {
+                        *s = val;
+                    }
+                }
+                (AnnotationScalarSlot::ColorElem(ci), AnnotationValue::Color(rgba)) => {
+                    if let Some(s) = rgba.get_mut(*ci) {
                         *s = val;
                     }
                 }
@@ -703,7 +732,9 @@ pub(super) fn build_annotation_drive_basis(
                         }
                         AnnotationInterpolation::Linear
                         | AnnotationInterpolation::Pchip
-                        | AnnotationInterpolation::Se3LieSpline => {
+                        | AnnotationInterpolation::Se3LieSpline
+                        | AnnotationInterpolation::Bezier
+                        | AnnotationInterpolation::MinimumJerk => {
                             if kfs.len() == 1 {
                                 let (s0, nc) = kf_slot_off[0];
                                 let inv_c = 1.0 / (nc.max(1) as f64);
@@ -725,10 +756,17 @@ pub(super) fn build_annotation_drive_basis(
                                 } else {
                                     0.0
                                 };
-                                let alpha = if ann.interpolation == AnnotationInterpolation::Pchip {
-                                    u * u * (3.0 - 2.0 * u)
-                                } else {
-                                    u
+                                let alpha = match ann.interpolation {
+                                    AnnotationInterpolation::Pchip => u * u * (3.0 - 2.0 * u),
+                                    AnnotationInterpolation::MinimumJerk => {
+                                        gauge_sim::port_hamiltonian::minimum_jerk_ease(u)
+                                    }
+                                    AnnotationInterpolation::Bezier => {
+                                        gauge_sim::port_hamiltonian::solve_cubic_bezier_easing(
+                                            0.42, 0.0, 0.58, 1.0, u,
+                                        )
+                                    }
+                                    _ => u,
                                 };
                                 let (s0, nc0) = kf_slot_off[seg];
                                 let (s1, nc1) = kf_slot_off[seg + 1];

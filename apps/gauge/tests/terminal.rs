@@ -1816,31 +1816,7 @@ fn direct_export_and_missing_glyph_check_work_without_gauged() {
         "expected missing-glyph warning in check output: {check}"
     );
 
-    // 3. `gauge export` writes OTIO directly from `project.gauge` without starting `gauged`.
-    let otio_path = dir.path().join("out/timeline.otio");
-    let (stdout, stderr, ok) = gauge_direct(&[
-        "--dir",
-        dir.path().to_str().unwrap(),
-        "export",
-        otio_path.to_str().unwrap(),
-    ]);
-    assert!(ok, "gauge export failed without gauged: stderr={stderr}");
-    assert!(stdout.contains("wrote"), "{stdout}");
-    assert!(otio_path.is_file());
-
-    // 4. `gauge export <project.gauge> --out <file>` ergonomic form.
-    let otio_out = dir.path().join("out/timeline_flag.otio");
-    let (stdout, stderr, ok) = gauge_direct(&[
-        "export",
-        dir.path().join("project.gauge").to_str().unwrap(),
-        "--out",
-        otio_out.to_str().unwrap(),
-    ]);
-    assert!(ok, "gauge export --out failed: stderr={stderr}");
-    assert!(stdout.contains("wrote"), "{stdout}");
-    assert!(otio_out.is_file());
-
-    // 5. `gauge frame --at 0f,6f` tiles contact sheets in a single invocation, and direct
+    // 3. `gauge frame --at 0f,6f` tiles contact sheets in a single invocation, and direct
     //    `loudness`/`render --no-cache`/`cache clean` work without gauged.
     let direct_dir = tempfile::tempdir().unwrap();
     let wav_path = direct_dir.path().join("media/tone.wav");

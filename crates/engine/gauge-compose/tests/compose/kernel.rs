@@ -1413,12 +1413,10 @@ fn geometry_wrangle_gpu_matches_cpu_parity() {
 }
 
 #[test]
-fn validate_kernels_compiles_audio_kernels_on_clips_tracks_and_buses() {
+fn validate_kernels_compiles_audio_kernels_on_clips_and_tracks() {
     let ok_doc = r#"gauge 1
 project name="AudioKernelOk"
 sequence main rate=24 size=160x90 audio=48000
-  bus B1
-    fx audio.kernel@1 code="vec2(left * 0.8, right * 0.8)"
   track A1 audio
     fx audio.kernel@1 code="vec2(left, right)"
     clip s1 gen=audio.foley@1 at=0f dur=24f
@@ -1435,8 +1433,6 @@ sequence main rate=24 size=160x90 audio=48000
     let bad_doc = r#"gauge 1
 project name="AudioKernelBad"
 sequence main rate=24 size=160x90 audio=48000
-  bus B1
-    fx audio.kernel@1 code="vec2(missing_bus_var, 0.0)"
   track A1 audio
     fx audio.kernel@1 code="vec2(missing_track_var, 0.0)"
     clip s1 gen=audio.foley@1 at=0f dur=24f
@@ -1448,11 +1444,10 @@ sequence main rate=24 size=160x90 audio=48000
     let errs = gauge_compose::validate_kernels(&bad_proj);
     assert_eq!(
         errs.len(),
-        3,
-        "expected 3 audio.kernel compile errors: {errs:?}"
+        2,
+        "expected 2 audio.kernel compile errors: {errs:?}"
     );
     let entities: Vec<&str> = errs.iter().map(|e| e.entity.as_str()).collect();
-    assert!(entities.contains(&"B1"));
     assert!(entities.contains(&"A1"));
     assert!(entities.contains(&"s1"));
 }

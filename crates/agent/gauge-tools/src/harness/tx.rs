@@ -47,21 +47,9 @@ pub(crate) const EDIT_OPS: &[&str] = &[
     "transition-add",
     "transition-set",
     "transition-remove",
-    "bus-add",
-    "bus-set",
-    "bus-remove",
-    "bus-fx-add",
-    "bus-fx-set",
-    "bus-fx-remove",
-    "bus-send-set",
-    "bus-send-remove",
-    "bus-send-clear",
     "track-fx-add",
     "track-fx-set",
     "track-fx-remove",
-    "track-send-set",
-    "track-send-remove",
-    "track-send-clear",
     "mask-add",
     "mask-set",
     "mask-remove",
@@ -126,34 +114,10 @@ pub(crate) fn tx_op_for(op: &Op) -> &'static str {
         Op::RemoveSequence { .. } => "remove-sequence",
         Op::SetWorld { world: Some(_), .. } => "world-set",
         Op::SetWorld { world: None, .. } => "world-remove",
-        Op::AddBus { .. } => "bus-add",
-        Op::SetBus { .. } => "bus-set",
-        Op::RemoveBus { .. } => "bus-remove",
-        Op::BusFx { change, .. } => match change {
-            gauge_model::BusFx::Add { .. } => "bus-fx-add",
-            gauge_model::BusFx::Set { .. } => "bus-fx-set",
-            gauge_model::BusFx::Remove { .. } => "bus-fx-remove",
-        },
         Op::TrackFx { change, .. } => match change {
-            gauge_model::BusFx::Add { .. } => "track-fx-add",
-            gauge_model::BusFx::Set { .. } => "track-fx-set",
-            gauge_model::BusFx::Remove { .. } => "track-fx-remove",
-        },
-        Op::SetSend { target, change, .. } => match (target, change) {
-            (gauge_model::SendTarget::Bus(_), gauge_model::SendChange::Set(_)) => "bus-send-set",
-            (gauge_model::SendTarget::Bus(_), gauge_model::SendChange::Remove(_)) => {
-                "bus-send-remove"
-            }
-            (gauge_model::SendTarget::Bus(_), gauge_model::SendChange::Clear) => "bus-send-clear",
-            (gauge_model::SendTarget::Track(_), gauge_model::SendChange::Set(_)) => {
-                "track-send-set"
-            }
-            (gauge_model::SendTarget::Track(_), gauge_model::SendChange::Remove(_)) => {
-                "track-send-remove"
-            }
-            (gauge_model::SendTarget::Track(_), gauge_model::SendChange::Clear) => {
-                "track-send-clear"
-            }
+            gauge_model::ChannelFx::Add { .. } => "track-fx-add",
+            gauge_model::ChannelFx::Set { .. } => "track-fx-set",
+            gauge_model::ChannelFx::Remove { .. } => "track-fx-remove",
         },
         Op::AddTrack { .. } => "add-track",
         Op::SetTrack { .. } | Op::SetTrackRole { .. } => "set-track",

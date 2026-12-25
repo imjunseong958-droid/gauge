@@ -614,6 +614,9 @@ _ANNOTATION_INTERP_ALIASES: dict[str, str] = {
     "pchip": "pchip",
     "se3_lie_spline": "se3_lie_spline",
     "se3": "se3_lie_spline",
+    "bezier": "bezier",
+    "minimum_jerk": "minimum_jerk",
+    "min_jerk": "minimum_jerk",
 }
 
 _ANNOTATION_ORIGIN_ALIASES: dict[str, str] = {
@@ -638,7 +641,7 @@ def _normalize_annotation_interp(value: Any) -> str:
     if key not in _ANNOTATION_INTERP_ALIASES:
         raise ValueError(
             f"unknown annotation interpolation `{value!r}` "
-            "(expected impulse|step_zoh|linear|pchip|se3_lie_spline)"
+            "(expected impulse|step_zoh|linear|pchip|se3_lie_spline|bezier|minimum_jerk)"
         )
     return _ANNOTATION_INTERP_ALIASES[key]
 
@@ -682,6 +685,19 @@ def _normalize_annotation_value(value: Any) -> dict[str, Any]:
             "kind": "map",
             "data": {str(k): _finite_f64(v, f"annotation map[{k!r}]") for k, v in sorted(data.items())},
         }
+    if kind == "bool":
+        if not isinstance(data, bool):
+            raise TypeError(f"annotation `bool` data must be bool, got {type(data).__name__}")
+        return {"kind": "bool", "data": bool(data)}
+    if kind == "symbol":
+        if not isinstance(data, str):
+            raise TypeError(f"annotation `symbol` data must be str, got {type(data).__name__}")
+        return {"kind": "symbol", "data": str(data)}
+    if kind == "color":
+        rgba = [_finite_f64(c, "annotation color channel") for c in data]
+        if len(rgba) != 4:
+            raise ValueError(f"annotation `color` requires 4 RGBA values, got {len(rgba)}")
+        return {"kind": "color", "data": rgba}
     if kind == "curve":
         pts: list[list[Any]] = []
         prev_t: int | None = None
@@ -702,6 +718,40 @@ def _normalize_annotation_value(value: Any) -> dict[str, Any]:
             )
             pts.append([t_i, vs])
         return {"kind": "curve", "data": pts}
+    if kind == "bezier_curve":
+        bpts: list[list[Any]] = []
+        prev_t = None
+        for item in data:
+            if isinstance(item, dict):
+                t_raw = _first_present(item, "t_flicks", "t", default=0)
+                vals_raw = item.get("values", ())
+                out_raw = item.get("out_tangent", (0.25, 0.25))
+                in_raw = item.get("in_tangent", (0.75, 0.75))
+            elif isinstance(item, (list, tuple)) and len(item) == 4:
+                t_raw, vals_raw, out_raw, in_raw = item
+            else:
+                raise ValueError(
+                    f"annotation `bezier_curve` key must be [t_flicks, [v...], [ox,oy], [ix,iy]], got {item!r}"
+                )
+            if isinstance(t_raw, bool):
+                raise TypeError("bezier_curve t_flicks must be int, not bool")
+            t_i = int(t_raw)
+            if prev_t is not None and t_i < prev_t:
+                raise ValueError(
+                    f"annotation `bezier_curve` keys must have non-decreasing t_flicks ({t_i} < {prev_t})"
+                )
+            prev_t = t_i
+            vs = (
+                [_finite_f64(vals_raw, "bezier_curve value")]
+                if isinstance(vals_raw, (int, float)) and not isinstance(vals_raw, bool)
+                else [_finite_f64(c, "bezier_curve value") for c in vals_raw]
+            )
+            out_t = [_finite_f64(c, "bezier out_tangent") for c in out_raw]
+            in_t = [_finite_f64(c, "bezier in_tangent") for c in in_raw]
+            if len(out_t) != 2 or len(in_t) != 2:
+                raise ValueError("annotation `bezier_curve` tangents require 2D [x, y] pairs")
+            bpts.append([t_i, vs, out_t, in_t])
+        return {"kind": "bezier_curve", "data": bpts}
     if kind == "se3_spline":
         pts = []
         prev_t = None
@@ -742,9 +792,21 @@ def _fmt_annotation_value_json(val: dict[str, Any]) -> str:
     if kind == "map":
         pairs = ",".join(f"{json.dumps(k)}:{_world_num(v)}" for k, v in sorted(data.items()))
         return f'{{"kind":"map","data":{{{pairs}}}}}'
+    if kind == "bool":
+        return f'{{"kind":"bool","data":{"true" if data else "false"}}}'
+    if kind == "symbol":
+        return f'{{"kind":"symbol","data":{json.dumps(data)}}}'
+    if kind == "color":
+        return f'{{"kind":"color","data":[{_world_nums(data)}]}}'
     if kind == "curve":
         items = ",".join(f"[{int(t)},[{_world_nums(vs)}]]" for t, vs in data)
         return f'{{"kind":"curve","data":[{items}]}}'
+    if kind == "bezier_curve":
+        items = ",".join(
+            f"[{int(t)},[{_world_nums(vs)}],[{_world_nums(out_t)}],[{_world_nums(in_t)}]]"
+            for t, vs, out_t, in_t in data
+        )
+        return f'{{"kind":"bezier_curve","data":[{items}]}}'
     if kind == "se3_spline":
         items = ",".join(
             f'[{int(t)},{{"pos":[{_world_nums(p["pos"])}],"q_wxyz":[{_world_nums(p["q_wxyz"])}]}}]'
@@ -1233,6 +1295,28 @@ def _normalize_physics_dict(phys: dict[str, Any]) -> dict[str, Any]:
                     "graph": _normalize_atomic_graph_value(graph_raw),
                 }
             )
+        elif kind == "visual_mesh":
+            pos = _first_present(raw, "pos", "trans", default=(0.0, 0.0, 0.0))
+            q = _first_present(raw, "q_wxyz", "quat_wxyz", "q", default=(1.0, 0.0, 0.0, 0.0))
+            scale = raw.get("scale") or (1.0, 1.0, 1.0)
+            entry = {
+                "kind": "visual_mesh",
+                "id": did,
+                "pos": [float(c) for c in pos],
+                "q_wxyz": [float(c) for c in q],
+                "scale": [float(c) for c in scale],
+                "is_environment_shell": bool(_first_present(raw, "is_environment_shell", "shell", default=False)),
+            }
+            asset = _first_present(raw, "asset_path", "asset")
+            if asset is not None:
+                entry["asset_path"] = str(asset)
+            mat_ov = _first_present(raw, "material_override", "material")
+            if mat_ov is not None:
+                entry["material_override"] = str(mat_ov)
+            graph_raw = _first_present(raw, "graph", "geo_graph")
+            if graph_raw is not None:
+                entry["graph"] = _normalize_graph_value(graph_raw)
+            domains.append(entry)
         else:
             domains.append(copy.deepcopy(raw))
 
@@ -1295,6 +1379,54 @@ def _normalize_physics_dict(phys: dict[str, Any]) -> dict[str, Any]:
             eentry["freq"] = float(freq)
         emitters.append(eentry)
 
+    lights: list[dict[str, Any]] = []
+    for lt in phys.get("lights") or ():
+        if not isinstance(lt, dict):
+            continue
+        pos = _first_present(lt, "pos", "trans", default=(0.0, 0.0, 0.0))
+        q = _first_present(lt, "q_wxyz", "quat_wxyz", "q", default=(1.0, 0.0, 0.0, 0.0))
+        color = _first_present(lt, "color_rgb", "color", default=(1.0, 1.0, 1.0))
+        lentry: dict[str, Any] = {
+            "id": str(lt["id"]),
+            "kind": str(lt.get("kind", "point")),
+            "pos": [float(c) for c in pos],
+            "q_wxyz": [float(c) for c in q],
+            "color_rgb": [float(c) for c in color],
+            "intensity": float(lt.get("intensity", 1.0)),
+            "shadow": bool(lt.get("shadow", True)),
+        }
+        radius = _first_present(lt, "radius_m", "radius")
+        if radius is not None:
+            lentry["radius_m"] = float(radius)
+        cone = _first_present(lt, "spot_cone_deg", "cone")
+        if cone is not None:
+            lentry["spot_cone_deg"] = float(cone)
+        env_p = _first_present(lt, "environment_path", "env")
+        if env_p is not None:
+            lentry["environment_path"] = str(env_p)
+        lights.append(lentry)
+
+    media_sources: list[dict[str, Any]] = []
+    for ms in phys.get("media_sources") or ():
+        if not isinstance(ms, dict):
+            continue
+        pos = _first_present(ms, "pos", "trans", default=(0.0, 0.0, 0.0))
+        q = _first_present(ms, "q_wxyz", "quat_wxyz", "q", default=(1.0, 0.0, 0.0, 0.0))
+        size_m = _first_present(ms, "size_m", "size", default=(1.6, 0.9))
+        media_sources.append(
+            {
+                "id": str(ms["id"]),
+                "kind": str(ms.get("kind", "video_screen")),
+                "media_path": str(_first_present(ms, "media_path", "media", default="")),
+                "pos": [float(c) for c in pos],
+                "q_wxyz": [float(c) for c in q],
+                "size_m": [float(c) for c in size_m],
+                "start_flicks": int(_first_present(ms, "start_flicks", "start", default=0)),
+                "rate_scale": float(_first_present(ms, "rate_scale", "rate", default=1.0)),
+                "gain_db": float(_first_present(ms, "gain_db", "gain", default=0.0)),
+            }
+        )
+
     annotations: list[dict[str, Any]] = []
     for a in phys.get("annotations") or ():
         if not isinstance(a, dict):
@@ -1318,7 +1450,7 @@ def _normalize_physics_dict(phys: dict[str, Any]) -> dict[str, Any]:
             aentry["tags"] = {str(k): str(v) for k, v in sorted(tags_raw.items())}
         annotations.append(aentry)
 
-    return {
+    out_phys: dict[str, Any] = {
         "gravity": gravity,
         "ground_y": ground_y,
         "substeps": substeps,
@@ -1328,15 +1460,107 @@ def _normalize_physics_dict(phys: dict[str, Any]) -> dict[str, Any]:
         "emitters": emitters,
         "annotations": annotations,
     }
+    if lights:
+        out_phys["lights"] = lights
+    if media_sources:
+        out_phys["media_sources"] = media_sources
+    return out_phys
+
+
+def _normalize_output_dict(output: dict[str, Any]) -> dict[str, Any]:
+    """Deep-copy and normalize a Layer-E `OutputGraph` dict from `world_json()` or `.gauge` lines."""
+    cuts: list[dict[str, Any]] = []
+    for c in output.get("cuts") or ():
+        if not isinstance(c, dict):
+            continue
+        centry: dict[str, Any] = {
+            "id": str(c["id"]),
+            "observer_id": str(_first_present(c, "observer_id", "observer", default="")),
+            "out_start_flicks": int(_first_present(c, "out_start_flicks", "out", default=0)),
+            "duration_flicks": int(_first_present(c, "duration_flicks", "dur", default=0)),
+            "world_start_flicks": int(_first_present(c, "world_start_flicks", "world", default=0)),
+            "time_scale": float(_first_present(c, "time_scale", "scale", default=1.0)),
+        }
+        tr = c.get("transition")
+        if tr is not None:
+            centry["transition"] = str(tr)
+        tr_d = int(_first_present(c, "transition_flicks", "trans_dur", default=0))
+        if tr_d != 0:
+            centry["transition_flicks"] = tr_d
+        cuts.append(centry)
+
+    def _norm_ops(items: Any) -> list[dict[str, Any]]:
+        res: list[dict[str, Any]] = []
+        for op in items or ():
+            if not isinstance(op, dict):
+                continue
+            oentry: dict[str, Any] = {
+                "id": str(op["id"]),
+                "kind": str(op["kind"]),
+                "enabled": bool(op.get("enabled", True)),
+            }
+            asset = _first_present(op, "asset_path", "asset")
+            if asset is not None:
+                oentry["asset_path"] = str(asset)
+            params_raw = op.get("params")
+            if isinstance(params_raw, str):
+                params_raw = json.loads(params_raw)
+            if isinstance(params_raw, dict) and params_raw:
+                oentry["params"] = {
+                    str(k): _finite_f64(v, f"output op param[{k!r}]")
+                    for k, v in sorted(params_raw.items())
+                }
+            res.append(oentry)
+        return res
+
+    overlays: list[dict[str, Any]] = []
+    for ov in output.get("overlays") or ():
+        if not isinstance(ov, dict):
+            continue
+        rect = _first_present(ov, "rect_norm", "rect", default=(0.0, 0.0, 1.0, 1.0))
+        oventry: dict[str, Any] = {
+            "id": str(ov["id"]),
+            "kind": str(ov.get("kind", "title")),
+            "start_flicks": int(_first_present(ov, "start_flicks", "start", default=0)),
+            "duration_flicks": int(_first_present(ov, "duration_flicks", "dur", default=0)),
+            "rect_norm": [float(c) for c in rect],
+            "opacity": float(ov.get("opacity", 1.0)),
+        }
+        if ov.get("text") is not None:
+            oventry["text"] = str(ov["text"])
+        asset = _first_present(ov, "asset_path", "asset")
+        if asset is not None:
+            oventry["asset_path"] = str(asset)
+        style_raw = ov.get("style")
+        if isinstance(style_raw, str):
+            style_raw = json.loads(style_raw)
+        if isinstance(style_raw, dict) and style_raw:
+            oventry["style"] = {str(k): str(v) for k, v in sorted(style_raw.items())}
+        overlays.append(oventry)
+
+    out_g: dict[str, Any] = {}
+    if cuts:
+        out_g["cuts"] = cuts
+    optical_ops = _norm_ops(output.get("optical_ops"))
+    if optical_ops:
+        out_g["optical_ops"] = optical_ops
+    audio_ops = _norm_ops(output.get("audio_ops"))
+    if audio_ops:
+        out_g["audio_ops"] = audio_ops
+    if overlays:
+        out_g["overlays"] = overlays
+    return out_g
 
 
 def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[str, Any]:
-    """Parse `frame=`, `strata=`, and `physics` block lines for `seq_id` from `gauge check --view`'s lexed lines."""
+    """Parse `frame=`, `strata=`, `physics`, and `output` block lines for `seq_id` from `gauge check --view`'s lexed lines."""
     extras: dict[str, Any] = {}
     in_seq = False
     in_world = False
     in_physics = False
+    in_output = False
     phys: dict[str, Any] | None = None
+    out_g: dict[str, Any] | None = None
 
     def _fcsv(text: str) -> list[float]:
         return [float(p) for p in text.split(",") if p.strip()]
@@ -1354,16 +1578,19 @@ def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[
             in_seq = len(bare) >= 2 and bare[1] == seq_id
             in_world = False
             in_physics = False
+            in_output = False
             continue
         if not in_seq:
             continue
-        if head in ("track", "bus", "tempo", "warp", "marker", "link", "attach", "media", "step", "project"):
+        if head in ("track", "warp", "marker", "link", "attach", "media", "step", "project"):
             in_world = False
             in_physics = False
+            in_output = False
             continue
         if head == "world":
             in_world = True
             in_physics = False
+            in_output = False
             if "frame" in kv:
                 extras["frame"] = _normalize_frame_name(kv["frame"])
             if "strata" in kv:
@@ -1380,11 +1607,15 @@ def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[
             continue
         if not in_world:
             continue
-        if head in ("camera", "light", "object", "key", "has", "said"):
+        if head in ("camera", "object", "key", "has", "said") or (
+            head == "light" and not (in_physics and ("pos" in kv or "q" in kv or ("at" not in kv and "intensity" in kv)))
+        ):
             in_physics = False
+            in_output = False
             continue
         if head == "physics":
             in_physics = True
+            in_output = False
             phys = {
                 "gravity": _fcsv(kv["gravity"]) if "gravity" in kv else [0.0, -9.81, 0.0],
                 "ground_y": float(kv["ground"]) if "ground" in kv else None,
@@ -1396,6 +1627,61 @@ def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[
                 "annotations": [],
             }
             extras["physics"] = phys
+            continue
+        if head == "output":
+            in_physics = False
+            in_output = True
+            out_g = {}
+            extras["output"] = out_g
+            continue
+        if in_output and out_g is not None and len(bare) >= 2:
+            eid = bare[1]
+            if head == "cut":
+                centry: dict[str, Any] = {
+                    "id": eid,
+                    "observer_id": kv.get("observer", ""),
+                    "out_start_flicks": int(kv.get("out", 0)),
+                    "duration_flicks": int(kv.get("dur", 0)),
+                    "world_start_flicks": int(kv.get("world", 0)),
+                    "time_scale": float(kv.get("scale", 1.0)),
+                }
+                if "transition" in kv:
+                    centry["transition"] = kv["transition"]
+                if "trans_dur" in kv:
+                    centry["transition_flicks"] = int(kv["trans_dur"])
+                out_g.setdefault("cuts", []).append(centry)
+            elif head in ("optical_op", "audio_op"):
+                oentry: dict[str, Any] = {
+                    "id": eid,
+                    "kind": kv.get("kind", ""),
+                    "enabled": kv.get("enabled", "true") != "false",
+                }
+                if "asset" in kv:
+                    oentry["asset_path"] = kv["asset"]
+                if "params" in kv:
+                    parsed_p = json.loads(kv["params"])
+                    if isinstance(parsed_p, dict) and parsed_p:
+                        oentry["params"] = {str(k): float(v) for k, v in sorted(parsed_p.items())}
+                key_name = "optical_ops" if head == "optical_op" else "audio_ops"
+                out_g.setdefault(key_name, []).append(oentry)
+            elif head == "overlay":
+                oventry: dict[str, Any] = {
+                    "id": eid,
+                    "kind": kv.get("kind", "title"),
+                    "start_flicks": int(kv.get("start", 0)),
+                    "duration_flicks": int(kv.get("dur", 0)),
+                    "rect_norm": _fcsv(kv.get("rect", "0,0,1,1")),
+                    "opacity": float(kv.get("opacity", 1.0)),
+                }
+                if "text" in kv:
+                    oventry["text"] = kv["text"]
+                if "asset" in kv:
+                    oventry["asset_path"] = kv["asset"]
+                if "style" in kv:
+                    parsed_s = json.loads(kv["style"])
+                    if isinstance(parsed_s, dict) and parsed_s:
+                        oventry["style"] = {str(k): str(v) for k, v in sorted(parsed_s.items())}
+                out_g.setdefault("overlays", []).append(oventry)
             continue
         if not in_physics or phys is None or len(bare) < 2:
             continue
@@ -1604,6 +1890,53 @@ def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[
                     "pos": _fcsv(kv.get("pos", "0,0,0")),
                     "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
                     "graph": _normalize_atomic_graph_value(kv["graph"]) if "graph" in kv else {},
+                }
+            )
+        elif head == "visual_mesh":
+            ventry: dict[str, Any] = {
+                "kind": "visual_mesh",
+                "id": eid,
+                "pos": _fcsv(kv.get("pos", "0,0,0")),
+                "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
+                "scale": _fcsv(kv.get("scale", "1,1,1")),
+                "is_environment_shell": kv.get("shell", "false") == "true",
+            }
+            if "asset" in kv:
+                ventry["asset_path"] = kv["asset"]
+            if "material" in kv:
+                ventry["material_override"] = kv["material"]
+            if "graph" in kv:
+                ventry["graph"] = _normalize_graph_value(kv["graph"])
+            phys["domains"].append(ventry)
+        elif head == "light":
+            lentry: dict[str, Any] = {
+                "id": eid,
+                "kind": kv.get("kind", "point"),
+                "pos": _fcsv(kv.get("pos", "0,0,0")),
+                "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
+                "color_rgb": _fcsv(kv.get("color", "1,1,1")),
+                "intensity": float(kv.get("intensity", 1.0)),
+                "shadow": kv.get("shadow", "true") != "false",
+            }
+            if "radius" in kv:
+                lentry["radius_m"] = float(kv["radius"])
+            if "cone" in kv:
+                lentry["spot_cone_deg"] = float(kv["cone"])
+            if "env" in kv:
+                lentry["environment_path"] = kv["env"]
+            phys.setdefault("lights", []).append(lentry)
+        elif head == "media_source":
+            phys.setdefault("media_sources", []).append(
+                {
+                    "id": eid,
+                    "kind": kv.get("kind", "video_screen"),
+                    "media_path": kv.get("media", ""),
+                    "pos": _fcsv(kv.get("pos", "0,0,0")),
+                    "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
+                    "size_m": _fcsv(kv.get("size", "1.6,0.9")),
+                    "start_flicks": int(kv.get("start", 0)),
+                    "rate_scale": float(kv.get("rate", 1.0)),
+                    "gain_db": float(kv.get("gain", 0.0)),
                 }
             )
         elif head == "annotate":
@@ -1901,6 +2234,23 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
             lines.append(
                 f"{p2}circuit {did} {_physics_pose_fields(d)} graph={_gj(graph_val)}"
             )
+        elif kind == "visual_mesh":
+            line = f"{p2}visual_mesh {did} {_physics_pose_fields(d)}"
+            scale = [float(c) for c in (d.get("scale") or (1.0, 1.0, 1.0))]
+            if scale != [1.0, 1.0, 1.0]:
+                line += f" scale={_world_nums(scale)}"
+            if _first_present(d, "is_environment_shell", "shell", default=False):
+                line += " shell=true"
+            asset = _first_present(d, "asset_path", "asset")
+            if asset is not None:
+                line += f" asset={_quote(str(asset))}"
+            mat_ov = _first_present(d, "material_override", "material")
+            if mat_ov is not None:
+                line += f" material={_quote(str(mat_ov))}"
+            graph_val = _first_present(d, "graph", "geo_graph")
+            if graph_val is not None:
+                line += f" graph={_gj(graph_val)}"
+            lines.append(line)
 
     for p in phys.get("ports") or []:
         a_id = _first_present(p, "a", "endpoint_a", default="")
@@ -1943,6 +2293,43 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
             line += f" freq={_world_num(freq)}"
         lines.append(line)
 
+    for lt in phys.get("lights") or []:
+        color = _first_present(lt, "color_rgb", "color", default=(1.0, 1.0, 1.0))
+        line = (
+            f"{p2}light {_world_name(str(lt['id']))} kind={lt['kind']} {_physics_pose_fields(lt)}"
+            f" color={_world_nums(color)} intensity={_world_num(lt.get('intensity', 1.0))}"
+        )
+        radius = _first_present(lt, "radius_m", "radius")
+        if radius is not None:
+            line += f" radius={_world_num(radius)}"
+        cone = _first_present(lt, "spot_cone_deg", "cone")
+        if cone is not None:
+            line += f" cone={_world_num(cone)}"
+        if not bool(lt.get("shadow", True)):
+            line += " shadow=false"
+        env_p = _first_present(lt, "environment_path", "env")
+        if env_p is not None:
+            line += f" env={_quote(str(env_p))}"
+        lines.append(line)
+
+    for ms in phys.get("media_sources") or []:
+        media_p = _first_present(ms, "media_path", "media", default="")
+        size_m = _first_present(ms, "size_m", "size", default=(1.6, 0.9))
+        line = (
+            f"{p2}media_source {_world_name(str(ms['id']))} kind={ms['kind']}"
+            f" media={_quote(str(media_p))} {_physics_pose_fields(ms)} size={_world_nums(size_m)}"
+        )
+        start_fl = int(_first_present(ms, "start_flicks", "start", default=0))
+        if start_fl != 0:
+            line += f" start={start_fl}"
+        rate_s = float(_first_present(ms, "rate_scale", "rate", default=1.0))
+        if abs(rate_s - 1.0) > 0.0:
+            line += f" rate={_world_num(rate_s)}"
+        gain_db = float(_first_present(ms, "gain_db", "gain", default=0.0))
+        if gain_db != 0.0:
+            line += f" gain={_world_num(gain_db)}"
+        lines.append(line)
+
     for a in phys.get("annotations") or []:
         aid = _world_name(str(a["id"]))
         dom = _world_name(str(a["domain"]))
@@ -1972,21 +2359,88 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
     return lines
 
 
+def _output_lines(output: dict[str, Any], depth: int) -> list[str]:
+    """Serialize a Layer-E `OutputGraph` dict verbatim to `gauge-lang/src/world.rs::print_output` lines."""
+    p1 = "  " * depth
+    p2 = "  " * (depth + 1)
+    lines = [f"{p1}output"]
+    for c in output.get("cuts") or []:
+        cid = _world_name(str(c["id"]))
+        obs = _world_name(str(_first_present(c, "observer_id", "observer", default="")))
+        out_s = int(_first_present(c, "out_start_flicks", "out", default=0))
+        dur = int(_first_present(c, "duration_flicks", "dur", default=0))
+        ws = int(_first_present(c, "world_start_flicks", "world", default=0))
+        line = f"{p2}cut {cid} observer={obs} out={out_s} dur={dur} world={ws}"
+        scale = float(_first_present(c, "time_scale", "scale", default=1.0))
+        if abs(scale - 1.0) > 0.0:
+            line += f" scale={_world_num(scale)}"
+        tr = c.get("transition")
+        if tr is not None:
+            line += f" transition={_world_name(str(tr))}"
+        tr_d = int(_first_present(c, "transition_flicks", "trans_dur", default=0))
+        if tr_d != 0:
+            line += f" trans_dur={tr_d}"
+        lines.append(line)
+    for kw, key in (("optical_op", "optical_ops"), ("audio_op", "audio_ops")):
+        for op in output.get(key) or []:
+            line = f"{p2}{kw} {_world_name(str(op['id']))} kind={_world_name(str(op['kind']))}"
+            asset = _first_present(op, "asset_path", "asset")
+            if asset is not None:
+                line += f" asset={_quote(str(asset))}"
+            if not bool(op.get("enabled", True)):
+                line += " enabled=false"
+            params = op.get("params") or {}
+            if params:
+                pj = json.dumps(
+                    {str(k): float(v) for k, v in sorted(params.items())},
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+                line += f" params={_quote(pj)}"
+            lines.append(line)
+    for ov in output.get("overlays") or []:
+        ovid = _world_name(str(ov["id"]))
+        kind = str(ov.get("kind", "title"))
+        start = int(_first_present(ov, "start_flicks", "start", default=0))
+        dur = int(_first_present(ov, "duration_flicks", "dur", default=0))
+        rect = _first_present(ov, "rect_norm", "rect", default=(0.0, 0.0, 1.0, 1.0))
+        line = f"{p2}overlay {ovid} kind={kind} start={start} dur={dur} rect={_world_nums(rect)}"
+        opac = float(ov.get("opacity", 1.0))
+        if abs(opac - 1.0) > 0.0:
+            line += f" opacity={_world_num(opac)}"
+        if ov.get("text") is not None:
+            line += f" text={_quote(str(ov['text']))}"
+        asset = _first_present(ov, "asset_path", "asset")
+        if asset is not None:
+            line += f" asset={_quote(str(asset))}"
+        style = ov.get("style") or {}
+        if style:
+            sj = json.dumps(
+                {str(k): str(v) for k, v in sorted(style.items())},
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+            line += f" style={_quote(sj)}"
+        lines.append(line)
+    return lines
+
+
 def world_lines(world: dict[str, Any] | None, depth: int = 1) -> list[str]:
     """A sequence's 4D world as the lines its document writes under the sequence's line,
     `depth` levels in: the form `gauge check --view` gives it as (`world` of a sequence).
 
-    Supports canonical Right-Handed Y-up SI meter worlds (`frame=metric_y_up`), multirate
-    `Flicks` clock strata (`strata=O,M,A[,U]`), declarative `physics` blocks, and legacy
-    Y-down frame-height worlds (`frame=legacy_y_down`, omitted on print).
+    Supports canonical Right-Handed Y-up SI meter worlds (`frame=metric_y_up`, default, omitted on
+    print), multirate `Flicks` clock strata (`strata=O,M,A[,U]`), declarative Layer-P `physics`
+    blocks, thin Layer-E `output` blocks, and legacy Y-down frame-height worlds
+    (`frame=legacy_y_down`).
     """
     if not world:
         return []
     pad = "  " * depth
     head = "world"
     frame = world.get("frame")
-    if frame == "metric_y_up":
-        head += " frame=metric_y_up"
+    if frame == "legacy_y_down":
+        head += " frame=legacy_y_down"
     strata = world.get("clock_strata")
     if strata is not None:
         if isinstance(strata, dict):
@@ -2059,6 +2513,8 @@ def world_lines(world: dict[str, Any] | None, depth: int = 1) -> list[str]:
                 )
     if world.get("physics") is not None:
         lines.extend(_physics_lines(world["physics"], depth + 1))
+    if world.get("output") is not None:
+        lines.extend(_output_lines(world["output"], depth + 1))
     return lines
 
 
@@ -2260,32 +2716,6 @@ def _coerce_fx(effect: str | Any, params: dict[str, Any]) -> tuple[str, dict[str
     return (str(effect), dict(params))
 
 
-def _coerce_send(spec: dict[str, Any] | tuple[Any, ...]) -> dict[str, Any]:
-    if isinstance(spec, dict):
-        if "to" not in spec:
-            raise ValueError("send dict requires a `to` bus id")
-        return {
-            "to": str(spec["to"]),
-            "level": spec.get("level", 0.0),
-            "pre": bool(spec.get("pre", spec.get("pre_fader", False))),
-        }
-    if isinstance(spec, tuple) and 2 <= len(spec) <= 3:
-        return {
-            "to": str(spec[0]),
-            "level": spec[1],
-            "pre": bool(spec[2]) if len(spec) == 3 else False,
-        }
-    raise TypeError(f"send spec must be a dict or (to, level[, pre]) tuple, got {spec!r}")
-
-
-def _fmt_tempo_cmd(tempo: dict[str, Any]) -> str:
-    if "bpm" in tempo and tempo["bpm"] is not None:
-        return f"tempo bpm={_fmt_num(tempo['bpm'])}"
-    pts = tempo.get("points") or []
-    parts = [f"{_fmt_num(beat)}:{_fmt_num(bpm)}" for beat, bpm in pts]
-    return "tempo points={" + " ".join(parts) + "}"
-
-
 def _fmt_warp_cmd(warp: dict[str, Any], rate: float, *, compose: bool = False) -> str:
     knot_parts: list[str] = []
     for obs, world, interp in warp["knots"]:
@@ -2311,10 +2741,8 @@ class _Track:
     locked: bool = False
     muted: bool = False
     solo: bool = False
-    bus: str | None = None
     role: str | None = None
     params: dict[str, Any] = field(default_factory=dict)
-    sends: list[dict[str, Any]] = field(default_factory=list)
     effects: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     clips: list[_ClipNode] = field(default_factory=list)
 
@@ -2347,11 +2775,9 @@ class Sequence:
         self._tracks: dict[str, _Track] = {}
         self._track_order: list[str] = []
         self._transitions: list[tuple[str, str, str, str, str, str, str, dict[str, Any]]] = []
-        self._buses: list[dict[str, Any]] = []
         self._markers: list[dict[str, Any]] = []
         self._links: list[tuple[list[str], str | None]] = []
         self._attaches: list[tuple[list[str], str]] = []
-        self._tempo: dict[str, Any] | None = None
         self._warps: list[dict[str, Any]] = []
         self._auto_idx = 0
         # The sequence's 4D world (`world_lines`' form), None for none, or `UNSAID` to leave a
@@ -2360,34 +2786,6 @@ class Sequence:
 
     def _next_id(self, prefix: str) -> str:
         return self._project._next_id(prefix)
-
-    def tempo(
-        self,
-        bpm: float | int | None = None,
-        *,
-        points: Iterable[tuple[float | int, float | int]] | dict[float | int, float | int] | None = None,
-    ) -> Sequence:
-        """Set the sequence's musical tempo map (constant `bpm` or piecewise `points=[(beat, bpm), ...]`)."""
-        if (bpm is None) == (points is None):
-            raise ValueError("tempo() requires either `bpm` or `points` (not both)")
-        if bpm is not None:
-            fbpm = float(bpm)
-            if not math.isfinite(fbpm) or fbpm <= 0.0:
-                raise ValueError(f"tempo `bpm` must be finite and > 0, got {bpm!r}")
-            self._tempo = {"bpm": fbpm}
-            return self
-        assert points is not None
-        items = list(points.items()) if isinstance(points, dict) else list(points)
-        if not items:
-            raise ValueError("tempo `points` cannot be empty")
-        cleaned: list[tuple[float, float]] = []
-        for beat, val in items:
-            fb, fv = float(beat), float(val)
-            if not (math.isfinite(fb) and fb >= 0.0 and math.isfinite(fv) and fv > 0.0):
-                raise ValueError(f"invalid tempo point ({beat!r}, {val!r})")
-            cleaned.append((fb, fv))
-        self._tempo = {"points": cleaned}
-        return self
 
     def warp(
         self,
@@ -2430,11 +2828,9 @@ class Sequence:
         locked: bool | None = None,
         muted: bool | None = None,
         solo: bool | None = None,
-        bus: str | None = None,
         role: str | None = None,
         gain: Any = None,
         pan: Any = None,
-        sends: Iterable[dict[str, Any] | tuple[Any, ...]] | None = None,
         effects: Iterable[Any] | None = None,
         **params: Any,
     ) -> _Track:
@@ -2452,7 +2848,6 @@ class Sequence:
                 locked=False if locked is None else bool(locked),
                 muted=False if muted is None else bool(muted),
                 solo=False if solo is None else bool(solo),
-                bus=bus,
                 role=role,
                 params=p,
             )
@@ -2473,17 +2868,11 @@ class Sequence:
                 tr.muted = bool(muted)
             if solo is not None:
                 tr.solo = bool(solo)
-            if bus is not None:
-                tr.bus = bus
             if role is not None:
                 tr.role = role
             if p:
                 tr.params.update(p)
         tr = self._tracks[id]
-        if sends:
-            for send_spec in sends:
-                s = _coerce_send(send_spec)
-                self.track_send(id, s["to"], level=s["level"], pre=s["pre"])
         if effects:
             for fx_item in effects:
                 if isinstance(fx_item, tuple) and len(fx_item) == 2 and isinstance(fx_item[1], dict):
@@ -2498,26 +2887,6 @@ class Sequence:
             self.track(track_id, kind="audio")
         tr = self._tracks[track_id]
         tr.effects.append(_coerce_fx(effect, params))
-        return tr
-
-    def track_send(
-        self,
-        track_id: str,
-        to: str,
-        *,
-        level: Any = 0.0,
-        pre: bool = False,
-    ) -> _Track:
-        """Set or add an auxiliary send from an audio track to bus `to`."""
-        if track_id not in self._tracks:
-            self.track(track_id, kind="audio")
-        tr = self._tracks[track_id]
-        send = {"to": str(to), "level": level, "pre": bool(pre)}
-        for idx, existing in enumerate(tr.sends):
-            if existing["to"] == send["to"]:
-                tr.sends[idx] = send
-                return tr
-        tr.sends.append(send)
         return tr
 
     def _place(
@@ -3092,93 +3461,6 @@ class Sequence:
         )
         return mk_id
 
-    def _find_bus(self, bid: str) -> dict[str, Any] | None:
-        for b in self._buses:
-            if b["id"] == bid:
-                return b
-        return None
-
-    def bus(
-        self,
-        id: str,
-        *,
-        name: str | None = None,
-        to: str | None = None,
-        gain: Any = None,
-        pan: Any = None,
-        sends: Iterable[dict[str, Any] | tuple[Any, ...]] | None = None,
-        effects: Iterable[Any] | None = None,
-        **params: Any,
-    ) -> str:
-        """Define or update an audio mix bus (`bus <id>`)."""
-        bid = self._project._claim_id(id)
-        p = dict(params)
-        if gain is not None:
-            p["gain"] = gain
-        if pan is not None:
-            p["pan"] = pan
-        entry = self._find_bus(bid)
-        if entry is None:
-            entry = {
-                "id": bid,
-                "name": name,
-                "to": to,
-                "params": p,
-                "sends": [],
-                "effects": [],
-            }
-            self._buses.append(entry)
-        else:
-            if name is not None:
-                entry["name"] = name
-            if to is not None:
-                entry["to"] = to
-            if p:
-                entry["params"].update(p)
-        if sends:
-            for send_spec in sends:
-                s = _coerce_send(send_spec)
-                self.bus_send(bid, s["to"], level=s["level"], pre=s["pre"])
-        if effects:
-            for fx_item in effects:
-                if isinstance(fx_item, tuple) and len(fx_item) == 2 and isinstance(fx_item[1], dict):
-                    self.bus_fx(bid, fx_item[0], **fx_item[1])
-                else:
-                    self.bus_fx(bid, fx_item)
-        return bid
-
-    def bus_fx(self, bus_id: str, effect: str | Any, **params: Any) -> str:
-        """Append an insert effect (including [`AudioKernel`]) to audio bus `bus_id`."""
-        entry = self._find_bus(bus_id)
-        if entry is None:
-            self.bus(bus_id)
-            entry = self._find_bus(bus_id)
-            assert entry is not None
-        entry["effects"].append(_coerce_fx(effect, params))
-        return bus_id
-
-    def bus_send(
-        self,
-        bus_id: str,
-        to: str,
-        *,
-        level: Any = 0.0,
-        pre: bool = False,
-    ) -> str:
-        """Set or add an auxiliary send from bus `bus_id` to bus `to`."""
-        entry = self._find_bus(bus_id)
-        if entry is None:
-            self.bus(bus_id)
-            entry = self._find_bus(bus_id)
-            assert entry is not None
-        send = {"to": str(to), "level": level, "pre": bool(pre)}
-        for idx, existing in enumerate(entry["sends"]):
-            if existing["to"] == send["to"]:
-                entry["sends"][idx] = send
-                return bus_id
-        entry["sends"].append(send)
-        return bus_id
-
     def link(self, *clips: ClipRef | str, group: str | None = None) -> str:
         """Link clips together so move/trim/split/delete keep them in sync."""
         ids = [c.id if isinstance(c, ClipRef) else str(c) for c in clips]
@@ -3214,32 +3496,10 @@ class Sequence:
         if self.metres is not None:
             hdr += f" metres={_fmt_num(self.metres)}"
         lines = [hdr]
-        for b in self._buses:
-            bl = f"  bus {b['id']}"
-            if b.get("name"):
-                bl += f" name={_quote(b['name'])}"
-            if b.get("to"):
-                bl += f" to={b['to']}"
-            for k, v in b.get("params", {}).items():
-                if v is not None:
-                    bl += f" {k}={_fmt_value(v, rate_f, key=k)}"
-            lines.append(bl)
-            for fx_id, fx_params in b.get("effects") or []:
-                fkv = " ".join(
-                    f"{k}={_fmt_value(v, rate_f, key=k)}" for k, v in fx_params.items() if v is not None
-                )
-                lines.append(f"    fx {fx_id} {fkv}" if fkv else f"    fx {fx_id}")
-            for send in b.get("sends") or []:
-                sl = f"    send {send['to']} level={_fmt_value(send['level'], rate_f, key='level')}"
-                if send.get("pre"):
-                    sl += " pre=true"
-                lines.append(sl)
         if isinstance(self.world, dict):
             lines.extend(world_lines(self.world, 1))
         for warp in self._warps:
             lines.append("  " + _fmt_warp_cmd(warp, rate_f))
-        if self._tempo is not None:
-            lines.append("  " + _fmt_tempo_cmd(self._tempo))
         attached_to: dict[str, str] = {}
         for ids, target in self._attaches:
             for cid in ids:
@@ -3269,8 +3529,6 @@ class Sequence:
                 tl += " solo=true"
             if tr.role:
                 tl += f" role={tr.role}"
-            if tr.bus:
-                tl += f" bus={tr.bus}"
             for k, v in tr.params.items():
                 if v is not None:
                     tl += f" {k}={_fmt_value(v, rate_f, key=k)}"
@@ -3280,11 +3538,6 @@ class Sequence:
                     f"{k}={_fmt_value(v, rate_f, key=k)}" for k, v in fx_params.items() if v is not None
                 )
                 lines.append(f"    fx {fx_id} {fkv}" if fkv else f"    fx {fx_id}")
-            for send in tr.sends:
-                sl = f"    send {send['to']} level={_fmt_value(send['level'], rate_f, key='level')}"
-                if send.get("pre"):
-                    sl += " pre=true"
-                lines.append(sl)
             for clip in tr.clips:
                 at_expr = clip.at
                 if clip.id in attached_to:
@@ -3530,7 +3783,6 @@ def _scan_gauge_ids(doc_text: str, folder: str | Path | None = None) -> dict[str
         "media": {},
         "sequences": set(),
         "tracks": {},
-        "buses": {},
         "markers": {},
         "clips": {},
         "transitions": {},
@@ -3548,7 +3800,6 @@ def _scan_gauge_ids(doc_text: str, folder: str | Path | None = None) -> dict[str
         sid = str(seq["id"])
         scan["sequences"].add(sid)
         tracks = scan["tracks"].setdefault(sid, set())
-        scan["buses"].setdefault(sid, set())
         scan["markers"].setdefault(sid, set())
         clips = scan["clips"].setdefault(sid, {})
         transitions = scan["transitions"].setdefault(sid, set())
@@ -3594,9 +3845,6 @@ def _scan_gauge_ids(doc_text: str, folder: str | Path | None = None) -> dict[str
             scan["clocks"].setdefault(
                 bare[1], [(key, said) for key, said in words if key not in (None, "name") and said is not None]
             )
-        elif cur_seq is not None and bare[:1] == ["bus"] and len(bare) > 1:
-            scan["buses"].setdefault(cur_seq, set()).add(str(bare[1]))
-            cur_clip = None
         elif cur_seq is not None and bare[:1] == ["marker"] and len(bare) > 1:
             scan["markers"].setdefault(cur_seq, set()).add(str(bare[1]))
             cur_clip = None
@@ -3787,53 +4035,13 @@ class Project:
             seq_lines: list[str] = []
 
             known_tracks: set[str] = existing["tracks"].get(sid, set())
-            known_buses: set[str] = existing["buses"].get(sid, set())
             known_markers: set[str] = existing["markers"].get(sid, set())
             known_clips: dict[str, dict[str, Any]] = existing["clips"].get(sid, {})
             known_transitions: set[str] = existing["transitions"].get(sid, set())
 
             rate_f = float(seq.rate)
-            if seq._tempo is not None:
-                seq_lines.append(_fmt_tempo_cmd(seq._tempo))
             for idx, warp in enumerate(seq._warps):
                 seq_lines.append(_fmt_warp_cmd(warp, rate_f, compose=idx > 0))
-            for b in seq._buses:
-                bid = b["id"]
-                if bid in known_buses:
-                    bparts: list[str] = []
-                    if b.get("name"):
-                        bparts.append(f"name={_quote(b['name'])}")
-                    if b.get("to"):
-                        bparts.append(f"to={b['to']}")
-                    for k, v in b.get("params", {}).items():
-                        if v is not None:
-                            bparts.append(f"{k}={_fmt_value(v, rate_f, key=k)}")
-                    if bparts:
-                        seq_lines.append(f"bus set {bid} " + " ".join(bparts))
-                else:
-                    bl = f"bus add {bid}"
-                    if b.get("name"):
-                        bl += f" name={_quote(b['name'])}"
-                    if b.get("to"):
-                        bl += f" to={b['to']}"
-                    for k, v in b.get("params", {}).items():
-                        if v is not None:
-                            bl += f" {k}={_fmt_value(v, rate_f, key=k)}"
-                    seq_lines.append(bl)
-            for b in seq._buses:
-                bid = b["id"]
-                for fx_id, fx_params in b.get("effects") or []:
-                    fkv = " ".join(
-                        f"{k}={_fmt_value(v, rate_f, key=k)}"
-                        for k, v in fx_params.items()
-                        if v is not None
-                    )
-                    seq_lines.append(f"bus fx {bid} add {fx_id} {fkv}" if fkv else f"bus fx {bid} add {fx_id}")
-                for send in b.get("sends") or []:
-                    sl = f"bus send {bid} set {send['to']} level={_fmt_value(send['level'], rate_f, key='level')}"
-                    if send.get("pre"):
-                        sl += " pre=true"
-                    seq_lines.append(sl)
 
             locked_tracks: list[str] = []
             for tid in seq._track_order:
@@ -3852,8 +4060,6 @@ class Project:
                     tset_parts.append("muted=true")
                 if tr.solo:
                     tset_parts.append("solo=true")
-                if tr.bus:
-                    tset_parts.append(f"bus={tr.bus}")
                 if tr.role:
                     tset_parts.append(f"role={tr.role}")
                 for k, v in tr.params.items():
@@ -3870,11 +4076,6 @@ class Project:
                     seq_lines.append(
                         f"track fx {tr.id} add {fx_id} {fkv}" if fkv else f"track fx {tr.id} add {fx_id}"
                     )
-                for send in tr.sends:
-                    sl = f"track send {tr.id} set {send['to']} level={_fmt_value(send['level'], rate_f, key='level')}"
-                    if send.get("pre"):
-                        sl += " pre=true"
-                    seq_lines.append(sl)
                 if tr.locked:
                     locked_tracks.append(tr.id)
 

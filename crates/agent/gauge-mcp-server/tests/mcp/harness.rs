@@ -832,100 +832,44 @@ fn render_runs_a_range_to_a_file() {
 }
 
 #[test]
-fn render_hands_the_sequence_to_another_editor_and_says_what_is_left_out() {
+fn render_handoff_exports_captions_and_refuses_retired_timeline_formats() {
     let Some((directory, router)) = router() else {
         return;
     };
-    // An `.fcpxml`, written at once: no job, and no Python.
-    let handed = ok(&router, "render", json!({"handoff": "fcpxml"}));
-    assert_eq!(handed["job"], Value::Null, "{handed}");
-    assert_eq!(
-        (handed["handoff"].as_str(), handed["sequence"].as_str()),
-        (Some("fcpxml"), Some("s1"))
-    );
-    let output = Path::new(handed["output"].as_str().unwrap());
-    // In the project's deliveries, and an unnamed sequence's file takes its id.
-    assert_eq!(
-        gauge_paths::canonicalize(output).unwrap(),
-        gauge_paths::canonicalize(directory.path().join("deliveries/s1.fcpxml")).unwrap()
-    );
-    let text = std::fs::read_to_string(output).unwrap();
-    assert!(text.contains("<fcpxml version=\"1.9\">"), "{text}");
-    // The media is named by where its file is, not by where the project is.
-    let source = text
-        .split("src=\"")
-        .nth(1)
-        .unwrap()
-        .split('"')
-        .next()
-        .unwrap();
-    assert!(
-        source.starts_with("file:///") && source.ends_with("/shot.mp4"),
-        "{source}"
-    );
-    // What the file leaves out, and what arrives in another form.
-    let codes = |list: &Value| -> Vec<String> {
-        list.as_array()
-            .unwrap()
-            .iter()
-            .map(|issue| {
-                format!(
-                    "{} {}",
-                    issue["code"].as_str().unwrap(),
-                    issue["at"].as_str().unwrap()
-                )
-            })
-            .collect()
-    };
-    assert_eq!(
-        codes(&handed["notCarried"]),
-        ["links_not_exported s1"],
-        "{handed}"
-    );
-    assert_eq!(codes(&handed["check"]), ["tracks_as_lanes s1"], "{handed}");
-    assert!(handed["notCarried"][0]["what"]
-        .as_str()
-        .unwrap()
-        .contains("separate clips"));
+    // Legacy NLE timeline formats (`otio`, `fcpxml`) are retired.
+    for retired in ["otio", "fcpxml", "edl", "json"] {
+        let refused = error(&router, "render", json!({"handoff": retired}));
+        assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{retired}: {refused}");
+    }
 
-    // An `.otio` of what a proposal would make, which the project is not yet.
+    // `.srt` / `.vtt` caption handoff of a pending proposal still works without a render job.
     let proposed = ok(
         &router,
         "edit",
-        json!({"script": "set c1 opacity=0.5\nmarker add at=1s name=\"here\""}),
+        json!({"script": "track add S1 subtitle\ninsert caption=\"Hello GAUGE\" at=0f dur=24f on=S1 as=cap1"}),
     );
     let id = proposed["proposal"].as_str().unwrap();
-    let handed = ok(
-        &router,
-        "render",
-        json!({"handoff": "otio", "proposal": id}),
-    );
+    let handed = ok(&router, "render", json!({"handoff": "srt", "proposal": id}));
+    assert_eq!(handed["job"], Value::Null, "{handed}");
     assert_eq!(handed["proposal"], id);
-    let text = std::fs::read_to_string(handed["output"].as_str().unwrap()).unwrap();
-    assert!(
-        text.starts_with("{\n    \"OTIO_SCHEMA\": \"Timeline.1\","),
-        "{text}"
-    );
-    assert!(text.contains("\"name\": \"here\""), "{text}");
     assert_eq!(
-        codes(&handed["notCarried"]),
-        [
-            "canvas_not_exported s1",
-            "links_not_exported s1",
-            "properties_not_exported c1"
-        ],
-        "{handed}"
+        (handed["handoff"].as_str(), handed["sequence"].as_str()),
+        (Some("srt"), Some("s1"))
     );
+    let output = Path::new(handed["output"].as_str().unwrap());
+    assert_eq!(
+        gauge_paths::canonicalize(output).unwrap(),
+        gauge_paths::canonicalize(directory.path().join("deliveries/s1.srt")).unwrap()
+    );
+    let text = std::fs::read_to_string(output).unwrap();
+    assert!(text.contains("Hello GAUGE"), "{text}");
     router.runtime().reject_proposal(id).unwrap();
 
-    // It is the whole sequence and no job: a range, a quality, or a job with it is refused,
-    // as is a format this does not write.
+    // A range, quality, or job combined with handoff is still refused.
     for arguments in [
-        json!({"handoff": "otio", "from": "0f"}),
-        json!({"handoff": "otio", "quality": "full"}),
-        json!({"handoff": "otio", "job": "j1"}),
-        json!({"handoff": "edl"}),
-        json!({"handoff": "json"}),
+        json!({"handoff": "srt", "from": "0f"}),
+        json!({"handoff": "srt", "quality": "full"}),
+        json!({"handoff": "srt", "job": "j1"}),
     ] {
         let refused = error(&router, "render", arguments.clone());
         assert_eq!(
@@ -13110,18 +13054,30 @@ fn surface_contract_fixes_measure_handoff_and_3d_tx_ops() {
     assert!(script.contains("linear_drag=0.12"), "{script}");
     assert!(script.contains("friction=0.5"), "{script}");
 
-    // 3. `produce(op="handoff", proposal=...)` must accept a pending proposal id.
-    let handoff = ok(
+    // 3. `produce(op="handoff")` refuses retired `otio` and accepts `srt` on a pending proposal.
+    let retired = error(
         &router,
         "produce",
         json!({"op": "handoff", "handoff": "otio", "proposal": proposal_id}),
     );
-    assert_eq!(handoff["proposal"], proposal_id, "{handoff}");
+    assert_eq!(retired["code"], "INVALID_ARGUMENTS", "{retired}");
+    let cap_staged = ok(
+        &router,
+        "edit",
+        json!({"script": "track add S1 subtitle\ninsert caption=\"Stage\" at=0f dur=24f on=S1 as=cap1"}),
+    );
+    let cap_proposal_id = cap_staged["proposal"].as_str().unwrap().to_owned();
+    let handoff = ok(
+        &router,
+        "produce",
+        json!({"op": "handoff", "handoff": "srt", "proposal": cap_proposal_id}),
+    );
+    assert_eq!(handoff["proposal"], cap_proposal_id, "{handoff}");
     assert!(
         handoff["output"]
             .as_str()
             .unwrap_or_default()
-            .ends_with(".otio"),
+            .ends_with(".srt"),
         "{handoff}"
     );
 }

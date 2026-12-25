@@ -13,8 +13,8 @@ use crate::text::{parse_fx_ref, parse_param, Clock, Fields};
 use gauge_model::time::parse_timecode;
 use gauge_model::world::EntityRole;
 use gauge_model::{
-    Clip, ClipChange, Content, Domain, Effect, Id, MarkerChange, Mask, Op, Param, ParamDef, Params,
-    Rate, SequenceChange, Time, TrackChange, TrackKind, TrackRoleChange, Value,
+    Clip, ClipChange, Content, Domain, Effect, Id, MarkerChange, Mask, Op, ParamDef, Params, Rate,
+    SequenceChange, Time, TrackChange, TrackKind, TrackRoleChange,
 };
 
 impl Script<'_, '_> {
@@ -198,7 +198,6 @@ impl Script<'_, '_> {
                                 parse_metres(t).map(Some)
                             }
                         })?,
-                        tempo: None,
                         warp: None,
                     },
                 }
@@ -210,32 +209,6 @@ impl Script<'_, '_> {
         };
         fields.finish(3)?;
         Ok(vec![op])
-    }
-
-    /// `tempo bpm=120`, `tempo points={0:120 16:132}`, or `tempo remove`.
-    pub(super) fn tempo(&mut self, fields: Fields<'_>) -> Parsed {
-        let line = fields.line();
-        let s = self.current(line)?;
-        let sequence = self.project().sequences[s].id.clone();
-        let tempo = if matches!(
-            fields.positional().get(1),
-            Some(Arg {
-                value: Atom::Word(w),
-                ..
-            }) if w == "remove"
-        ) {
-            fields.finish(2)?;
-            None
-        } else {
-            Some(crate::doc::parse_tempo_fields(fields, line)?)
-        };
-        Ok(vec![Op::SetSequence {
-            sequence,
-            change: SequenceChange {
-                tempo: Some(tempo),
-                ..SequenceChange::default()
-            },
-        }])
     }
 
     /// `warp bullet_time …`, `warp rewind …`, `warp knots={…} [before=…] [after=…]`,
@@ -276,85 +249,9 @@ impl Script<'_, '_> {
         }])
     }
 
-    /// `bus add|set|remove <id> …`, `bus fx <id> add|set|remove …`, and `bus send <id> set|remove|clear …`.
-    pub(super) fn bus(&mut self, mut fields: Fields<'_>) -> Parsed {
+    /// `track fx <id> add|set|remove <target> …` parser.
+    fn track_fx(&mut self, mut fields: Fields<'_>, sequence: Id, owner: Id, rate: Rate) -> Parsed {
         let line = fields.line();
-        let s = self.current(line)?;
-        let sequence = self.project().sequences[s].id.clone();
-        let rate = self.project().sequences[s].rate;
-        let action = fields.word(1, "add, set, remove, fx, or send")?;
-        let id = fields.id(2, "a bus id")?;
-        let defs = self.catalog.props(Domain::Audio);
-        let take_to = |fields: &mut Fields<'_>| -> Parsed<Option<Option<Id>>> {
-            fields
-                .take_text("to")?
-                .map(|to| (!to.is_empty()).then(|| Id::new(to)).transpose())
-                .transpose()
-                .map_err(|_| line.error(1, "`to=` names a bus"))
-        };
-        match action {
-            "add" => {
-                let mut bus = gauge_model::Bus::new(id.clone());
-                bus.name = fields.take_text("name")?.map(str::to_owned);
-                bus.to = take_to(&mut fields)?.flatten();
-                bus.params = params(&mut fields, defs, &id, rate)?;
-                fields.finish(3)?;
-                Ok(vec![Op::AddBus { sequence, bus }])
-            }
-            "set" => {
-                let name = fields
-                    .take_text("name")?
-                    .map(|n| (!n.is_empty()).then(|| n.to_owned()));
-                let to = take_to(&mut fields)?;
-                let mut changes = Vec::new();
-                if let Some(reset) = fields.take("reset") {
-                    for property in fields.text(reset)?.split(',') {
-                        changes.push((property.to_owned(), None));
-                    }
-                }
-                changes.extend(
-                    params(&mut fields, defs, &id, rate)?
-                        .into_iter()
-                        .map(|(k, v)| (k, Some(v))),
-                );
-                fields.finish(3)?;
-                Ok(vec![Op::SetBus {
-                    sequence,
-                    bus: id,
-                    change: gauge_model::BusChange {
-                        name,
-                        to,
-                        params: changes,
-                    },
-                }])
-            }
-            "remove" => {
-                fields.finish(3)?;
-                Ok(vec![Op::RemoveBus { sequence, bus: id }])
-            }
-            "fx" => self.channel_fx(fields, sequence, id, rate, true),
-            "send" => self.channel_send(
-                fields,
-                sequence,
-                gauge_model::SendTarget::Bus(id),
-                rate,
-                "bus",
-            ),
-            other => Err(line.error(1, format!("bus {other}? use add, set, remove, fx, or send"))),
-        }
-    }
-
-    /// Unified `<bus|track> fx <id> add|set|remove <target> …` parser.
-    fn channel_fx(
-        &mut self,
-        mut fields: Fields<'_>,
-        sequence: Id,
-        owner: Id,
-        rate: Rate,
-        is_bus: bool,
-    ) -> Parsed {
-        let line = fields.line();
-        let kind_word = if is_bus { "bus" } else { "track" };
         let action = fields.word(3, "add, set, or remove")?;
         let target = fields.word(4, "an effect")?;
         let column = fields.positional()[4].column;
@@ -368,7 +265,7 @@ impl Script<'_, '_> {
                 let index = fields.take_with("at", position_index)?;
                 let enabled = fields.take_bool("enabled")?.unwrap_or(true);
                 let params = params(&mut fields, &def.params, &fx, rate)?;
-                gauge_model::BusFx::Add {
+                gauge_model::ChannelFx::Add {
                     effect: Effect {
                         fx,
                         version,
@@ -379,19 +276,12 @@ impl Script<'_, '_> {
                 }
             }
             "set" | "remove" => {
-                let effects = if is_bus {
-                    self.project()
-                        .sequence(sequence.as_str())
-                        .and_then(|s| s.bus(owner.as_str()))
-                        .map(|b| b.effects.as_slice())
-                        .ok_or_else(|| line.error(1, format!("no bus `{owner}`")))?
-                } else {
-                    self.project()
-                        .sequence(sequence.as_str())
-                        .and_then(|s| s.track(owner.as_str()))
-                        .map(|t| t.effects.as_slice())
-                        .ok_or_else(|| line.error(1, format!("no track `{owner}`")))?
-                };
+                let effects = self
+                    .project()
+                    .sequence(sequence.as_str())
+                    .and_then(|s| s.track(owner.as_str()))
+                    .map(|t| t.effects.as_slice())
+                    .ok_or_else(|| line.error(1, format!("no track `{owner}`")))?;
                 let index = position_index(target)
                     .ok()
                     .or_else(|| {
@@ -404,7 +294,7 @@ impl Script<'_, '_> {
                         line.missing(column, format!("`{owner}` has no effect `{target}`"))
                     })?;
                 if action == "remove" {
-                    gauge_model::BusFx::Remove { index }
+                    gauge_model::ChannelFx::Remove { index }
                 } else {
                     let fx = effects[index].fx.clone();
                     let def = self.catalog.fx(fx.as_str()).ok_or_else(|| {
@@ -422,7 +312,7 @@ impl Script<'_, '_> {
                             .into_iter()
                             .map(|(k, v)| (k, Some(v))),
                     );
-                    gauge_model::BusFx::Set {
+                    gauge_model::ChannelFx::Set {
                         index,
                         enabled,
                         params: changes,
@@ -430,79 +320,13 @@ impl Script<'_, '_> {
                 }
             }
             other => {
-                return Err(line.error(
-                    1,
-                    format!("{kind_word} fx {other}? use add, set, or remove"),
-                ))
+                return Err(line.error(1, format!("track fx {other}? use add, set, or remove")))
             }
         };
         fields.finish(5)?;
-        Ok(vec![if is_bus {
-            Op::BusFx {
-                sequence,
-                bus: owner,
-                change,
-            }
-        } else {
-            Op::TrackFx {
-                sequence,
-                track: owner,
-                change,
-            }
-        }])
-    }
-
-    /// Unified `<bus|track> send <id> set <to> [level=…] [pre=true|false] | remove <to> | clear`.
-    fn channel_send(
-        &mut self,
-        mut fields: Fields<'_>,
-        sequence: Id,
-        target: gauge_model::SendTarget,
-        rate: Rate,
-        kind_word: &str,
-    ) -> Parsed {
-        let line = fields.line();
-        let action = fields.word(3, "set, remove, or clear")?;
-        let change = match action {
-            "set" => {
-                let to = fields.id(4, "a destination bus id")?;
-                let pre_fader = fields.take_bool("pre")?.unwrap_or(false);
-                let level = if let Some(gain_def) = self.catalog.prop(Domain::Audio, "gain") {
-                    let mut single = vec![gain_def.clone()];
-                    single[0].name = "level".to_owned();
-                    let mut parsed = params(&mut fields, &single, &to, rate)?;
-                    parsed
-                        .remove("level")
-                        .unwrap_or_else(|| Param::Static(Value::Number(-12.0)))
-                } else {
-                    Param::Static(Value::Number(-12.0))
-                };
-                fields.finish(5)?;
-                gauge_model::SendChange::Set(gauge_model::AudioSend {
-                    to,
-                    level,
-                    pre_fader,
-                })
-            }
-            "remove" => {
-                let to = fields.id(4, "a destination bus id")?;
-                fields.finish(5)?;
-                gauge_model::SendChange::Remove(to)
-            }
-            "clear" => {
-                fields.finish(4)?;
-                gauge_model::SendChange::Clear
-            }
-            other => {
-                return Err(line.error(
-                    1,
-                    format!("{kind_word} send {other}? use set, remove, or clear"),
-                ))
-            }
-        };
-        Ok(vec![Op::SetSend {
+        Ok(vec![Op::TrackFx {
             sequence,
-            target,
+            track: owner,
             change,
         }])
     }
@@ -512,19 +336,10 @@ impl Script<'_, '_> {
         let s = self.current(line)?;
         let sequence = self.project().sequences[s].id.clone();
         let rate = self.project().sequences[s].rate;
-        let action = fields.word(1, "add, set, remove, fx, or send")?;
+        let action = fields.word(1, "add, set, remove, or fx")?;
         let id = fields.id(2, "a track id")?;
         if action == "fx" {
-            return self.channel_fx(fields, sequence, id, rate, false);
-        }
-        if action == "send" {
-            return self.channel_send(
-                fields,
-                sequence,
-                gauge_model::SendTarget::Track(id),
-                rate,
-                "track",
-            );
+            return self.track_fx(fields, sequence, id, rate);
         }
         let mut ops = Vec::new();
         let mut used = 3;
@@ -567,10 +382,7 @@ impl Script<'_, '_> {
                 track: id.clone(),
             }),
             other => {
-                return Err(line.error(
-                    1,
-                    format!("track {other}? use add, set, remove, fx, or send"),
-                ))
+                return Err(line.error(1, format!("track {other}? use add, set, remove, or fx")))
             }
         }
         if action != "remove" {
@@ -581,11 +393,6 @@ impl Script<'_, '_> {
             let locked = fields.take_bool("locked")?;
             let muted = fields.take_bool("muted")?;
             let solo = fields.take_bool("solo")?;
-            let bus = fields
-                .take_text("bus")?
-                .map(|bus| (!bus.is_empty()).then(|| Id::new(bus)).transpose())
-                .transpose()
-                .map_err(|_| line.error(1, "`bus=` names a bus"))?;
             let role = TrackRoleChange {
                 role: take_role(&mut fields)?,
                 sync_locked: take_sync(&mut fields)?,
@@ -608,7 +415,6 @@ impl Script<'_, '_> {
                 locked,
                 muted,
                 solo,
-                bus,
                 params: param_changes,
             };
             if change != TrackChange::default() {

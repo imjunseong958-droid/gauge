@@ -62,31 +62,29 @@ impl Library for Signals {
 }
 
 /// Every clip starts at 0, so none opens while the blocks counted play: keyframed gain and pan,
-/// effects whose parameters move, a clip at another speed, a nested sequence played backward
-/// through a bus, the denoiser, and a limiter on the mix.
+/// effects whose parameters move, a clip at another speed, a nested sequence played backward,
+/// the denoiser, and track insert effects (limiter, reverb, compressor).
 const PROJECT: &str = "\
 gauge 1
 project name=\"realtime\"
 media a path=\"a\" rate=24 dur=6s audio=2ch@48000
 sequence s1 rate=24 size=64x36 audio=48000
-  bus master
+  track A1 audio
     fx audio.limiter limit_db=-3 release_ms=80
     fx audio.reverb size=0.5 mix=0.2
-  track A1 audio bus=master
     clip a1 media=a src=0s at=0s dur=4s
       set gain={0f:-12 48f:0:ease 96f:-6} pan={0f:-1 96f:1:ease-in}
       fx audio.eq lowcut_hz={0f:40 96f:200} presence_db={0f:0 96f:6}
       fx audio.delay time_ms={0f:300 96f:80} feedback=0.4 mix=0.3
       fx audio.compressor threshold_db=-20 ratio=4
-  track A2 audio bus=master
+  track A2 audio
     clip f1 media=a src=0s at=0s dur=3s speed=1.5
       fx audio.denoise reduction_db=10 noise_db=-50
   track A3 audio
     clip n1 seq=inner src=0s at=0s dur=4s speed=-1
 sequence inner rate=24 size=64x36 audio=48000
-  bus squash
+  track B1 audio
     fx audio.compressor threshold_db=-24 ratio=6
-  track B1 audio bus=squash
     clip i1 media=a src=0s at=0s dur=4s
 ";
 

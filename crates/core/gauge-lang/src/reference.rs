@@ -80,16 +80,15 @@ attach <clip> … to=<clip>  ·  detach <clip> …
     a title follows its shot, music the first clip, `at=c2.start+12f` in a document:
     a move, slide, or ripple of that clip takes it along, and ripples pass under it uncut
 track add <id> video|audio|subtitle [before=<t>|after=<t>] [name="…"] [locked|solo=true] [gain|pan=…]
-bus add|set|remove <id> [to=<bus>] [name="…"] [gain|pan=…]  ·  bus|track fx <id> add|set|remove …
-bus|track send <id> set <bus> level=<val> [pre=true] | remove <bus> | clear
-track set <id> [bus=<id>] [name=…] [enabled|locked|muted|solo=…] [gain|pan=…] [reset=…]  ·  track remove <id>
+track fx <id> add|set|remove …
+track set <id> [name=…] [enabled|locked|muted|solo=…] [gain|pan=…] [reset=…]  ·  track remove <id>
 media add <id> path="…" rate=<fps> dur=<dur> [tc=<tc>] [video=WxH [alpha=true]] [audio=<n>ch@<hz>] [reel="…"]
 media replace <id> <same as media add>
     swap an id's file; clips keep timing and must fit; an answered .gpb2 is footage
 media relink <id> path="…"  ·  media remove <id>
 media sync m2 with=m1@1.5s  m2 recorded what m1 did, 1.5s into it
 sequence add <id> rate=<fps> size=WxH [name="…"] [start=<tc>] [color=rec2100-pq|rec2100-hlg] [metres=<m>]  ·  sequence set|remove <id> …
-tempo bpm=<bpm>|points={<beat>:<bpm> …}|remove  ·  warp knots={<obs>-><world>[@interp] …}|bullet_time|rewind|compose|remove
+warp knots={<obs>-><world>[@interp] …}|bullet_time|rewind|compose|remove
 world set|remove  a sequence's 4D world, lines under it as its document `world`; role=shell|plate: env mesh
 ```
 
@@ -132,7 +131,7 @@ One operation per line, in order, all or none. Full grammar & docs: `gauge://ref
 - Positions: timecode (`01:00:04:12`), offset (`96f`, `4.5s`), or anchor (`end`, `c3.start`, `c3.end`, `beat1`, `c3@00:12:04:10`) + optional `±delta`.
 - Keyframes: `{0f:0 12f:1:ease}` (`linear|hold|ease-in|ease-out|ease|x1,y1,x2,y2`); expr `(t*90)` with math + `audio/bass/mid/high/onset(A1[,dt])`.
 - 3D/4D: `three_d=true z=0.5 rotate_y=30` under `gen=camera@1` and `gen=light@1`; `parent=c1`; `retime=flow|blend`; macros `let`, `for`, `grid`, `pills`.
-- Commands: `use`, `insert`/`overwrite` (`media=|seq=|gen=|caption=`), `delete`, `ripple-delete`, `lift`, `extract`, `trim`, `roll`, `slip`, `slide`, `split`, `blade`, `move`, `set`, `speed`, `fx <c> add|set|remove|move`, `mask <c> add|set|remove`, `transition add|set|remove`, `marker add|set|remove`, `captions`, `link`/`unlink`, `attach`/`detach`, `track add|set|remove|fx|send`, `bus add|set|remove|fx|send`, `media add|replace|relink|remove|sync`, `sequence add|set|remove`, `tempo`, `warp`, `world set|remove`, `step`.
+- Commands: `use`, `insert`/`overwrite` (`media=|seq=|gen=|caption=`), `delete`, `ripple-delete`, `lift`, `extract`, `trim`, `roll`, `slip`, `slide`, `split`, `blade`, `move`, `set`, `speed`, `fx <c> add|set|remove|move`, `mask <c> add|set|remove`, `transition add|set|remove`, `marker add|set|remove`, `captions`, `link`/`unlink`, `attach`/`detach`, `track add|set|remove|fx`, `media add|replace|relink|remove|sync`, `sequence add|set|remove`, `warp`, `world set|remove`, `step`.
 "#;
 
 /// Compact Turn-0 language reference for agents: keeps the edit script summary,

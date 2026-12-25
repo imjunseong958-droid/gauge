@@ -40,11 +40,15 @@ class TestUnifiedWorldPhysicsIR(unittest.TestCase):
     def test_default_metric_frame_and_alias_normalization(self) -> None:
         w = World(fps=30.0, duration_s=1.0)
         self.assertEqual(w.frame, "metric_y_up")
-        self.assertIn("frame=metric_y_up", w.to_gauge())
+        doc = w.to_gauge()
+        self.assertIn("\n  world\n", doc)
+        self.assertNotIn("frame=", doc)
 
         w_legacy = World(frame="legacy_frame_heights_y_down", fps=30.0, duration_s=1.0)
         self.assertEqual(w_legacy.frame, "legacy_y_down")
-        self.assertNotIn("frame=metric_y_up", w_legacy.to_gauge())
+        self.assertNotIn("  world", w_legacy.to_gauge())
+        w_legacy_anchored = World(frame="legacy_frame_heights_y_down", fps=24.0, duration_s=1.3)
+        self.assertIn("frame=legacy_y_down", w_legacy_anchored.to_gauge())
 
     def test_all_10_domains_5_mpm_materials_ports_sensors_emitters_and_quat_wxyz(self) -> None:
         box_geo = Geo.box(size=(0.2, 0.2, 0.2), divs=(1, 1, 1))
@@ -107,8 +111,8 @@ class TestUnifiedWorldPhysicsIR(unittest.TestCase):
         )
 
         doc = w.to_gauge()
-        self.assertIn("frame=metric_y_up", doc)
-        self.assertIn("strata=60,240,48000,192000", doc)
+        self.assertNotIn("frame=legacy_y_down", doc)
+        self.assertIn("  world strata=60,240,48000,192000", doc)
         self.assertIn("physics gravity=0,-9.81,0 ground=0 substeps=6", doc)
         # Verify q=w,x,y,z ordering on physics entries!
         self.assertIn("body crate_01 pos=0.1,0.8,-0.2 q=0.7071,0,0.7071,0", doc)
@@ -365,6 +369,93 @@ class TestUnifiedWorldLiveEngineE2E(unittest.TestCase):
             self.assertEqual(by_id["tank"].get("multiphase"), "1000,1.2,0.072,0.3")
             self.assertAlmostEqual(float(by_id["chamber"]["absorption"]), 0.99, places=6)
             self.assertEqual(by_id["chamber"].get("material"), "anechoic")
+
+    def test_option_a_unified_layer_p_annotations_and_layer_e_output_graph(self) -> None:
+        from gpy import ControlAnnotation, FLICKS_PER_SECOND
+        from gpy.project import _extract_world_extras_from_lines, world_lines
+        from gpy.world import _meta_of_world, _world_of_meta
+
+        box_geo = Geo.box(size=(0.6, 0.4, 0.2), divs=(1, 1, 1))
+        w = (
+            World(fps=60.0, duration_s=2.0)
+            .add_visual_mesh("plinth", geo_graph=box_geo, pos=(0.0, 0.2, -1.0), material_override="concrete")
+            .add_physical_light("sun", kind="directional", pos=(0.0, 6.0, 3.0), color_rgb=(1.0, 0.9, 0.8), intensity=2.5)
+            .add_media_source("pa", "audio/voice.wav", kind="acoustic_transducer", pos=(1.0, 1.2, -0.5), size_m=(0.3, 0.5))
+            .annotate(ControlAnnotation("sun", "enabled", True, t_flicks=0, interpolation="step_zoh", id="gate"))
+            .annotate("plinth", "material", value="brushed_steel", id="mat_sym")
+            .annotate(
+                "sun",
+                "color",
+                value={"kind": "color", "data": [1.0, 0.85, 0.7, 1.0]},
+                interpolation="minimum_jerk",
+                id="tint",
+            )
+            .annotate(
+                "sun",
+                "intensity",
+                value={
+                    "kind": "bezier_curve",
+                    "data": [
+                        [0, [0.0], [0.42, 0.0], [0.0, 0.0]],
+                        [FLICKS_PER_SECOND, [2.5], [1.0, 1.0], [0.58, 1.0]],
+                    ],
+                },
+                id="fade",
+            )
+            .add_observer_cut("shot_a", "cam0", out_start_flicks=0, duration_flicks=FLICKS_PER_SECOND, transition="dissolve", transition_flicks=FLICKS_PER_SECOND // 10)
+            .add_optical_op("grade", "color_grade", params={"exposure": 0.25})
+            .add_audio_op("lim", "true_peak_limiter", params={"ceiling_db": -1.0})
+            .add_overlay("title_0", kind="title", start_flicks=0, duration_flicks=FLICKS_PER_SECOND, text="GAUGE", style={"font": "Inter"})
+        )
+
+        doc = w.to_gauge()
+        self.assertNotIn("frame=legacy_y_down", doc)
+        self.assertIn("visual_mesh plinth pos=0,0.2,-1 q=1,0,0,0 material=\"concrete\"", doc)
+        self.assertIn("light sun kind=directional pos=0,6,3 q=1,0,0,0 color=1,0.9,0.8 intensity=2.5", doc)
+        self.assertIn("media_source pa kind=acoustic_transducer media=\"audio/voice.wav\"", doc)
+        self.assertIn('interp=step_zoh value="{\\"kind\\":\\"bool\\",\\"data\\":true}"', doc)
+        self.assertIn('interp=step_zoh value="{\\"kind\\":\\"symbol\\",\\"data\\":\\"brushed_steel\\"}"', doc)
+        self.assertIn('interp=minimum_jerk value="{\\"kind\\":\\"color\\",\\"data\\":[1,0.85,0.7,1]}"', doc)
+        self.assertIn('interp=bezier value="{\\"kind\\":\\"bezier_curve\\"', doc)
+        self.assertIn("  output\n", doc)
+        self.assertIn("cut shot_a observer=cam0 out=0 dur=705600000 world=0 transition=dissolve trans_dur=70560000", doc)
+        self.assertIn("optical_op grade kind=color_grade", doc)
+        self.assertIn("audio_op lim kind=true_peak_limiter", doc)
+        self.assertIn('overlay title_0 kind=title start=0 dur=705600000 rect=0,0,1,1 text="GAUGE"', doc)
+
+        # Round-trip through _meta_of_world -> _world_of_meta -> world_lines matches byte-for-byte.
+        raw_world = {"frame": w.frame, "physics": w.physics, "output": w.output}
+        rt_world = _world_of_meta(_meta_of_world(raw_world))
+        self.assertEqual(world_lines(rt_world, 1), world_lines(raw_world, 1))
+
+        # Verify `_extract_world_extras_from_lines` parses visual_mesh, physics light, media_source, and output.
+        import shlex
+
+        lexed_lines = []
+        for ln in doc.splitlines():
+            stripped = ln.strip()
+            if not stripped:
+                continue
+            words = []
+            for tok in shlex.split(stripped):
+                if "=" in tok and not tok.startswith("{"):
+                    k, v = tok.split("=", 1)
+                    words.append((k, v))
+                else:
+                    words.append((None, tok))
+            lexed_lines.append(words)
+        extras = _extract_world_extras_from_lines({"lines": lexed_lines}, "main")
+        self.assertEqual(len(extras["physics"]["domains"]), 1)
+        self.assertEqual(extras["physics"]["domains"][0]["kind"], "visual_mesh")
+        self.assertEqual(len(extras["physics"]["lights"]), 1)
+        self.assertEqual(extras["physics"]["lights"][0]["id"], "sun")
+        self.assertEqual(len(extras["physics"]["media_sources"]), 1)
+        self.assertEqual(extras["physics"]["media_sources"][0]["id"], "pa")
+        self.assertEqual(len(extras["physics"]["annotations"]), 4)
+        self.assertEqual(len(extras["output"]["cuts"]), 1)
+        self.assertEqual(len(extras["output"]["optical_ops"]), 1)
+        self.assertEqual(len(extras["output"]["audio_ops"]), 1)
+        self.assertEqual(len(extras["output"]["overlays"]), 1)
 
 
 if __name__ == "__main__":

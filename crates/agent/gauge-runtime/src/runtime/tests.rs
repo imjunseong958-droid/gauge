@@ -36,7 +36,6 @@ fn resize(runtime: &mut Runtime, width: u32) -> StateSnapshot {
         color: None,
         start: None,
         metres: None,
-        tempo: None,
         warp: None,
         sequence: None,
     }];
@@ -1497,8 +1496,7 @@ fn sound_takes_keyframes_except_where_they_would_click() {
     apply(
         &mut runtime,
         json!([
-            {"op": "bus-add", "id": "music", "sequence": "s1"},
-            {"op": "bus-set", "bus": "music", "sequence": "s1", "params": {"pan": keys(-1.0, 1.0)}},
+            {"op": "set-track", "track": "A1", "sequence": "s1", "params": {"pan": keys(-1.0, 1.0)}},
             {"op": "set", "clip": "a1", "props": {"pan": keys(1.0, -1.0), "gain": keys(-12.0, 0.0)}}
         ]),
     )
@@ -1533,9 +1531,9 @@ fn sound_takes_keyframes_except_where_they_would_click() {
         };
         let on_clip = json!([{"op": "fx-add", "clip": "a1", "fx": fx,
             "params": {param.name.as_str(): keys(most, least)}}]);
-        let on_bus = json!([{"op": "bus-fx-add", "bus": "music", "sequence": "s1", "fx": fx,
+        let on_track = json!([{"op": "track-fx-add", "track": "A1", "sequence": "s1", "fx": fx,
             "params": {param.name.as_str(): keys(most, least)}}]);
-        for ops in [on_clip, on_bus] {
+        for ops in [on_clip, on_track] {
             let before = runtime.snapshot().revision;
             let made = apply(&mut runtime, ops);
             if refused.contains(&(fx, param.name.as_str())) {
@@ -1604,11 +1602,9 @@ fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
         {"op": "add-track", "kind": "video", "id": "V1", "sequence": "s2"},
         {"op": "add-track", "kind": "audio", "id": "A1", "sequence": "s2"},
         {"op": "set-sequence", "sequence": "s2", "color": "rec709", "sampleRate": 48000},
-        {"op": "bus-add", "id": "music", "name": "Music", "sequence": "s1"},
-        {"op": "bus-set", "bus": "music", "sequence": "s1", "params": {"gain": -3.0}},
-        {"op": "bus-fx-add", "bus": "music", "sequence": "s1", "fx": "audio.eq"},
-        {"op": "bus-fx-set", "bus": "music", "sequence": "s1", "index": 0, "enabled": false},
-        {"op": "set-track", "track": "A1", "sequence": "s1", "name": "Dialogue", "bus": "music"},
+        {"op": "set-track", "track": "A1", "sequence": "s1", "name": "Dialogue", "params": {"gain": -3.0}},
+        {"op": "track-fx-add", "track": "A1", "sequence": "s1", "fx": "audio.eq"},
+        {"op": "track-fx-set", "track": "A1", "sequence": "s1", "index": 0, "enabled": false},
         {"op": "fx-add", "clip": "c1", "fx": "kernel.fx", "params": {"stdlib": "grade.basic"}},
         {"op": "fx-add", "clip": "c1", "fx": "kernel.fx", "params": {"op": "blur", "p0": 4.0}},
         {"op": "fx-move", "clip": "c1", "index": 1, "to": 0},
@@ -1701,13 +1697,11 @@ fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
         .unwrap_err();
     assert_eq!(err.code.as_str(), "UNKNOWN_SEQUENCE");
 
-    // 2. Lift, cleanup transitions/buses/tracks/sequence.
+    // 2. Lift, cleanup transitions/track fx/tracks/sequence.
     let cleanup: Vec<EditOp> = serde_json::from_value(json!([
         {"op": "transition-remove", "id": "t1"},
         {"op": "lift", "from": 10, "to": 20, "tracks": ["V1"], "sequence": "s1"},
-        {"op": "bus-fx-remove", "bus": "music", "sequence": "s1", "index": 0},
-        {"op": "set-track", "track": "A1", "sequence": "s1", "bus": ""},
-        {"op": "bus-remove", "bus": "music", "sequence": "s1"},
+        {"op": "track-fx-remove", "track": "A1", "sequence": "s1", "index": 0},
         {"op": "remove-track", "track": "A1", "sequence": "s2"},
         {"op": "remove-sequence", "sequence": "s2"}
     ]))
@@ -1722,19 +1716,14 @@ fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
 }
 
 #[test]
-fn phase4_typed_ops_lower_tempo_warp_track_fx_and_sends_and_expose_view_warp() {
+fn phase4_typed_ops_lower_warp_and_track_fx_and_expose_view_warp() {
     let (mut runtime, directory) = kernel_runtime("phase4-ops");
     let ops: Vec<EditOp> = serde_json::from_value(json!([
-        {"op": "bus-add", "id": "verb", "sequence": "s1"},
-        {"op": "bus-add", "id": "stem", "to": "verb", "sequence": "s1"},
-        {"op": "bus-send-set", "bus": "stem", "to": "verb", "level": -9.0, "preFader": true, "sequence": "s1"},
         {"op": "set-track", "track": "A1", "sequence": "s1", "solo": true, "params": {"gain": -3.0}},
         {"op": "track-fx-add", "track": "A1", "sequence": "s1", "fx": "audio.kernel", "params": {"code": "vec2(left, right)"}},
-        {"op": "track-send-set", "track": "A1", "to": "verb", "level": -6.0, "preFader": true, "sequence": "s1"},
         {
             "op": "set-sequence",
             "sequence": "s1",
-            "tempo": 126.0,
             "warp": {
                 "knots": [
                     {"obs": 0.0, "world": 0.0, "interp": "linear"},
@@ -1751,21 +1740,11 @@ fn phase4_typed_ops_lower_tempo_warp_track_fx_and_sends_and_expose_view_warp() {
         .expect("phase 4 typed EditOps must lower and validate cleanly");
     assert_eq!(state.revision, 1);
     assert!(
-        state.document.contains("tempo bpm=126"),
-        "{}",
-        state.document
-    );
-    assert!(
         state.document.contains("warp knots={"),
         "{}",
         state.document
     );
     assert!(state.document.contains("solo=true"), "{}", state.document);
-    assert!(
-        state.document.contains("send verb level=-6 pre=true"),
-        "{}",
-        state.document
-    );
     let sequences = state.timeline["sequences"].as_array().unwrap();
     let warp_view = &sequences[0]["warp"];
     assert!(
@@ -1775,12 +1754,10 @@ fn phase4_typed_ops_lower_tempo_warp_track_fx_and_sends_and_expose_view_warp() {
     assert_eq!(warp_view["knots"].as_array().unwrap().len(), 2);
     assert_eq!(warp_view["afterRate"], json!(0.5));
 
-    // Remove sends and clear warp/tempo via typed ops.
+    // Remove track fx and clear warp via typed ops.
     let cleanup: Vec<EditOp> = serde_json::from_value(json!([
-        {"op": "track-send-remove", "track": "A1", "to": "verb", "sequence": "s1"},
-        {"op": "bus-send-remove", "bus": "stem", "to": "verb", "sequence": "s1"},
         {"op": "track-fx-remove", "track": "A1", "index": 0, "sequence": "s1"},
-        {"op": "set-sequence", "sequence": "s1", "tempo": {"clear": true}, "warp": {"clear": true}}
+        {"op": "set-sequence", "sequence": "s1", "warp": {"clear": true}}
     ]))
     .unwrap();
     let after = runtime

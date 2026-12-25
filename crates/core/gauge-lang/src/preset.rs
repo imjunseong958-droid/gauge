@@ -1169,7 +1169,6 @@ pub fn instantiate_v2(
                     color: Some(sequence.color),
                     start: Some((sequence.start, sequence.drop_frame)),
                     metres: Some(sequence.metres),
-                    tempo: Some(sequence.tempo.clone()),
                     warp: Some(sequence.warp.clone()),
                 },
             });
@@ -1339,19 +1338,12 @@ fn append_sequence(sequence: &Sequence, ops: &mut Vec<Op>) {
             group: Some(group),
         });
     }
-    for bus in &sequence.buses {
-        ops.push(Op::AddBus {
-            sequence: sequence.id.clone(),
-            bus: bus.clone(),
-        });
-    }
     // Lock only after all content and link groups have been installed.
     for track in &sequence.tracks {
         ops.push(Op::SetTrack {
             sequence: sequence.id.clone(),
             track: track.id.clone(),
             change: TrackChange {
-                bus: Some(track.bus.clone()),
                 name: Some(track.name.clone()),
                 enabled: Some(track.enabled),
                 locked: Some(track.locked),
@@ -1364,18 +1356,11 @@ fn append_sequence(sequence: &Sequence, ops: &mut Vec<Op>) {
                     .collect(),
             },
         });
-        for send in &track.sends {
-            ops.push(Op::SetSend {
-                sequence: sequence.id.clone(),
-                target: gauge_model::SendTarget::Track(track.id.clone()),
-                change: gauge_model::SendChange::Set(send.clone()),
-            });
-        }
         for effect in &track.effects {
             ops.push(Op::TrackFx {
                 sequence: sequence.id.clone(),
                 track: track.id.clone(),
-                change: gauge_model::BusFx::Add {
+                change: gauge_model::ChannelFx::Add {
                     effect: effect.clone(),
                     index: None,
                 },
@@ -2014,11 +1999,6 @@ fn visit_file_params_mut(
         Ok(())
     };
     for seq in &mut project.sequences {
-        for bus in &mut seq.buses {
-            for fx in &mut bus.effects {
-                visit_map(fx.fx.as_str(), &mut fx.params)?;
-            }
-        }
         for track in &mut seq.tracks {
             for clip in &mut track.clips {
                 if let Content::Generator { fx, params, .. } = &mut clip.content {

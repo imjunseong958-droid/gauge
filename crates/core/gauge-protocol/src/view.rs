@@ -49,9 +49,6 @@ pub struct TimelineView {
     #[serde(deserialize_with = "defs_by_name")]
     pub generators: BTreeMap<String, Vec<ViewParamDef>>,
     pub tracks: Vec<ViewTrack>,
-    /// Mixing buses of the first sequence, in topological order; absent when empty.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub buses: Vec<ViewBus>,
     pub markers: Vec<ViewMarker>,
     /// The first sequence's id.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -201,52 +198,6 @@ pub struct ViewTake {
     pub chosen: bool,
 }
 
-/// One tempo point on a musical [`ViewTempo`] (`beat >= 0`, `bpm > 0`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct ViewTempoPoint {
-    pub beat: f64,
-    pub bpm: f64,
-}
-
-/// Musical tempo map on a [`ViewSequence`], bridging beats to exact seconds/flicks.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct ViewTempo {
-    pub points: Vec<ViewTempoPoint>,
-}
-
-/// Parallel auxiliary send from a sound track or bus into a named bus.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct ViewSend {
-    pub to: String,
-    pub level: ViewParam,
-    #[serde(skip_serializing_if = "is_false")]
-    pub pre_fader: bool,
-}
-
-/// A mixing bus of the first sequence (submix, auxiliary return, or stem).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct ViewBus {
-    pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// The bus it feeds; absent for the sequence's mix.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub to: Option<String>,
-    /// Parallel auxiliary sends into other buses.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub sends: Vec<ViewSend>,
-    /// Gain and pan parameters keyed from the sequence's start.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub params: BTreeMap<String, ViewParam>,
-    /// Insert effects on the bus sum, in order.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub effects: Vec<ViewEffect>,
-}
-
 /// One knot of a non-linear [`ViewWarp`] mapping observer time to world time (seconds).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -284,9 +235,6 @@ pub struct ViewSequence {
     /// How many metres a frame height of its world is, where it says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metres: Option<f64>,
-    /// Musical tempo clock aligning beats to exact sequence time; absent when unset.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tempo: Option<ViewTempo>,
     /// Observer-to-world time warp (`warp`); absent when unset or identity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warp: Option<ViewWarp>,
@@ -319,8 +267,6 @@ pub struct ViewTrack {
     pub role_assigned: bool,
     /// Whether ripple edits on other tracks move it.
     pub sync_locked: bool,
-    /// The bus a sound track feeds; null for the sequence's mix.
-    pub bus: Option<String>,
     /// Its clips, ordered by start.
     pub clips: Vec<ViewClip>,
     pub transitions: Vec<ViewTransition>,
@@ -329,9 +275,6 @@ pub struct ViewTrack {
     /// When true on any sound track, only soloed sound tracks are heard; absent when false.
     #[serde(skip_serializing_if = "is_false")]
     pub solo: bool,
-    /// Parallel auxiliary sends from this sound track into named buses; absent when empty.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub sends: Vec<ViewSend>,
     /// Track-level audio properties (`gain`, `pan`); absent when empty.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, ViewParam>,

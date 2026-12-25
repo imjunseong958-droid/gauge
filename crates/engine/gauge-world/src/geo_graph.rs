@@ -781,3 +781,24 @@ pub fn run_geo_request(req: &GeoRequest, base_dir: &Path) -> Result<GeoReport> {
         spreadsheet,
     })
 }
+
+/// Compute scaled AABB half-extents of a procedural [`GeoGraphSpec`] for static `VisualMesh` lowering.
+pub(crate) fn geo_graph_half_extents(
+    graph: &gauge_model::GeoGraphSpec,
+    scale: [f64; 3],
+) -> Option<[f64; 3]> {
+    let eval = eval_geo_graph(graph).ok()?;
+    let mut min_p = [f64::INFINITY; 3];
+    let mut max_p = [f64::NEG_INFINITY; 3];
+    for &p in &eval.geo.positions {
+        for a in 0..3 {
+            min_p[a] = min_p[a].min(p[a]);
+            max_p[a] = max_p[a].max(p[a]);
+        }
+    }
+    Some(if min_p[0].is_finite() {
+        [0, 1, 2].map(|a| ((max_p[a] - min_p[a]) * 0.5 * scale[a]).max(0.01))
+    } else {
+        scale.map(|s| 0.5 * s)
+    })
+}

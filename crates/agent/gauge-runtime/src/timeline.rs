@@ -3,15 +3,14 @@
 //! values as [`ViewParam`]s.
 
 use crate::{
-    TimelineView, ViewBus, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewOutline,
-    ViewOutlineKey, ViewParam, ViewParamDef, ViewSend, ViewSequence, ViewSource, ViewSpeedKey,
-    ViewTake, ViewTempo, ViewTempoPoint, ViewTrack, ViewTrackKind, ViewTransition, ViewWarp,
-    ViewWarpKnot,
+    TimelineView, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewOutline, ViewOutlineKey,
+    ViewParam, ViewParamDef, ViewSequence, ViewSource, ViewSpeedKey, ViewTake, ViewTrack,
+    ViewTrackKind, ViewTransition, ViewWarp, ViewWarpKnot,
 };
 use gauge_model::{
-    AudioSend, Bus, Catalog, Clip, Content, Domain, Effect, FxKind, Mask, MaskMode, MaskShape,
-    Media, Param, ParamDef, ParamType, Params, Project, Rate, Sequence, Speed, TempoSpec, Time,
-    TimeWarp, Track, TrackKind, Value, WarpInterp,
+    Catalog, Clip, Content, Domain, Effect, FxKind, Mask, MaskMode, MaskShape, Media, Param,
+    ParamDef, ParamType, Params, Project, Rate, Sequence, Speed, Time, TimeWarp, Track, TrackKind,
+    Value, WarpInterp,
 };
 use serde_json::{json, Value as Json};
 use std::collections::BTreeMap;
@@ -100,11 +99,6 @@ pub fn timeline_view_for_with_catalog(
         .iter()
         .map(|track| track_view(project, catalog, sequence, track))
         .collect();
-    view.buses = sequence
-        .buses_in_order()
-        .into_iter()
-        .map(|bus| bus_view(catalog, rate, bus))
-        .collect();
     view.markers = sequence
         .markers
         .iter()
@@ -140,27 +134,6 @@ fn source_view(media: &Media) -> ViewSource {
     }
 }
 
-fn tempo_view(tempo: &TempoSpec) -> ViewTempo {
-    ViewTempo {
-        points: tempo
-            .normalized()
-            .into_iter()
-            .map(|pt| ViewTempoPoint {
-                beat: pt.beat,
-                bpm: pt.bpm,
-            })
-            .collect(),
-    }
-}
-
-fn send_view(send: &AudioSend, rate: Rate) -> ViewSend {
-    ViewSend {
-        to: send.to.as_str().to_owned(),
-        level: param_json(&send.level, rate),
-        pre_fader: send.pre_fader,
-    }
-}
-
 fn effect_view(catalog: &Catalog, rate: Rate, effect: &Effect) -> ViewEffect {
     ViewEffect {
         fx: effect.fx.as_str().to_owned(),
@@ -168,21 +141,6 @@ fn effect_view(catalog: &Catalog, rate: Rate, effect: &Effect) -> ViewEffect {
         enabled: effect.enabled,
         doc: catalog.fx(effect.fx.as_str()).map(|def| def.doc.clone()),
         params: params_json(&effect.params, rate),
-    }
-}
-
-fn bus_view(catalog: &Catalog, rate: Rate, bus: &Bus) -> ViewBus {
-    ViewBus {
-        id: bus.id.as_str().to_owned(),
-        name: bus.name.clone(),
-        to: bus.to.as_ref().map(|to| to.as_str().to_owned()),
-        sends: bus.sends.iter().map(|s| send_view(s, rate)).collect(),
-        params: params_json(&bus.params, rate),
-        effects: bus
-            .effects
-            .iter()
-            .map(|effect| effect_view(catalog, rate, effect))
-            .collect(),
     }
 }
 
@@ -243,7 +201,6 @@ fn sequence_view(sequence: &Sequence) -> ViewSequence {
         duration: sequence.duration().seconds(),
         color: sequence.color.id().to_owned(),
         metres: sequence.metres,
-        tempo: sequence.tempo.as_ref().map(tempo_view),
         warp: sequence.warp.as_ref().and_then(warp_view),
     }
 }
@@ -284,7 +241,6 @@ fn track_view(
         role: track.role_or_default().map(str::to_owned),
         role_assigned: track.role.is_some(),
         sync_locked: track.sync_locked,
-        bus: track.bus.as_ref().map(|bus| bus.as_str().to_owned()),
         clips: track
             .clips
             .iter()
@@ -313,7 +269,6 @@ fn track_view(
             .collect(),
         name: track.name.clone(),
         solo: track.solo,
-        sends: track.sends.iter().map(|s| send_view(s, rate)).collect(),
         params: params_json(&track.params, rate),
         effects: track
             .effects
@@ -570,50 +525,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn timeline_view_exposes_sequence_tempo_buses_and_track_mixer_state() {
+    fn timeline_view_exposes_sequence_warp_and_track_mixer_state() {
         let src = r#"gauge 1
 
 sequence main rate=24 size=320x180 audio=48000
-  tempo points={0:124 4:132}
-  bus reverb
-    fx audio.eq3 high=-2
-  bus drums to=reverb gain=-1.5
-  track a1 audio solo=true bus=drums gain=-3
-    send reverb level=-6 pre=true
+  warp knots={0s->0s 1s->0.5s@smoothstep}
+  track a1 audio solo=true gain=-3
     fx audio.eq3 low=1.5
     clip fol1 gen=audio.foley@1 at=0s dur=1s
       set material=metal
 "#;
         let project = gauge_lang::parse_document(src, Catalog::builtin())
-            .expect("parse unified audio/tempo doc")
+            .expect("parse audio/warp doc")
             .project;
         let view = timeline_view_for_with_catalog(&project, Catalog::builtin(), Some("main"));
 
-        let tempo = view.sequences[0]
-            .tempo
+        let warp = view.sequences[0]
+            .warp
             .as_ref()
-            .expect("sequence tempo exposed in ViewSequence");
-        assert_eq!(tempo.points.len(), 2);
-        assert!((tempo.points[0].bpm - 124.0).abs() < 1e-9);
-        assert!((tempo.points[1].beat - 4.0).abs() < 1e-9);
-        assert!((tempo.points[1].bpm - 132.0).abs() < 1e-9);
-
-        // Buses are emitted in topological order (drums feeds reverb, so drums precedes reverb).
-        assert_eq!(view.buses.len(), 2);
-        assert_eq!(view.buses[0].id, "drums");
-        assert_eq!(view.buses[0].to.as_deref(), Some("reverb"));
-        assert_eq!(view.buses[1].id, "reverb");
-        assert_eq!(view.buses[1].effects.len(), 1);
-        assert_eq!(view.buses[1].effects[0].fx, "audio.eq3");
+            .expect("sequence warp exposed in ViewSequence");
+        assert_eq!(warp.knots.len(), 2);
 
         assert_eq!(view.tracks.len(), 1);
         let a1 = &view.tracks[0];
         assert!(a1.solo);
-        assert_eq!(a1.bus.as_deref(), Some("drums"));
-        assert_eq!(a1.sends.len(), 1);
-        assert_eq!(a1.sends[0].to, "reverb");
-        assert!(a1.sends[0].pre_fader);
-        assert_eq!(a1.sends[0].level.number_at(0.0), Some(-6.0));
         assert_eq!(
             a1.params.get("gain").and_then(|p| p.number_at(0.0)),
             Some(-3.0)
@@ -621,7 +556,7 @@ sequence main rate=24 size=320x180 audio=48000
         assert_eq!(a1.effects.len(), 1);
         assert_eq!(a1.effects[0].fx, "audio.eq3");
 
-        // JSON round-trip preserves every new field cleanly.
+        // JSON round-trip preserves every field cleanly.
         let encoded = serde_json::to_string(&view).expect("serialize TimelineView");
         let decoded: TimelineView =
             serde_json::from_str(&encoded).expect("deserialize TimelineView");

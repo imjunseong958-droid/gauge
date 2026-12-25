@@ -1061,46 +1061,6 @@ fn a_shot_and_its_title_moved_on_either_side_merge_as_each_side_meant() {
     }
 }
 
-#[test]
-fn merge_preserves_audio_track_bus_assignment() {
-    use gauge_model::{apply, Id, Op, Rate};
-
-    let base_text = concat!(
-        "gauge 1\n",
-        "project name=\"bus_merge\"\n",
-        "media a path=\"a.wav\" rate=24 dur=240f audio=2ch@48000\n",
-        "sequence s1 rate=24 size=1920x1080 audio=48000\n",
-        "  bus music gain=-3\n",
-        "  track A1 audio bus=music\n",
-        "    clip c1 media=a src=0f at=0f dur=24f\n",
-    );
-    let base = gauge_lang::parse_document(base_text, Catalog::builtin())
-        .unwrap()
-        .project;
-    let ours = apply(
-        &base,
-        Catalog::builtin(),
-        &[Op::Move {
-            clip: Id::new("c1").unwrap(),
-            track: None,
-            delta: Rate::FPS_24.time_of(12),
-        }],
-    )
-    .unwrap()
-    .0;
-    let merged = merge_projects(&base, &ours, &base, Catalog::builtin()).expect("merges cleanly");
-    let a1 = merged.project.sequences[0]
-        .tracks
-        .iter()
-        .find(|t| t.id.as_str() == "A1")
-        .expect("A1 present");
-    assert_eq!(
-        a1.bus,
-        Some(Id::new("music").unwrap()),
-        "3-way merge must preserve audio track bus routing"
-    );
-}
-
 /// Three mesh objects of a world, one of them with a parent the world keeps.
 const WORLD: &str = r#"gauge 1
 project name="World"
@@ -1325,28 +1285,7 @@ fn phase4_merge_repairs_audio_exprs_buses_sync_and_world_mic_emitters() {
         merged.text
     );
 
-    // 2. Ours removes bus `B1` while theirs adds a send to `B1`: merge restores `B1`.
-    let base_bus = edit(
-        BASE,
-        &[("  track V1 video\n", "  bus B1 gain=-2\n  track V1 video\n")],
-    );
-    let ours_del_bus = edit(&base_bus, &[("  bus B1 gain=-2\n", "")]);
-    let theirs_send_bus = edit(
-        &base_bus,
-        &[(
-            "  track A1 audio\n",
-            "  track A1 audio\n    send B1 level=-6 pre=true\n",
-        )],
-    );
-    let merged_bus = merge(&base_bus, &ours_del_bus, &theirs_send_bus);
-    assert!(merged_bus.text.contains("  bus B1"), "{}", merged_bus.text);
-    assert!(
-        merged_bus.text.contains("send B1 level=-6 pre=true"),
-        "{}",
-        merged_bus.text
-    );
-
-    // 3. Ours removes clip `c2` while theirs attaches `audio.world_mic emitter="c2"` on A1:
+    // 2. Ours removes clip `c2` while theirs attaches `audio.world_mic emitter="c2"` on A1:
     //    merge restores `c2` (referenced by world_mic) so validation stays clean!
     let ours_del_c2 = edit(BASE, &[(C2, "")]);
     let theirs_mic = edit(

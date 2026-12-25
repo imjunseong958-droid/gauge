@@ -510,7 +510,7 @@ pub fn compile_3d_cavity_modes_with_medium(
         lanczos_lowest_modes(&op, want)
     };
 
-    let alpha_w = wall_absorption.clamp(0.005, 0.95);
+    let alpha_w = wall_absorption.clamp(0.0, 1.0);
     let f_cap = max_freq_hz.max(40.0);
     let (mut omega, mut freqs_hz, mut sigma, mut mode_shapes) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -526,7 +526,7 @@ pub fn compile_3d_cavity_modes_with_medium(
             .enumerate()
             .map(|(ci, &p)| f64::from(op.wall_faces[ci]) * p * p)
             .sum();
-        let sig = (c * alpha_w * wall_e / (4.0 * h)).clamp(0.35, 180.0);
+        let sig = (c * alpha_w * wall_e / (4.0 * h)).clamp(0.05, 400.0);
         omega.push(w);
         freqs_hz.push(f_hz);
         sigma.push(sig);
@@ -552,6 +552,63 @@ pub fn compile_3d_cavity_modes_with_medium(
     })
 }
 
+#[inline]
+fn is_anechoic_material(material: AcousticMaterial) -> bool {
+    material.absorption.iter().all(|&a| a >= 0.985)
+}
+
+fn scale_transfer_for_medium_and_anechoic(
+    tr: &mut AcousticTransfer,
+    speed_of_sound: f64,
+    air_density: f64,
+    anechoic: bool,
+) {
+    let c = if speed_of_sound.is_finite() && speed_of_sound > 1.0 {
+        speed_of_sound
+    } else {
+        SPEED_OF_SOUND_MPS
+    };
+    let rho = if air_density.is_finite() && air_density > 1e-4 {
+        air_density
+    } else {
+        1.225
+    };
+    let delay_scale = SPEED_OF_SOUND_MPS / c;
+    let z_scale = ((rho * c) / (1.225 * SPEED_OF_SOUND_MPS))
+        .sqrt()
+        .clamp(0.25, 4.0);
+    if (delay_scale - 1.0).abs() > 1e-6 {
+        tr.direct.delay_sec *= delay_scale;
+        for er in &mut tr.early_reflections {
+            er.delay_sec *= delay_scale;
+        }
+        tr.late_reverb.rt60_sec *= delay_scale;
+        for rt in &mut tr.late_reverb.rt60_bands {
+            *rt *= delay_scale;
+        }
+        if let Some(ref mut slope) = tr.late_reverb.second_slope {
+            for rt in &mut slope.rt60_bands {
+                *rt *= delay_scale;
+            }
+        }
+    }
+    if (z_scale - 1.0).abs() > 1e-6 {
+        tr.direct.gain *= z_scale;
+        tr.direct.unoccluded_gain *= z_scale;
+        for er in &mut tr.early_reflections {
+            er.gain *= z_scale;
+            for bg in &mut er.band_gains {
+                *bg *= z_scale;
+            }
+        }
+    }
+    if anechoic {
+        tr.early_reflections.clear();
+        tr.diffraction_edges.clear();
+        tr.late_reverb = kerf_geom::acoustics::LateReverbEstimate::default();
+    }
+}
+
 /// Canonical 3-Band Hybrid Room Acoustics engine uniting:
 /// - `< crossover_hz`: 3D volumetric DEC cavity modes (`ModalField`),
 /// - `> crossover_hz`: BVH/ARC early reflections + BTM edge diffraction + GEODE-accelerated
@@ -572,6 +629,7 @@ pub struct HybridRoomAcoustics {
     lr4_hp2: TptButterworth2,
     lf_gain: f64,
     hf_gain: f64,
+    anechoic: bool,
     ear_readout_l: Vec<f64>,
     ear_readout_r: Vec<f64>,
 }
@@ -606,7 +664,7 @@ impl HybridRoomAcoustics {
         (speed_of_sound, air_density): (f64, f64),
     ) -> Result<Self, String> {
         let xo = crossover_hz.clamp(120.0, 600.0);
-        let wall_alpha = material.absorption[0].clamp(0.02, 0.90);
+        let wall_alpha = material.absorption[0].clamp(0.0, 1.0);
         let c_scale = (speed_of_sound / SPEED_OF_SOUND_MPS).clamp(0.25, 8.0);
         let cavity = compile_3d_cavity_modes_with_medium(
             grid,
@@ -627,6 +685,7 @@ impl HybridRoomAcoustics {
         material: AcousticMaterial,
         xo: f64,
     ) -> Result<Self, String> {
+        let anechoic = is_anechoic_material(material);
         let mut lf_net = AtomicNetwork::new(2, 1);
         let modal = cavity.to_modal_field(&[(Port::grounded(1), emitter_pos, 4.5)], listener_pos);
         lf_net.add_modal(modal);
@@ -665,7 +724,7 @@ impl HybridRoomAcoustics {
         // Unified solver: ARC + BTM edge diffraction + GEODE-accelerated CoupledRoomModel PDE!
         let mut arc_transfer = crate::accel::solve_scene_transfer(&scene, &emitter, &listener);
         let sr = f64::from(AUDIO_RATE);
-        if arc_transfer.diffraction_edges.is_empty() && !diff_edges.is_empty() {
+        if !anechoic && arc_transfer.diffraction_edges.is_empty() && !diff_edges.is_empty() {
             arc_transfer.diffraction_edges = kerf_geom::acoustics::solve_btm_diffraction(
                 &diff_edges,
                 emitter_pos,
@@ -675,6 +734,12 @@ impl HybridRoomAcoustics {
                 Some(&bvh),
             );
         }
+        scale_transfer_for_medium_and_anechoic(
+            &mut arc_transfer,
+            cavity.speed_of_sound,
+            cavity.air_density,
+            anechoic,
+        );
         let btm_edges = arc_transfer.diffraction_edges.clone();
         let mut hf_node = AcousticTransferNode::new(SpatialTransferConfig::default());
         hf_node.set_transfer(&arc_transfer);
@@ -693,11 +758,57 @@ impl HybridRoomAcoustics {
             lr4_lp2: TptButterworth2::default(),
             lr4_hp1: TptButterworth2::default(),
             lr4_hp2: TptButterworth2::default(),
-            lf_gain: 0.45,
+            lf_gain: if anechoic { 0.0 } else { 0.45 },
             hf_gain: 1.0,
+            anechoic,
             ear_readout_l,
             ear_readout_r,
         })
+    }
+
+    /// Re-solve Band 2/3 transfer for updated emitter/listener positions in the same room cavity.
+    pub fn update_transfer(
+        &mut self,
+        grid: &VoxelRoomGrid,
+        emitter_pos: [f64; 3],
+        listener_pos: [f64; 3],
+        material: AcousticMaterial,
+        speed_of_sound: f64,
+        air_density: f64,
+    ) {
+        let anechoic = is_anechoic_material(material);
+        let wall_mesh = grid.boundary_wall_mesh();
+        let bvh = TriangleBvh::build(&wall_mesh.positions, &wall_mesh.triangles);
+        let diff_edges = kerf_geom::acoustics::extract_diffracting_edges(
+            &wall_mesh.positions,
+            &wall_mesh.triangles,
+            &wall_mesh.normals,
+        );
+        let mut scene = AcousticScene::new(&bvh, &wall_mesh.normals);
+        scene.default_material = material;
+        if !diff_edges.is_empty() {
+            scene.diffracting_edges = Some(&diff_edges);
+        }
+        let emitter = AcousticEmitter::new("cavity_source", emitter_pos, [0.0; 3]);
+        let listener = AcousticListener::new(Se3::from_translation(listener_pos), [0.0; 3]);
+        let mut tr = crate::accel::solve_scene_transfer(&scene, &emitter, &listener);
+        let sr = f64::from(AUDIO_RATE);
+        if !anechoic && tr.diffraction_edges.is_empty() && !diff_edges.is_empty() {
+            tr.diffraction_edges = kerf_geom::acoustics::solve_btm_diffraction(
+                &diff_edges,
+                emitter_pos,
+                listener_pos,
+                sr,
+                kerf_geom::acoustics::DEFAULT_BTM_TAPS,
+                Some(&bvh),
+            );
+        }
+        scale_transfer_for_medium_and_anechoic(&mut tr, speed_of_sound, air_density, anechoic);
+        self.btm_edges = tr.diffraction_edges.clone();
+        self.hf_node.set_transfer(&tr);
+        self.arc_transfer = tr;
+        self.anechoic = anechoic;
+        self.lf_gain = if anechoic { 0.0 } else { 0.45 };
     }
 
     #[inline]
@@ -712,6 +823,15 @@ impl HybridRoomAcoustics {
     /// Process one 48 kHz dry mono sample through the unified 3-Band Hybrid Room Acoustics engine.
     #[inline]
     pub fn process_sample(&mut self, dry_mono: f64) -> [f32; 2] {
+        if self.anechoic {
+            // Anechoic chamber: broadband direct free-field propagation only (no modal ringing
+            // and no FDN/reflection tail).
+            let [l, r] = self.hf_node.process_sample(dry_mono as f32);
+            return [
+                (f64::from(l) * self.hf_gain) as f32,
+                (f64::from(r) * self.hf_gain) as f32,
+            ];
+        }
         let dt = 1.0 / f64::from(AUDIO_RATE);
         let (low, high) = self.split_lr4(dry_mono);
 
@@ -767,7 +887,8 @@ impl HybridRoomAcoustics {
         grid.origin_m = [-0.5 * sx, -0.5 * sy, -0.5 * sz];
 
         let xo = crossover_hz.clamp(120.0, 600.0);
-        let wall_alpha = material.absorption[0].clamp(0.02, 0.90);
+        let anechoic = is_anechoic_material(material);
+        let wall_alpha = material.absorption[0].clamp(0.0, 1.0);
         let cavity = compile_3d_cavity_modes(&grid, num_cavity_modes, wall_alpha, xo * 1.45)?;
 
         let mut lf_net = AtomicNetwork::new(2, 1);
@@ -790,6 +911,12 @@ impl HybridRoomAcoustics {
         let ear_readout_l = cavity.port_vector_at(ear_l, 1.0);
         let ear_readout_r = cavity.port_vector_at(ear_r, 1.0);
 
+        let mut arc_transfer = arc_transfer;
+        if anechoic {
+            arc_transfer.early_reflections.clear();
+            arc_transfer.diffraction_edges.clear();
+            arc_transfer.late_reverb = kerf_geom::acoustics::LateReverbEstimate::default();
+        }
         let btm_edges = arc_transfer.diffraction_edges.clone();
         let mut hf_node = AcousticTransferNode::new(SpatialTransferConfig::default());
         hf_node.set_transfer(&arc_transfer);
@@ -807,8 +934,9 @@ impl HybridRoomAcoustics {
             lr4_lp2: TptButterworth2::default(),
             lr4_hp1: TptButterworth2::default(),
             lr4_hp2: TptButterworth2::default(),
-            lf_gain: 0.32,
+            lf_gain: if anechoic { 0.0 } else { 0.32 },
             hf_gain: 1.0,
+            anechoic,
             ear_readout_l,
             ear_readout_r,
         })
@@ -902,23 +1030,62 @@ pub struct CoupledAcousticCavity {
     pub material: AcousticMaterial,
     pub crossover_hz: f64,
     pub num_modes: usize,
+    pub default_emitter_pos: [f64; 3],
     pub default_mic_pos: [f64; 3],
     ring_stereo: std::collections::VecDeque<[f32; 2]>,
     total_samples_written: usize,
+    pub last_rms: f64,
 }
 
 impl CoupledAcousticCavity {
     /// Maximum buffered stereo samples retained in the internal ring before oldest frames drop.
     const MAX_RING_SAMPLES: usize = 48_000 * 4;
 
+    /// Resolve an [`AcousticMaterial`] from optional preset name (`material`) and optional uniform
+    /// wall absorption coefficient override (`absorption` in `[0, 1]`).
+    pub fn resolve_material(material: Option<&str>, absorption: Option<f64>) -> AcousticMaterial {
+        let mut mat = material.map_or(AcousticMaterial::CONCRETE, AcousticMaterial::from_name);
+        if let Some(a) = absorption.filter(|v| v.is_finite()) {
+            let a = a.clamp(0.0, 1.0);
+            let trans = if a >= 0.985 {
+                [0.0; 3]
+            } else {
+                mat.transmission.map(|t| t.min(1.0 - a))
+            };
+            mat = AcousticMaterial::new([a, a, a], trans, mat.scattering);
+        }
+        mat
+    }
+
     /// Construct a new [`CoupledAcousticCavity`] carved against `solids` for medium
-    /// `(speed_of_sound, air_density)`.
+    /// `(speed_of_sound, air_density)` using concrete walls.
     pub fn new(
         dims: [usize; 3],
         voxel_size: f64,
         origin: [f64; 3],
         speed_of_sound: f64,
         air_density: f64,
+        solids: &[crate::coupling::DynamicSolid],
+    ) -> Result<Self, String> {
+        Self::new_with_material(
+            dims,
+            voxel_size,
+            origin,
+            speed_of_sound,
+            air_density,
+            AcousticMaterial::CONCRETE,
+            solids,
+        )
+    }
+
+    /// Construct a new [`CoupledAcousticCavity`] with explicit wall [`AcousticMaterial`].
+    pub fn new_with_material(
+        dims: [usize; 3],
+        voxel_size: f64,
+        origin: [f64; 3],
+        speed_of_sound: f64,
+        air_density: f64,
+        material: AcousticMaterial,
         solids: &[crate::coupling::DynamicSolid],
     ) -> Result<Self, String> {
         let c = if speed_of_sound.is_finite() && speed_of_sound > 1.0 {
@@ -943,10 +1110,9 @@ impl CoupledAcousticCavity {
             origin[1] + 0.50 * ext[1],
             origin[2] + 0.65 * ext[2],
         ];
-        let material = AcousticMaterial::CONCRETE;
         let crossover_hz = 280.0;
         let num_modes = 16;
-        let wall_alpha = material.absorption[0].clamp(0.02, 0.90);
+        let wall_alpha = material.absorption[0].clamp(0.0, 1.0);
         let c_scale = (c / SPEED_OF_SOUND_MPS).clamp(0.25, 8.0);
         let max_freq_hz = (crossover_hz * 1.45 * c_scale).max(400.0);
         let modal_data =
@@ -969,10 +1135,40 @@ impl CoupledAcousticCavity {
             material,
             crossover_hz,
             num_modes,
+            default_emitter_pos: emitter_pos,
             default_mic_pos,
             ring_stereo: std::collections::VecDeque::new(),
             total_samples_written: 0,
+            last_rms: 0.0,
         })
+    }
+
+    /// Update dynamic emitter/microphone transfer geometry when either moves significantly.
+    pub fn set_emitter_and_mic(&mut self, emitter_pos: [f64; 3], mic_pos: [f64; 3]) {
+        let moved = |a: [f64; 3], b: [f64; 3]| {
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt() > 0.05
+        };
+        if !moved(emitter_pos, self.default_emitter_pos) && !moved(mic_pos, self.default_mic_pos) {
+            return;
+        }
+        self.default_emitter_pos = emitter_pos;
+        self.default_mic_pos = mic_pos;
+        let ear_l = [mic_pos[0] - 0.09, mic_pos[1], mic_pos[2]];
+        let ear_r = [mic_pos[0] + 0.09, mic_pos[1], mic_pos[2]];
+        let rl = self.modal_data.port_vector_at(ear_l, 1.0);
+        let rr = self.modal_data.port_vector_at(ear_r, 1.0);
+        if rl.len() == self.room.ear_readout_l.len() {
+            self.room.ear_readout_l = rl;
+            self.room.ear_readout_r = rr;
+        }
+        self.room.update_transfer(
+            &self.grid,
+            emitter_pos,
+            mic_pos,
+            self.material,
+            self.speed_of_sound,
+            self.air_density,
+        );
     }
 
     /// Re-carve the voxel air mask against updated solid poses, recompiling modes only when the
@@ -990,7 +1186,7 @@ impl CoupledAcousticCavity {
         if new_grid.air == self.grid.air {
             return Ok(false);
         }
-        let wall_alpha = self.material.absorption[0].clamp(0.02, 0.90);
+        let wall_alpha = self.material.absorption[0].clamp(0.0, 1.0);
         let c_scale = (self.speed_of_sound / SPEED_OF_SOUND_MPS).clamp(0.25, 8.0);
         let max_freq_hz = (self.crossover_hz * 1.45 * c_scale).max(400.0);
         let modal_data = compile_3d_cavity_modes_with_medium(
@@ -1001,16 +1197,10 @@ impl CoupledAcousticCavity {
             self.speed_of_sound,
             self.air_density,
         )?;
-        let ext = new_grid.extents_m();
-        let emitter_pos = [
-            new_grid.origin_m[0] + 0.35 * ext[0],
-            new_grid.origin_m[1] + 0.50 * ext[1],
-            new_grid.origin_m[2] + 0.35 * ext[2],
-        ];
         let mut room = HybridRoomAcoustics::from_compiled_cavity(
             &new_grid,
             &modal_data,
-            emitter_pos,
+            self.default_emitter_pos,
             self.default_mic_pos,
             self.material,
             self.crossover_hz,
@@ -1118,14 +1308,24 @@ impl CoupledAcousticCavity {
         {
             vec_slot.copy_from_slice(&combined_port);
         }
+        let mut sq_sum = 0.0f64;
+        let mut count = 0usize;
         for s in superposed {
             let lr = self.room.process_sample(s);
+            let m = 0.5 * (f64::from(lr[0]) + f64::from(lr[1]));
+            sq_sum += m * m;
+            count += 1;
             if self.ring_stereo.len() >= Self::MAX_RING_SAMPLES {
                 let _ = self.ring_stereo.pop_front();
             }
             self.ring_stereo.push_back(lr);
             self.total_samples_written = self.total_samples_written.saturating_add(1);
         }
+        self.last_rms = if count > 0 {
+            (sq_sum / count as f64).sqrt()
+        } else {
+            0.0
+        };
     }
 
     /// Read `num_samples` stereo frames (`2 * num_samples` interleaved `f32`) at virtual microphone
@@ -1336,5 +1536,70 @@ mod tests {
             "removing solid must recompile cavity mask"
         );
         assert_eq!(carved.air_cell_count(), empty.air_cell_count());
+    }
+
+    #[test]
+    fn anechoic_cavity_suppresses_reverb_tail_and_medium_scales_delay() {
+        let dims = [5, 4, 5];
+        let origin = [-1.25, 0.0, -1.25];
+        let concrete_mat = CoupledAcousticCavity::resolve_material(Some("concrete"), None);
+        let anechoic_mat = CoupledAcousticCavity::resolve_material(Some("anechoic"), Some(1.0));
+        let mut live = CoupledAcousticCavity::new_with_material(
+            dims,
+            0.5,
+            origin,
+            343.0,
+            1.225,
+            concrete_mat,
+            &[],
+        )
+        .expect("concrete cavity");
+        let mut anechoic = CoupledAcousticCavity::new_with_material(
+            dims,
+            0.5,
+            origin,
+            343.0,
+            1.225,
+            anechoic_mat,
+            &[],
+        )
+        .expect("anechoic cavity");
+        assert!(anechoic.room.arc_transfer.early_reflections.is_empty());
+        assert_eq!(anechoic.room.arc_transfer.late_reverb.wet_gain, 0.0);
+
+        let mut impulse = vec![0.0f32; 256];
+        impulse[0] = 1.0;
+        live.excite_at([-0.4, 0.8, -0.4], &impulse);
+        anechoic.excite_at([-0.4, 0.8, -0.4], &impulse);
+        let live_tail = live.render_at_mic([0.4, 0.8, 0.4], 4096);
+        let anech_tail = anechoic.render_at_mic([0.4, 0.8, 0.4], 4096);
+        let tail_rms = |buf: &[f32]| -> f64 {
+            let tail = &buf[buf.len() / 2..];
+            (tail.iter().map(|&x| f64::from(x * x)).sum::<f64>() / tail.len().max(1) as f64).sqrt()
+        };
+        assert!(
+            tail_rms(&anech_tail) < 1e-4 && tail_rms(&live_tail) > 10.0 * tail_rms(&anech_tail),
+            "anechoic cavity must suppress late modal/FDN tail: live={} anechoic={}",
+            tail_rms(&live_tail),
+            tail_rms(&anech_tail)
+        );
+
+        let fast = CoupledAcousticCavity::new_with_material(
+            dims,
+            0.5,
+            origin,
+            686.0,
+            0.178,
+            concrete_mat,
+            &[],
+        )
+        .expect("fast medium cavity");
+        assert!(
+            (fast.room.arc_transfer.direct.delay_sec * 2.0
+                - live.room.arc_transfer.direct.delay_sec)
+                .abs()
+                < 1e-6,
+            "Band 2/3 direct propagation delay must scale inversely with speed_of_sound"
+        );
     }
 }

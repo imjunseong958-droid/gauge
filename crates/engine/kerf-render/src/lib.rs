@@ -866,7 +866,7 @@ pub fn renderable_with_catalog(
         .map_err(|error| ComposeError::Invalid(error.to_string()))?;
     plan.drawable()?;
     // The sound is judged by what mixes it.
-    plan.sound().map_err(|error| unmixable(error.clone()))?;
+    plan.sound().map_err(unmixable)?;
     Ok(())
 }
 
@@ -907,7 +907,7 @@ pub fn renderable_in_dir(
     let plan = CompiledWorldsheet::compile_cached_in_dir(project, catalog, sequence, base_dir)
         .map_err(|error| ComposeError::Invalid(error.to_string()))?;
     plan.drawable()?;
-    plan.sound().map_err(|error| unmixable(error.clone()))?;
+    plan.sound().map_err(unmixable)?;
     Ok(())
 }
 
@@ -1151,11 +1151,11 @@ pub fn mix_sound_in_dir(
                 kerf_compose::SpacetimeWindow::new(Time::ZERO, to),
                 kerf_audio::RATE as i64,
             )
-            .map_err(|error| unmixable(error.clone()))?;
+            .map_err(unmixable)?;
         crate::mixed::write(&pruned, &decodes, from, frames, file.path(), cancellation)?;
     } else {
-        let program = plan.sound().map_err(|error| unmixable(error.clone()))?;
-        crate::mixed::write(program, &decodes, from, frames, file.path(), cancellation)?;
+        let program = plan.sound().map_err(unmixable)?;
+        crate::mixed::write(&program, &decodes, from, frames, file.path(), cancellation)?;
     }
     Ok((file, duration))
 }
@@ -1200,12 +1200,12 @@ pub fn program_sound_in_dir(
     cancellation: &CancellationToken,
 ) -> Result<ProgramSound> {
     let plan = plan_to_mix(project, catalog, sequence, base_dir)?;
-    let program = plan.sound().map_err(|error| unmixable(error.clone()))?;
+    let program = plan.sound().map_err(unmixable)?;
     let (duration, _) = picture_span(&plan, None)?;
     let frames = kerf_audio::sample_of(duration).max(0) as u64;
     let (scratch, decodes) = decodes_for(&CacheFolder::Default, false, cancellation);
     let file = sound_scratch(scratch.as_deref())?;
-    let name = crate::mixed::name(program, 0, frames, &[]).map_err(EngineError::msg)?;
+    let name = crate::mixed::name(&program, 0, frames, &[]).map_err(EngineError::msg)?;
     let mut key = crate::kept_sound::raw_input();
     let mut input = key.clone();
     input.push(file.path().to_string_lossy().into_owned());
@@ -1377,10 +1377,7 @@ fn composited_render(
     // The mixer's sound is read as a file; the picture comes from stdin.
     let mut whole = None;
     let (mut args, duration, own_rate) = if opts.sound {
-        let program = plan
-            .sound()
-            .map_err(|error| unmixable(error.clone()))?
-            .clone();
+        let program = plan.sound().map_err(unmixable)?;
         let (duration, rate) = picture_span(plan, range)?;
         let from = range.map_or(0, |(from, _)| kerf_audio::sample_of(from));
         let (scratch, decodes) = decodes_for(&opts.section_cache, true, cancellation);

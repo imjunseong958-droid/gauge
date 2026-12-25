@@ -730,8 +730,100 @@ pub(super) fn build_sim_holdout(
     })
 }
 
+/// Frame-scoped camera optics & directional light overrides driven by `ControlAnnotation` ports.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EnvAnnotationOverrides {
+    pub camera_fov_y_deg: Vec<Option<f64>>,
+    pub camera_exposure_ev: Vec<Option<f64>>,
+    pub camera_aperture_fstop: Vec<Option<f64>>,
+    pub light_dir: Option<[f64; 3]>,
+    pub light_color: Option<[f64; 3]>,
+    pub light_intensity: Option<f64>,
+}
+
+impl EnvAnnotationOverrides {
+    pub(crate) fn reset_for_frame(&mut self, n_cams: usize) {
+        self.camera_fov_y_deg.resize(n_cams, None);
+        self.camera_fov_y_deg.fill(None);
+        self.camera_exposure_ev.resize(n_cams, None);
+        self.camera_exposure_ev.fill(None);
+        self.camera_aperture_fstop.resize(n_cams, None);
+        self.camera_aperture_fstop.fill(None);
+        self.light_dir = None;
+        self.light_color = None;
+        self.light_intensity = None;
+    }
+
+    #[inline]
+    pub(crate) fn camera_fov(&self, ci: usize, base_fov: f64) -> f64 {
+        self.camera_fov_y_deg
+            .get(ci)
+            .copied()
+            .flatten()
+            .filter(|v| v.is_finite() && *v > 1.0 && *v < 175.0)
+            .unwrap_or(base_fov)
+    }
+
+    #[inline]
+    pub(crate) fn camera_exposure_gain(&self, ci: usize) -> f32 {
+        let ev = self
+            .camera_exposure_ev
+            .get(ci)
+            .copied()
+            .flatten()
+            .filter(|v| v.is_finite());
+        let ap = self
+            .camera_aperture_fstop
+            .get(ci)
+            .copied()
+            .flatten()
+            .filter(|v| v.is_finite() && *v > 0.1);
+        let ev_gain = ev.map_or(1.0, |e| 2.0_f64.powf(e.clamp(-12.0, 12.0)));
+        // Relative to nominal f/2.8 reference aperture: luminance ~ (2.8 / N)^2.
+        let ap_gain = ap.map_or(1.0, |f| (2.8 / f.clamp(0.5, 64.0)).powi(2));
+        (ev_gain * ap_gain).clamp(1e-4, 1e4) as f32
+    }
+
+    pub(crate) fn apply_camera_exposure(&self, ci: usize, frame: &mut CameraAovFrame) {
+        let gain = self.camera_exposure_gain(ci);
+        if (gain - 1.0).abs() <= 1e-6 {
+            return;
+        }
+        for c in &mut frame.rgb {
+            *c = (*c * gain).max(0.0);
+        }
+        if let Some(ref mut d) = frame.direct_rgb {
+            for c in d {
+                *c = (*c * gain).max(0.0);
+            }
+        }
+        if let Some(ref mut v) = frame.indirect_diffuse {
+            for c in v {
+                *c = (*c * gain).max(0.0);
+            }
+        }
+        if let Some(ref mut v) = frame.indirect_specular {
+            for c in v {
+                *c = (*c * gain).max(0.0);
+            }
+        }
+        if let Some(ref mut v) = frame.volume_radiance {
+            for c in v {
+                *c = (*c * gain).max(0.0);
+            }
+        }
+        if let Some(ref mut v) = frame.sss_radiance {
+            for c in v {
+                *c = (*c * gain).max(0.0);
+            }
+        }
+    }
+}
+
 /// Apply Flicks-indexed [`ControlAnnotation`] streams targeting `Articulation` actuators
-/// (`joint_torque`, `joint_target`, `action`) and `Camera`/`AcousticMic`/`Lidar`/`Imu` (`se3_pose`).
+/// (`joint_torque`, `joint_target`, `action`), `Camera` (`se3_pose`, `fov`, `exposure`,
+/// `aperture`), `Light` (`light`, `light_dir`, `light_intensity`, `light_color`), and
+/// `AcousticMic`/`Lidar`/`Imu` (`se3_pose`).
 pub(super) fn apply_annotation_controls(
     env: &mut super::SimEnv,
     frame_start_flicks: i64,
@@ -739,9 +831,10 @@ pub(super) fn apply_annotation_controls(
 ) {
     use kerf_sim::port_hamiltonian::{evaluate_annotation_at_flicks, EvaluatedAnnotation};
 
-    env.camera_pose_overrides
-        .resize(env.spec.cameras.len(), None);
+    let n_cams = env.spec.cameras.len();
+    env.camera_pose_overrides.resize(n_cams, None);
     env.camera_pose_overrides.fill(None);
+    env.annotation_overrides.reset_for_frame(n_cams);
     if let Some(ref mut rig) = env.sensor_rig {
         rig.sensor_pose_overrides.clear();
     }
@@ -768,7 +861,111 @@ pub(super) fn apply_annotation_controls(
             } else if let Some(ref mut rig) = env.sensor_rig {
                 rig.sensor_pose_overrides.insert(ann.domain.clone(), pose);
             }
+        } else if let Some(ci) = env.spec.cameras.iter().position(|c| c.name == ann.domain) {
+            match ann.port.as_str() {
+                "fov" | "fov_y" | "fov_y_deg" => {
+                    let v = ev.as_scalar();
+                    if v.is_finite() && v > 1.0 && v < 175.0 {
+                        env.annotation_overrides.camera_fov_y_deg[ci] = Some(v);
+                    }
+                }
+                "exposure" | "exposure_ev" | "ev" => {
+                    let v = ev.as_scalar();
+                    if v.is_finite() {
+                        env.annotation_overrides.camera_exposure_ev[ci] = Some(v);
+                    }
+                }
+                "aperture" | "f_stop" | "fstop" => {
+                    let v = ev.as_scalar();
+                    if v.is_finite() && v > 0.1 {
+                        env.annotation_overrides.camera_aperture_fstop[ci] = Some(v);
+                    }
+                }
+                "optics" | "camera" => {
+                    if let Some(v) = ev
+                        .get_field("fov", usize::MAX)
+                        .or_else(|| ev.get_field("fov_y_deg", usize::MAX))
+                        .filter(|v| v.is_finite() && *v > 1.0 && *v < 175.0)
+                    {
+                        env.annotation_overrides.camera_fov_y_deg[ci] = Some(v);
+                    }
+                    if let Some(v) = ev
+                        .get_field("exposure", usize::MAX)
+                        .or_else(|| ev.get_field("ev", usize::MAX))
+                        .filter(|v| v.is_finite())
+                    {
+                        env.annotation_overrides.camera_exposure_ev[ci] = Some(v);
+                    }
+                    if let Some(v) = ev
+                        .get_field("aperture", usize::MAX)
+                        .or_else(|| ev.get_field("f_stop", usize::MAX))
+                        .filter(|v| v.is_finite() && *v > 0.1)
+                    {
+                        env.annotation_overrides.camera_aperture_fstop[ci] = Some(v);
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            apply_light_annotation(&mut env.annotation_overrides, &ann.domain, &ann.port, &ev);
         }
+    }
+}
+
+fn apply_light_annotation(
+    ov: &mut EnvAnnotationOverrides,
+    domain: &str,
+    port: &str,
+    ev: &kerf_sim::port_hamiltonian::EvaluatedAnnotation,
+) {
+    let is_light_domain = matches!(
+        domain.to_ascii_lowercase().as_str(),
+        "light" | "key_light" | "sun" | "world" | "env"
+    ) || port.starts_with("light");
+    if !is_light_domain {
+        return;
+    }
+    match port {
+        "light_intensity" | "intensity" => {
+            let v = ev.as_scalar();
+            if v.is_finite() && v >= 0.0 {
+                ov.light_intensity = Some(v);
+            }
+        }
+        "light_dir" | "direction" => {
+            let v = ev.to_vec();
+            if v.len() >= 3 && v[..3].iter().all(|x| x.is_finite()) {
+                ov.light_dir = Some(super::normalize_or([v[0], v[1], v[2]], [0.45, 0.82, 0.35]));
+            }
+        }
+        "light_color" | "color" => {
+            let v = ev.to_vec();
+            if v.len() >= 3 && v[..3].iter().all(|x| x.is_finite() && *x >= 0.0) {
+                ov.light_color = Some([v[0], v[1], v[2]]);
+            }
+        }
+        "light" => {
+            let f = |k| ev.get_field(k, usize::MAX).filter(|v| v.is_finite());
+            if let Some(v) = f("intensity").filter(|v| *v >= 0.0) {
+                ov.light_intensity = Some(v);
+            } else if let kerf_sim::port_hamiltonian::EvaluatedAnnotation::Scalar(v) = *ev
+                && v.is_finite()
+                && v >= 0.0
+            {
+                ov.light_intensity = Some(v);
+            }
+            if let (Some(dx), Some(dy), Some(dz)) = (
+                f("dx").or_else(|| f("x")),
+                f("dy").or_else(|| f("y")),
+                f("dz").or_else(|| f("z")),
+            ) {
+                ov.light_dir = Some(super::normalize_or([dx, dy, dz], [0.45, 0.82, 0.35]));
+            }
+            if let (Some(r), Some(g), Some(b)) = (f("r"), f("g"), f("b")) {
+                ov.light_color = Some([r.max(0.0), g.max(0.0), b.max(0.0)]);
+            }
+        }
+        _ => {}
     }
 }
 

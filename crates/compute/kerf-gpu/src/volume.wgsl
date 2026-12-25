@@ -343,6 +343,10 @@ fn raymarch_sparse_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let idx = gid.y * w + gid.x;
     let shade_mode = u.flags.y;
+    var opaque_d = DEPTH_INF;
+    if u.flags.w != 0u {
+        opaque_d = out_depth[idx];
+    }
     out_rgba[idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     out_depth[idx] = DEPTH_INF;
     if shade_mode == 3u {
@@ -374,6 +378,11 @@ fn raymarch_sparse_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dir_vol = dir_vol_raw / vol_units_per_world_unit;
     let eye_vol = u.eye_vol_near.xyz;
     let t_min_vol = (u.eye_vol_near.w / ahead_per_world_unit) * vol_units_per_world_unit;
+    let t_max_vol = select(
+        DEPTH_INF,
+        (opaque_d / ahead_per_world_unit) * vol_units_per_world_unit,
+        opaque_d < 1e29 && opaque_d > 0.0,
+    );
 
     let vox = u.rho_origin_vox.w;
     let bmin = u.rho_origin_vox.xyz;
@@ -384,7 +393,7 @@ fn raymarch_sparse_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let t_start = max(hit.x, t_min_vol) + 1e-5;
-    let t_end = hit.y;
+    let t_end = min(hit.y, t_max_vol);
     if t_end <= t_start {
         return;
     }

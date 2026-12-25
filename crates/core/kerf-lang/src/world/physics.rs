@@ -6,8 +6,8 @@ use kerf_model::world::physics::{GeoGraphSpec, Quat, Se3};
 use kerf_model::world::{
     AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ColliderDecl, ControlAnnotation,
     DiracCouplingKind, DiracPortDecl, EmitterDecl, EmitterKind, FluidAdvectionDecl,
-    FluidTurbulenceDecl, MpmIntegratorDecl, MpmMaterialDecl, PhysicsDomainSpec as D, PhysicsSystem,
-    SensorDecl, SensorKind,
+    FluidMultiphaseDecl, FluidTurbulenceDecl, MpmIntegratorDecl, MpmMaterialDecl,
+    PhysicsDomainSpec as D, PhysicsSystem, SensorDecl, SensorKind,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -231,6 +231,7 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
                 use_mgpcg,
                 density_dissipation,
                 temperature_cooling,
+                multiphase,
             } => {
                 let _ = write!(
                     out,
@@ -261,6 +262,9 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
                 }
                 if let Some(c) = temperature_cooling {
                     let _ = write!(out, " cooling={}", number(*c));
+                }
+                if let Some(mp) = multiphase {
+                    let _ = write!(out, " multiphase={}", quote(&mp.format_spec()));
                 }
                 if let Some(fw) = field_wrangle {
                     let _ = write!(out, " wrangle={}", quote(fw));
@@ -329,8 +333,10 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
                 origin,
                 speed_of_sound,
                 air_density,
+                absorption,
+                material,
             } => {
-                let _ = writeln!(
+                let _ = write!(
                     out,
                     "{p2}cavity {} dims={},{},{} voxel={} origin={} c={} rho={}",
                     name(id),
@@ -342,6 +348,13 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
                     number(*speed_of_sound),
                     number(*air_density)
                 );
+                if let Some(a) = absorption {
+                    let _ = write!(out, " absorption={}", number(*a));
+                }
+                if let Some(m) = material {
+                    let _ = write!(out, " material={}", name(m));
+                }
+                out.push('\n');
             }
             D::ChipCochainField {
                 id,
@@ -653,6 +666,10 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
             let use_mgpcg = f.take_text("mgpcg")?.is_none_or(|s| s != "false");
             let density_dissipation = f.take_with("dissipation", read_number)?;
             let temperature_cooling = f.take_with("cooling", read_number)?;
+            let multiphase = match f.take_text("multiphase")? {
+                Some(s) => Some(FluidMultiphaseDecl::parse_spec(s).map_err(|e| line.error(1, e))?),
+                None => None,
+            };
             let field_wrangle = f.take_text("wrangle")?.map(str::to_owned);
             f.finish(2)?;
             phys.domains.push(D::Fluid {
@@ -669,6 +686,7 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
                 use_mgpcg,
                 density_dissipation,
                 temperature_cooling,
+                multiphase,
             });
         }
         "articulation" => {
@@ -728,6 +746,8 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
             let origin = f.take_with("origin", places::<3>)?.unwrap_or([0.0; 3]);
             let speed_of_sound = f.take_with("c", read_number)?.unwrap_or(343.0);
             let air_density = f.take_with("rho", read_number)?.unwrap_or(1.225);
+            let absorption = f.take_with("absorption", read_number)?;
+            let material = f.take_text("material")?.map(str::to_owned);
             f.finish(2)?;
             phys.domains.push(D::AcousticCavity {
                 id,
@@ -736,6 +756,8 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
                 origin,
                 speed_of_sound,
                 air_density,
+                absorption,
+                material,
             });
         }
         "chip" => {

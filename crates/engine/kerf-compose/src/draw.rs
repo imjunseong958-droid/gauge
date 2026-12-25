@@ -247,7 +247,8 @@ impl Planned {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             events.extend(cache.foley_events_up_to(world_duration));
-        } else if let Some(phys_arc) = plan.physics.as_ref() {
+        }
+        if let Some(phys_arc) = plan.physics.as_ref() {
             let mut phys = phys_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -260,7 +261,9 @@ impl Planned {
                 &mut phys,
                 world_duration,
             ));
-        } else if let Some(world) = self.world_spec_of(plan) {
+        } else if plan.env_cache.is_none()
+            && let Some(world) = self.world_spec_of(plan)
+        {
             events.extend(three_d::physics::extract_sequence_foley_events(
                 &world,
                 world_duration,
@@ -282,6 +285,7 @@ impl Planned {
         seq_id: &str,
         obs_duration: Time,
         warp_override: Option<&kerf_model::TimeWarp>,
+        include_foley_only: bool,
     ) -> Option<Arc<Vec<f32>>> {
         let plan = self.sequence_plan(seq_id)?;
         let env_arc = plan.env_cache.as_ref()?;
@@ -289,7 +293,7 @@ impl Planned {
         let mut cache = env_arc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.render_world_audio_up_to(obs_duration, effective_warp)
+        cache.render_world_audio_up_to(obs_duration, effective_warp, include_foley_only)
     }
 
     /// Snapshot the top sequence's unified 6-buffer OpenCL/GPU-ready [`kerf_sim::WorldArena`]
@@ -470,8 +474,11 @@ impl Planned {
             Some(h) => h,
             None => {
                 let heard = worldsheet.heard();
-                silent_to_effects(worldsheet.sequence(), heard.map(|(_, left)| left));
-                heard.ok().map(|(program, _)| program.clone())
+                silent_to_effects(
+                    worldsheet.sequence(),
+                    heard.as_ref().map(|(_, left)| left.as_slice()),
+                );
+                heard.ok().map(|(program, _)| program)
             }
         };
         for (idx, plan) in sequences.iter_mut().enumerate() {

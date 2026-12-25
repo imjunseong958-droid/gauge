@@ -1164,6 +1164,68 @@ impl CochainFieldSolver {
         }
     }
 
+    /// Current per-edge thermal conductivity $k_e$ ($\text{W/(m}\cdot\text{K)}$) extracted from
+    /// the DEC Hodge star $\star_1^{\text{th}}$.
+    pub fn thermal_conductivity_edges(&self) -> Vec<f64> {
+        self.hs_therm_star1
+            .iter()
+            .zip(&self.hodge.star1)
+            .map(|(&ks, &s)| {
+                if s.abs() > 1e-18 {
+                    (ks / s).max(1e-9)
+                } else {
+                    self.config.thermal_conductivity_w_mk
+                }
+            })
+            .collect()
+    }
+
+    /// Per-node convective Robin boundary coefficient $h_i$ ($\text{W/K}$).
+    pub fn robin_h_nodal(&self) -> &[f64] {
+        &self.h_conv_nodal
+    }
+
+    /// Apply a Real2Sim Dual Woodbury source posterior `(u_hat, q_hat)` directly into this live
+    /// [`CochainFieldSolver`]'s temperature field and persistent external heat flux.
+    pub fn apply_real2sim_source_posterior(&mut self, u_hat: &[f64], q_hat: &[f64]) {
+        let mut peak_t = self.config.ambient_temp_k;
+        if let AtomStorage::ThermalReservoir { temperature_k, .. } = &mut self.thermal_reservoir {
+            for (i, (dst, &u)) in temperature_k.iter_mut().zip(u_hat).enumerate() {
+                if u.is_finite() {
+                    let clamped = u.clamp(1.0, 5000.0);
+                    *dst = clamped;
+                    peak_t = peak_t.max(clamped);
+                    if i < self.carrier_density_m3.len() {
+                        self.carrier_density_m3[i] = intrinsic_carrier_density(clamped);
+                    }
+                }
+            }
+        }
+        for (dst, &q) in self.external_heat_flux_w.iter_mut().zip(q_hat) {
+            if q.is_finite() {
+                *dst = q;
+            }
+        }
+        self.last_metrics.peak_temp_k = peak_t;
+    }
+
+    /// Apply a Real2Sim IFT material conductivity posterior `(k_edge_hat, u_hat)` directly into
+    /// this live [`CochainFieldSolver`]'s thermal Hodge star $\star_1^{\text{th}}$ and state.
+    pub fn apply_real2sim_conductivity_posterior(&mut self, k_edge_hat: &[f64], u_hat: &[f64]) {
+        for ((dst, &s1), &k_hat) in self
+            .hs_therm_star1
+            .iter_mut()
+            .zip(&self.hodge.star1)
+            .zip(k_edge_hat)
+        {
+            if k_hat.is_finite() && k_hat > 0.0 {
+                *dst = s1 * k_hat;
+            }
+        }
+        self.thermal_cache = AmortizedDeflationCache::default();
+        self.apply_real2sim_source_posterior(u_hat, &[]);
+    }
+
     /// Total stored physical energy (Thermal + Electromagnetic $E_1$/$B_2$ cochain fields) in Joules.
     pub fn energy(&self) -> f64 {
         self.thermal_reservoir.energy() + self.e_1.hodge_energy() + self.b_2.hodge_energy()

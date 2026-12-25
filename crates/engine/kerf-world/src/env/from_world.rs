@@ -34,8 +34,8 @@ use crate::geo_graph::GeoGraphSpec;
 use crate::sensors_foley::{deserialize_annotations, AcousticMicSpec};
 use crate::sim_graph::{
     deserialize_clock_strata, deserialize_dirac_ports, seed_capsule_mesh, seed_cup_mesh,
-    substep_flicks, Continua, FluidAdvectionSpec, FluidEmitterSpec, FluidTurbulenceSpec,
-    MpmIntegratorSpec, MpmMaterialSpec,
+    substep_flicks, Continua, FluidAdvectionSpec, FluidEmitterSpec, FluidMultiphaseSpec,
+    FluidTurbulenceSpec, MpmIntegratorSpec, MpmMaterialSpec,
 };
 
 pub(super) fn summarize_multiphysics(
@@ -1166,6 +1166,7 @@ impl EnvSpec {
                         use_mgpcg,
                         density_dissipation,
                         temperature_cooling,
+                        multiphase,
                     } => {
                         let orig = lift_pt(*origin);
                         fluids.push(NamedDomain::new(
@@ -1183,6 +1184,12 @@ impl EnvSpec {
                                 use_mgpcg: *use_mgpcg,
                                 density_dissipation: density_dissipation.map(|d| d as f32),
                                 temperature_cooling: temperature_cooling.map(|c| c as f32),
+                                multiphase: multiphase.map(|mp| FluidMultiphaseSpec {
+                                    rho_heavy: mp.rho_heavy as f32,
+                                    rho_light: mp.rho_light as f32,
+                                    surface_tension_sigma: mp.surface_tension_sigma as f32,
+                                    interface_y: lift_pt([0.0, mp.interface_y, 0.0])[1] as f32,
+                                }),
                                 field_wrangle: fw.clone(),
                             },
                         ));
@@ -1298,6 +1305,8 @@ impl EnvSpec {
                         origin,
                         speed_of_sound,
                         air_density,
+                        absorption,
+                        material,
                     } => {
                         record_foley = true;
                         acoustic_cavities.push(NamedDomain::new(
@@ -1308,6 +1317,8 @@ impl EnvSpec {
                                 origin: lift_pt(*origin),
                                 speed_of_sound: *speed_of_sound,
                                 air_density: *air_density,
+                                absorption: *absorption,
+                                material: material.clone(),
                             },
                         ));
                     }
@@ -1671,16 +1682,6 @@ impl SimEnv {
     pub fn arena_snapshot(&self) -> kerf_sim::WorldArena {
         sync_env_arena_snapshot(self)
     }
-
-    /// Effective directional light direction (after any domain randomization draw).
-    pub fn active_light_dir(&self) -> [f64; 3] {
-        self.light_dir
-    }
-
-    /// Effective directional light intensity scale (after any domain randomization draw).
-    pub fn active_light_intensity(&self) -> f64 {
-        self.light_intensity
-    }
 }
 
 #[cfg(test)]
@@ -1771,6 +1772,7 @@ mod tests {
                     use_mgpcg: true,
                     density_dissipation: None,
                     temperature_cooling: None,
+                    multiphase: None,
                 },
                 PhysicsDomainSpec::Cloth {
                     id: "flag".to_owned(),
@@ -1801,6 +1803,8 @@ mod tests {
                     origin: [-1.0, 0.0, -1.0],
                     speed_of_sound: 343.0,
                     air_density: 1.225,
+                    absorption: None,
+                    material: None,
                 },
             ],
             ports: vec![DiracPortDecl {
@@ -2004,6 +2008,7 @@ mod tests {
                     use_mgpcg: true,
                     density_dissipation: Some(0.02),
                     temperature_cooling: Some(0.25),
+                    multiphase: None,
                 },
                 PhysicsDomainSpec::Fluid {
                     id: "fluid_b".to_owned(),
@@ -2019,6 +2024,7 @@ mod tests {
                     use_mgpcg: true,
                     density_dissipation: None,
                     temperature_cooling: None,
+                    multiphase: None,
                 },
                 // 5. Two Cloths (one IPC, one variational)
                 PhysicsDomainSpec::Cloth {
@@ -2699,6 +2705,7 @@ mod tests {
                     use_mgpcg: true,
                     density_dissipation: None,
                     temperature_cooling: None,
+                    multiphase: None,
                 },
                 PhysicsDomainSpec::TetFem {
                     id: "heatsink".to_owned(),
@@ -2736,6 +2743,8 @@ mod tests {
                     origin: [-1.125, 0.0, -1.125],
                     speed_of_sound: 686.0,
                     air_density: 0.25,
+                    absorption: None,
+                    material: None,
                 },
             ],
             ports: vec![
@@ -2974,6 +2983,8 @@ mod tests {
                     origin: [-1.125, 0.0, -1.125],
                     speed_of_sound: 343.0,
                     air_density: 1.225,
+                    absorption: None,
+                    material: None,
                 },
             ],
             ports: vec![DiracPortDecl {
@@ -3101,6 +3112,8 @@ mod tests {
                     origin: [-1.125, 0.0, -1.125],
                     speed_of_sound: 343.0,
                     air_density: 1.225,
+                    absorption: None,
+                    material: None,
                 },
             ],
             ports: vec![DiracPortDecl {

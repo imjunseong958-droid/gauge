@@ -58,7 +58,8 @@ pub(crate) use coupled::{
 pub use coupled::{
     seed_capsule_mesh, seed_cup_mesh, CoupledAcousticBodySpec, CoupledAcousticCavitySpec,
     CoupledChipSpec, CoupledCircuitSpec, CoupledClothSpec, CoupledFractureSpec, CoupledRodSpec,
-    CoupledTetFemSpec, FluidAdvectionSpec, FluidTurbulenceSpec, LoopConstraintSpec, TetFemSpec,
+    CoupledTetFemSpec, FluidAdvectionSpec, FluidMultiphaseSpec, FluidTurbulenceSpec,
+    LoopConstraintSpec, TetFemSpec,
 };
 
 /// The flicks one of a frame's `substeps` takes at `fps`: the whole number of them nearest to

@@ -102,6 +102,7 @@ from .project import (
     Project,
     _clean_f32_num,
     _coerce_fluid_advection_spec,
+    _coerce_fluid_multiphase_spec,
     _coerce_fluid_turbulence_spec,
     _coerce_mpm_integrator_spec,
     _coerce_role,
@@ -2168,6 +2169,44 @@ class FluidTurbulence:
 
 
 @dataclass(frozen=True)
+class FluidMultiphase:
+    """Declarative two-phase liquid-gas level-set spec matching `kerf_model::world::FluidMultiphaseDecl`."""
+
+    spec: str
+
+    @classmethod
+    def water_air(cls, interface_y: float = 0.25) -> FluidMultiphase:
+        return cls.custom(1000.0, 1.2, 0.072, interface_y)
+
+    @classmethod
+    def custom(
+        cls,
+        rho_heavy: float = 1000.0,
+        rho_light: float = 1.2,
+        surface_tension_sigma: float = 0.072,
+        interface_y: float = 0.25,
+    ) -> FluidMultiphase:
+        rh = float(rho_heavy)
+        rl = float(rho_light)
+        sig = float(surface_tension_sigma)
+        iy = float(interface_y)
+        if not (math.isfinite(rh) and rh > 0.0 and math.isfinite(rl) and rl > 0.0):
+            raise ValueError(f"FluidMultiphase requires finite positive densities, got ({rh!r}, {rl!r})")
+        if not math.isfinite(sig) or sig < 0.0:
+            raise ValueError(f"FluidMultiphase requires finite surface_tension_sigma >= 0, got {sig!r}")
+        if not math.isfinite(iy):
+            raise ValueError(f"FluidMultiphase requires finite interface_y, got {iy!r}")
+        return cls(f"{_fnum(rh)},{_fnum(rl)},{_fnum(sig)},{_fnum(iy)}")
+
+    def format_spec(self) -> str:
+        return self.spec
+
+    @classmethod
+    def coerce(cls, value: FluidMultiphase | dict[str, Any] | str | bool | None) -> str | None:
+        return _coerce_fluid_multiphase_spec(value)
+
+
+@dataclass(frozen=True)
 class MpmIntegrator:
     """Declarative MPM time-integration scheme matching `kerf_model::world::MpmIntegratorDecl`."""
 
@@ -2769,10 +2808,11 @@ class World:
         dissipation: float | None = None,
         temperature_cooling: float | None = None,
         cooling: float | None = None,
+        multiphase: FluidMultiphase | dict[str, Any] | str | bool | None = None,
         field_wrangle: str | None = None,
         wrangle: str | None = None,
     ) -> World:
-        """Add an Eulerian 3D MAC pyro/smoke fluid domain (`fluid`)."""
+        """Add an Eulerian 3D MAC pyro/smoke/multiphase fluid domain (`fluid`)."""
         fw = wrangle if wrangle is not None else field_wrangle
         entry: dict[str, Any] = {
             "kind": "fluid",
@@ -2806,6 +2846,9 @@ class World:
             if not math.isfinite(cool) or cool < 0.0:
                 raise ValueError(f"fluid `{id}` requires temperature_cooling >= 0, got {cool_raw!r}")
             entry["temperature_cooling"] = cool
+        mp = FluidMultiphase.coerce(multiphase)
+        if mp is not None:
+            entry["multiphase"] = mp
         if fw is not None:
             entry["wrangle"] = str(fw)
         self._replace_or_append_entry(self._physics_domains, entry)
@@ -2901,20 +2944,29 @@ class World:
         c: float | None = None,
         air_density: float = 1.225,
         rho: float | None = None,
+        absorption: float | None = None,
+        material: str | None = None,
     ) -> World:
         """Add a 3D acoustic cavity domain (`cavity`)."""
-        self._replace_or_append_entry(
-            self._physics_domains,
-            {
-                "kind": "cavity",
-                "id": str(id),
-                "dims": [int(dims[0]), int(dims[1]), int(dims[2])],
-                "voxel": float(voxel if voxel is not None else voxel_size),
-                "origin": [float(c0) for c0 in origin],
-                "c": float(c if c is not None else speed_of_sound),
-                "rho": float(rho if rho is not None else air_density),
-            },
-        )
+        entry: dict[str, Any] = {
+            "kind": "cavity",
+            "id": str(id),
+            "dims": [int(dims[0]), int(dims[1]), int(dims[2])],
+            "voxel": float(voxel if voxel is not None else voxel_size),
+            "origin": [float(c0) for c0 in origin],
+            "c": float(c if c is not None else speed_of_sound),
+            "rho": float(rho if rho is not None else air_density),
+        }
+        if absorption is not None:
+            ab = float(absorption)
+            if not math.isfinite(ab) or not (0.0 <= ab <= 1.0):
+                raise ValueError(f"cavity `{id}` requires absorption in [0, 1], got {absorption!r}")
+            entry["absorption"] = ab
+        if material is not None:
+            mat = str(material).strip()
+            if mat:
+                entry["material"] = mat
+        self._replace_or_append_entry(self._physics_domains, entry)
         return self
 
     def add_chip_field(
@@ -3024,6 +3076,52 @@ class World:
             },
         )
         return self
+
+    def add_domain(self, kind: str, id: str, *args: Any, **kwargs: Any) -> World:
+        """Unified Layer-1 domain entry point dispatching all 12 `PhysicsDomainSpec` variants."""
+        key = str(kind).strip().lower().replace("-", "_")
+        dispatch: dict[str, Any] = {
+            "body": self.add_rigid,
+            "rigid": self.add_rigid,
+            "rigid_body": self.add_rigid,
+            "fracture": self.add_fracture,
+            "rbd_fracture": self.add_fracture,
+            "cloth": self.add_cloth,
+            "tet_fem": self.add_tet_fem,
+            "fem": self.add_tet_fem,
+            "soft_body": self.add_tet_fem,
+            "tet": self.add_tet_fem,
+            "mpm": self.add_mpm,
+            "continuum": self.add_mpm,
+            "fluid": self.add_fluid,
+            "smoke": self.add_fluid,
+            "pyro": self.add_fluid,
+            "articulation": self.add_articulation,
+            "robot": self.add_articulation,
+            "urdf": self.add_articulation,
+            "rod": self.add_rod,
+            "cosserat_rod": self.add_rod,
+            "cable": self.add_rod,
+            "cavity": self.add_acoustic_cavity,
+            "acoustic_cavity": self.add_acoustic_cavity,
+            "room": self.add_acoustic_cavity,
+            "chip": self.add_chip_field,
+            "chip_field": self.add_chip_field,
+            "chip_cochain_field": self.add_chip_field,
+            "cochain_field": self.add_chip_field,
+            "acoustic_body": self.add_acoustic_body,
+            "instrument": self.add_acoustic_body,
+            "resonator": self.add_acoustic_body,
+            "circuit": self.add_circuit,
+            "analog_circuit": self.add_circuit,
+        }
+        builder = dispatch.get(key)
+        if builder is None:
+            raise ValueError(
+                f"unknown physics domain kind `{kind}` (expected one of body, fracture, cloth, "
+                "tet_fem, mpm, fluid, articulation, rod, cavity, chip, acoustic_body, circuit)"
+            )
+        return builder(id, *args, **kwargs)
 
     def add_port(
         self,

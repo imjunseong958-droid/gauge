@@ -199,7 +199,7 @@ impl PlaybackTimeline {
     /// The program's sound, as a render mixes it: `None` for one the mixer cannot mix, which
     /// plays silence.
     pub(crate) fn sounds(&self) -> Option<kerf_audio::Program> {
-        self.plan()?.sound().ok().cloned()
+        self.plan()?.sound().ok()
     }
 
     /// The program compiled once, which it plays: `None` for a project without a sequence.
@@ -632,7 +632,7 @@ pub fn preview_plan_of(compiled: &CompiledWorldsheet) -> PreviewPlan {
     // Playback and a render mix the sound with kerf-audio, and draw the picture with the
     // compositor.
     let unmixed = compiled.sound().err().map(|error| {
-        let entity = match error {
+        let entity = match &error {
             kerf_audio::PlanError::Unsupported { entity, .. } => Some(entity.as_str()),
             kerf_audio::PlanError::Invalid(_) => None,
         };

@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use kerf_geom::lie::{Quat, Se3};
+#[cfg(test)]
 use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::world::{
     AnnotationInterpolation, AnnotationOrigin, AnnotationTable, AnnotationValue, ControlAnnotation,
@@ -162,7 +163,8 @@ pub struct MultimodalSensorRig {
     seed: u64,
     step_counter: u64,
     foley_events: Vec<FoleyEvent>,
-    prev_prop_vels: Vec<[f64; 3]>,
+    prev_rms: BTreeMap<String, (f64, f64)>,
+    prev_visible_entities: BTreeMap<String, std::collections::BTreeSet<String>>,
     annotations: AnnotationTable,
 }
 
@@ -186,7 +188,8 @@ impl MultimodalSensorRig {
             seed,
             step_counter: 0,
             foley_events: Vec::new(),
-            prev_prop_vels: Vec::new(),
+            prev_rms: BTreeMap::new(),
+            prev_visible_entities: BTreeMap::new(),
             annotations: AnnotationTable::new(),
         }
     }
@@ -196,7 +199,7 @@ impl MultimodalSensorRig {
         &self.foley_events
     }
 
-    /// Auto-recorded Layer-P physical events (impacts, fractures, acoustic peaks) in exact Flicks.
+    /// Auto-recorded Layer-P physical events (impacts, fractures, acoustic peaks, sightlines) in exact Flicks.
     pub fn recorded_annotations(&self) -> &AnnotationTable {
         &self.annotations
     }
@@ -231,7 +234,7 @@ impl MultimodalSensorRig {
     }
 
     /// Sample all Force/Torque, Tactile, IMU, and BVH LiDAR sensors from `env`, and record any
-    /// contact impulses / friction scrapes as synchronized [`FoleyEvent`]s.
+    /// contact impulses / friction scrapes / acoustic peaks / sightline transitions.
     pub fn sample(
         &mut self,
         env: &SimEnv,
@@ -288,10 +291,17 @@ impl MultimodalSensorRig {
             })
             .collect();
 
+        let needs_sightlines =
+            env.step_index > 0 && !env.spec.cameras.is_empty() && !env.props.is_empty();
+        let needs_bvh = !self.spec.lidars.is_empty() || needs_sightlines;
+        let shared_mesh = needs_bvh.then(|| env.cached_acoustic_bvh_mesh());
+
         let lidars = if self.spec.lidars.is_empty() {
             Vec::new()
         } else {
-            let mesh = env.cached_acoustic_bvh_mesh();
+            let mesh = shared_mesh
+                .as_ref()
+                .expect("shared mesh built when lidars non-empty");
             self.spec
                 .lidars
                 .iter()
@@ -321,7 +331,7 @@ impl MultimodalSensorRig {
                 .collect()
         };
 
-        // Record contact patches across ALL articulations as synchronized foley & auto-annotations.
+        // Category 1a: Articulation contact patches -> synchronized foley & auto-annotations.
         let art_list: Vec<(&str, &[ArticulationContactPatch])> = std::iter::once((
             env.primary_articulation_id.as_str(),
             env.articulation.contacts(),
@@ -359,61 +369,64 @@ impl MultimodalSensorRig {
             }
         }
 
-        // Record dynamic rigid-prop impact impulses (e.g. ground or prop-prop bounces).
-        if env.step_index > 0 && self.prev_prop_vels.len() == env.props.len() {
-            let g = env.spec.gravity;
-            let time = Time::from_flicks((env.time_sec * FLICKS_PER_SECOND as f64).round() as i64);
-            for (i, (body, prev_v)) in env.props.iter().zip(self.prev_prop_vels.iter()).enumerate()
-            {
-                if body.inv_mass <= 0.0 {
-                    continue;
-                }
-                let dv = [
-                    body.twist.v[0] - (prev_v[0] + g[0] * dt),
-                    body.twist.v[1] - (prev_v[1] + g[1] * dt),
-                    body.twist.v[2] - (prev_v[2] + g[2] * dt),
-                ];
-                let dv_mag = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
-                let impulse = (1.0 / body.inv_mass) * dv_mag;
-                if impulse > 0.15 && dv_mag > 0.25 && impulse.is_finite() {
-                    let prop_spec = env.spec.props.get(i);
-                    let mat = prop_spec
-                        .map(
-                            |p| match p.acoustic_material.trim().to_ascii_lowercase().as_str() {
-                                "metal" => ModalMaterial::Metal,
-                                "wood" => ModalMaterial::Wood,
-                                "glass" => ModalMaterial::Glass,
-                                "ceramic" => ModalMaterial::Ceramic,
-                                _ => contact_material,
-                            },
-                        )
-                        .unwrap_or(contact_material);
-                    let clamped_imp = impulse.clamp(0.1, 60.0);
-                    self.foley_events.push(FoleyEvent::Impact {
+        // Category 1b: Real XPBD solver rigid-body contact impulses (no finite-difference false positives!).
+        if env.step_index > 0 && !env.last_impulse_events.is_empty() {
+            let dyn_mask: Vec<bool> = env.props.iter().map(|b| b.inv_mass > 0.0).collect();
+            let agg = kerf_sim::sensors::aggregate_rigid_impulse_events(
+                &env.last_impulse_events,
+                &dyn_mask,
+            );
+            let time = Time::from_flicks(env.current_flicks);
+            let prop_mat = |pi: usize| {
+                env.spec.props.get(pi).map_or(contact_material, |p| {
+                    match p.acoustic_material.trim().to_ascii_lowercase().as_str() {
+                        "metal" => ModalMaterial::Metal,
+                        "wood" => ModalMaterial::Wood,
+                        "glass" => ModalMaterial::Glass,
+                        "ceramic" => ModalMaterial::Ceramic,
+                        _ => contact_material,
+                    }
+                })
+            };
+            for (pi, imp, pos) in agg.impacts {
+                let imp = imp.clamp(0.1, 60.0);
+                self.foley_events.push(FoleyEvent::Impact {
+                    time,
+                    impulse: imp,
+                    position: pos,
+                    material: prop_mat(pi),
+                    pitch_scale: 1.0,
+                });
+                let dom = env
+                    .spec
+                    .props
+                    .get(pi)
+                    .map_or_else(|| format!("prop_{pi}"), |p| p.name.clone());
+                Self::push_spatial_event(
+                    &mut self.annotations,
+                    format!("auto_impact_{}_{}", self.step_counter, pi),
+                    dom,
+                    ("impact", "impact"),
+                    imp,
+                    pos,
+                    env.current_flicks,
+                );
+            }
+            for (pi, imp, pos, spd) in agg.scrapes {
+                if imp > 0.1 {
+                    self.foley_events.push(FoleyEvent::Friction {
                         time,
-                        impulse: clamped_imp,
-                        position: body.pose.trans,
-                        material: mat,
-                        pitch_scale: 1.0,
+                        duration_sec: dt.clamp(0.005, 0.25),
+                        normal_force: (imp / dt.max(1e-4)).clamp(0.2, 80.0),
+                        slip_speed: spd.clamp(0.1, 10.0),
+                        position: pos,
+                        material: prop_mat(pi),
                     });
-                    let dom_name = prop_spec
-                        .map(|p| p.name.clone())
-                        .unwrap_or_else(|| format!("prop_{i}"));
-                    Self::push_spatial_event(
-                        &mut self.annotations,
-                        format!("auto_impact_{}_{}", self.step_counter, i),
-                        dom_name,
-                        ("impact", "impact"),
-                        clamped_imp,
-                        body.pose.trans,
-                        env.current_flicks,
-                    );
                 }
             }
         }
-        self.prev_prop_vels = env.props.iter().map(|b| b.twist.v).collect();
 
-        // Record coupled MPM / fluid turbulence, cloth rustle, and 5-Atom acoustic energy peaks.
+        // Category 3: Coupled MPM / fluid / cloth foley & true local-peak acoustic energy events.
         if let Some(mp) = env.multiphysics.as_ref() {
             self.foley_events
                 .extend(multiphysics_to_foley(env.time_sec, dt, mp));
@@ -435,22 +448,38 @@ impl MultimodalSensorRig {
                         "circuit_peak",
                         "circuit_energy_peak",
                     )
+                }))
+                .chain(mp.acoustic_cavities.iter().map(|c| {
+                    (
+                        c.id.as_str(),
+                        c.domain.last_rms,
+                        "acoustic_peak",
+                        "cavity_energy_peak",
+                    )
                 }));
             for (id, rms, port, kind) in peaks {
-                if rms > 1e-3 && rms.is_finite() {
+                let cur = if rms.is_finite() { rms.max(0.0) } else { 0.0 };
+                let (pp, prev) = self.prev_rms.get(id).copied().unwrap_or((0.0, 0.0));
+                if let Some(peak) = kerf_sim::sensors::detect_rms_peak(pp, prev, cur) {
                     self.annotations.push(ControlAnnotation {
                         id: format!("auto_peak_{}_{}", id, self.step_counter),
                         domain: id.to_owned(),
                         port: port.to_owned(),
                         t_flicks: env.current_flicks,
                         duration_flicks: None,
-                        value: AnnotationValue::Scalar(rms),
+                        value: AnnotationValue::Scalar(peak),
                         interpolation: AnnotationInterpolation::StepZoh,
                         origin: AnnotationOrigin::AutoRecordedEvent,
                         tags: BTreeMap::from([("kind".to_owned(), kind.to_owned())]),
                     });
                 }
+                self.prev_rms.insert(id.to_owned(), (prev, cur));
             }
+        }
+
+        // Category 4: Optical sightline / visibility transitions (camera frustum + BVH occlusion).
+        if needs_sightlines && let Some(mesh) = shared_mesh.as_ref() {
+            self.record_optical_sightlines(env, mesh);
         }
 
         SensorSuiteReading {
@@ -462,27 +491,110 @@ impl MultimodalSensorRig {
         }
     }
 
-    /// Append newly emitted RBD fracture [`BreakEvent`]s to the synchronized foley timeline and
-    /// auto-recorded [`AnnotationTable`].
-    pub fn record_fracture_breaks(&mut self, events: &[BreakEvent], material: ModalMaterial) {
-        if !events.is_empty() {
-            self.foley_events
-                .extend(break_events_to_foley(events, material));
-            for (i, ev) in events.iter().enumerate() {
-                let mut tags = BTreeMap::new();
-                tags.insert("kind".to_owned(), "fracture".to_owned());
-                self.annotations.push(ControlAnnotation {
-                    id: format!("auto_fracture_{}_{}", self.step_counter, i),
-                    domain: "fracture".to_owned(),
-                    port: "break".to_owned(),
-                    t_flicks: ev.time.flicks(),
-                    duration_flicks: None,
-                    value: AnnotationValue::Scalar(ev.impulse.abs()),
-                    interpolation: AnnotationInterpolation::Impulse,
-                    origin: AnnotationOrigin::AutoRecordedEvent,
-                    tags,
-                });
+    fn record_optical_sightlines(&mut self, env: &SimEnv, mesh: &crate::env::AcousticBvhMesh) {
+        let cam_poses = env.resolved_camera_poses();
+        let targets: Vec<([f64; 3], u32)> = env
+            .props
+            .iter()
+            .enumerate()
+            .map(|(pi, b)| {
+                (
+                    b.pose.trans,
+                    env.prop_ids.get(pi).copied().unwrap_or(1000 + pi as u32),
+                )
+            })
+            .collect();
+        let names: Vec<String> = (0..env.props.len())
+            .map(|pi| {
+                env.spec
+                    .props
+                    .get(pi)
+                    .map_or_else(|| format!("prop_{pi}"), |p| p.name.clone())
+            })
+            .collect();
+        for (ci, cam) in env.spec.cameras.iter().enumerate() {
+            let Some(&cam_pose) = cam_poses.get(ci) else {
+                continue;
+            };
+            let fov = env.annotation_overrides.camera_fov(ci, cam.fov_y_deg);
+            let vis = kerf_sim::sensors::visible_targets_in_camera_frustum(
+                cam_pose,
+                fov,
+                (cam.width, cam.height),
+                &targets,
+                &mesh.bvh,
+                &mesh.entity_ids,
+            );
+            let now: std::collections::BTreeSet<String> =
+                vis.into_iter().map(|i| names[i].clone()).collect();
+            if let Some(prev) = self.prev_visible_entities.get(&cam.name)
+                && env.step_index > 0
+            {
+                let events = now
+                    .difference(prev)
+                    .map(|d| (d, "sightline_enter", 1.0))
+                    .chain(prev.difference(&now).map(|d| (d, "sightline_exit", 0.0)));
+                for (dom, kind, v) in events {
+                    let pos = names
+                        .iter()
+                        .position(|n| n == dom)
+                        .map_or([0.0; 3], |pi| targets[pi].0);
+                    self.annotations.push(ControlAnnotation {
+                        id: format!("auto_{kind}_{}_{}_{}", cam.name, dom, self.step_counter),
+                        domain: dom.to_owned(),
+                        port: "sightline".to_owned(),
+                        t_flicks: env.current_flicks,
+                        duration_flicks: None,
+                        value: AnnotationValue::Map(BTreeMap::from([
+                            ("visible".to_owned(), v),
+                            ("x".to_owned(), pos[0]),
+                            ("y".to_owned(), pos[1]),
+                            ("z".to_owned(), pos[2]),
+                        ])),
+                        interpolation: AnnotationInterpolation::StepZoh,
+                        origin: AnnotationOrigin::AutoRecordedEvent,
+                        tags: BTreeMap::from([
+                            ("kind".to_owned(), kind.to_owned()),
+                            ("camera".to_owned(), cam.name.clone()),
+                        ]),
+                    });
+                }
             }
+            self.prev_visible_entities.insert(cam.name.clone(), now);
+        }
+    }
+
+    /// Append newly emitted RBD fracture [`BreakEvent`]s (default `"fracture"` domain id).
+    pub fn record_fracture_breaks(&mut self, events: &[BreakEvent], material: ModalMaterial) {
+        let named: Vec<(String, BreakEvent)> = events
+            .iter()
+            .map(|&ev| ("fracture".to_owned(), ev))
+            .collect();
+        self.record_fracture_breaks_named(&named, material);
+    }
+
+    /// Category 2: Append named RBD fracture [`BreakEvent`]s preserving domain ID & 3D anchor.
+    pub fn record_fracture_breaks_named(
+        &mut self,
+        events: &[(String, BreakEvent)],
+        material: ModalMaterial,
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        let raw: Vec<BreakEvent> = events.iter().map(|(_, ev)| *ev).collect();
+        self.foley_events
+            .extend(break_events_to_foley(&raw, material));
+        for (i, (dom_id, ev)) in events.iter().enumerate() {
+            Self::push_spatial_event(
+                &mut self.annotations,
+                format!("auto_fracture_{}_{}_{}", dom_id, self.step_counter, i),
+                dom_id.clone(),
+                ("break", "fracture"),
+                ev.impulse.abs(),
+                ev.anchor,
+                ev.time.flicks(),
+            );
         }
     }
 
@@ -662,188 +774,91 @@ fn extract_collider_acoustic_bodies(
     bodies
 }
 
-/// Convert RBD fracture [`BreakEvent`]s into timestamp-exact [`FoleyEvent::Fracture`] cues.
-pub fn break_events_to_foley(events: &[BreakEvent], material: ModalMaterial) -> Vec<FoleyEvent> {
-    events
-        .iter()
-        .enumerate()
-        .map(|(i, ev)| {
-            // Subtle deterministic pitch variation per shard bond so multi-shard breaks sound rich.
-            let pitch = 0.85 + ((i * 37) % 10) as f64 * 0.04;
-            FoleyEvent::Fracture {
-                time: ev.time,
-                impulse: ev.impulse.abs(),
-                shard_count: 3 + ((i as u32) % 4),
-                position: ev.anchor,
-                material,
-                pitch_scale: pitch,
-            }
-        })
-        .collect()
-}
+pub use kerf_sim::acoustics::{
+    break_events_to_foley, contact_patches_to_foley, multiphysics_to_foley,
+};
 
-/// Extract fluid/MPM turbulence splashes and coupled cloth rustle excitations from a live
-/// [`kerf_sim::coupling::CoupledMultiphysicsWorld`] onto the unified `Flicks` timeline.
-pub fn multiphysics_to_foley(
-    time_sec: f64,
-    dt: f64,
-    mp: &kerf_sim::coupling::CoupledMultiphysicsWorld,
-) -> Vec<FoleyEvent> {
-    let time = Time::from_flicks((time_sec * FLICKS_PER_SECOND as f64).round() as i64);
-    let dur = dt.max(0.015);
-    let mut out = Vec::new();
-
-    for mpm_named in &mp.mpms {
-        let mpm = &mpm_named.domain;
-        let particles = mpm.particles();
-        if !particles.is_empty() {
-            let mut ke = 0.0f64;
-            let mut com = [0.0f64; 3];
-            let mut mass_sum = 0.0f64;
-            let mut fast_count = 0usize;
-            for p in particles {
-                let v2 = p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2];
-                if v2.is_finite() {
-                    ke += 0.5 * p.mass.max(1e-6) * v2;
-                    if v2 > 0.25 {
-                        fast_count += 1;
-                    }
-                }
-                let m = p.mass.max(1e-6);
-                com[0] += p.pos[0] * m;
-                com[1] += p.pos[1] * m;
-                com[2] += p.pos[2] * m;
-                mass_sum += m;
-            }
-            if ke > 0.02 && mass_sum > 0.0 {
-                let pos = [com[0] / mass_sum, com[1] / mass_sum, com[2] / mass_sum];
-                let splash_rate =
-                    (6.0 + 40.0 * (fast_count as f64 / particles.len() as f64)).clamp(4.0, 60.0);
-                let viscosity = match mpm.config().material {
-                    kerf_sim::mpm::MpmMaterial::Liquid { .. } => 0.15,
-                    kerf_sim::mpm::MpmMaterial::Snow { .. } => 0.85,
-                    _ => 0.65,
-                };
-                out.push(FoleyEvent::FluidTurbulence {
-                    time,
-                    duration_sec: dur,
-                    kinetic_energy: ke * 10.0,
-                    splash_rate,
-                    position: pos,
-                    viscosity,
-                });
-            }
-        }
+impl SimEnv {
+    /// Effective directional light direction (after randomization and active `light` annotations).
+    pub fn active_light_dir(&self) -> [f64; 3] {
+        self.annotation_overrides
+            .light_dir
+            .unwrap_or(self.light_dir)
     }
 
-    for fluid_named in &mp.fluids {
-        let fluid = &fluid_named.domain.grid;
-        let density = fluid.density_slice();
-        let mut active_cells = 0usize;
-        let mut density_sum = 0.0f64;
-        for &d in density {
-            if d > 0.05 && d.is_finite() {
-                active_cells += 1;
-                density_sum += f64::from(d);
-            }
-        }
-        if active_cells > 8 {
-            let [nx, ny, nz] = fluid.dims();
-            let total = (nx * ny * nz).max(1) as f64;
-            let energy = (density_sum / total.sqrt()).clamp(0.05, 10.0);
-            out.push(FoleyEvent::FluidTurbulence {
-                time,
-                duration_sec: dur,
-                kinetic_energy: energy,
-                splash_rate: 18.0,
-                position: [
-                    f64::from(fluid.cfg.origin[0])
-                        + 0.5 * nx as f64 * f64::from(fluid.cfg.voxel_size),
-                    f64::from(fluid.cfg.origin[1])
-                        + 0.5 * ny as f64 * f64::from(fluid.cfg.voxel_size),
-                    f64::from(fluid.cfg.origin[2])
-                        + 0.5 * nz as f64 * f64::from(fluid.cfg.voxel_size),
-                ],
-                viscosity: 0.30,
-            });
-        }
+    /// Effective directional light intensity scale (after randomization and active `light` annotations).
+    pub fn active_light_intensity(&self) -> f64 {
+        self.annotation_overrides
+            .light_intensity
+            .unwrap_or(self.light_intensity)
     }
 
-    for cloth_named in &mp.cloths {
-        let (spec, state) = (&cloth_named.domain.spec, &cloth_named.domain.state);
-        let mut v2_sum = 0.0f64;
-        let mut free_n = 0usize;
-        let mut center = [0.0f64; 3];
-        for (i, v) in state.velocities.iter().enumerate() {
-            if spec.pinned.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-            let s2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-            if s2.is_finite() {
-                v2_sum += s2;
-                free_n += 1;
-            }
-            if let Some(&p) = state.positions.get(i) {
-                center[0] += p[0];
-                center[1] += p[1];
-                center[2] += p[2];
-            }
-        }
-        if free_n > 0 {
-            let rms_speed = (v2_sum / free_n as f64).sqrt();
-            if rms_speed > 0.15 {
-                let inv = 1.0 / free_n as f64;
-                out.push(FoleyEvent::ClothRustle {
-                    time,
-                    duration_sec: dur,
-                    speed: rms_speed,
-                    area_strain: (rms_speed * 0.05).clamp(0.0, 0.5),
-                    position: [center[0] * inv, center[1] * inv, center[2] * inv],
-                    softness: 0.45,
-                });
-            }
-        }
+    /// Effective directional light RGB color (after active `light` annotations).
+    pub fn active_light_color(&self) -> [f64; 3] {
+        self.annotation_overrides
+            .light_color
+            .unwrap_or(self.spec.light_color)
     }
 
-    out
-}
-
-/// Convert live [`ArticulationContactPatch`]es at `time_sec` into synchronized impact/friction
-/// [`FoleyEvent`]s.
-pub fn contact_patches_to_foley(
-    time_sec: f64,
-    dt: f64,
-    patches: &[ArticulationContactPatch],
-    material: ModalMaterial,
-) -> Vec<FoleyEvent> {
-    let time = Time::from_flicks((time_sec * FLICKS_PER_SECOND as f64).round() as i64);
-    let mut out = Vec::new();
-    for p in patches {
-        let fn_mag =
-            (p.normal_force[0].powi(2) + p.normal_force[1].powi(2) + p.normal_force[2].powi(2))
-                .sqrt();
-        let imp = fn_mag * dt;
-        if imp > 0.05 {
-            out.push(FoleyEvent::Impact {
-                time,
-                impulse: imp,
-                position: p.world_point,
-                material,
-                pitch_scale: 1.0,
-            });
-        }
-        if p.slip_speed > 0.05 && fn_mag > 1.0 {
-            out.push(FoleyEvent::Friction {
-                time,
-                duration_sec: dt.max(0.01),
-                normal_force: fn_mag,
-                slip_speed: p.slip_speed,
-                position: p.world_point,
-                material,
-            });
-        }
+    /// Effective vertical FoV (degrees) of camera `ci` after active `fov`/`optics` annotations.
+    pub fn active_camera_fov(&self, ci: usize) -> f64 {
+        let base = self.spec.cameras.get(ci).map_or(50.0, |c| c.fov_y_deg);
+        self.annotation_overrides.camera_fov(ci, base)
     }
-    out
+
+    /// Execute a declarative JSON Real2Sim request (`mode: "source" | "conductivity"`) reusing
+    /// this [`SimEnv`]'s resident `deflation_cache` and per-env GEODE override (`env.real2sim`).
+    ///
+    /// When `spec["domain"]` names a live `ChipCochainField` in `self.multiphysics`, missing fields
+    /// are inherited from that live solver and (unless `spec["apply"] == false`) the posterior is
+    /// written directly back into the live domain.
+    pub fn run_real2sim_json(
+        &mut self,
+        spec: &serde_json::Value,
+    ) -> kerf_media::error::Result<serde_json::Value> {
+        let Some(dom) = spec
+            .get("domain")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return self.run_real2sim_standalone_cached(spec);
+        };
+        let apply = spec.get("apply").and_then(|v| v.as_bool()).unwrap_or(true);
+        let inherit_dx = spec.get("dx").is_none();
+        let inherit_t_ambient = spec.get("t_ambient").is_none();
+        let parsed: kerf_sim::sensors::Real2SimSpec = serde_json::from_value(spec.clone())
+            .map_err(|e| {
+                kerf_media::error::EngineError::msg(format!("invalid real2sim spec: {e}"))
+            })?;
+        let accel = self.effective_physics_accelerator();
+        let chip = self
+            .multiphysics
+            .as_mut()
+            .and_then(|mp| mp.chip_fields.iter_mut().find(|c| c.id == dom))
+            .ok_or_else(|| {
+                kerf_media::error::EngineError::msg(format!(
+                    "Real2Sim domain `{dom}` not found in active SimEnv chip_fields"
+                ))
+            })?;
+        let out = kerf_sim::sensors::run_real2sim_on_chip_domain(
+            &mut chip.domain,
+            parsed,
+            apply,
+            inherit_dx,
+            inherit_t_ambient,
+            accel.as_ref(),
+            &mut self.deflation_cache,
+        )
+        .map_err(|e| kerf_media::error::EngineError::msg(format!("Real2Sim solve failed: {e}")))?;
+        let mut val = serde_json::to_value(&out)
+            .map_err(|e| kerf_media::error::EngineError::msg(e.to_string()))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("applied_to_domain".to_owned(), serde_json::json!(dom));
+            obj.insert("applied".to_owned(), serde_json::json!(apply));
+        }
+        Ok(val)
+    }
 }
 
 /// Convert a physical impact on vertex `vertex_idx` of a DEC [`SurfaceModalBasis`] into a
@@ -2133,5 +2148,255 @@ mod tests {
             .expect("SimEnv render_spatial_audio");
         assert_eq!(frame.source.id, "kerf.sim.acoustics.spatial_4d");
         assert!(frame.interleaved_f32.iter().any(|s| s.abs() > 1e-5));
+    }
+
+    #[test]
+    fn pr4_multiphase_fluid_anechoic_cavity_live_real2sim_camera_light_and_sightline() {
+        use crate::env::{EnvAction, EnvSpec, SimEnv};
+        use kerf_model::world::{
+            AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ColliderDecl,
+            ControlAnnotation, FluidAdvectionDecl, FluidMultiphaseDecl, FluidTurbulenceDecl,
+            PhysicsDomainSpec, PhysicsSystem, SensorDecl, SensorKind, World,
+        };
+
+        let mut world = World::metric_y_up();
+        world.fps = Some(24.0);
+        world.seconds = Some(1.0);
+        world.physics = Some(Box::new(PhysicsSystem {
+            gravity: [0.0, 0.0, 0.0],
+            ground_y: Some(-5.0),
+            substeps: 1,
+            domains: vec![
+                PhysicsDomainSpec::RigidBody {
+                    id: "target_box".to_owned(),
+                    pose: Se3::from_translation([0.0, 0.5, -1.5]),
+                    linear_vel: [0.0; 3],
+                    angular_vel: [0.0; 3],
+                    mass: 1.0,
+                    restitution: 0.2,
+                    friction: 0.5,
+                    collider: ColliderDecl::Box {
+                        half_extents: [0.2, 0.2, 0.2],
+                    },
+                    color: [0.8, 0.2, 0.2],
+                    is_static: false,
+                },
+                PhysicsDomainSpec::Fluid {
+                    id: "tank".to_owned(),
+                    dims: [6, 6, 6],
+                    voxel_size: 0.12,
+                    origin: [-0.36, 0.0, -0.36],
+                    buoyancy_beta: 1.0,
+                    vorticity_confinement: 0.1,
+                    field_wrangle: None,
+                    advection: FluidAdvectionDecl::MacCormack,
+                    turbulence: FluidTurbulenceDecl::LegacyVorticity,
+                    open_top: true,
+                    use_mgpcg: true,
+                    density_dissipation: None,
+                    temperature_cooling: None,
+                    multiphase: Some(FluidMultiphaseDecl {
+                        rho_heavy: 1000.0,
+                        rho_light: 1.2,
+                        surface_tension_sigma: 0.072,
+                        interface_y: 0.35,
+                    }),
+                },
+                PhysicsDomainSpec::AcousticCavity {
+                    id: "anechoic_box".to_owned(),
+                    dims: [4, 4, 4],
+                    voxel_size: 0.6,
+                    origin: [0.0; 3],
+                    speed_of_sound: 343.0,
+                    air_density: 1.225,
+                    absorption: Some(1.0),
+                    material: Some("anechoic".to_owned()),
+                },
+                PhysicsDomainSpec::AcousticCavity {
+                    id: "concrete_box".to_owned(),
+                    dims: [4, 4, 4],
+                    voxel_size: 0.6,
+                    origin: [0.0; 3],
+                    speed_of_sound: 343.0,
+                    air_density: 1.225,
+                    absorption: Some(0.05),
+                    material: Some("concrete".to_owned()),
+                },
+                PhysicsDomainSpec::ChipCochainField {
+                    id: "die".to_owned(),
+                    axiom_mask: 0x06,
+                    dims: [4, 4, 2],
+                    voxel_size: 1e-3,
+                    origin: [0.0; 3],
+                },
+            ],
+            ports: Vec::new(),
+            sensors: vec![SensorDecl {
+                id: "cam0".to_owned(),
+                kind: SensorKind::Camera,
+                pose: Se3::from_translation([0.0, 0.5, 1.0]),
+                mount_domain: None,
+                width: Some(32),
+                height: Some(24),
+                fov_y_deg: Some(50.0),
+            }],
+            emitters: Vec::new(),
+            annotations: vec![
+                ControlAnnotation {
+                    id: "cam_fov".to_owned(),
+                    domain: "cam0".to_owned(),
+                    port: "fov".to_owned(),
+                    t_flicks: 0,
+                    duration_flicks: None,
+                    value: AnnotationValue::Scalar(72.0),
+                    interpolation: AnnotationInterpolation::StepZoh,
+                    origin: AnnotationOrigin::default(),
+                    tags: BTreeMap::new(),
+                },
+                ControlAnnotation {
+                    id: "light_int".to_owned(),
+                    domain: "light".to_owned(),
+                    port: "intensity".to_owned(),
+                    t_flicks: 0,
+                    duration_flicks: None,
+                    value: AnnotationValue::Scalar(3.5),
+                    interpolation: AnnotationInterpolation::StepZoh,
+                    origin: AnnotationOrigin::default(),
+                    tags: BTreeMap::new(),
+                },
+                ControlAnnotation {
+                    id: "light_col".to_owned(),
+                    domain: "light".to_owned(),
+                    port: "color".to_owned(),
+                    t_flicks: 0,
+                    duration_flicks: None,
+                    value: AnnotationValue::Vec(vec![1.0, 0.4, 0.2]),
+                    interpolation: AnnotationInterpolation::StepZoh,
+                    origin: AnnotationOrigin::default(),
+                    tags: BTreeMap::new(),
+                },
+            ],
+        }));
+
+        let spec = EnvSpec::from_world("pr4_e2e", &world, 1.0);
+        let mut env = SimEnv::new(spec).expect("SimEnv::new");
+        let _ = env.reset(11, None);
+
+        // 1. Multiphase fluid is enabled on the live FluidGrid.
+        {
+            let mp = env.multiphysics.as_ref().expect("multiphysics");
+            let tank = mp.fluids.iter().find(|f| f.id == "tank").expect("tank");
+            assert!(
+                tank.domain.grid.multiphase().is_some(),
+                "Layer-1 Fluid::multiphase must activate FluidGrid::multiphase"
+            );
+        }
+
+        // 2. Anechoic vs concrete cavity late reverb tail comparison.
+        {
+            let mp = env.multiphysics.as_mut().expect("multiphysics");
+            let mut impulse = vec![0.0f32; 2048];
+            impulse[0] = 1.0;
+            let anechoic = mp
+                .acoustic_cavities
+                .iter_mut()
+                .find(|c| c.id == "anechoic_box")
+                .expect("anechoic");
+            anechoic.domain.excite_at([0.8, 1.0, 1.0], &impulse);
+            let an_buf = anechoic.domain.render_at_mic([1.6, 1.0, 1.0], 2048);
+            let anechoic_tail: f64 = an_buf
+                .iter()
+                .skip(512)
+                .map(|&s| (s as f64) * (s as f64))
+                .sum();
+            let concrete = mp
+                .acoustic_cavities
+                .iter_mut()
+                .find(|c| c.id == "concrete_box")
+                .expect("concrete");
+            concrete.domain.excite_at([0.8, 1.0, 1.0], &impulse);
+            let co_buf = concrete.domain.render_at_mic([1.6, 1.0, 1.0], 2048);
+            let concrete_tail: f64 = co_buf
+                .iter()
+                .skip(512)
+                .map(|&s| (s as f64) * (s as f64))
+                .sum();
+            assert!(
+                concrete_tail > 1e-6 && anechoic_tail < concrete_tail * 0.1,
+                "anechoic cavity must suppress reverb tail vs concrete: {anechoic_tail} vs {concrete_tail}"
+            );
+        }
+
+        // 3. Live Real2Sim on ChipCochainField `"die"` inherits grid and writes posterior back.
+        let r2s = env
+            .run_real2sim_json(&serde_json::json!({
+                "mode": "source",
+                "domain": "die",
+                "sensor": "point_probe",
+                "indices": [0, 5, 10],
+                "y_obs": [325.0, 345.0, 320.0],
+                "sigma_obs": 0.2,
+                "sigma_q": 2.0,
+                "apply": true
+            }))
+            .expect("live Real2Sim on chip domain");
+        assert_eq!(r2s["applied"], serde_json::json!(true));
+        assert_eq!(r2s["applied_to_domain"], serde_json::json!("die"));
+        let die_peak = env
+            .multiphysics
+            .as_ref()
+            .unwrap()
+            .chip_fields
+            .iter()
+            .find(|c| c.id == "die")
+            .unwrap()
+            .domain
+            .temperature_field()
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            die_peak > 315.0,
+            "Real2Sim source posterior must update live chip temperature field, peak={die_peak}"
+        );
+
+        // 4. Camera/Light ControlAnnotation ports + Cat 4 BVH sightline exit/enter transitions.
+        let _ = env.step(&EnvAction::default()).expect("step 1 (visible)");
+        assert!(
+            (env.active_camera_fov(0) - 72.0).abs() < 1e-6,
+            "camera fov annotation must override active_camera_fov, got {}",
+            env.active_camera_fov(0)
+        );
+        assert!(
+            (env.active_light_intensity() - 3.5).abs() < 1e-6,
+            "light intensity annotation must override active_light_intensity"
+        );
+        assert!(
+            (env.active_light_color()[1] - 0.4).abs() < 1e-6,
+            "light color annotation must override active_light_color"
+        );
+
+        // Move target_box behind the camera -> triggers sightline_exit, then back in front -> sightline_enter.
+        env.props[0].pose.trans = [0.0, 0.5, 5.0];
+        let _ = env
+            .step(&EnvAction::default())
+            .expect("step 2 (behind cam)");
+        env.props[0].pose.trans = [0.0, 0.5, -1.5];
+        let _ = env.step(&EnvAction::default()).expect("step 3 (re-enter)");
+        let rig = env.sensor_rig.as_ref().expect("sensor rig");
+        let has_exit = rig.annotations.records.iter().any(|a| {
+            a.domain == "target_box"
+                && a.port == "sightline"
+                && a.tags.get("kind").map(String::as_str) == Some("sightline_exit")
+        });
+        let has_enter = rig.annotations.records.iter().any(|a| {
+            a.domain == "target_box"
+                && a.port == "sightline"
+                && a.tags.get("kind").map(String::as_str) == Some("sightline_enter")
+        });
+        assert!(
+            has_exit && has_enter,
+            "Cat 4 BVH sightline must auto-record both exit and enter transitions: exit={has_exit}, enter={has_enter}"
+        );
     }
 }

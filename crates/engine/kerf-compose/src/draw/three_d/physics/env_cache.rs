@@ -15,7 +15,8 @@ use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::world::SpatialFrame;
 use kerf_model::{Time, TimeWarp};
 use kerf_raster::volume::{
-    raymarch_sparse_volume_cpu_with_hooks, SparseVolumeView, VolumeRaymarchParams, VolumeShadeMode,
+    raymarch_sparse_volume_cpu_with_depth_and_hooks, SparseVolumeView, VolumeRaymarchParams,
+    VolumeShadeMode,
 };
 use kerf_world::backend::{MeshAovCamera, MeshAovSceneRequest};
 use kerf_world::env::{EnvAction, EnvSpec, EnvStepResult, SceneMeshSoup, SimEnv};
@@ -172,6 +173,7 @@ pub(crate) struct SimEnvTimelineCache {
     last: Option<(u64, SimEnv)>,
     prev_cam_pose: Option<Se3>,
     transfers: kerf_sim::SceneTransferSolver,
+    mutation_epoch: u64,
 }
 
 impl SimEnvTimelineCache {
@@ -206,7 +208,13 @@ impl SimEnvTimelineCache {
             last: Some((0, env)),
             prev_cam_pose: init_cam,
             transfers: kerf_sim::SceneTransferSolver::default(),
+            mutation_epoch: 0,
         })
+    }
+
+    #[inline]
+    pub(crate) fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch
     }
 
     #[inline]
@@ -244,6 +252,8 @@ impl SimEnvTimelineCache {
         let (cur, env) = self.last.as_mut()?;
         let cur = *cur;
         let out = f(env);
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        self.transfers = kerf_sim::SceneTransferSolver::default();
         let snapshot = env.clone();
         self.checkpoints.retain(|&t, _| t < cur);
         self.lru_order.retain(|&t| t < cur);
@@ -286,6 +296,7 @@ impl SimEnvTimelineCache {
             self.record_checkpoint(cur, &env, prev_cam);
         }
         self.last = Some((cur, env));
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         Ok(res)
     }
 
@@ -521,12 +532,13 @@ impl SimEnvTimelineCache {
                 .first()
                 .copied()
                 .unwrap_or(Se3::IDENTITY);
-            let default_fov_y_deg = env.spec.cameras.first().map_or(50.0, |c| c.fov_y_deg);
+            let default_fov_y_deg = env.active_camera_fov(0);
             let li = env.active_light_intensity();
+            let lc = env.active_light_color();
             let light_color = [
-                (env.spec.light_color[0] * li) as f32,
-                (env.spec.light_color[1] * li) as f32,
-                (env.spec.light_color[2] * li) as f32,
+                (lc[0] * li) as f32,
+                (lc[1] * li) as f32,
+                (lc[2] * li) as f32,
             ];
             let ambient = [
                 env.spec.ambient[0] as f32,
@@ -590,17 +602,19 @@ impl SimEnvTimelineCache {
     /// `AcousticCavity` + collider foley captured by the active `AcousticMic`) over `[0, obs_duration]`,
     /// applying continuous [`TimeWarp`] pullback resampling when present.
     ///
-    /// Returns `None` when the world declares no sounding Layer-P domains (`AcousticBody`,
-    /// `AnalogCircuit`, or `AcousticCavity`), leaving legacy foley-only timelines bit-identical.
+    /// When `include_foley_only` is `false` (sequence already contains an `audio.foley@1` clip),
+    /// returns `None` if no sounding Layer-P domains (`AcousticBody`/`AnalogCircuit`/`AcousticCavity`)
+    /// are declared so legacy foley-only timelines remain bit-identical without double-mixing.
     pub(in crate::draw) fn render_world_audio_up_to(
         &mut self,
         obs_duration: Time,
         warp: Option<&TimeWarp>,
+        include_foley_only: bool,
     ) -> Option<std::sync::Arc<Vec<f32>>> {
-        if self.spec.acoustic_bodies.is_empty()
-            && self.spec.analog_circuits.is_empty()
-            && self.spec.acoustic_cavities.is_empty()
-        {
+        let has_sounding_domains = !self.spec.acoustic_bodies.is_empty()
+            || !self.spec.analog_circuits.is_empty()
+            || !self.spec.acoustic_cavities.is_empty();
+        if !has_sounding_domains && !include_foley_only {
             return None;
         }
         let world_duration = match warp {
@@ -619,9 +633,12 @@ impl SimEnvTimelineCache {
         let saved_last = self.last.clone();
         let saved_cam = self.prev_cam_pose;
         let end_tick = self.tick_for(world_duration).max(1);
-        let raw_pcm = self
-            .env_at_tick(end_tick)
-            .and_then(|env| env.render_world_audio_pcm(world_duration.seconds()));
+        let raw_pcm = self.env_at_tick(end_tick).and_then(|env| {
+            if !has_sounding_domains && env.foley_events().is_empty() {
+                return None;
+            }
+            env.render_world_audio_pcm(world_duration.seconds())
+        });
         self.last = saved_last;
         self.prev_cam_pose = saved_cam;
         let raw = raw_pcm?;
@@ -662,66 +679,69 @@ impl SimEnvTimelineCache {
         let world_at = warp.map_or(obs_at, |w| w.eval(obs_at).max(Time::ZERO));
         let rate = warp.map_or(1.0, |w| w.rate_at(obs_at));
         let tick = self.tick_for(world_at);
-        let Some(env) = self.env_at_tick(tick) else {
+        let saved_last = self.last.clone();
+        let saved_cam = self.prev_cam_pose;
+        let out = if let Some(env) = self.env_at_tick(tick) {
+            let mut emitter = emitter_hint.clone();
+            if !emitter_ref.is_empty() {
+                if let Some((pi, prop_spec)) = env
+                    .spec
+                    .props
+                    .iter()
+                    .enumerate()
+                    .find(|(_, p)| p.name == emitter_ref)
+                    && let Some(body) = env.props.get(pi)
+                {
+                    emitter.position = body.pose.trans;
+                    emitter.velocity = [
+                        body.twist.v[0] * rate,
+                        body.twist.v[1] * rate,
+                        body.twist.v[2] * rate,
+                    ];
+                    emitter.entity_id = Some(if prop_spec.entity_id != 0 {
+                        prop_spec.entity_id
+                    } else {
+                        1000 + pi as u32
+                    });
+                } else if let Some(em) = env
+                    .spec
+                    .acoustic_emitters
+                    .iter()
+                    .find(|e| e.id == emitter_ref)
+                {
+                    emitter.position = em.position;
+                    emitter.velocity = [
+                        em.velocity[0] * rate,
+                        em.velocity[1] * rate,
+                        em.velocity[2] * rate,
+                    ];
+                    emitter.gain = em.gain;
+                    emitter.directivity = em.directivity;
+                }
+            } else if warp.is_some() {
+                emitter.velocity = [
+                    emitter.velocity[0] * rate,
+                    emitter.velocity[1] * rate,
+                    emitter.velocity[2] * rate,
+                ];
+            }
+            let mesh = env.cached_acoustic_bvh_mesh();
+            let mut scene = AcousticScene::new(&mesh.bvh, &mesh.normals);
+            scene.tri_materials = (!mesh.materials.is_empty()).then_some(mesh.materials.as_slice());
+            scene.tri_entity_ids =
+                (!mesh.entity_ids.is_empty()).then_some(mesh.entity_ids.as_slice());
+            scene.diffracting_edges =
+                (!mesh.diffracting_edges.is_empty()).then_some(mesh.diffracting_edges.as_slice());
+            scene.ground_y = env.spec.ground_y.is_finite().then_some(env.spec.ground_y);
+            self.transfers.solve(&scene, &emitter, listener_hint)
+        } else {
             let empty_bvh = kerf_geom::bvh::TriangleBvh::default();
             let empty_scene = AcousticScene::new(&empty_bvh, &[]);
-            return kerf_geom::acoustics::solve_acoustic_transfer(
-                &empty_scene,
-                emitter_hint,
-                listener_hint,
-            );
+            kerf_geom::acoustics::solve_acoustic_transfer(&empty_scene, emitter_hint, listener_hint)
         };
-        let mut emitter = emitter_hint.clone();
-        if !emitter_ref.is_empty() {
-            if let Some((pi, prop_spec)) = env
-                .spec
-                .props
-                .iter()
-                .enumerate()
-                .find(|(_, p)| p.name == emitter_ref)
-                && let Some(body) = env.props.get(pi)
-            {
-                emitter.position = body.pose.trans;
-                emitter.velocity = [
-                    body.twist.v[0] * rate,
-                    body.twist.v[1] * rate,
-                    body.twist.v[2] * rate,
-                ];
-                emitter.entity_id = Some(if prop_spec.entity_id != 0 {
-                    prop_spec.entity_id
-                } else {
-                    1000 + pi as u32
-                });
-            } else if let Some(em) = env
-                .spec
-                .acoustic_emitters
-                .iter()
-                .find(|e| e.id == emitter_ref)
-            {
-                emitter.position = em.position;
-                emitter.velocity = [
-                    em.velocity[0] * rate,
-                    em.velocity[1] * rate,
-                    em.velocity[2] * rate,
-                ];
-                emitter.gain = em.gain;
-                emitter.directivity = em.directivity;
-            }
-        } else if warp.is_some() {
-            emitter.velocity = [
-                emitter.velocity[0] * rate,
-                emitter.velocity[1] * rate,
-                emitter.velocity[2] * rate,
-            ];
-        }
-        let mesh = env.cached_acoustic_bvh_mesh();
-        let mut scene = AcousticScene::new(&mesh.bvh, &mesh.normals);
-        scene.tri_materials = (!mesh.materials.is_empty()).then_some(mesh.materials.as_slice());
-        scene.tri_entity_ids = (!mesh.entity_ids.is_empty()).then_some(mesh.entity_ids.as_slice());
-        scene.diffracting_edges =
-            (!mesh.diffracting_edges.is_empty()).then_some(mesh.diffracting_edges.as_slice());
-        scene.ground_y = env.spec.ground_y.is_finite().then_some(env.spec.ground_y);
-        self.transfers.solve(&scene, &emitter, listener_hint)
+        self.last = saved_last;
+        self.prev_cam_pose = saved_cam;
+        out
     }
 }
 
@@ -806,14 +826,15 @@ pub(in crate::draw) fn metric_near_unit(metres_per_frame_height: f64) -> f32 {
 }
 
 /// Raymarch a Y-up SI meter [`SparseVolume`] (fluid smoke/fire or MPM density) using `kerf-gpu`
-/// with CPU DDA fallback, returning `(premul_rgba, depth_m)` in metric camera-forward distance.
+/// with CPU DDA fallback, clipping rays at per-pixel `opaque_depth` and returning
+/// `(premul_rgba, depth_m)` in metric camera-forward distance.
 fn raymarch_metric_volume(
     sample: &SimEnvFrameSample,
-    density: &SparseVolume,
-    temperature: Option<&SparseVolume>,
+    (density, temperature): (&SparseVolume, Option<&SparseVolume>),
     cam: MetricCam,
     (w, h): (usize, usize),
     (albedo, extinction): ([f32; 3], f32),
+    opaque_depth: Option<&[f32]>,
     gpu: Option<&Gpu>,
 ) -> (Vec<f32>, Vec<f32>) {
     let right = cam.pose.rot.rotate_vec([1.0, 0.0, 0.0]);
@@ -852,16 +873,24 @@ fn raymarch_metric_volume(
         blackbody_scale: 1.8,
     };
     if let Some(gpu) = gpu
-        && let Some((rgba, depth)) = gpu.raymarch_sparse_volume_with_fluence(
+        && let Some((rgba, depth)) = gpu.raymarch_sparse_volume_with_depth(
             &params,
             SparseVolumeView::from_sparse(density),
             temperature.map(SparseVolumeView::from_sparse),
             None,
+            opaque_depth,
         )
     {
         return (rgba, depth);
     }
-    let out = raymarch_sparse_volume_cpu_with_hooks(&params, density, temperature, None, None);
+    let out = raymarch_sparse_volume_cpu_with_depth_and_hooks(
+        &params,
+        density,
+        temperature,
+        None,
+        opaque_depth,
+        None,
+    );
     (out.rgba, out.depth)
 }
 
@@ -882,7 +911,7 @@ fn composite_volume_over(
             continue;
         }
         let vd = vol_depth[i];
-        if !vd.is_finite() || vd > mesh_depth[i] {
+        if !vd.is_finite() || vd > mesh_depth[i] + 1e-4 {
             continue;
         }
         let inv = 1.0 - va;
@@ -969,14 +998,16 @@ pub(in crate::draw) fn render_sim_env_pass(
                     out.px[4 * i + 3] = 1.0;
                 }
             }
+            let opaque_depth = (!sample.fluids.is_empty() || !sample.mpm_densities.is_empty())
+                .then(|| aov.depth.clone());
             for (rho, temp) in &sample.fluids {
                 let (vrgba, vdepth) = raymarch_metric_volume(
                     sample,
-                    rho,
-                    Some(temp),
+                    (rho, Some(temp)),
                     cam,
                     (w, h),
                     ([0.76, 0.78, 0.82], 3.5),
+                    opaque_depth.as_deref(),
                     gpu,
                 );
                 composite_volume_over(&mut out, &mut aov.depth, &vrgba, &vdepth);
@@ -984,17 +1015,51 @@ pub(in crate::draw) fn render_sim_env_pass(
             for mpm_rho in &sample.mpm_densities {
                 let (vrgba, vdepth) = raymarch_metric_volume(
                     sample,
-                    mpm_rho,
-                    None,
+                    (mpm_rho, None),
                     cam,
                     (w, h),
                     ([0.32, 0.62, 0.90], 4.5),
+                    opaque_depth.as_deref(),
                     gpu,
                 );
                 composite_volume_over(&mut out, &mut aov.depth, &vrgba, &vdepth);
             }
         }
         Pass::Depth | Pass::Relative => {
+            let opaque_depth = (!sample.fluids.is_empty() || !sample.mpm_densities.is_empty())
+                .then(|| aov.depth.clone());
+            for (rho, temp) in &sample.fluids {
+                let (vrgba, vdepth) = raymarch_metric_volume(
+                    sample,
+                    (rho, Some(temp)),
+                    cam,
+                    (w, h),
+                    ([0.76, 0.78, 0.82], 3.5),
+                    opaque_depth.as_deref(),
+                    gpu,
+                );
+                for i in 0..n {
+                    if vrgba[4 * i + 3] > 0.5 && vdepth[i].is_finite() && vdepth[i] < aov.depth[i] {
+                        aov.depth[i] = vdepth[i];
+                    }
+                }
+            }
+            for mpm_rho in &sample.mpm_densities {
+                let (vrgba, vdepth) = raymarch_metric_volume(
+                    sample,
+                    (mpm_rho, None),
+                    cam,
+                    (w, h),
+                    ([0.32, 0.62, 0.90], 4.5),
+                    opaque_depth.as_deref(),
+                    gpu,
+                );
+                for i in 0..n {
+                    if vrgba[4 * i + 3] > 0.5 && vdepth[i].is_finite() && vdepth[i] < aov.depth[i] {
+                        aov.depth[i] = vdepth[i];
+                    }
+                }
+            }
             let unit_m = metric_near_unit(metres_per_frame_height);
             for i in 0..n {
                 let d = aov.depth[i];
@@ -1048,7 +1113,7 @@ pub(in crate::draw) fn render_sim_env_pass(
                         * 6.0)
                         % 6.0;
                     let f = h6 - h6.floor();
-                    let (r, g, b) = match h6 as u32 {
+                    let (rs, gs, bs) = match h6 as u32 {
                         0 => (1.0, f, 0.15),
                         1 => (1.0 - f, 1.0, 0.15),
                         2 => (0.15, 1.0, f),
@@ -1056,28 +1121,59 @@ pub(in crate::draw) fn render_sim_env_pass(
                         4 => (f, 0.15, 1.0),
                         _ => (1.0, 0.15, 1.0 - f),
                     };
-                    let shade = if pass == Pass::Cue {
-                        (0.45 + 0.55 * aov.normals_cam[3 * i + 2].abs()).clamp(0.2, 1.0)
+                    let id_lin = [
+                        kerf_draw::color::to_linear(rs),
+                        kerf_draw::color::to_linear(gs),
+                        kerf_draw::color::to_linear(bs),
+                    ];
+                    if pass == Pass::Cue {
+                        let sx = aov.normals_cam[3 * i].clamp(-1.0, 1.0);
+                        let sy = (-aov.normals_cam[3 * i + 1]).clamp(-1.0, 1.0);
+                        let sz = (-aov.normals_cam[3 * i + 2]).clamp(-1.0, 1.0);
+                        let key = 0.5 + 0.5 * (sx * -0.35 + sy * 0.55 + sz * 0.758_287_5);
+                        let fill = (sx * 0.60 + sy * 0.20 + sz * 0.774_596_7).max(0.0);
+                        let shade_lin = kerf_draw::color::to_linear(
+                            (0.36 + 0.50 * key + 0.14 * fill).clamp(0.0, 1.0),
+                        );
+                        let ndotv = sz.abs().clamp(0.0, 1.0);
+                        let rim = if ndotv < 0.35 {
+                            let t = (0.35 - ndotv) / 0.35;
+                            t * t * 0.45
+                        } else {
+                            0.0
+                        };
+                        out.px[4 * i] = (id_lin[0] * shade_lin + rim * (0.35 + 0.65 * id_lin[0]))
+                            .clamp(0.0, 1.0);
+                        out.px[4 * i + 1] = (id_lin[1] * shade_lin
+                            + rim * (0.35 + 0.65 * id_lin[1]))
+                            .clamp(0.0, 1.0);
+                        out.px[4 * i + 2] = (id_lin[2] * shade_lin
+                            + rim * (0.35 + 0.65 * id_lin[2]))
+                            .clamp(0.0, 1.0);
                     } else {
-                        1.0
-                    };
-                    out.px[4 * i] = r * shade;
-                    out.px[4 * i + 1] = g * shade;
-                    out.px[4 * i + 2] = b * shade;
+                        out.px[4 * i] = id_lin[0];
+                        out.px[4 * i + 1] = id_lin[1];
+                        out.px[4 * i + 2] = id_lin[2];
+                    }
                     out.px[4 * i + 3] = 1.0;
                 }
             }
         }
         Pass::Clay => {
+            // Untextured neutral grey studio-shaded clay matching `Scene::clay` and `MODE_CLAY`.
             for i in 0..n {
                 if aov.entity_id[i] != 0 {
-                    let luma = (0.2126 * aov.rgb[3 * i]
-                        + 0.7152 * aov.rgb[3 * i + 1]
-                        + 0.0722 * aov.rgb[3 * i + 2])
-                        .clamp(0.05, 1.0);
-                    out.px[4 * i] = luma;
-                    out.px[4 * i + 1] = luma;
-                    out.px[4 * i + 2] = luma;
+                    let sx = aov.normals_cam[3 * i].clamp(-1.0, 1.0);
+                    let sy = (-aov.normals_cam[3 * i + 1]).clamp(-1.0, 1.0);
+                    let sz = (-aov.normals_cam[3 * i + 2]).clamp(-1.0, 1.0);
+                    let key = 0.5 + 0.5 * (sx * -0.35 + sy * 0.55 + sz * 0.758_287_5);
+                    let fill = (sx * 0.60 + sy * 0.20 + sz * 0.774_596_7).max(0.0);
+                    let g = kerf_draw::color::to_linear(
+                        (0.18 + 0.54 * key + 0.16 * fill).clamp(0.0, 1.0),
+                    );
+                    out.px[4 * i] = g;
+                    out.px[4 * i + 1] = g;
+                    out.px[4 * i + 2] = g;
                     out.px[4 * i + 3] = 1.0;
                 }
             }

@@ -134,6 +134,7 @@ fn build_unified_metric_project() -> (Project, World) {
                 use_mgpcg: true,
                 density_dissipation: None,
                 temperature_cooling: None,
+                multiphase: None,
             },
             // Acoustic cavity for 5-Atom / room coupling.
             PhysicsDomainSpec::AcousticCavity {
@@ -143,6 +144,8 @@ fn build_unified_metric_project() -> (Project, World) {
                 origin: [-1.2, 0.0, -1.2],
                 speed_of_sound: 343.0,
                 air_density: 1.225,
+                absorption: None,
+                material: None,
             },
         ],
         ports: vec![DiracPortDecl {
@@ -369,7 +372,7 @@ fn single_metric_world_renders_visuals_aovs_arena_and_48khz_audio_matching_simen
 
     // 4. Verify 48 kHz stereo audio/foley mix is synthesized from the same SimEnv trajectory.
     let prog = ws.sound().expect("unified sound program");
-    let mut mixer = Mixer::new(prog, Arc::new(SilentLibrary), 0);
+    let mut mixer = Mixer::new(&prog, Arc::new(SilentLibrary), 0);
     let mut pcm = vec![0.0f32; 48_000 * 2];
     mixer.pull(&mut pcm);
     let peak = pcm.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
@@ -743,4 +746,206 @@ sequence main rate=24 size=160x90 audio=48000
         "Legacy Y-down mode must have negative world_y in upper half, got {:?}",
         leg_overlap.world
     );
+}
+
+#[test]
+fn pr4_sound_refreshes_on_simenv_mutation_and_compile_cached_isolates_mutated_entries() {
+    let doc_src = r#"kerf 1
+
+project name="SoundEpochAndCacheIsolation"
+
+sequence main rate=24 size=128x72 audio=48000
+  track v1 video
+    clip bg gen=solid@1 at=0f dur=24f
+      set color=#101014
+  track a1 audio
+    clip foley gen=audio.foley@1 at=0f dur=24f
+      set events="physics"
+"#;
+    let mut project = kerf_lang::parse_document(doc_src, Catalog::builtin())
+        .expect("parse")
+        .project;
+    let mut world = World::metric_y_up();
+    world.fps = Some(24.0);
+    world.seconds = Some(1.0);
+    world.physics = Some(Box::new(PhysicsSystem {
+        gravity: [0.0, -9.81, 0.0],
+        ground_y: Some(0.0),
+        substeps: 2,
+        domains: vec![PhysicsDomainSpec::RigidBody {
+            id: "drop_ball".to_owned(),
+            pose: Se3::from_translation([0.0, 0.35, 0.0]),
+            linear_vel: [0.0, -2.0, 0.0],
+            angular_vel: [0.0; 3],
+            mass: 1.5,
+            restitution: 0.4,
+            friction: 0.4,
+            collider: ColliderDecl::Sphere { radius: 0.1 },
+            color: [0.9, 0.3, 0.2],
+            is_static: false,
+        }],
+        ports: Vec::new(),
+        sensors: vec![SensorDecl {
+            id: "mic0".to_owned(),
+            kind: SensorKind::AcousticMic,
+            pose: Se3::from_translation([0.0, 0.5, 1.0]),
+            mount_domain: None,
+            width: None,
+            height: None,
+            fov_y_deg: None,
+        }],
+        emitters: vec![EmitterDecl {
+            id: "hum".to_owned(),
+            kind: EmitterKind::AcousticSource,
+            position: [0.0, 0.5, 0.0],
+            velocity: [0.0; 3],
+            intensity: 0.8,
+            radius: None,
+            freq_hz: Some(330.0),
+        }],
+        annotations: Vec::new(),
+    }));
+    project.sequences[0].world = Some(world);
+
+    let ws1 = CompiledWorldsheet::compile_cached(&project, Catalog::builtin(), Some("main"))
+        .expect("compile_cached 1");
+    let prog_before = ws1.sound().expect("sound before mutation");
+    let digest_before = prog_before.scene_digest();
+    let mix_peak = |prog: &kerf_audio::Program| -> f32 {
+        let mut mixer = Mixer::new(prog, Arc::new(SilentLibrary), 0);
+        let mut buf = vec![0.0f32; 48_000 * 2];
+        mixer.pull(&mut buf);
+        buf.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+    };
+    let peak_before = mix_peak(&prog_before);
+    assert!(
+        peak_before > 1e-3,
+        "initial dropping ball must produce audible impact foley, got peak={peak_before}"
+    );
+
+    // Unmutated compile_cached hits the same Arc<CompiledWorldsheet>.
+    let ws1_hit = CompiledWorldsheet::compile_cached(&project, Catalog::builtin(), Some("main"))
+        .expect("compile_cached hit");
+    assert!(
+        Arc::ptr_eq(&ws1, &ws1_hit),
+        "unmutated CompiledWorldsheet must preserve O(1) cache hits"
+    );
+
+    // Mutate SimEnv: move drop_ball high above the ground so it cannot impact within 1.0 s!
+    let rt1 = ws1.world_runtime().expect("world runtime 1");
+    rt1.with_physics_env_mut(|env| {
+        env.props[0].pose.trans = [0.0, 40.0, 0.0];
+        env.props[0].twist.v = [0.0; 3];
+    });
+    let prog_after = ws1.sound().expect("sound after mutation");
+    assert_ne!(
+        digest_before,
+        prog_after.scene_digest(),
+        "CompiledWorldsheet::sound() must invalidate and recompile after SimEnv mutation"
+    );
+    let peak_after = mix_peak(&prog_after);
+    assert!(
+        peak_after < peak_before * 0.1,
+        "recompiled sound() must reflect mutated SimEnv (no ground impact from y=40m): before={peak_before}, after={peak_after}"
+    );
+
+    // compile_cached must evict the mutated entry and return a clean, unmutated SimEnv!
+    let ws2 = CompiledWorldsheet::compile_cached(&project, Catalog::builtin(), Some("main"))
+        .expect("compile_cached after mutation");
+    assert!(
+        !Arc::ptr_eq(&ws1, &ws2),
+        "compile_cached must not hand out a mutated CompiledWorldsheet"
+    );
+    let rt2 = ws2.world_runtime().expect("world runtime 2");
+    let fresh_y = rt2
+        .with_physics_env(|env| env.props[0].pose.trans[1])
+        .expect("fresh env");
+    assert!(
+        (fresh_y - 0.35).abs() < 1e-6,
+        "fresh cached worldsheet must start from unmutated initial prop y=0.35, got {fresh_y}"
+    );
+}
+
+#[test]
+fn pr4_pass_clay_albedo_invariance_and_3d_transition_ztest_against_simenv() {
+    // Part A: Pass::Clay must shade SimEnv geometry with neutral studio clay independent of albedo.
+    let mut proj_red = build_zbuf_project(0.35, 0.35, 0.0, 0.0);
+    let mut proj_blue = build_zbuf_project(0.35, 0.35, 0.0, 0.0);
+    if let Some(PhysicsDomainSpec::RigidBody { color, .. }) = proj_blue.sequences[0]
+        .world
+        .as_mut()
+        .and_then(|w| w.physics.as_deref_mut())
+        .and_then(|p| p.domains.first_mut())
+    {
+        *color = [0.05, 0.08, 0.95];
+    }
+    let clay_opts = ComposeOptions {
+        sequence: Some("main".to_owned()),
+        pass: Pass::Clay,
+        ..ComposeOptions::default()
+    };
+    let ws_red = CompiledWorldsheet::compile(&proj_red, Catalog::builtin(), Some("main"))
+        .expect("compile red");
+    let ws_blue = CompiledWorldsheet::compile(&proj_blue, Catalog::builtin(), Some("main"))
+        .expect("compile blue");
+    let c_red = pixel_rgb(
+        &Compositor::from_worldsheet(&ws_red, &clay_opts)
+            .unwrap()
+            .frame(Time::ZERO, 1.0),
+        80,
+        45,
+    );
+    let c_blue = pixel_rgb(
+        &Compositor::from_worldsheet(&ws_blue, &clay_opts)
+            .unwrap()
+            .frame(Time::ZERO, 1.0),
+        80,
+        45,
+    );
+    assert_eq!(
+        c_red, c_blue,
+        "Pass::Clay must be independent of SimEnv prop albedo: red={c_red:?} vs blue={c_blue:?}"
+    );
+    assert!(
+        c_red[0] > 40 && c_red[0].abs_diff(c_red[1]) <= 12 && c_red[1].abs_diff(c_red[2]) <= 12,
+        "Pass::Clay must render neutral warm studio clay, got {c_red:?}"
+    );
+
+    // Part B: 3D transition between two 3D mesh clips BEHIND a SimEnv slab must stay Z-occluded!
+    let trans_doc = r#"kerf 1
+
+project name="TransitionZTest"
+
+sequence main rate=24 size=160x90 audio=48000
+  track v1 video
+    clip blue_a gen=mesh@1 at=0f dur=16f
+      set kind=box width=0.55 height=0.55 length=0.1 color=#1030ff x=0 y=0 z=0.35
+    clip green_b gen=mesh@1 at=16f dur=16f
+      set kind=box width=0.55 height=0.55 length=0.1 color=#10dd40 x=0 y=0 z=0.35
+    transition t1 from=blue_a to=green_b fx=kernel.transition@1 dur=8f
+"#;
+    let mut proj_t = kerf_lang::parse_document(trans_doc, Catalog::builtin())
+        .expect("parse transition doc")
+        .project;
+    proj_t.sequences[0].world = proj_red.sequences[0].world.take();
+    let ws_t = CompiledWorldsheet::compile(&proj_t, Catalog::builtin(), Some("main"))
+        .expect("compile transition ws");
+    let mid_cut = Time::from_seconds(16.0 / 24.0).unwrap();
+    for accel in [kerf_compose::Accel::Never, kerf_compose::Accel::Always] {
+        let comp = Compositor::from_worldsheet(
+            &ws_t,
+            &ComposeOptions {
+                sequence: Some("main".to_owned()),
+                accel,
+                ..ComposeOptions::default()
+            },
+        )
+        .expect("comp transition");
+        let f_mid = comp.frame(mid_cut, 1.0);
+        let center = pixel_rgb(&f_mid, 80, 45);
+        assert!(
+            center[0] > center[2].saturating_add(40) && center[0] > center[1].saturating_add(40),
+            "{accel:?}: SimEnv near red slab must still occlude 3D meshes during mid-transition, got {center:?}"
+        );
+    }
 }

@@ -113,7 +113,6 @@ pub(crate) fn soloed_sounds(plan: &CompiledWorldsheet, solo: &[Id]) -> Option<Op
         ws.sound()
             .inspect_err(|error| log::warn!("the solo plays no sound: {error}"))
             .ok()
-            .cloned()
     }))
 }
 

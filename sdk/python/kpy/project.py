@@ -885,6 +885,47 @@ def _coerce_fluid_turbulence_spec(value: Any) -> str:
     raise ValueError(f"invalid fluid turbulence `{raw}`")
 
 
+def _coerce_fluid_multiphase_spec(value: Any) -> str | None:
+    if value is None or value is False:
+        return None
+    if value is True:
+        return f"{_world_num(1000.0)},{_world_num(1.2)},{_world_num(0.072)},{_world_num(0.25)}"
+    if isinstance(value, dict):
+        rho_heavy = _parse_finite_spec_float(str(value.get("rho_heavy", 1000.0)), "fluid.multiphase")
+        rho_light = _parse_finite_spec_float(str(value.get("rho_light", 1.2)), "fluid.multiphase")
+        sigma_raw = _first_present(value, "surface_tension_sigma", "sigma", default=0.072)
+        sigma = _parse_finite_spec_float(str(sigma_raw), "fluid.multiphase")
+        interface_y = _parse_finite_spec_float(str(value.get("interface_y", 0.25)), "fluid.multiphase")
+        if rho_heavy <= 0.0 or rho_light <= 0.0:
+            raise ValueError(
+                f"fluid multiphase requires positive densities (rho_heavy={rho_heavy}, rho_light={rho_light})"
+            )
+        if sigma < 0.0:
+            raise ValueError(f"fluid multiphase requires surface_tension_sigma >= 0, got {sigma}")
+        return f"{_world_num(rho_heavy)},{_world_num(rho_light)},{_world_num(sigma)},{_world_num(interface_y)}"
+    if hasattr(value, "format_spec") and not isinstance(value, str):
+        raw = str(value.format_spec()).strip()
+    elif isinstance(value, str):
+        raw = value.strip()
+    else:
+        raise TypeError(f"expected FluidMultiphase, dict, bool, or spec string, got {type(value).__name__}")
+    low = raw.lower()
+    if low in ("default", "water_air"):
+        return f"{_world_num(1000.0)},{_world_num(1.2)},{_world_num(0.072)},{_world_num(0.25)}"
+    body = raw[len("multiphase:") :] if low.startswith("multiphase:") else raw
+    parts = [p.strip() for p in body.split(",")]
+    if len(parts) != 4:
+        raise ValueError(
+            f"invalid fluid multiphase `{raw}` (expected rho_heavy,rho_light,sigma,interface_y)"
+        )
+    vals = [_parse_finite_spec_float(p, raw) for p in parts]
+    if vals[0] <= 0.0 or vals[1] <= 0.0:
+        raise ValueError(f"fluid multiphase requires positive densities in `{raw}`")
+    if vals[2] < 0.0:
+        raise ValueError(f"fluid multiphase requires surface_tension_sigma >= 0 in `{raw}`")
+    return f"{_world_num(vals[0])},{_world_num(vals[1])},{_world_num(vals[2])},{_world_num(vals[3])}"
+
+
 def _coerce_mpm_integrator_spec(value: Any) -> str:
     if value is None:
         return "explicit_apic"
@@ -1090,6 +1131,11 @@ def _normalize_physics_dict(phys: dict[str, Any]) -> dict[str, Any]:
             cool = _first_present(raw, "temperature_cooling", "cooling")
             if cool is not None:
                 entry["temperature_cooling"] = float(cool)
+            mp_raw = raw.get("multiphase")
+            if mp_raw is not None:
+                mp = _coerce_fluid_multiphase_spec(mp_raw)
+                if mp is not None:
+                    entry["multiphase"] = mp
             wrangle = _first_present(raw, "wrangle", "field_wrangle")
             if wrangle:
                 entry["wrangle"] = str(wrangle)
@@ -1133,17 +1179,21 @@ def _normalize_physics_dict(phys: dict[str, Any]) -> dict[str, Any]:
             domains.append(entry)
         elif kind == "cavity":
             dims = raw.get("dims") or (8, 8, 8)
-            domains.append(
-                {
-                    "kind": "cavity",
-                    "id": did,
-                    "dims": [int(dims[0]), int(dims[1]), int(dims[2])],
-                    "voxel": float(_first_present(raw, "voxel", "voxel_size", default=0.25)),
-                    "origin": [float(c) for c in (raw.get("origin") or (0.0, 0.0, 0.0))],
-                    "c": float(_first_present(raw, "c", "speed_of_sound", default=343.0)),
-                    "rho": float(_first_present(raw, "rho", "air_density", default=1.225)),
-                }
-            )
+            entry = {
+                "kind": "cavity",
+                "id": did,
+                "dims": [int(dims[0]), int(dims[1]), int(dims[2])],
+                "voxel": float(_first_present(raw, "voxel", "voxel_size", default=0.25)),
+                "origin": [float(c) for c in (raw.get("origin") or (0.0, 0.0, 0.0))],
+                "c": float(_first_present(raw, "c", "speed_of_sound", default=343.0)),
+                "rho": float(_first_present(raw, "rho", "air_density", default=1.225)),
+            }
+            if raw.get("absorption") is not None:
+                entry["absorption"] = float(raw["absorption"])
+            mat_raw = raw.get("material")
+            if mat_raw is not None and str(mat_raw).strip():
+                entry["material"] = str(mat_raw).strip()
+            domains.append(entry)
         elif kind == "chip":
             dims = raw.get("dims") or (8, 8, 8)
             domains.append(
@@ -1469,6 +1519,10 @@ def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[
                 entry["density_dissipation"] = float(kv["dissipation"])
             if "cooling" in kv:
                 entry["temperature_cooling"] = float(kv["cooling"])
+            if "multiphase" in kv:
+                mp = _coerce_fluid_multiphase_spec(kv["multiphase"])
+                if mp is not None:
+                    entry["multiphase"] = mp
             if "wrangle" in kv:
                 entry["wrangle"] = kv["wrangle"]
             phys["domains"].append(entry)
@@ -1506,17 +1560,20 @@ def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[
                 entry["pins"] = _icsv(kv["pins"])
             phys["domains"].append(entry)
         elif head == "cavity":
-            phys["domains"].append(
-                {
-                    "kind": "cavity",
-                    "id": eid,
-                    "dims": _icsv(kv.get("dims", "8,8,8")),
-                    "voxel": float(kv.get("voxel", 0.25)),
-                    "origin": _fcsv(kv.get("origin", "0,0,0")),
-                    "c": float(kv.get("c", 343.0)),
-                    "rho": float(kv.get("rho", 1.225)),
-                }
-            )
+            entry = {
+                "kind": "cavity",
+                "id": eid,
+                "dims": _icsv(kv.get("dims", "8,8,8")),
+                "voxel": float(kv.get("voxel", 0.25)),
+                "origin": _fcsv(kv.get("origin", "0,0,0")),
+                "c": float(kv.get("c", 343.0)),
+                "rho": float(kv.get("rho", 1.225)),
+            }
+            if "absorption" in kv:
+                entry["absorption"] = float(kv["absorption"])
+            if "material" in kv and kv["material"].strip():
+                entry["material"] = kv["material"].strip()
+            phys["domains"].append(entry)
         elif head == "chip":
             phys["domains"].append(
                 {
@@ -1769,6 +1826,11 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
             cooling = _first_present(d, "cooling", "temperature_cooling")
             if cooling is not None:
                 line += f" cooling={_world_num(cooling)}"
+            multiphase = d.get("multiphase")
+            if multiphase is not None:
+                mp_s = _coerce_fluid_multiphase_spec(multiphase)
+                if mp_s:
+                    line += f" multiphase={_quote(mp_s)}"
             wrangle = _first_present(d, "wrangle", "field_wrangle")
             if wrangle:
                 line += f" wrangle={_quote(str(wrangle))}"
@@ -1808,11 +1870,18 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
             voxel = _first_present(d, "voxel", "voxel_size", default=0.25)
             c_val = _first_present(d, "c", "speed_of_sound", default=343.0)
             rho_val = _first_present(d, "rho", "air_density", default=1.225)
-            lines.append(
+            line = (
                 f"{p2}cavity {did} dims={int(dims[0])},{int(dims[1])},{int(dims[2])}"
                 f" voxel={_world_num(voxel)} origin={_world_nums(d.get('origin', (0.0, 0.0, 0.0)))}"
                 f" c={_world_num(c_val)} rho={_world_num(rho_val)}"
             )
+            absorption = d.get("absorption")
+            if absorption is not None:
+                line += f" absorption={_world_num(absorption)}"
+            material = d.get("material")
+            if material is not None and str(material).strip():
+                line += f" material={_world_name(str(material).strip())}"
+            lines.append(line)
         elif kind == "chip":
             dims = d.get("dims", (8, 8, 8))
             mask = int(_first_present(d, "mask", "axiom_mask", default=0))

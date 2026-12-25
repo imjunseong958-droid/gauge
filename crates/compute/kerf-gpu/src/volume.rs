@@ -147,8 +147,21 @@ impl Gpu {
         temperature: Option<SparseVolumeView<'_>>,
         fluence: Option<DenseFluenceView<'_>>,
     ) -> Option<(Vec<f32>, Vec<f32>)> {
+        self.raymarch_sparse_volume_with_depth(params, density, temperature, fluence, None)
+    }
+
+    /// Raymarch a sparse $8^3$ volume on the GPU while clipping each ray's `t_end` against an
+    /// optional per-pixel opaque scene camera-forward depth buffer `opaque_depth`.
+    pub fn raymarch_sparse_volume_with_depth(
+        &self,
+        params: &VolumeRaymarchParams,
+        density: SparseVolumeView<'_>,
+        temperature: Option<SparseVolumeView<'_>>,
+        fluence: Option<DenseFluenceView<'_>>,
+        opaque_depth: Option<&[f32]>,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
         let (rgba, depth, _) =
-            self.raymarch_sparse_volume_inner(params, density, temperature, fluence)?;
+            self.raymarch_sparse_volume_inner(params, density, temperature, fluence, opaque_depth)?;
         Some((rgba, depth))
     }
 
@@ -176,7 +189,7 @@ impl Gpu {
         let mut p = *params;
         p.shade_mode = VolumeShadeMode::AcesCgExr;
         let (rgba, _, aov) =
-            self.raymarch_sparse_volume_inner(&p, density, temperature, fluence)?;
+            self.raymarch_sparse_volume_inner(&p, density, temperature, fluence, None)?;
         Some((rgba, aov?))
     }
 
@@ -186,6 +199,7 @@ impl Gpu {
         density: SparseVolumeView<'_>,
         temperature: Option<SparseVolumeView<'_>>,
         fluence: Option<DenseFluenceView<'_>>,
+        opaque_depth: Option<&[f32]>,
     ) -> Option<VolumeRaymarchOutput> {
         if self.failed.load(Ordering::Relaxed) || params.width == 0 || params.height == 0 {
             return None;
@@ -196,6 +210,19 @@ impl Gpu {
         let depth_bytes = (pixel_count as u64).checked_mul(4)?;
         let want_aov = params.shade_mode == VolumeShadeMode::AcesCgExr;
         let aov_bytes = if want_aov { rgba_bytes } else { 16u64 };
+        let opaque_depth_clean: Option<Vec<f32>> =
+            opaque_depth.filter(|od| od.len() == pixel_count).map(|od| {
+                od.iter()
+                    .map(|&z| {
+                        if z.is_finite() && z > 0.0 {
+                            z
+                        } else {
+                            1e30_f32
+                        }
+                    })
+                    .collect()
+            });
+        let has_opaque_depth = u32::from(opaque_depth_clean.is_some());
 
         let dummy_u32 = [u32::MAX];
         let dummy_f32 = [0.0f32];
@@ -296,7 +323,12 @@ impl Gpu {
                 params.width,
                 params.height,
             ],
-            flags: [has_temp, params.shade_mode as u32, params.shadow_steps, 0],
+            flags: [
+                has_temp,
+                params.shade_mode as u32,
+                params.shadow_steps,
+                has_opaque_depth,
+            ],
             dims_temp: [temp_dims[0], temp_dims[1], temp_dims[2], temp_bdims[0]],
             blocks_temp: [temp_bdims[1], temp_bdims[2], 0, 0],
             rho_origin_vox: [
@@ -435,12 +467,21 @@ impl Gpu {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
-            let out_depth_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("kerf-volume-depth"),
-                size: depth_bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
+            let out_depth_buf = if let Some(ref od) = opaque_depth_clean {
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("kerf-volume-depth"),
+                        contents: bytemuck::cast_slice(od),
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    })
+            } else {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("kerf-volume-depth"),
+                    size: depth_bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                })
+            };
             let out_aov_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("kerf-volume-aov"),
                 size: aov_bytes,

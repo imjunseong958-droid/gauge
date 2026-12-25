@@ -1514,7 +1514,7 @@ mod tests {
             ".gauge",
             ".Gauge",
             ".gauge/mcp.j\u{17f}on",
-            ".\u{212a}erf/config.json",
+            ".gauge/config.j\u{17f}on",
             ".gauge/vi\u{17f}ion.json",
         ] {
             assert!(is_local_setting(path), "{path}");

@@ -1261,6 +1261,9 @@ impl CoupledMultiphysicsWorld {
         for art in &mut self.articulations {
             art.domain
                 .step(dt, &self.static_colliders, &mut self.rigid_bodies);
+            report
+                .impulse_events
+                .extend_from_slice(art.domain.rigid_impulse_events());
         }
         let rigid_events = step_rigid_bodies_xpbd_with_materials(
             &mut self.rigid_bodies,

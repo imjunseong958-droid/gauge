@@ -461,3 +461,193 @@ pub fn collider_body_from_surface(
         center,
     })
 }
+
+/// Convert RBD fracture [`crate::fracture::BreakEvent`]s into timestamp-exact [`FoleyEvent::Fracture`] cues.
+pub fn break_events_to_foley(
+    events: &[crate::fracture::BreakEvent],
+    material: ModalMaterial,
+) -> Vec<FoleyEvent> {
+    events
+        .iter()
+        .enumerate()
+        .map(|(i, ev)| {
+            let pitch = 0.85 + ((i * 37) % 10) as f64 * 0.04;
+            FoleyEvent::Fracture {
+                time: ev.time,
+                impulse: ev.impulse.abs(),
+                shard_count: 3 + ((i as u32) % 4),
+                position: ev.anchor,
+                material,
+                pitch_scale: pitch,
+            }
+        })
+        .collect()
+}
+
+/// Extract fluid/MPM turbulence splashes and coupled cloth rustle excitations from a live
+/// [`crate::coupling::CoupledMultiphysicsWorld`] onto the unified `Flicks` timeline.
+pub fn multiphysics_to_foley(
+    time_sec: f64,
+    dt: f64,
+    mp: &crate::coupling::CoupledMultiphysicsWorld,
+) -> Vec<FoleyEvent> {
+    let time = kerf_model::Time::from_flicks(
+        (time_sec * kerf_model::time::FLICKS_PER_SECOND as f64).round() as i64,
+    );
+    let dur = dt.max(0.015);
+    let mut out = Vec::new();
+
+    for mpm_named in &mp.mpms {
+        let mpm = &mpm_named.domain;
+        let particles = mpm.particles();
+        if !particles.is_empty() {
+            let mut ke = 0.0f64;
+            let mut com = [0.0f64; 3];
+            let mut mass_sum = 0.0f64;
+            let mut fast_count = 0usize;
+            for p in particles {
+                let v2 = p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2];
+                if v2.is_finite() {
+                    ke += 0.5 * p.mass.max(1e-6) * v2;
+                    if v2 > 0.25 {
+                        fast_count += 1;
+                    }
+                }
+                let m = p.mass.max(1e-6);
+                com[0] += p.pos[0] * m;
+                com[1] += p.pos[1] * m;
+                com[2] += p.pos[2] * m;
+                mass_sum += m;
+            }
+            if ke > 0.02 && mass_sum > 0.0 {
+                let pos = [com[0] / mass_sum, com[1] / mass_sum, com[2] / mass_sum];
+                let splash_rate =
+                    (6.0 + 40.0 * (fast_count as f64 / particles.len() as f64)).clamp(4.0, 60.0);
+                let viscosity = match mpm.config().material {
+                    crate::mpm::MpmMaterial::Liquid { .. } => 0.15,
+                    crate::mpm::MpmMaterial::Snow { .. } => 0.85,
+                    _ => 0.65,
+                };
+                out.push(FoleyEvent::FluidTurbulence {
+                    time,
+                    duration_sec: dur,
+                    kinetic_energy: ke * 10.0,
+                    splash_rate,
+                    position: pos,
+                    viscosity,
+                });
+            }
+        }
+    }
+
+    for fluid_named in &mp.fluids {
+        let fluid = &fluid_named.domain.grid;
+        let density = fluid.density_slice();
+        let mut active_cells = 0usize;
+        let mut density_sum = 0.0f64;
+        for &d in density {
+            if d > 0.05 && d.is_finite() {
+                active_cells += 1;
+                density_sum += f64::from(d);
+            }
+        }
+        if active_cells > 8 {
+            let [nx, ny, nz] = fluid.dims();
+            let total = (nx * ny * nz).max(1) as f64;
+            let energy = (density_sum / total.sqrt()).clamp(0.05, 10.0);
+            out.push(FoleyEvent::FluidTurbulence {
+                time,
+                duration_sec: dur,
+                kinetic_energy: energy,
+                splash_rate: 18.0,
+                position: [
+                    f64::from(fluid.cfg.origin[0])
+                        + 0.5 * nx as f64 * f64::from(fluid.cfg.voxel_size),
+                    f64::from(fluid.cfg.origin[1])
+                        + 0.5 * ny as f64 * f64::from(fluid.cfg.voxel_size),
+                    f64::from(fluid.cfg.origin[2])
+                        + 0.5 * nz as f64 * f64::from(fluid.cfg.voxel_size),
+                ],
+                viscosity: 0.30,
+            });
+        }
+    }
+
+    for cloth_named in &mp.cloths {
+        let (spec, state) = (&cloth_named.domain.spec, &cloth_named.domain.state);
+        let mut v2_sum = 0.0f64;
+        let mut free_n = 0usize;
+        let mut center = [0.0f64; 3];
+        for (i, v) in state.velocities.iter().enumerate() {
+            if spec.pinned.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let s2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+            if s2.is_finite() {
+                v2_sum += s2;
+                free_n += 1;
+            }
+            if let Some(&p) = state.positions.get(i) {
+                center[0] += p[0];
+                center[1] += p[1];
+                center[2] += p[2];
+            }
+        }
+        if free_n > 0 {
+            let rms_speed = (v2_sum / free_n as f64).sqrt();
+            if rms_speed > 0.15 {
+                let inv = 1.0 / free_n as f64;
+                out.push(FoleyEvent::ClothRustle {
+                    time,
+                    duration_sec: dur,
+                    speed: rms_speed,
+                    area_strain: (rms_speed * 0.05).clamp(0.0, 0.5),
+                    position: [center[0] * inv, center[1] * inv, center[2] * inv],
+                    softness: 0.45,
+                });
+            }
+        }
+    }
+
+    out
+}
+
+/// Convert live [`crate::articulation::ArticulationContactPatch`]es at `time_sec` into
+/// synchronized impact/friction [`FoleyEvent`]s.
+pub fn contact_patches_to_foley(
+    time_sec: f64,
+    dt: f64,
+    patches: &[crate::articulation::ArticulationContactPatch],
+    material: ModalMaterial,
+) -> Vec<FoleyEvent> {
+    let time = kerf_model::Time::from_flicks(
+        (time_sec * kerf_model::time::FLICKS_PER_SECOND as f64).round() as i64,
+    );
+    let mut out = Vec::new();
+    for p in patches {
+        let fn_mag =
+            (p.normal_force[0].powi(2) + p.normal_force[1].powi(2) + p.normal_force[2].powi(2))
+                .sqrt();
+        let imp = fn_mag * dt;
+        if imp > 0.05 {
+            out.push(FoleyEvent::Impact {
+                time,
+                impulse: imp,
+                position: p.world_point,
+                material,
+                pitch_scale: 1.0,
+            });
+        }
+        if p.slip_speed > 0.05 && fn_mag > 1.0 {
+            out.push(FoleyEvent::Friction {
+                time,
+                duration_sec: dt.max(0.01),
+                normal_force: fn_mag,
+                slip_speed: p.slip_speed,
+                position: p.world_point,
+                material,
+            });
+        }
+    }
+    out
+}

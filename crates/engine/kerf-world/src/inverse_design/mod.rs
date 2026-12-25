@@ -1204,14 +1204,20 @@ pub fn run_control_annotation_optimize_for_physics(
                     origin,
                     speed_of_sound,
                     air_density,
-                    ..
+                    absorption,
+                    material,
                 } if target_dom.is_none_or(|d| d == id) => {
-                    if let Ok(cav) = kerf_sim::acoustics::CoupledAcousticCavity::new(
+                    let mat = kerf_sim::acoustics::CoupledAcousticCavity::resolve_material(
+                        material.as_deref(),
+                        *absorption,
+                    );
+                    if let Ok(cav) = kerf_sim::acoustics::CoupledAcousticCavity::new_with_material(
                         *dims,
                         *voxel_size,
                         *origin,
                         *speed_of_sound,
                         *air_density,
+                        mat,
                         &[],
                     ) {
                         for (mi, &hz) in cav.modal_data.freqs_hz.iter().take(8).enumerate() {

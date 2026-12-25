@@ -230,10 +230,9 @@ impl Drawing {
         let (w, h) = output_size(plan.width, plan.height, scale);
         let tracks = self.in_order(plan, at, scale, angle);
         let has_3d_tracks = tracks.iter().any(|track| track.in_depth(at));
-        let has_depth_run = tracks.iter().any(|track| track.lone_in_depth(at).is_some());
         let (mut canvas, env_layer) =
             match self.draw_sim_env_rendered(plan, at, (w, h), None, has_3d_tracks) {
-                Some(rendered) if has_depth_run => {
+                Some(rendered) if has_3d_tracks => {
                     let bg = rendered.sky.clone().unwrap_or_else(|| spare::clear(w, h));
                     (bg, Some(rendered))
                 }
@@ -332,7 +331,14 @@ impl Drawing {
                 kept[index] = Some(canvas.clone());
             }
             if step.crossing.run.is_empty() {
-                self.track(canvas, plan, tracks[step.first], moment);
+                let track = tracks[step.first];
+                if let Some(env) = env_layer
+                    && track.in_depth(moment.at)
+                {
+                    self.track_with_env(canvas, plan, track, moment, env, &mut env_laid);
+                } else {
+                    self.track(canvas, plan, track, moment);
+                }
                 continue;
             }
             let mut without = || {
@@ -367,6 +373,12 @@ impl Drawing {
             if env_layer.is_some() {
                 env_laid = true;
             }
+        }
+        if from == 0
+            && !env_laid
+            && let Some(env) = env_layer
+        {
+            composite(canvas, &env.picture, 1.0, self.blend(Blend::Normal));
         }
         kept.into_iter().flatten().for_each(spare::keep);
     }
@@ -903,6 +915,165 @@ impl Drawing {
                 None => self.layer(canvas, sequence, shown, moment, shown.plan.blend),
             }
         }
+    }
+
+    /// Like [`Self::track`], but Z-tests 3D clips and 3D transition pairs pixel-by-pixel against
+    /// an active [`three_d::physics::env_cache::SimEnvRendered`] depth layer.
+    fn track_with_env(
+        &self,
+        canvas: &mut Image,
+        sequence: &SequencePlan,
+        track: &TrackPlan,
+        moment: &Moment,
+        env: &three_d::physics::env_cache::SimEnvRendered,
+        env_laid: &mut bool,
+    ) {
+        let at = moment.at;
+        for (index, shown) in track.shown.iter().enumerate() {
+            if !shown.shows(at) {
+                continue;
+            }
+            match track.pair_at(index, at) {
+                Some(pair) if index == pair.from || !track.shown[pair.from].shows(at) => {
+                    let (from, to) = (&track.shown[pair.from], &track.shown[pair.to]);
+                    if from.plan.three_d || to.plan.three_d {
+                        self.pair_in_depth(canvas, (sequence, track, pair), moment, env, env_laid);
+                    } else {
+                        self.pair(canvas, sequence, track, pair, moment);
+                    }
+                }
+                Some(_) => {}
+                None if shown.plan.three_d => {
+                    if let Some(mut layer) =
+                        self.in_run(sequence, shown, moment, (canvas.w, canvas.h))
+                    {
+                        if self.is_hard() {
+                            harden(
+                                &mut layer.picture,
+                                layer.opacity,
+                                &[self.id_color(&shown.plan.clip.id)],
+                            );
+                            layer.opacity = 1.0;
+                        }
+                        layer.clears = moment.clears && shown.plan.filmed;
+                        let layers = [env.to_layer(self.blend(Blend::Normal), *env_laid), layer];
+                        three_d::composite_by_depth(canvas, &layers, self.is_hard(), None);
+                        *env_laid = true;
+                    }
+                }
+                None => self.layer(canvas, sequence, shown, moment, shown.plan.blend),
+            }
+        }
+    }
+
+    /// Composite a 3D transition pair pixel-by-pixel against `env` using each side's projected
+    /// depth buffer so clips behind `SimEnv` stay occluded throughout cuts and dissolves.
+    fn pair_in_depth(
+        &self,
+        canvas: &mut Image,
+        (sequence, track, pair): (&SequencePlan, &TrackPlan, &Pair),
+        moment: &Moment,
+        env: &three_d::physics::env_cache::SimEnvRendered,
+        env_laid: &mut bool,
+    ) {
+        let Moment { at, .. } = *moment;
+        let (w, h) = (canvas.w, canvas.h);
+        let n = w * h;
+        let (from, to) = (&track.shown[pair.from], &track.shown[pair.to]);
+        let clears = |shown: &Shown| moment.clears && shown.shows(at) && shown.plan.filmed;
+        if clears(from) || clears(to) {
+            if !*env_laid {
+                composite(canvas, &env.picture, 1.0, self.blend(Blend::Normal));
+                *env_laid = true;
+            }
+            self.pair(canvas, sequence, track, pair, moment);
+            return;
+        }
+        let own = Moment {
+            clears: false,
+            ..*moment
+        };
+        let empty_d = three_d::physics::env_cache::ENV_DEPTH_EMPTY;
+        let render_side = |shown: &Shown| -> (Image, Vec<f32>) {
+            let mut picture = Image::new(w, h);
+            let mut depth = vec![empty_d; n];
+            if !shown.shows(at) {
+                return (picture, depth);
+            }
+            if shown.plan.three_d
+                && let Some(layer) = self.in_run(sequence, shown, &own, (w, h))
+            {
+                let op = layer.opacity;
+                for y in layer.within.rows.clone() {
+                    let row = y * w;
+                    for x in layer.within.columns.clone() {
+                        let i = row + x;
+                        let b = 4 * i;
+                        picture.px[b] = layer.picture.px[b] * op;
+                        picture.px[b + 1] = layer.picture.px[b + 1] * op;
+                        picture.px[b + 2] = layer.picture.px[b + 2] * op;
+                        picture.px[b + 3] = layer.picture.px[b + 3] * op;
+                        depth[i] = layer.depth[i];
+                    }
+                }
+                return (picture, depth);
+            }
+            self.layer(&mut picture, sequence, shown, &own, Blend::Normal);
+            (picture, depth)
+        };
+        let ((a, da), (b, db)) = match (pair.from == pair.to, pair.from_nothing) {
+            (false, _) => (render_side(from), render_side(to)),
+            (true, true) => ((Image::new(w, h), vec![empty_d; n]), render_side(to)),
+            (true, false) => (render_side(from), (Image::new(w, h), vec![empty_d; n])),
+        };
+        let p = progress(at, pair.start, pair.end) as f32;
+        let audio = kernel::sequence_audio_at(sequence, at);
+        let third = kernel::transition_track(&pair.params)
+            .and_then(|id| self.render_aux_track_cpu(sequence, id, at, moment.scale));
+        let Some(mut mixed) =
+            kernel::run_transition_cpu(&pair.params, (&a, &b, third.as_ref()), p, at, audio)
+        else {
+            return;
+        };
+        let mut mixed_depth = vec![empty_d; n];
+        for i in 0..n {
+            let aa = a.px[4 * i + 3] * (1.0 - p);
+            let ab = b.px[4 * i + 3] * p;
+            let fa = da[i] < 1e28 && da[i].is_finite();
+            let fb = db[i] < 1e28 && db[i].is_finite();
+            mixed_depth[i] = match (fa, fb) {
+                (true, true) if aa >= ab => da[i],
+                (true, true) => db[i],
+                (true, false) => da[i],
+                (false, true) => db[i],
+                (false, false) => empty_d,
+            };
+        }
+        if self.is_hard() {
+            let colors = [&from.plan.clip.id, &to.plan.clip.id].map(|id| self.id_color(id));
+            harden(&mut mixed, 1.0, &colors);
+        }
+        let blend = match (from.shows(at), to.shows(at)) {
+            (true, false) => from.plan.blend,
+            (false, true) => to.plan.blend,
+            _ if pair.from == pair.to => from.plan.blend,
+            _ => Blend::Normal,
+        };
+        let mixed_layer = three_d::Layer {
+            picture: mixed,
+            within: three_d::Within::all((w, h)),
+            depth: mixed_depth,
+            opacity: 1.0,
+            blend: self.blend(blend),
+            clears: false,
+            hides: false,
+        };
+        let layers = [
+            env.to_layer(self.blend(Blend::Normal), *env_laid),
+            mixed_layer,
+        ];
+        three_d::composite_by_depth(canvas, &layers, self.is_hard(), None);
+        *env_laid = true;
     }
 
     /// Two clips mixed by a `kernel.transition` at sequence time `at`, over `canvas`.

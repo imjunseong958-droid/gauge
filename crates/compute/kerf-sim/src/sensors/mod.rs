@@ -28,7 +28,9 @@ pub use real2sim::{
     Real2SimSolverMode,
 };
 pub use real2sim_mf::{invert_edge_conductivity, MaterialInversionConfig, MaterialInversionResult};
-pub use real2sim_spec::{run_real2sim_spec, Real2SimOutput, Real2SimSpec, ScalarOrField};
+pub use real2sim_spec::{
+    run_real2sim_on_chip_domain, run_real2sim_spec, Real2SimOutput, Real2SimSpec, ScalarOrField,
+};
 
 use kerf_geom::bvh::TriangleBvh;
 use kerf_geom::lie::Se3;
@@ -514,6 +516,56 @@ pub fn scan_lidar(
     }
 }
 
+/// Return the indices into `targets` (`(world_pos, entity_id)`) that lie inside the camera
+/// frustum `(cam_pose, fov_y_deg, width, height)` AND have an unobstructed [`TriangleBvh`]
+/// line of sight from `cam_pose.trans` (ignoring triangles belonging to the target's own `entity_id`).
+pub fn visible_targets_in_camera_frustum(
+    cam_pose: Se3,
+    fov_y_deg: f64,
+    (width, height): (u32, u32),
+    targets: &[([f64; 3], u32)],
+    bvh: &TriangleBvh,
+    tri_entity_ids: &[u32],
+) -> Vec<usize> {
+    let w = width.max(1) as f64;
+    let h = height.max(1) as f64;
+    let fy = 0.5 * h / (0.5 * fov_y_deg.clamp(5.0, 160.0).to_radians()).tan();
+    let eye = cam_pose.trans;
+    let inv_cam = cam_pose.inverse();
+    let mut visible = Vec::new();
+    for (idx, &(p_world, eid)) in targets.iter().enumerate() {
+        let p_cam = inv_cam.apply_point(p_world);
+        if !(p_cam[2] > 0.05 && p_cam[2].is_finite()) {
+            continue;
+        }
+        let u = 0.5 * w + fy * (p_cam[0] / p_cam[2]);
+        let v = 0.5 * h + fy * (p_cam[1] / p_cam[2]);
+        if !(0.0..=w).contains(&u) || !(0.0..=h).contains(&v) {
+            continue;
+        }
+        let to_p = [
+            p_world[0] - eye[0],
+            p_world[1] - eye[1],
+            p_world[2] - eye[2],
+        ];
+        let dist = (to_p[0] * to_p[0] + to_p[1] * to_p[1] + to_p[2] * to_p[2]).sqrt();
+        if dist <= 1e-4 {
+            visible.push(idx);
+            continue;
+        }
+        let dir = [to_p[0] / dist, to_p[1] / dist, to_p[2] / dist];
+        let occluded = bvh
+            .first_hit_filtered(eye, dir, 1e-3, dist, |tri_idx, _| {
+                tri_entity_ids.get(tri_idx as usize).copied() != Some(eid)
+            })
+            .is_some();
+        if !occluded {
+            visible.push(idx);
+        }
+    }
+    visible
+}
+
 #[inline]
 fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
@@ -546,6 +598,78 @@ fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 #[inline]
 fn len3(a: [f64; 3]) -> f64 {
     dot3(a, a).sqrt()
+}
+
+/// Deduplicated per-body strongest rigid contact impacts and friction scrapes from a frame's XPBD stream.
+#[derive(Clone, Debug, Default)]
+pub struct AggregatedRigidImpulses {
+    pub impacts: Vec<(usize, f64, [f64; 3])>,
+    pub scrapes: Vec<(usize, f64, [f64; 3], f64)>,
+}
+
+/// Deduplicate per-body strongest rigid contact impacts and friction scrapes from a frame's
+/// XPBD [`crate::ArenaImpulseEvent`] stream, ignoring static bodies (`!dynamic_mask[i]`) and
+/// sub-threshold impulses (`<= 0.05 N·s`).
+pub fn aggregate_rigid_impulse_events(
+    events: &[crate::ArenaImpulseEvent],
+    dynamic_mask: &[bool],
+) -> AggregatedRigidImpulses {
+    let mut impacts: std::collections::BTreeMap<usize, (f64, [f64; 3])> =
+        std::collections::BTreeMap::new();
+    let mut scrapes: std::collections::BTreeMap<usize, (f64, [f64; 3], f64)> =
+        std::collections::BTreeMap::new();
+    for ev in events {
+        if !ev.impulse_ns.is_finite() || ev.impulse_ns <= 0.05 {
+            continue;
+        }
+        for pi in [ev.body_a as usize, ev.body_b as usize] {
+            if !dynamic_mask.get(pi).copied().unwrap_or(false) {
+                continue;
+            }
+            match ev.kind {
+                crate::ArenaEventKind::RigidContact => {
+                    let e = impacts.entry(pi).or_insert((0.0, ev.pos));
+                    if ev.impulse_ns > e.0 {
+                        *e = (ev.impulse_ns, ev.pos);
+                    }
+                }
+                crate::ArenaEventKind::FrictionSlip => {
+                    let spd = len3(ev.normal).max(0.15);
+                    let e = scrapes.entry(pi).or_insert((0.0, ev.pos, spd));
+                    if ev.impulse_ns > e.0 {
+                        *e = (ev.impulse_ns, ev.pos, spd);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    AggregatedRigidImpulses {
+        impacts: impacts
+            .into_iter()
+            .map(|(i, (imp, pos))| (i, imp, pos))
+            .collect(),
+        scrapes: scrapes
+            .into_iter()
+            .map(|(i, (imp, pos, spd))| (i, imp, pos, spd))
+            .collect(),
+    }
+}
+
+/// Detect acoustic/circuit energy onsets (`prev <= 1e-3 && cur > 1e-3`) and local maxima
+/// (`prev > 1e-3 && prev > prev_prev * 1.05 && prev >= cur`), returning the peak magnitude.
+#[inline]
+pub fn detect_rms_peak(prev_prev: f64, prev: f64, cur: f64) -> Option<f64> {
+    let cur = if cur.is_finite() { cur.max(0.0) } else { 0.0 };
+    let onset = prev <= 1e-3 && cur > 1e-3;
+    let local_max = prev > 1e-3 && prev > prev_prev * 1.05 && prev >= cur;
+    if onset {
+        Some(cur)
+    } else if local_max {
+        Some(prev)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

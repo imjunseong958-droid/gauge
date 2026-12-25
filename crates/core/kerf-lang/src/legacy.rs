@@ -689,6 +689,7 @@ fn physics_domain_json(domain: &PhysicsDomainSpec) -> Json {
             use_mgpcg,
             density_dissipation,
             temperature_cooling,
+            multiphase,
         } => {
             m.insert("kind".into(), "fluid".into());
             m.insert("id".into(), id.as_str().into());
@@ -714,6 +715,9 @@ fn physics_domain_json(domain: &PhysicsDomainSpec) -> Json {
             }
             if let Some(c) = temperature_cooling {
                 m.insert("temperature_cooling".into(), (*c).into());
+            }
+            if let Some(mp) = multiphase {
+                m.insert("multiphase".into(), mp.format_spec().into());
             }
             if let Some(fw) = field_wrangle {
                 m.insert("wrangle".into(), fw.as_str().into());
@@ -783,6 +787,8 @@ fn physics_domain_json(domain: &PhysicsDomainSpec) -> Json {
             origin,
             speed_of_sound,
             air_density,
+            absorption,
+            material,
         } => {
             m.insert("kind".into(), "cavity".into());
             m.insert("id".into(), id.as_str().into());
@@ -791,6 +797,12 @@ fn physics_domain_json(domain: &PhysicsDomainSpec) -> Json {
             m.insert("origin".into(), json!(origin));
             m.insert("c".into(), (*speed_of_sound).into());
             m.insert("rho".into(), (*air_density).into());
+            if let Some(a) = absorption {
+                m.insert("absorption".into(), (*a).into());
+            }
+            if let Some(mat) = material {
+                m.insert("material".into(), mat.as_str().into());
+            }
         }
         PhysicsDomainSpec::ChipCochainField {
             id,
@@ -1019,6 +1031,7 @@ mod tests {
                     use_mgpcg: false,
                     density_dissipation: Some(0.01),
                     temperature_cooling: Some(0.02),
+                    multiphase: Some(kerf_model::world::FluidMultiphaseDecl::default()),
                 },
                 PhysicsDomainSpec::Articulation {
                     id: "arm".into(),
@@ -1046,6 +1059,8 @@ mod tests {
                     origin: [-1.0, 0.0, -1.0],
                     speed_of_sound: 343.0,
                     air_density: 1.225,
+                    absorption: Some(0.99),
+                    material: Some("anechoic".into()),
                 },
                 PhysicsDomainSpec::ChipCochainField {
                     id: "die".into(),

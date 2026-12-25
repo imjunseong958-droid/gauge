@@ -738,14 +738,16 @@ pub struct SimEnv {
     pub current_flicks: i64,
     pub sampled: SampledRandomization,
     stiffness_scale: f64,
-    light_dir: [f64; 3],
-    light_intensity: f64,
+    pub(crate) light_dir: [f64; 3],
+    pub(crate) light_intensity: f64,
     camera_offsets: Vec<[f64; 3]>,
     pub(crate) prev_link_poses: Vec<Se3>,
     extra_prev_link_poses: Vec<Vec<Se3>>,
     prev_prop_poses: Vec<Se3>,
     pub(crate) prev_cam_poses: Vec<Se3>,
     pub(crate) camera_pose_overrides: Vec<Option<Se3>>,
+    pub(crate) annotation_overrides: holdout::EnvAnnotationOverrides,
+    pub(crate) last_impulse_events: Vec<kerf_sim::ArenaImpulseEvent>,
     pub(crate) sensor_rig: Option<crate::sensors_foley::MultimodalSensorRig>,
     last_sensors: Option<crate::sensors_foley::SensorSuiteReading>,
     /// Optional unified two-way multiphysics continuum/fluid/rod/fracture/tet/chip/cavity world.
@@ -896,6 +898,8 @@ impl SimEnv {
             prev_prop_poses: vec![Se3::IDENTITY; spec.props.len()],
             prev_cam_poses: vec![Se3::IDENTITY; n_cams],
             camera_pose_overrides: vec![None; n_cams],
+            annotation_overrides: holdout::EnvAnnotationOverrides::default(),
+            last_impulse_events: Vec::new(),
             sensor_rig: None,
             last_sensors: None,
             multiphysics: None,
@@ -1083,6 +1087,7 @@ impl SimEnv {
         self.prev_prop_poses = self.props.iter().map(|b| b.pose).collect();
         self.prev_cam_poses = self.resolved_camera_poses();
         self.last_momentum_residual = 0.0;
+        self.last_impulse_events.clear();
         self.wave2_telemetry.reset();
 
         from_world::init_multiphysics_world(self)?;
@@ -1158,7 +1163,8 @@ impl SimEnv {
         let g = self.spec.gravity;
         let field_kernel = self.field_kernel.clone();
         let field_params = self.spec.field_params;
-        let mut new_break_events: Vec<kerf_sim::fracture::BreakEvent> = Vec::new();
+        self.last_impulse_events.clear();
+        let mut new_break_events: Vec<(String, kerf_sim::fracture::BreakEvent)> = Vec::new();
         if let Some(mut world) = self.multiphysics.take() {
             let art = std::mem::replace(
                 &mut self.articulation,
@@ -1217,6 +1223,8 @@ impl SimEnv {
                     Ok(rep) => {
                         self.last_momentum_residual =
                             self.last_momentum_residual.max(rep.mpm_momentum_residual);
+                        self.last_impulse_events
+                            .extend(rep.impulse_events.iter().copied());
                         self.wave2_telemetry.record_report(&rep);
                     }
                     Err(e) => {
@@ -1230,9 +1238,9 @@ impl SimEnv {
                 for fluid_named in &mut world.fluids {
                     let _ = crate::volume::apply_fluid_rhd_step(
                         &mut fluid_named.domain.grid,
-                        self.light_dir,
-                        self.spec.light_color,
-                        self.light_intensity,
+                        self.active_light_dir(),
+                        self.active_light_color(),
+                        self.active_light_intensity(),
                         self.spec.ambient,
                         dt_frame,
                         Some(&env_accel),
@@ -1247,7 +1255,9 @@ impl SimEnv {
                     .unwrap_or(0);
                 let total = fw_named.domain.break_events.len();
                 if total > prev {
-                    new_break_events.extend_from_slice(&fw_named.domain.break_events[prev..total]);
+                    for ev in &fw_named.domain.break_events[prev..total] {
+                        new_break_events.push((fw_named.id.clone(), *ev));
+                    }
                     if let Some(slot) = self.prev_fracture_break_counts.get_mut(fi) {
                         *slot = total;
                     }
@@ -1271,13 +1281,17 @@ impl SimEnv {
                 let t_sec = (cursor as f64 / f_sec as f64) as f32;
                 cursor += sf;
                 self.articulation.step(dt, &static_cols, &mut self.props);
+                self.last_impulse_events
+                    .extend_from_slice(self.articulation.rigid_impulse_events());
                 for extra in &mut self.extra_articulations {
                     extra.domain.step(dt, &static_cols, &mut self.props);
+                    self.last_impulse_events
+                        .extend_from_slice(extra.domain.rigid_impulse_events());
                 }
                 if let Some(ref kernel) = field_kernel {
                     kernel.apply_to_rigids(&mut self.props, field_params, t_sec, dt);
                 }
-                let _ = kerf_sim::step_rigid_bodies_xpbd_with_materials(
+                let imp = kerf_sim::step_rigid_bodies_xpbd_with_materials(
                     &mut self.props,
                     &static_cols,
                     &static_mats,
@@ -1285,8 +1299,17 @@ impl SimEnv {
                     dt,
                     2,
                 );
+                self.last_impulse_events.extend(imp);
             }
             self.current_flicks = cursor;
+        }
+        if let Some(mic_pose) = self.resolved_mic_poses().first().copied()
+            && let Some(mp) = self.multiphysics.as_mut()
+        {
+            for cav in &mut mp.acoustic_cavities {
+                cav.domain
+                    .set_emitter_and_mic(cav.domain.default_emitter_pos, mic_pose.trans);
+            }
         }
 
         self.step_index += 1;
@@ -1338,7 +1361,7 @@ impl SimEnv {
         let done = self.step_index >= self.spec.max_steps.max(1);
         if let Some(mut rig) = self.sensor_rig.take() {
             let mat = parse_foley_material(&self.spec.foley_material);
-            rig.record_fracture_breaks(&new_break_events, mat);
+            rig.record_fracture_breaks_named(&new_break_events, mat);
             let reading = rig.sample(self, dt_frame, mat);
             self.last_sensors = if self.spec.sensors.is_empty() {
                 None
@@ -1715,11 +1738,13 @@ impl SimEnv {
 
         let mut cached_bvh: Option<std::sync::Arc<AcousticBvhMesh>> = None;
         let cam_poses = self.resolved_camera_poses();
-        let light_dir = self.light_dir;
+        let light_dir = self.active_light_dir();
+        let eff_lc = self.active_light_color();
+        let eff_li = self.active_light_intensity();
         let light_col = [
-            (self.spec.light_color[0] * self.light_intensity) as f32,
-            (self.spec.light_color[1] * self.light_intensity) as f32,
-            (self.spec.light_color[2] * self.light_intensity) as f32,
+            (eff_lc[0] * eff_li) as f32,
+            (eff_lc[1] * eff_li) as f32,
+            (eff_lc[2] * eff_li) as f32,
         ];
         let amb = [
             self.spec.ambient[0] as f32,
@@ -1808,7 +1833,8 @@ impl SimEnv {
             let pose = cam_poses[ci];
             let prev_pose = self.prev_cam_poses.get(ci).copied().unwrap_or(pose);
             let prev_inv = prev_pose.inverse();
-            let fov_rad = cam.fov_y_deg.clamp(5.0, 160.0).to_radians();
+            let fov_y_deg = self.annotation_overrides.camera_fov(ci, cam.fov_y_deg);
+            let fov_rad = fov_y_deg.clamp(5.0, 160.0).to_radians();
             let fy = 0.5 * (h as f64) / (0.5 * fov_rad).tan();
             let fx = fy;
             let cx = 0.5 * (w as f64);
@@ -1829,7 +1855,7 @@ impl SimEnv {
                 camera: crate::backend::MeshAovCamera {
                     width: w,
                     height: h,
-                    fov_y_deg: cam.fov_y_deg,
+                    fov_y_deg,
                     pose,
                     prev_pose,
                 },
@@ -1899,7 +1925,7 @@ impl SimEnv {
                     &crate::transport::SceneTransportInput {
                         width: w,
                         height: h,
-                        fov_y_deg: cam.fov_y_deg,
+                        fov_y_deg,
                         pose,
                         prev_pose,
                         bvh: bvh_ref,
@@ -1958,7 +1984,7 @@ impl SimEnv {
                         width: w,
                         height: h,
                         pose,
-                        fov_y_deg: cam.fov_y_deg,
+                        fov_y_deg,
                         light_dir,
                         light_col,
                         ambient: amb,
@@ -2053,7 +2079,7 @@ impl SimEnv {
                 width: w,
                 height: h,
                 camera_pose: pose,
-                fov_y_deg: cam.fov_y_deg,
+                fov_y_deg,
                 time_s: self.time_sec,
                 light_dir,
                 light_radiance: light_col,
@@ -2074,6 +2100,8 @@ impl SimEnv {
                 albedo,
                 pbr,
             };
+            self.annotation_overrides
+                .apply_camera_exposure(ci, &mut frame);
             if let Some(mode) = self.active_glint_mode()
                 && let Some(backend) = crate::backend::aov_render_backend()
             {
@@ -3336,6 +3364,7 @@ mod tests {
                 use_mgpcg: true,
                 density_dissipation: None,
                 temperature_cooling: None,
+                multiphase: None,
                 field_wrangle: None,
             },
         ));

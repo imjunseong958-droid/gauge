@@ -298,6 +298,27 @@ pub fn raymarch_sparse_volume_cpu_with_hooks(
     fluence: Option<DenseFluenceView<'_>>,
     key_occlusion: Option<&(dyn Fn([f32; 3]) -> f32 + Sync)>,
 ) -> VolumeRaymarchOutput {
+    raymarch_sparse_volume_cpu_with_depth_and_hooks(
+        params,
+        density,
+        temperature,
+        fluence,
+        None,
+        key_occlusion,
+    )
+}
+
+/// [`raymarch_sparse_volume_cpu_with_hooks`] with an optional per-pixel opaque scene camera-forward
+/// depth buffer (`opaque_depth`, same units as `near_times_height`) that clips each ray's DDA
+/// `t_max` at the opaque surface so occluded voxels behind meshes are never integrated.
+pub fn raymarch_sparse_volume_cpu_with_depth_and_hooks(
+    params: &VolumeRaymarchParams,
+    density: &SparseVolume,
+    temperature: Option<&SparseVolume>,
+    fluence: Option<DenseFluenceView<'_>>,
+    opaque_depth: Option<&[f32]>,
+    key_occlusion: Option<&(dyn Fn([f32; 3]) -> f32 + Sync)>,
+) -> VolumeRaymarchOutput {
     let w = params.width as usize;
     let h = params.height as usize;
     let npix = w.saturating_mul(h);
@@ -332,12 +353,14 @@ pub fn raymarch_sparse_volume_cpu_with_hooks(
     let mut rgba = vec![0.0f32; npix * 4];
     let mut depth = vec![f32::INFINITY; npix];
     let mut aov = want_aov.then(|| vec![0.0f32; npix * 4]);
+    let opaque_depth = opaque_depth.filter(|d| d.len() == npix);
 
     let ctx = RowCtx {
         params,
         density,
         temperature,
         fluence,
+        opaque_depth,
         key_occlusion,
         bounds,
         light_dir,
@@ -395,6 +418,7 @@ struct RowCtx<'a> {
     density: &'a SparseVolume,
     temperature: Option<&'a SparseVolume>,
     fluence: Option<DenseFluenceView<'a>>,
+    opaque_depth: Option<&'a [f32]>,
     key_occlusion: Option<&'a (dyn Fn([f32; 3]) -> f32 + Sync)>,
     bounds: ([f32; 3], [f32; 3]),
     light_dir: [f32; 3],
@@ -419,6 +443,7 @@ fn raymarch_row(
         density,
         temperature,
         fluence,
+        opaque_depth,
         key_occlusion,
         bounds,
         light_dir,
@@ -473,7 +498,16 @@ fn raymarch_row(
             dir_raw[2] / vol_per_world,
         ];
         let t_min_vol = (params.near_times_height / ahead_per_world) * vol_per_world;
-        let Some(dda) = density.dda_blocks(eye_vol, dir_vol, t_min_vol, f32::INFINITY) else {
+        let t_max_vol = opaque_depth
+            .and_then(|od| {
+                let z = od[py * w + px];
+                (z.is_finite() && z > 0.0).then_some((z / ahead_per_world) * vol_per_world)
+            })
+            .unwrap_or(f32::INFINITY);
+        if t_max_vol <= t_min_vol {
+            continue;
+        }
+        let Some(dda) = density.dda_blocks(eye_vol, dir_vol, t_min_vol, t_max_vol) else {
             continue;
         };
 
@@ -687,5 +721,80 @@ mod tests {
         let exr = raymarch_sparse_volume_cpu(&exr_params, &vol, None, None);
         let aov = exr.aov.as_ref().expect("AcesCgExr emits aov buffer");
         assert!(aov[center * 4] > 0.0 && aov[center * 4 + 1] > 0.0);
+    }
+
+    #[test]
+    fn cpu_volume_raymarcher_clips_at_opaque_depth_tmax() {
+        let mut dense = vec![0.0f32; 16 * 16 * 16];
+        for z in 5..11 {
+            for y in 5..11 {
+                for x in 5..11 {
+                    dense[x + 16 * (y + 16 * z)] = 1.0;
+                }
+            }
+        }
+        let vol =
+            SparseVolume::from_dense([16, 16, 16], 0.1, [-0.8, -0.8, -0.8], &dense, 0.0, 1e-3);
+        let params = VolumeRaymarchParams {
+            width: 24,
+            height: 24,
+            cam_right: [1.0, 0.0, 0.0],
+            cam_down: [0.0, -1.0, 0.0],
+            cam_forward: [0.0, 0.0, -1.0],
+            cam_center: [12.0, 12.0],
+            cam_focal: 28.0,
+            cam_height: 24.0,
+            near_times_height: 0.0,
+            eye_vol: [0.0, 0.0, 2.0],
+            world_to_vol: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            light_dir_vol: [0.577, 0.577, 0.577],
+            key_color: [3.0, 3.0, 3.0],
+            ambient: [0.2, 0.2, 0.2],
+            albedo: [0.8, 0.8, 0.8],
+            flat_id: [1.0, 0.0, 0.0],
+            shade_mode: VolumeShadeMode::Picture,
+            micro_step: 0.06,
+            extinction: 2.0,
+            phase_g: 0.35,
+            shadow_steps: 4,
+            blackbody_t0: 850.0,
+            blackbody_scale: 1.8,
+        };
+        let center = 12 * 24 + 12;
+        let full = raymarch_sparse_volume_cpu(&params, &vol, None, None);
+        let full_a = full.rgba[center * 4 + 3];
+        assert!(full_a > 0.2, "unoccluded volume alpha={full_a}");
+
+        // Opaque occluder in front of volume (depth=1.0 < near volume face ~1.7): fully clipped.
+        let front_depth = vec![1.0f32; 24 * 24];
+        let blocked = raymarch_sparse_volume_cpu_with_depth_and_hooks(
+            &params,
+            &vol,
+            None,
+            None,
+            Some(&front_depth),
+            None,
+        );
+        assert!(
+            blocked.rgba[center * 4 + 3] < 1e-4,
+            "volume behind opaque occluder must be clipped, got alpha={}",
+            blocked.rgba[center * 4 + 3]
+        );
+
+        // Opaque occluder bisecting the volume at depth=1.95: strictly less optical depth than full.
+        let mid_depth = vec![1.95f32; 24 * 24];
+        let half = raymarch_sparse_volume_cpu_with_depth_and_hooks(
+            &params,
+            &vol,
+            None,
+            None,
+            Some(&mid_depth),
+            None,
+        );
+        let half_a = half.rgba[center * 4 + 3];
+        assert!(
+            half_a > 0.02 && half_a < full_a * 0.85,
+            "mid-volume opaque occluder must integrate front half only: half_a={half_a}, full_a={full_a}"
+        );
     }
 }

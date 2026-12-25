@@ -136,7 +136,7 @@ pub struct CompiledWorldsheet {
     sequence: usize,
     /// Optional project directory used to resolve relative audio, physics, and foley sidecars.
     base_dir: Option<PathBuf>,
-    heard: OnceLock<Heard>,
+    heard: Mutex<Option<(u64, Heard)>>,
     runtime: OnceLock<Result<Arc<WorldRuntime>, ComposeError>>,
 }
 
@@ -204,10 +204,17 @@ impl CompiledWorldsheet {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
-        if let Some(hit) = cache().get(&key) {
-            WORLDSHEET_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Ok(Arc::clone(hit));
+        let mut guard = cache();
+        if let Some(hit) = guard.get(&key) {
+            if hit.current_env_epoch() == 0 {
+                WORLDSHEET_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(Arc::clone(hit));
+            }
+            // A previous caller mutated the live `SimEnv` on this cached entry; evict it so new
+            // callers receive an unmutated deterministic worldsheet.
+            let _ = guard.remove(&key);
         }
+        drop(guard);
         WORLDSHEET_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let compiled = Arc::new(Self::compile_in_dir(
             project,
@@ -254,9 +261,22 @@ impl CompiledWorldsheet {
             catalog,
             sequence,
             base_dir,
-            heard: OnceLock::new(),
+            heard: Mutex::new(None),
             runtime: OnceLock::new(),
         })
+    }
+
+    /// Current live `SimEnv` mutation generation (`0` until stepped or mutated via `with_physics_env_mut`).
+    fn current_env_epoch(&self) -> u64 {
+        self.runtime
+            .get()
+            .and_then(|res| res.as_ref().ok())
+            .and_then(|rt| rt.env_cache())
+            .map_or(0, |arc| {
+                arc.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .mutation_epoch()
+            })
     }
 
     /// The document it was compiled from, as it was.
@@ -295,11 +315,16 @@ impl CompiledWorldsheet {
     }
 
     /// The program's sound as a render mixes it: refused, with the first reason, where the mixer
-    /// cannot mix any part of it.
-    pub fn sound(&self) -> Result<&kerf_audio::Program, &kerf_audio::PlanError> {
+    /// cannot mix any part of it. Automatically refreshes if the live [`SimEnv`] has been mutated.
+    pub fn sound(&self) -> Result<kerf_audio::Program, kerf_audio::PlanError> {
         match self.heard() {
-            Ok((program, [])) => Ok(program),
-            Ok((_, [first, ..])) => Err(first),
+            Ok((program, left)) => {
+                if let Some(first) = left.into_iter().next() {
+                    Err(first)
+                } else {
+                    Ok(program)
+                }
+            }
             Err(error) => Err(error),
         }
     }
@@ -315,9 +340,16 @@ impl CompiledWorldsheet {
     ) -> Heard {
         let planned = self.pictures_arc().ok();
         let top_id = self.sequence().id.clone();
-        let (acoustic_provider, scene_digest) = match planned.as_deref() {
+        let (acoustic_provider, raw_scene_digest) = match planned.as_deref() {
             Some(p) => p.build_acoustic_provider(top_warp_override),
             None => (None, None),
+        };
+        let env_epoch = self.current_env_epoch();
+        let scene_digest = if env_epoch > 0 {
+            let base = raw_scene_digest.unwrap_or(0xcbf2_9ce4_8422_2325);
+            Some((base ^ env_epoch.wrapping_mul(0x9e37_79b9_7f4a_7c15)).rotate_left(17))
+        } else {
+            raw_scene_digest
         };
         let foley_planned = planned.clone();
         let foley_project = Arc::clone(&self.project);
@@ -337,6 +369,7 @@ impl CompiledWorldsheet {
             p.extract_foley_for(req_seq_id, seq.duration(), mat, warp_ov)
         };
         let world_audio_planned = planned.clone();
+        let world_audio_project = Arc::clone(&self.project);
         let world_audio_top_id = self.sequence().id.clone();
         let world_audio_warp_ov = top_warp_override.cloned();
         let world_audio_provider =
@@ -347,7 +380,21 @@ impl CompiledWorldsheet {
                 } else {
                     None
                 };
-                p.extract_world_audio_for(req_seq_id, obs_dur, warp_ov)
+                let has_foley_clip = world_audio_project.sequence(req_seq_id).is_some_and(|seq| {
+                    seq.tracks.iter().any(|t| {
+                        t.enabled
+                            && t.clips.iter().any(|c| {
+                                c.enabled
+                                    && matches!(
+                                        &c.content,
+                                        kerf_model::Content::Generator { fx, .. }
+                                            if fx.as_str() == "audio.foley"
+                                                || fx.as_str().starts_with("audio.foley@")
+                                    )
+                            })
+                    })
+                });
+                p.extract_world_audio_for(req_seq_id, obs_dur, warp_ov, !has_foley_clip)
             };
         if lenient {
             let (program, left) = kerf_audio::Program::lenient_in_dir_with_world_audio(
@@ -387,14 +434,29 @@ impl CompiledWorldsheet {
 
     /// The program's sound as far as the mixer can mix it, and what it leaves out: what effects
     /// that draw a sound track hear, which a fault elsewhere should not silence. Automatically
-    /// pulls back `audio.foley` and `audio.world_mic` through `sequence.warp` when present.
-    pub fn heard(
-        &self,
-    ) -> Result<(&kerf_audio::Program, &[kerf_audio::PlanError]), &kerf_audio::PlanError> {
-        self.heard
-            .get_or_init(|| self.compile_sound_for(self.sequence().id.as_str(), None, true))
-            .as_ref()
-            .map(|(program, left)| (program, left.as_slice()))
+    /// pulls back `audio.foley` and `audio.world_mic` through `sequence.warp` when present, and
+    /// automatically invalidates whenever the shared live [`SimEnv`] is stepped or mutated.
+    pub fn heard(&self) -> Heard {
+        let epoch = self.current_env_epoch();
+        {
+            let guard = self
+                .heard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_epoch, cached)) = guard.as_ref()
+                && *cached_epoch == epoch
+            {
+                return cached.clone();
+            }
+        }
+        let compiled = self.compile_sound_for(self.sequence().id.as_str(), None, true);
+        let post_epoch = self.current_env_epoch();
+        let mut guard = self
+            .heard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some((post_epoch, compiled.clone()));
+        compiled
     }
 
     /// Compile the program's sound evaluated through an explicit non-monotone
@@ -494,7 +556,7 @@ impl CompiledWorldsheet {
         &self,
         window: SpacetimeWindow,
         margin_samples: i64,
-    ) -> Result<(kerf_audio::Program, usize, usize), &kerf_audio::PlanError> {
+    ) -> Result<(kerf_audio::Program, usize, usize), kerf_audio::PlanError> {
         let program = self.sound()?;
         Ok(program.window(window.from, window.to, margin_samples))
     }
@@ -687,7 +749,7 @@ sequence main rate=24 size=320x180 audio=48000
         assert_eq!(plan.base_dir(), Some(dir.path()));
         let prog = plan.sound().expect("relative foley sidecar must resolve");
 
-        let mut mixer = Mixer::new(prog, Arc::new(SilentLibrary), 0);
+        let mut mixer = Mixer::new(&prog, Arc::new(SilentLibrary), 0);
         let mut buf = vec![0.0f32; 48_000 * 2];
         mixer.pull(&mut buf);
         let peak = buf.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
@@ -751,7 +813,7 @@ sequence main rate=24 size=320x180 audio=48000
         let plan = CompiledWorldsheet::compile(&project, Catalog::builtin(), Some("main"))
             .expect("compile worldsheet");
         let prog = plan.sound().expect("live physics foley audio program");
-        let mut mixer = Mixer::new(prog, Arc::new(SilentLibrary), 0);
+        let mut mixer = Mixer::new(&prog, Arc::new(SilentLibrary), 0);
         let mut buf = vec![0.0f32; 72_000 * 2];
         mixer.pull(&mut buf);
         let peak = buf.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
@@ -1085,7 +1147,7 @@ sequence main rate=24 size=320x180 audio=48000
 
         // 3. Chunk-size invariance of Mixer running audio.world_mic.
         let prog = walled_ws.sound().expect("walled sound");
-        let mut chunked_mixer = Mixer::new(prog, Arc::new(SilentLibrary), 0);
+        let mut chunked_mixer = Mixer::new(&prog, Arc::new(SilentLibrary), 0);
         let mut chunked_pcm = vec![0.0f32; 28_800 * 2];
         let mut pos = 0usize;
         for &sz in &[17usize, 131, 512, 2048, 7000, 19_092] {
@@ -1309,6 +1371,8 @@ sequence main rate=30 size=160x90 audio=48000
                     origin: [-1.2, 0.0, -1.2],
                     speed_of_sound: 343.0,
                     air_density: 1.225,
+                    absorption: None,
+                    material: None,
                 },
             ],
             ports: vec![DiracPortDecl {
@@ -1374,7 +1438,7 @@ sequence main rate=30 size=160x90 audio=48000
         );
 
         // Chunk-size invariance across irregular block reads via Mixer.
-        let mut mixer = kerf_audio::Mixer::new(prog, Arc::new(SilentLibrary), 0);
+        let mut mixer = kerf_audio::Mixer::new(&prog, Arc::new(SilentLibrary), 0);
         let mut streamed = vec![0.0f32; 24_000 * 2];
         let mut pos = 0usize;
         let chunks = [137usize, 513, 1024, 71, 4096];

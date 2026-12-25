@@ -258,6 +258,7 @@ impl PhysicsSystem {
                     id,
                     density_dissipation,
                     temperature_cooling,
+                    multiphase,
                     ..
                 } => {
                     if let Some(d) = density_dissipation
@@ -274,6 +275,36 @@ impl PhysicsSystem {
                         issues.push((
                             "world.physics.fluid",
                             format!("fluid `{id}` requires temperature_cooling >= 0"),
+                        ));
+                    }
+                    if let Some(mp) = multiphase {
+                        if !(mp.rho_heavy.is_finite() && mp.rho_heavy > 0.0)
+                            || !(mp.rho_light.is_finite() && mp.rho_light > 0.0)
+                        {
+                            issues.push((
+                                "world.physics.fluid",
+                                format!("fluid `{id}` multiphase requires rho_heavy > 0 and rho_light > 0"),
+                            ));
+                        }
+                        if !(mp.surface_tension_sigma.is_finite()
+                            && mp.surface_tension_sigma >= 0.0)
+                        {
+                            issues.push((
+                                "world.physics.fluid",
+                                format!(
+                                    "fluid `{id}` multiphase requires surface_tension_sigma >= 0"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                PhysicsDomainSpec::AcousticCavity { id, absorption, .. } => {
+                    if let Some(a) = absorption
+                        && (!a.is_finite() || !(0.0..=1.0).contains(a))
+                    {
+                        issues.push((
+                            "world.physics.cavity",
+                            format!("cavity `{id}` requires absorption in [0, 1]"),
                         ));
                     }
                 }
@@ -486,6 +517,26 @@ pub enum FluidTurbulenceDecl {
     },
 }
 
+/// Declarative two-phase variable-density liquid/gas level-set configuration for Eulerian fluid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FluidMultiphaseDecl {
+    pub rho_heavy: f64,
+    pub rho_light: f64,
+    pub surface_tension_sigma: f64,
+    pub interface_y: f64,
+}
+
+impl Default for FluidMultiphaseDecl {
+    fn default() -> Self {
+        Self {
+            rho_heavy: 1000.0,
+            rho_light: 1.2,
+            surface_tension_sigma: 0.072,
+            interface_y: 0.25,
+        }
+    }
+}
+
 /// Declarative time-integration scheme for Layer-1 MPM continuum domains.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum MpmIntegratorDecl {
@@ -571,6 +622,7 @@ pub enum PhysicsDomainSpec {
         use_mgpcg: bool,
         density_dissipation: Option<f64>,
         temperature_cooling: Option<f64>,
+        multiphase: Option<FluidMultiphaseDecl>,
     },
     Articulation {
         id: String,
@@ -598,6 +650,8 @@ pub enum PhysicsDomainSpec {
         origin: [f64; 3],
         speed_of_sound: f64,
         air_density: f64,
+        absorption: Option<f64>,
+        material: Option<String>,
     },
     ChipCochainField {
         id: String,
@@ -747,6 +801,7 @@ impl PhysicsDomainSpec {
                 turbulence,
                 density_dissipation,
                 temperature_cooling,
+                multiphase,
                 ..
             } => {
                 out.push(*voxel_size);
@@ -757,6 +812,14 @@ impl PhysicsDomainSpec {
                 }
                 if let Some(c) = temperature_cooling {
                     out.push(*c);
+                }
+                if let Some(mp) = multiphase {
+                    out.extend([
+                        mp.rho_heavy,
+                        mp.rho_light,
+                        mp.surface_tension_sigma,
+                        mp.interface_y,
+                    ]);
                 }
                 match turbulence {
                     FluidTurbulenceDecl::WavePacketSgs {
@@ -817,11 +880,15 @@ impl PhysicsDomainSpec {
                 origin,
                 speed_of_sound,
                 air_density,
+                absorption,
                 ..
             } => {
                 out.push(*voxel_size);
                 out.extend(origin);
                 out.extend([*speed_of_sound, *air_density]);
+                if let Some(a) = absorption {
+                    out.push(*a);
+                }
             }
             Self::ChipCochainField {
                 voxel_size, origin, ..
@@ -1147,6 +1214,35 @@ impl FluidTurbulenceDecl {
             });
         }
         Err(format!("invalid fluid turbulence `{spec}`"))
+    }
+}
+
+impl FluidMultiphaseDecl {
+    pub fn format_spec(self) -> String {
+        format!(
+            "{},{},{},{}",
+            self.rho_heavy, self.rho_light, self.surface_tension_sigma, self.interface_y
+        )
+    }
+
+    pub fn parse_spec(spec: &str) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        if trimmed.eq_ignore_ascii_case("default") || trimmed.eq_ignore_ascii_case("water_air") {
+            return Ok(Self::default());
+        }
+        let body = trimmed.strip_prefix("multiphase:").unwrap_or(trimmed);
+        let nums = parse_f64_csv(body)?;
+        match nums.as_slice() {
+            [rho_heavy, rho_light, surface_tension_sigma, interface_y] => Ok(Self {
+                rho_heavy: *rho_heavy,
+                rho_light: *rho_light,
+                surface_tension_sigma: *surface_tension_sigma,
+                interface_y: *interface_y,
+            }),
+            _ => Err(format!(
+                "invalid fluid multiphase `{spec}` (expected rho_heavy,rho_light,sigma,interface_y)"
+            )),
+        }
     }
 }
 

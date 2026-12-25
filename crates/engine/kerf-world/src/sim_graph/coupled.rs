@@ -61,6 +61,32 @@ pub struct CoupledMpmSpec {
     pub field_wrangle: Option<String>,
 }
 
+/// Two-phase variable-density liquid/gas level-set configuration for [`CoupledFluidSpec`].
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct FluidMultiphaseSpec {
+    #[serde(default = "default_rho_heavy")]
+    pub rho_heavy: f32,
+    #[serde(default = "default_rho_light")]
+    pub rho_light: f32,
+    #[serde(default = "default_surface_tension")]
+    pub surface_tension_sigma: f32,
+    #[serde(default = "default_interface_y")]
+    pub interface_y: f32,
+}
+
+fn default_rho_heavy() -> f32 {
+    1000.0
+}
+fn default_rho_light() -> f32 {
+    1.2
+}
+fn default_surface_tension() -> f32 {
+    0.072
+}
+fn default_interface_y() -> f32 {
+    0.25
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CoupledFluidSpec {
     #[serde(default = "default_fluid_dims")]
@@ -87,6 +113,8 @@ pub struct CoupledFluidSpec {
     pub density_dissipation: Option<f32>,
     #[serde(default)]
     pub temperature_cooling: Option<f32>,
+    #[serde(default)]
+    pub multiphase: Option<FluidMultiphaseSpec>,
     #[serde(default)]
     pub field_wrangle: Option<String>,
 }
@@ -294,6 +322,10 @@ pub struct CoupledAcousticCavitySpec {
     pub speed_of_sound: f64,
     #[serde(default = "default_air_density")]
     pub air_density: f64,
+    #[serde(default)]
+    pub absorption: Option<f64>,
+    #[serde(default)]
+    pub material: Option<String>,
 }
 
 fn default_cavity_dims() -> [usize; 3] {
@@ -796,7 +828,31 @@ impl Continua<'_> {
             if let Some(c) = fs.temperature_cooling {
                 cfg.temperature_cooling = c.max(0.0);
             }
-            let grid = FluidGrid::new(cfg).map_err(EngineError::msg)?;
+            let mut grid = FluidGrid::new(cfg).map_err(EngineError::msg)?;
+            if let Some(mp) = fs.multiphase {
+                let [nx, ny, nz] = grid.dims();
+                let h = fs.voxel_size.max(1e-4);
+                let mut phi = Vec::with_capacity(nx * ny * nz);
+                for _k in 0..nz {
+                    for j in 0..ny {
+                        let y = fs.origin[1] + (j as f32 + 0.5) * h;
+                        let signed_dist = y - mp.interface_y;
+                        for _i in 0..nx {
+                            phi.push(signed_dist);
+                        }
+                    }
+                }
+                let mp_cfg = kerf_sim::fluid::MultiphaseConfig {
+                    rho_heavy: mp.rho_heavy.max(1e-3),
+                    rho_light: mp.rho_light.max(1e-3),
+                    surface_tension_sigma: mp.surface_tension_sigma.max(0.0),
+                    gravity_y: gravity[1] as f32,
+                    ..kerf_sim::fluid::MultiphaseConfig::default()
+                };
+                grid.enable_multiphase(mp_cfg, phi).map_err(|e| {
+                    EngineError::msg(format!("enabling multiphase `{}`: {e}", fluid_named.id))
+                })?;
+            }
             let emitters: Vec<FluidEmitter> = fs
                 .emitters
                 .iter()
@@ -1023,12 +1079,17 @@ impl Continua<'_> {
             let solids = world.build_dynamic_solids();
             for cav_named in self.acoustic_cavities {
                 let cv = &cav_named.domain;
-                let cavity = kerf_sim::CoupledAcousticCavity::new(
+                let mat = kerf_sim::CoupledAcousticCavity::resolve_material(
+                    cv.material.as_deref(),
+                    cv.absorption,
+                );
+                let cavity = kerf_sim::CoupledAcousticCavity::new_with_material(
                     cv.dims,
                     cv.voxel_size,
                     cv.origin,
                     cv.speed_of_sound,
                     cv.air_density,
+                    mat,
                     &solids,
                 )
                 .map_err(|e| {

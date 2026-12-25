@@ -51,6 +51,12 @@ impl<K: PartialEq, V> Recent<K, V> {
             self.kept.pop_front();
         }
     }
+
+    /// Remove and return the value kept under `key`, if any.
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let at = self.kept.iter().position(|(kept, _)| kept == key)?;
+        self.kept.remove(at).map(|(_, v)| v)
+    }
 }
 
 #[cfg(test)]

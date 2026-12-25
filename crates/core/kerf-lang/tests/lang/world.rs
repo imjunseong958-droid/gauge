@@ -619,6 +619,7 @@ fn physics_system_round_trips_losslessly_in_kerf_document() {
                 use_mgpcg: true,
                 density_dissipation: None,
                 temperature_cooling: None,
+                multiphase: None,
             },
             PhysicsDomainSpec::CosseratRod {
                 id: "cable".to_owned(),
@@ -637,6 +638,8 @@ fn physics_system_round_trips_losslessly_in_kerf_document() {
                 origin: [-1.0, 0.0, -1.0],
                 speed_of_sound: 343.0,
                 air_density: 1.225,
+                absorption: None,
+                material: None,
             },
         ],
         ports: vec![DiracPortDecl {
@@ -682,8 +685,8 @@ fn physics_system_round_trips_losslessly_in_kerf_document() {
 fn physics_advanced_domain_options_round_trip_losslessly() {
     use kerf_model::world::physics::{GeoGraphSpec, Se3};
     use kerf_model::world::{
-        FluidAdvectionDecl, FluidTurbulenceDecl, MpmIntegratorDecl, MpmMaterialDecl,
-        PhysicsDomainSpec, PhysicsSystem,
+        FluidAdvectionDecl, FluidMultiphaseDecl, FluidTurbulenceDecl, MpmIntegratorDecl,
+        MpmMaterialDecl, PhysicsDomainSpec, PhysicsSystem,
     };
 
     let mut project = read(WORLD);
@@ -718,6 +721,22 @@ fn physics_advanced_domain_options_round_trip_losslessly() {
                 use_mgpcg: false,
                 density_dissipation: Some(0.05),
                 temperature_cooling: Some(0.4),
+                multiphase: Some(FluidMultiphaseDecl {
+                    rho_heavy: 1000.0,
+                    rho_light: 1.2,
+                    surface_tension_sigma: 0.072,
+                    interface_y: 0.3,
+                }),
+            },
+            PhysicsDomainSpec::AcousticCavity {
+                id: "anechoic_box".to_owned(),
+                dims: [6, 6, 6],
+                voxel_size: 0.25,
+                origin: [-0.75, 0.0, -0.75],
+                speed_of_sound: 343.0,
+                air_density: 1.225,
+                absorption: Some(1.0),
+                material: Some("anechoic".to_owned()),
             },
             PhysicsDomainSpec::Mpm {
                 id: "impm_gel".to_owned(),

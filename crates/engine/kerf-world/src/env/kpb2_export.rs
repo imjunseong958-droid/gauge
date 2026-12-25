@@ -1019,9 +1019,10 @@ impl SimEnv {
         .map_err(|e| EngineError::msg(format!("Real2Sim material inversion failed: {e}")))
     }
 
-    /// Execute a declarative JSON Real2Sim request (`mode: "source" | "conductivity"`) reusing
-    /// this [`SimEnv`]'s resident `deflation_cache` and per-env GEODE override (`env.real2sim`).
-    pub fn run_real2sim_json(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value> {
+    pub(crate) fn run_real2sim_standalone_cached(
+        &mut self,
+        spec: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
         let accel = self.effective_physics_accelerator();
         run_real2sim_json_with_cache(spec, accel.as_ref(), &mut self.deflation_cache)
     }
@@ -2076,6 +2077,7 @@ mod tests {
                     use_mgpcg: true,
                     density_dissipation: None,
                     temperature_cooling: None,
+                    multiphase: None,
                 },
                 PhysicsDomainSpec::Mpm {
                     id: "sand".to_owned(),

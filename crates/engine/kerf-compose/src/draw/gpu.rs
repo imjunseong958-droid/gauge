@@ -1345,8 +1345,14 @@ impl Drawing {
         let tracks = self.in_order(plan, at, scale, angle);
         let has_3d_tracks = tracks.iter().any(|track| track.in_depth(at));
         let has_depth_run = tracks.iter().any(|track| track.lone_in_depth(at).is_some());
+        let has_3d_transition = tracks
+            .iter()
+            .any(|track| track.in_depth(at) && track.lone_in_depth(at).is_none());
         let env_rendered =
             self.draw_sim_env_rendered(plan, at, (w, h), Some(frame.gpu()), has_3d_tracks);
+        if env_rendered.is_some() && has_3d_transition {
+            return None;
+        }
         let mut depth = if has_3d_tracks {
             let cache_ref = multi.as_deref_mut().or(local_multi.as_mut());
             Some(self.gpu_depth(frame, plan, &tracks, at, scale, (w, h), cache_ref)?)

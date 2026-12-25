@@ -306,6 +306,66 @@ class TestUnifiedWorldLiveEngineE2E(unittest.TestCase):
             lines = Path(ds_rep["episodes_jsonl"]).read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 2)
 
+    def test_pr4_world_add_domain_multiphase_and_cavity_roundtrip(self) -> None:
+        """PR 4: Unified `World.add_domain` across all 12 domain kinds, `FluidMultiphase`,
+        and `AcousticCavity(absorption, material)` lossless `.kerf` round-trip."""
+        self._require_kerf()
+        with tempfile.TemporaryDirectory(prefix="kpy_pr4_domains_") as tmp:
+            root = Path(tmp)
+            cello_graph = kpy.AtomicGraph(oversample=1, output_gain=0.9)
+            n0 = cello_graph.node()
+            cello_graph.add_capacitor(n0, 0.01)
+            cello_graph.add_conductance(n0, 0.2)
+            cello_graph.tap_node(n0)
+            preamp_graph = {"num_nodes": 2, "oversample": 4, "outputs": [{"kind": "node", "node": 1}]}
+
+            w = (
+                World(out_dir=root, fps=30.0, duration_s=0.5, clock_strata=ClockStrata(30, 240, 48_000))
+                .add_domain("rigid", "crate", pos=(0.0, 0.6, 0.0), mass=1.0, collider=Collider.box((0.1, 0.1, 0.1)))
+                .add_domain("fracture", "glass", Geo.box((0.2, 0.2, 0.2)), density=2400.0, glue=40.0)
+                .add_domain("cloth", "banner", Geo.grid(0.4, 0.4, 3, 3), pins=(0, 2))
+                .add_domain("tet_fem", "gel", Geo.box((0.2, 0.2, 0.2)), youngs=4000.0)
+                .add_domain("mpm", "snow_blob", Geo.box((0.2, 0.2, 0.2)), material=MpmSnow())
+                .add_domain(
+                    "fluid",
+                    "tank",
+                    dims=(8, 8, 8),
+                    voxel=0.1,
+                    multiphase=kpy.FluidMultiphase.water_air(interface_y=0.3),
+                )
+                .add_domain("articulation", "arm", pos=(0.0, 0.0, 0.0), initial_q=(0.1,))
+                .add_domain("rod", "cable", [(0.0, 1.0, 0.0), (0.2, 0.9, 0.0), (0.4, 1.0, 0.0)], pins=(0,))
+                .add_domain(
+                    "cavity",
+                    "chamber",
+                    dims=(6, 6, 6),
+                    voxel=0.25,
+                    absorption=0.99,
+                    material="anechoic",
+                )
+                .add_domain("chip", "die", axiom_mask=7, dims=(4, 4, 2), voxel=1e-4)
+                .add_domain("acoustic_body", "cello", cello_graph, pos=(0.5, 0.8, 0.0), material="spruce")
+                .add_domain("circuit", "preamp", preamp_graph, pos=(-0.5, 0.4, 0.0))
+            )
+            with self.assertRaises(ValueError):
+                w.add_domain("unknown_kind", "bad")
+
+            proj = w.to_project()
+            chk = proj.check()
+            self.assertTrue(chk["ok"], chk)
+
+            kerf_text = proj.to_kerf()
+            self.assertIn('multiphase="1000,1.2,0.072,0.3"', kerf_text)
+            self.assertIn("absorption=0.99", kerf_text)
+            self.assertIn("material=anechoic", kerf_text)
+
+            loaded = World._from_doc_text(kerf_text, base_dir=root, out_dir=root / "reloaded")
+            by_id = {d["id"]: d for d in loaded.physics_domains}
+            self.assertEqual(len(by_id), 12)
+            self.assertEqual(by_id["tank"].get("multiphase"), "1000,1.2,0.072,0.3")
+            self.assertAlmostEqual(float(by_id["chamber"]["absorption"]), 0.99, places=6)
+            self.assertEqual(by_id["chamber"].get("material"), "anechoic")
+
 
 if __name__ == "__main__":
     unittest.main()

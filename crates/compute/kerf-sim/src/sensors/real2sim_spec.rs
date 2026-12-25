@@ -45,6 +45,7 @@ pub struct Real2SimSpec {
     #[serde(default = "default_mode")]
     pub mode: String,
     /// Structured grid dimensions `[nx, ny]` (2D) or `[nx, ny, nz]` (3D).
+    #[serde(default)]
     pub grid: Vec<usize>,
     #[serde(default = "default_one")]
     pub dx: f64,
@@ -373,4 +374,56 @@ pub fn run_real2sim_spec(
         cfg,
     )?;
     Ok(Real2SimOutput::Source(res))
+}
+
+/// Run a [`Real2SimSpec`] directly against a live [`crate::port_hamiltonian::CochainFieldSolver`],
+/// inheriting omitted mesh/material/state fields from `chip` and optionally writing back the
+/// solved posterior (`apply`).
+pub fn run_real2sim_on_chip_domain(
+    chip: &mut crate::port_hamiltonian::CochainFieldSolver,
+    mut spec: Real2SimSpec,
+    apply: bool,
+    inherit_dx: bool,
+    inherit_t_ambient: bool,
+    accel: &dyn PhysicsAccelerator,
+    cache: &mut AmortizedDeflationCache,
+) -> SimSolveResult<Real2SimOutput> {
+    if spec.grid.is_empty() {
+        let [nx, ny, nz] = chip.config.dims;
+        spec.grid = if nz >= 2 {
+            vec![nx, ny, nz]
+        } else {
+            vec![nx, ny]
+        };
+    }
+    if inherit_dx {
+        spec.dx = chip.config.voxel_size;
+    }
+    if inherit_t_ambient {
+        spec.t_ambient = chip.config.ambient_temp_k;
+    }
+    if spec.conductivity.is_none() {
+        spec.conductivity = Some(ScalarOrField::Field(chip.thermal_conductivity_edges()));
+    }
+    if spec.k_init.is_none() {
+        spec.k_init = Some(ScalarOrField::Field(chip.thermal_conductivity_edges()));
+    }
+    if spec.robin_h.is_none() {
+        spec.robin_h = Some(ScalarOrField::Field(chip.robin_h_nodal().to_vec()));
+    }
+    if spec.u_nom.is_none() {
+        spec.u_nom = Some(chip.temperature_field().to_vec());
+    }
+    let out = run_real2sim_spec(&spec, accel, cache)?;
+    if apply {
+        match &out {
+            Real2SimOutput::Source(res) => {
+                chip.apply_real2sim_source_posterior(&res.u_posterior, &res.q_posterior);
+            }
+            Real2SimOutput::Conductivity(res) => {
+                chip.apply_real2sim_conductivity_posterior(&res.theta_posterior, &res.u_posterior);
+            }
+        }
+    }
+    Ok(out)
 }

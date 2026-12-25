@@ -76,6 +76,7 @@ pub use foley::{
     synthesize_foley_spatial, synthesize_foley_with_transfers, warp_foley_events,
     ColliderAcousticBody, CustomModalImpact, FoleyEvent, FoleyListener, ModalMaterial, ModalMode,
 };
+pub use foley_bodies::{break_events_to_foley, contact_patches_to_foley, multiphysics_to_foley};
 pub use modal::{AiryChannel, ModalField, PseudospectralQav};
 pub use multirate::{
     clamp_spurious_port_waves, clamp_spurious_port_waves_with_temp, ClockStratum,

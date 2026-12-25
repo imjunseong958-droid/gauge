@@ -1077,6 +1077,7 @@ impl SimEnv {
         self.wave2_telemetry.reset();
 
         from_world::init_multiphysics_world(self)?;
+        holdout::apply_reset_annotations(self);
 
         if !self.spec.sensors.is_empty()
             || self.spec.record_foley
@@ -1166,6 +1167,11 @@ impl SimEnv {
                 }
             }
         }
+        for extra in &mut self.extra_articulations {
+            for act in &mut extra.domain.actuators {
+                act.feedforward_tau = 0.0;
+            }
+        }
         action_l2 = action_l2.sqrt();
         holdout::apply_annotation_controls(self, frame_start_flicks, frame_span);
 
@@ -1250,6 +1256,7 @@ impl SimEnv {
                         self.light_intensity,
                         self.spec.ambient,
                         dt_frame,
+                        Some(&env_accel),
                     );
                 }
             }
@@ -1953,6 +1960,7 @@ impl SimEnv {
             };
 
             let mut volume_radiance: Option<Vec<f32>> = None;
+            let env_accel = self.effective_physics_accelerator();
 
             // Z-composite ALL active sparse volumetric fluid/smoke/fire domains over the camera AOV.
             for (fi, rho, temp) in &fluid_volumes {
@@ -1973,6 +1981,7 @@ impl SimEnv {
                         light_col,
                         ambient: amb,
                         multi_scatter: tcfg.enable_multi_scatter_volume,
+                        accel: Some(&env_accel),
                     },
                 );
                 if let (Some(vr), Some(vg), Some(vb), Some(va), Some(vz)) = (

@@ -606,188 +606,6 @@ impl AtomDiracPort {
     }
 }
 
-/// Derive a diagonal SPD spectral lower bound $F \preceq K$ via Gershgorin row margins
-/// $s_i = K_{ii} - \sum_{j \ne i} |K_{ij}|$ (exact whenever $\min_i s_i > 0$).
-pub(super) fn gershgorin_spd_floor(k_mat: &CsrMatrix, diag_k: &[f64]) -> (Vec<f64>, bool) {
-    let n = k_mat.n_rows;
-    let mut floor = vec![0.0f64; n];
-    let mut min_margin = f64::INFINITY;
-    for r in 0..n {
-        let mut off_abs = 0.0f64;
-        for idx in k_mat.row_ptr[r]..k_mat.row_ptr[r + 1] {
-            if k_mat.col_idx[idx] != r {
-                off_abs += k_mat.vals[idx].abs();
-            }
-        }
-        let margin = diag_k[r] - off_abs;
-        floor[r] = margin;
-        min_margin = min_margin.min(margin);
-    }
-    if min_margin.is_finite() && min_margin > 1e-15 {
-        return (floor, true);
-    }
-    let min_diag = diag_k
-        .iter()
-        .copied()
-        .filter(|d| d.is_finite() && *d > 1e-15)
-        .fold(f64::INFINITY, f64::min);
-    let fallback = if min_diag.is_finite() {
-        (0.1 * min_diag).max(1e-12)
-    } else {
-        1e-12
-    };
-    (vec![fallback; n], false)
-}
-
-/// Energy-metric alternating half-space projection of `u` onto the unilateral cone $\{v : C v \ge g\}$,
-/// shifting only violated active DOFs (safe on `gap[i] == 0` and `gap[i] > 0` without zero-collapse).
-pub(super) fn project_feasible_contact(
-    c_mat: &CsrMatrix,
-    gap: &[f64],
-    diag_k: &[f64],
-    u: &[f64],
-) -> crate::accel::SimSolveResult<Vec<f64>> {
-    let m = c_mat.n_rows;
-    let mut v = u.to_vec();
-    let mut cu = vec![0.0f64; m];
-    c_mat
-        .apply(&v, &mut cu)
-        .map_err(|e| crate::accel::SimSolveError::Backend(e.to_string()))?;
-    if cu.iter().zip(gap).all(|(&cui, &gi)| cui >= gi) {
-        return Ok(v);
-    }
-    for _ in 0..32 {
-        let mut max_viol = 0.0f64;
-        for r in 0..m {
-            let (start, end) = (c_mat.row_ptr[r], c_mat.row_ptr[r + 1]);
-            let (mut dot, mut denom) = (0.0f64, 0.0f64);
-            for idx in start..end {
-                let (c, val) = (c_mat.col_idx[idx], c_mat.vals[idx]);
-                dot += val * v[c];
-                denom += (val * val) / diag_k[c].max(1e-18);
-            }
-            let viol = gap[r] - dot;
-            if viol > 0.0 && denom > 1e-30 {
-                max_viol = max_viol.max(viol);
-                let step = viol / denom;
-                for idx in start..end {
-                    let c = c_mat.col_idx[idx];
-                    v[c] += step * (c_mat.vals[idx] / diag_k[c].max(1e-18));
-                }
-            }
-        }
-        if max_viol <= 1e-13 {
-            break;
-        }
-    }
-    c_mat
-        .apply(&v, &mut cu)
-        .map_err(|e| crate::accel::SimSolveError::Backend(e.to_string()))?;
-    let proj_pen = cu
-        .iter()
-        .zip(gap)
-        .map(|(&cui, &gi)| (gi - cui).max(0.0))
-        .fold(0.0, f64::max);
-    if proj_pen > 1e-10 && gap.iter().all(|&g| g < -1e-12) {
-        c_mat
-            .apply(u, &mut cu)
-            .map_err(|e| crate::accel::SimSolveError::Backend(e.to_string()))?;
-        let mut scale = 1.0f64;
-        for i in 0..m {
-            if cu[i] < gap[i] && cu[i] < -1e-18 {
-                scale = scale.min((gap[i] / cu[i]).clamp(0.0, 1.0));
-            }
-        }
-        return Ok(u.iter().map(|&x| x * scale).collect());
-    }
-    Ok(v)
-}
-
-/// Assemble 2D plane-stress CST linear thermo-elasticity (`2 * nx * ny` DOFs `[u_x, u_y]`)
-/// with heterogeneous Copper/Silicon `(E, nu, cte)` and thermal eigenstrain load `f_th`.
-pub(super) fn assemble_plane_stress_cst_2d(
-    dims: (usize, usize),
-    spacing: (f64, f64, f64),
-    is_copper: &dyn Fn(usize) -> bool,
-    delta_t: &[f64],
-    mech_free: &[bool],
-) -> crate::accel::SimSolveResult<(CsrMatrix, Vec<f64>)> {
-    let ((nx, ny), (hx, hy, hz)) = (dims, spacing);
-    let n_dof = 2 * nx * ny;
-    let area = 0.5 * hx * hy;
-    let mut triplets: Vec<(usize, usize, f64)> = Vec::with_capacity((nx - 1) * (ny - 1) * 72);
-    let mut f_th = vec![0.0f64; n_dof];
-    let tris_spec = [
-        (
-            [0usize, 1, 3],
-            [-1.0 / hx, 1.0 / hx, 0.0],
-            [0.0, -1.0 / hy, 1.0 / hy],
-        ),
-        (
-            [0usize, 3, 2],
-            [0.0, 1.0 / hx, -1.0 / hx],
-            [-1.0 / hy, 0.0, 1.0 / hy],
-        ),
-    ];
-    for j in 0..(ny - 1) {
-        for i in 0..(nx - 1) {
-            let q = [
-                j * nx + i,
-                j * nx + i + 1,
-                (j + 1) * nx + i,
-                (j + 1) * nx + i + 1,
-            ];
-            for &(loc, gx, gy) in &tris_spec {
-                let nodes = [q[loc[0]], q[loc[1]], q[loc[2]]];
-                let cu_frac = nodes.iter().filter(|&&v| is_copper(v)).count() as f64 / 3.0;
-                let e_mod = 1.6e11 * (1.0 - cu_frac) + 1.2e11 * cu_frac;
-                let nu = 0.22 * (1.0 - cu_frac) + 0.34 * cu_frac;
-                let cte = 2.6e-6 * (1.0 - cu_frac) + 16.5e-6 * cu_frac;
-                let dt_avg = (delta_t[nodes[0]] + delta_t[nodes[1]] + delta_t[nodes[2]]) / 3.0;
-                let c = e_mod / (1.0 - nu * nu);
-                let g_shear = 0.5 * c * (1.0 - nu);
-                let th_stress = hz * area * (e_mod * cte * dt_avg / (1.0 - nu));
-                let mut dofs = [0usize; 6];
-                let mut b = [[0.0f64; 3]; 6];
-                for a in 0..3 {
-                    dofs[2 * a] = 2 * nodes[a];
-                    dofs[2 * a + 1] = 2 * nodes[a] + 1;
-                    b[2 * a] = [gx[a], 0.0, gy[a]];
-                    b[2 * a + 1] = [0.0, gy[a], gx[a]];
-                    if mech_free[dofs[2 * a]] {
-                        f_th[dofs[2 * a]] += th_stress * gx[a];
-                    }
-                    if mech_free[dofs[2 * a + 1]] {
-                        f_th[dofs[2 * a + 1]] += th_stress * gy[a];
-                    }
-                }
-                for p in 0..6 {
-                    let db = [
-                        c * (b[p][0] + nu * b[p][1]),
-                        c * (nu * b[p][0] + b[p][1]),
-                        g_shear * b[p][2],
-                    ];
-                    for qq in 0..6 {
-                        let kpq =
-                            hz * area * (b[qq][0] * db[0] + b[qq][1] * db[1] + b[qq][2] * db[2]);
-                        if kpq != 0.0 {
-                            triplets.push((dofs[p], dofs[qq], kpq));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for (d, &free) in mech_free.iter().enumerate() {
-        if !free {
-            triplets.push((d, d, 1.0));
-        }
-    }
-    let k_mech = CsrMatrix::from_triplets(n_dof, n_dof, &triplets)
-        .map_err(|e| crate::accel::SimSolveError::Backend(e.to_string()))?;
-    Ok((k_mech, f_th))
-}
-
 /// Output produced by stepping an [`ExergeticPortBox`] over an exact integer `dt_flicks` interval.
 #[derive(Clone, Debug, Default)]
 pub struct PortBoxStepOutput {
@@ -859,6 +677,9 @@ impl EvaluatedAnnotation {
 pub struct PortExcitation<'a> {
     pub port: &'a str,
     pub eval: EvaluatedAnnotation,
+    /// True when `eval` originated from an `AnnotationInterpolation::Impulse` annotation
+    /// (already divided by `dt_sec` by `evaluate_annotation_at_flicks`).
+    pub is_impulse: bool,
 }
 
 /// Universal Exterior-GENERIC Port-Hamiltonian Operad Box (`ExergeticPortBox`) unifying physical
@@ -990,12 +811,12 @@ fn eval_curve_at(
         .partition_point(|(kt, _)| *kt <= t_flicks)
         .saturating_sub(1);
     let k = idx.min(last - 1);
-    if interp == Interp::StepZoh {
+    if interp == Interp::StepZoh || pts[k + 1].0 <= pts[k].0 {
         return pts[k].1.clone();
     }
     let t0 = pts[k].0 as f64;
     let t1 = pts[k + 1].0 as f64;
-    let h = (t1 - t0).max(1.0);
+    let h = t1 - t0;
     let s = ((t_flicks as f64 - t0) / h).clamp(0.0, 1.0);
     let dim = pts[k].1.len().max(pts[k + 1].1.len());
     let get = |i: usize, c: usize| pts[i].1.get(c).copied().unwrap_or(0.0);
@@ -1016,32 +837,43 @@ fn eval_curve_at(
     let h01 = (-2.0 * s + 3.0) * s * s;
     let h11 = (s - 1.0) * s * s;
 
+    let sec = |a: usize, b: usize, c: usize| -> (f64, f64) {
+        let dt_raw = pts[b].0 - pts[a].0;
+        if dt_raw <= 0 {
+            return (0.0, 0.0);
+        }
+        let dt = dt_raw as f64;
+        (dt, (get(b, c) - get(a, c)) / dt)
+    };
+
     let slope_at = |i: usize, c: usize| -> f64 {
-        let sec = |a: usize, b: usize| -> (f64, f64) {
-            let dt = ((pts[b].0 - pts[a].0) as f64).max(1.0);
-            (dt, (get(b, c) - get(a, c)) / dt)
-        };
         if i == 0 {
-            let (h0, d0) = sec(0, 1);
-            if pts.len() == 2 {
+            let (h0, d0) = sec(0, 1, c);
+            if h0 <= 0.0 || pts.len() == 2 {
                 return d0;
             }
-            let (h1, d1) = sec(1, 2);
+            let (h1, d1) = sec(1, 2, c);
+            if h1 <= 0.0 {
+                return d0;
+            }
             let m = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
             return clamp_pchip_endpoint(m, d0, d1);
         }
         if i == last {
-            let (hm1, dm1) = sec(last - 1, last);
-            if pts.len() == 2 {
+            let (hm1, dm1) = sec(last - 1, last, c);
+            if hm1 <= 0.0 || pts.len() == 2 {
                 return dm1;
             }
-            let (hm2, dm2) = sec(last - 2, last - 1);
+            let (hm2, dm2) = sec(last - 2, last - 1, c);
+            if hm2 <= 0.0 {
+                return dm1;
+            }
             let m = ((2.0 * hm1 + hm2) * dm1 - hm1 * dm2) / (hm1 + hm2);
             return clamp_pchip_endpoint(m, dm1, dm2);
         }
-        let (hl, dl) = sec(i - 1, i);
-        let (hr, dr) = sec(i, i + 1);
-        if dl == 0.0 || dr == 0.0 || dl.signum() != dr.signum() {
+        let (hl, dl) = sec(i - 1, i, c);
+        let (hr, dr) = sec(i, i + 1, c);
+        if hl <= 0.0 || hr <= 0.0 || dl == 0.0 || dr == 0.0 || dl.signum() != dr.signum() {
             return 0.0;
         }
         let w1 = 2.0 * hr + hl;
@@ -1070,7 +902,9 @@ fn clamp_pchip_endpoint(m: f64, d_end: f64, d_adj: f64) -> f64 {
     }
 }
 
-/// Kim–Kim–Shin (1995) cumulative cubic B-spline on $SE(3)$ with exact body twist $\mathcal{V} = T^{-1}\dot{T}$.
+/// Interpolating $C^1$ Kim–Kim–Shin (1995) cumulative cubic Bézier spline on $SE(3)$ with
+/// non-uniform knot-weighted $\mathfrak{se}(3)$ Catmull–Rom tangents and exact body twist
+/// $\mathcal{V} = T^{-1}\dot{T}$.
 fn eval_se3_spline_at(
     pts: &[(i64, kerf_geom::lie::Se3)],
     t_flicks: i64,
@@ -1081,11 +915,56 @@ fn eval_se3_spline_at(
     use kerf_model::time::FLICKS_PER_SECOND;
     use kerf_model::world::AnnotationInterpolation as Interp;
 
+    let scale_tw = |t: Twist, s: f64| Twist::new(t.omega.map(|x| x * s), t.v.map(|x| x * s));
+    let add_tw = |a: Twist, b: Twist| {
+        Twist::new(
+            [
+                a.omega[0] + b.omega[0],
+                a.omega[1] + b.omega[1],
+                a.omega[2] + b.omega[2],
+            ],
+            [a.v[0] + b.v[0], a.v[1] + b.v[1], a.v[2] + b.v[2]],
+        )
+    };
+    let last = pts.len() - 1;
+    let seg_vel = |a: usize, b: usize| -> Twist {
+        let dt_raw = pts[b].0 - pts[a].0;
+        if dt_raw <= 0 {
+            return Twist::ZERO;
+        }
+        scale_tw(
+            pts[a].1.inverse().compose(&pts[b].1).log(),
+            1.0 / dt_raw as f64,
+        )
+    };
+    let node_vel = |i: usize| -> Twist {
+        if pts.len() < 2 {
+            return Twist::ZERO;
+        }
+        if i == 0 {
+            return seg_vel(0, 1);
+        }
+        if i == last {
+            return seg_vel(last - 1, last);
+        }
+        let (dt_l, dt_r) = (
+            (pts[i].0 - pts[i - 1].0) as f64,
+            (pts[i + 1].0 - pts[i].0) as f64,
+        );
+        if dt_l <= 0.0 || dt_r <= 0.0 {
+            return Twist::ZERO;
+        }
+        let d = dt_l + dt_r;
+        add_tw(
+            scale_tw(seg_vel(i - 1, i), dt_r / d),
+            scale_tw(seg_vel(i, i + 1), dt_l / d),
+        )
+    };
+
     let sample_pose = |tau: f64| -> Se3 {
         if pts.len() == 1 || tau <= pts[0].0 as f64 {
             return pts[0].1;
         }
-        let last = pts.len() - 1;
         if tau >= pts[last].0 as f64 {
             return pts[last].1;
         }
@@ -1093,50 +972,40 @@ fn eval_se3_spline_at(
         while k + 1 < last && (pts[k + 1].0 as f64) <= tau {
             k += 1;
         }
-        if interp == Interp::StepZoh {
+        if interp == Interp::StepZoh || pts[k + 1].0 <= pts[k].0 {
             return pts[k].1;
         }
-        let t0 = pts[k].0 as f64;
-        let t1 = pts[k + 1].0 as f64;
-        let u = ((tau - t0) / (t1 - t0).max(1.0)).clamp(0.0, 1.0);
+        let dt_seg = (pts[k + 1].0 - pts[k].0) as f64;
+        let u = ((tau - pts[k].0 as f64) / dt_seg).clamp(0.0, 1.0);
+        let rel = pts[k].1.inverse().compose(&pts[k + 1].1);
         if interp == Interp::Linear || pts.len() == 2 {
-            let rel = pts[k].1.inverse().compose(&pts[k + 1].1).log();
-            let scaled = Twist::new(
-                [rel.omega[0] * u, rel.omega[1] * u, rel.omega[2] * u],
-                [rel.v[0] * u, rel.v[1] * u, rel.v[2] * u],
-            );
-            return pts[k].1.compose(&Se3::exp(scaled));
+            return pts[k].1.compose(&Se3::exp(scale_tw(rel.log(), u)));
         }
-        // Cumulative uniform cubic B-spline control window (clamped at endpoints).
-        let p0 = pts[k.saturating_sub(1)].1;
-        let p1 = pts[k].1;
-        let p2 = pts[(k + 1).min(last)].1;
-        let p3 = pts[(k + 2).min(last)].1;
-        let u2 = u * u;
-        let u3 = u2 * u;
-        let bt1 = (6.0 - (1.0 - u).powi(3)) / 6.0;
-        let bt2 = (3.0 + 3.0 * u + 3.0 * u2 - 2.0 * u3) / 6.0;
-        let bt3 = u3 / 6.0;
-        let scale_tw = |t: Twist, s: f64| {
-            Twist::new(
-                [t.omega[0] * s, t.omega[1] * s, t.omega[2] * s],
-                [t.v[0] * s, t.v[1] * s, t.v[2] * s],
-            )
-        };
-        let xi1 = p0.inverse().compose(&p1).log();
-        let xi2 = p1.inverse().compose(&p2).log();
-        let xi3 = p2.inverse().compose(&p3).log();
-        p0.compose(&Se3::exp(scale_tw(xi1, bt1)))
-            .compose(&Se3::exp(scale_tw(xi2, bt2)))
-            .compose(&Se3::exp(scale_tw(xi3, bt3)))
+        let alpha1 = scale_tw(node_vel(k), dt_seg / 3.0);
+        let alpha3 = scale_tw(node_vel(k + 1), dt_seg / 3.0);
+        let alpha2 = Se3::exp(scale_tw(alpha1, -1.0))
+            .compose(&rel)
+            .compose(&Se3::exp(scale_tw(alpha3, -1.0)))
+            .log();
+        let (u2, u3) = (u * u, u * u * u);
+        pts[k]
+            .1
+            .compose(&Se3::exp(scale_tw(alpha1, 1.0 - (1.0 - u).powi(3))))
+            .compose(&Se3::exp(scale_tw(alpha2, 3.0 * u2 - 2.0 * u3)))
+            .compose(&Se3::exp(scale_tw(alpha3, u3)))
     };
 
-    let pose = sample_pose(t_flicks as f64);
+    let t_f = t_flicks as f64;
+    let pose = sample_pose(t_f);
     let h_f = (dt_flicks.max(1) as f64 * 0.25).max(1.0);
-    let p_fwd = sample_pose(t_flicks as f64 + h_f);
-    let dt_s = h_f / (FLICKS_PER_SECOND as f64);
-    let xi = pose.inverse().compose(&p_fwd).log();
-    let inv_dt = 1.0 / dt_s.max(1e-12);
+    let xi = if t_f + h_f <= pts[last].0 as f64 {
+        pose.inverse().compose(&sample_pose(t_f + h_f)).log()
+    } else if t_f - h_f >= pts[0].0 as f64 {
+        sample_pose(t_f - h_f).inverse().compose(&pose).log()
+    } else {
+        Twist::ZERO
+    };
+    let inv_dt = 1.0 / (h_f / FLICKS_PER_SECOND as f64).max(1e-12);
     let body_twist = [
         xi.omega[0] * inv_dt,
         xi.omega[1] * inv_dt,
@@ -1153,20 +1022,20 @@ fn eval_se3_spline_at(
 pub fn decompose_atomic_network(
     net: &crate::acoustics::AtomicNetwork,
 ) -> (Vec<AtomStorage>, Vec<AtomPortLaw>, Vec<AtomDiracPort>) {
-    let storages: Vec<AtomStorage> = net
+    let storages = net
         .storages
         .iter()
         .cloned()
         .map(AtomStorage::from)
         .collect();
-    let port_laws: Vec<AtomPortLaw> = net
+    let port_laws = net
         .port_laws
         .iter()
         .cloned()
         .map(AtomPortLaw::from)
         .collect();
     let free_nodes = net.num_nodes.saturating_sub(1).max(1);
-    let dirac_ports: Vec<AtomDiracPort> = net
+    let dirac_ports = net
         .junctions
         .iter()
         .enumerate()
@@ -1177,95 +1046,190 @@ pub fn decompose_atomic_network(
     (storages, port_laws, dirac_ports)
 }
 
-/// Compute stored Hamiltonian energy of a 5-Atom [`crate::acoustics::AtomicNetwork`] via the
-/// unified [`AtomStorage`] + [`AtomPortLaw::potential_energy`] + modal oscillator energy pathway.
+/// Compute stored Hamiltonian energy of a 5-Atom [`crate::acoustics::AtomicNetwork`].
 fn atomic_network_energy(net: &crate::acoustics::AtomicNetwork) -> f64 {
     let mut e: f64 = net
         .storages
         .iter()
         .map(|s| AtomStorage::Kirchhoff(s.clone()).energy())
         .sum();
-    for pl in &net.port_laws {
-        e += pl.potential_energy().max(0.0);
-    }
+    e += net
+        .port_laws
+        .iter()
+        .map(|pl| pl.potential_energy().max(0.0))
+        .sum::<f64>();
     for m in &net.modals {
         for k in 0..m.omega.len() {
             let wk = m.omega[k] * m.omega_scale;
-            let qk = m.q[k];
-            let vk = m.v[k];
-            e += 0.5 * (vk * vk + wk * wk * qk * qk);
+            e += 0.5 * (m.v[k] * m.v[k] + wk * wk * m.q[k] * m.q[k]);
         }
     }
     e.max(0.0)
 }
 
-/// Apply typed [`PortExcitation`] controls directly onto a 5-Atom [`crate::acoustics::AtomicNetwork`],
-/// returning instantaneous excitation magnitude for external-work / passivity accounting.
+/// Baseline snapshot of mutable control parameters on an [`crate::acoustics::AtomicNetwork`] so
+/// per-step annotations and scattering waves reset cleanly when expired and never accumulate DC.
+#[derive(Clone, Debug, Default)]
+struct BaseAtomicControls {
+    flow_sources: Vec<(usize, f64)>,
+    stribeck: Vec<(usize, f64, f64)>,
+    bernoulli: Vec<(usize, f64, f64)>,
+    jfet_ctrl: Vec<(usize, f64)>,
+    modal_omega_scale: Vec<f64>,
+    modal_port_weights: Vec<Vec<Vec<f64>>>,
+    modal_sigma: Vec<Vec<f64>>,
+}
+
+impl BaseAtomicControls {
+    fn capture(net: &crate::acoustics::AtomicNetwork) -> Self {
+        use crate::acoustics::PortLawKind as K;
+        let mut out = Self::default();
+        for (i, pl) in net.port_laws.iter().enumerate() {
+            match pl.kind {
+                K::FlowSource { value } => out.flow_sources.push((i, value)),
+                K::StribeckFriction {
+                    v_bow, f_normal, ..
+                } => out.stribeck.push((i, v_bow, f_normal)),
+                K::BernoulliValve {
+                    p_supply, y_mod, ..
+                } => out.bernoulli.push((i, p_supply, y_mod)),
+                K::JfetChannel { ctrl, .. } => out.jfet_ctrl.push((i, ctrl)),
+                _ => {}
+            }
+        }
+        for m in &net.modals {
+            out.modal_omega_scale.push(m.omega_scale);
+            out.modal_port_weights
+                .push(m.ports.iter().map(|(_, w)| w.clone()).collect());
+            out.modal_sigma.push(m.sigma.clone());
+        }
+        out
+    }
+
+    fn restore(&self, net: &mut crate::acoustics::AtomicNetwork) {
+        use crate::acoustics::PortLawKind as K;
+        for &(i, v) in &self.flow_sources {
+            if let Some(pl) = net.port_laws.get_mut(i)
+                && let K::FlowSource { value } = &mut pl.kind
+            {
+                *value = v;
+            }
+        }
+        for &(i, vb, fnm) in &self.stribeck {
+            if let Some(pl) = net.port_laws.get_mut(i)
+                && let K::StribeckFriction {
+                    v_bow, f_normal, ..
+                } = &mut pl.kind
+            {
+                (*v_bow, *f_normal) = (vb, fnm);
+            }
+        }
+        for &(i, ps, ym) in &self.bernoulli {
+            if let Some(pl) = net.port_laws.get_mut(i)
+                && let K::BernoulliValve {
+                    p_supply, y_mod, ..
+                } = &mut pl.kind
+            {
+                (*p_supply, *y_mod) = (ps, ym);
+            }
+        }
+        for &(i, c) in &self.jfet_ctrl {
+            if let Some(pl) = net.port_laws.get_mut(i)
+                && let K::JfetChannel { ctrl, .. } = &mut pl.kind
+            {
+                *ctrl = c;
+            }
+        }
+        for (mi, m) in net.modals.iter_mut().enumerate() {
+            if let Some(&ws) = self.modal_omega_scale.get(mi) {
+                m.omega_scale = ws;
+            }
+            if let Some(pw) = self.modal_port_weights.get(mi) {
+                for ((_, dst), src) in m.ports.iter_mut().zip(pw) {
+                    if dst.len() == src.len() {
+                        dst.copy_from_slice(src);
+                    }
+                }
+            }
+            if let Some(sig) = self.modal_sigma.get(mi)
+                && m.sigma.len() == sig.len()
+            {
+                m.sigma.copy_from_slice(sig);
+            }
+        }
+    }
+}
+
+/// Apply typed [`PortExcitation`] controls on top of restored baseline controls (supporting
+/// multi-annotation superposition and step-rate-invariant `Impulse` scaling).
 fn apply_excitations_to_atomic_net(
     net: &mut crate::acoustics::AtomicNetwork,
+    base: &BaseAtomicControls,
     excitations: &[PortExcitation<'_>],
     incoming_wave: f64,
     z0: f64,
+    dt_sec: f64,
 ) -> f64 {
-    use crate::acoustics::PortLawKind;
+    use crate::acoustics::PortLawKind as K;
 
+    base.restore(net);
     let mut drive_effort = 0.0f64;
-    if incoming_wave.is_finite() && incoming_wave.abs() > 1e-12 {
-        let i_in = (2.0 / z0.max(1e-6)).sqrt() * incoming_wave;
-        drive_effort += i_in.abs();
+    let add_flow = |net: &mut crate::acoustics::AtomicNetwork, delta: f64| -> bool {
         if let Some(pl) = net
             .port_laws
             .iter_mut()
-            .find(|p| matches!(p.kind, PortLawKind::FlowSource { .. }))
-            && let PortLawKind::FlowSource { value } = &mut pl.kind
+            .find(|p| matches!(p.kind, K::FlowSource { .. }))
+            && let K::FlowSource { value } = &mut pl.kind
         {
-            *value += i_in;
-        } else if let Some(m) = net.modals.first_mut()
+            *value += delta;
+            return true;
+        }
+        false
+    };
+    if incoming_wave.is_finite() && incoming_wave.abs() > 1e-12 {
+        let i_in = (2.0 / z0.max(1e-6)).sqrt() * incoming_wave;
+        drive_effort += i_in.abs();
+        if !add_flow(net, i_in)
+            && let Some(m) = net.modals.first_mut()
             && !m.v.is_empty()
         {
             m.v[0] += i_in * 0.1;
         }
     }
+    let (mut bow_count, mut bow_v_sum, mut bow_f_sum, mut bow_x_opt) = (0usize, 0.0, 0.0, None);
+
     for ex in excitations {
         match ex.port {
             "bow_contact" | "bow" => {
-                let v_bow = ex.eval.get_field("bow_vel", 0).unwrap_or(0.35);
-                let f_norm = ex.eval.get_field("bow_force", 1).unwrap_or(0.6);
+                let v_bow = ex
+                    .eval
+                    .get_field("v_bow", 0)
+                    .or_else(|| ex.eval.get_field("bow_vel", 0))
+                    .unwrap_or(0.35);
+                let f_norm = ex
+                    .eval
+                    .get_field("f_n", 1)
+                    .or_else(|| ex.eval.get_field("bow_force", 1))
+                    .unwrap_or(0.6);
+                let x_pos = ex
+                    .eval
+                    .get_field("x", 2)
+                    .or_else(|| ex.eval.get_field("bow_pos", 2));
                 drive_effort += (v_bow * f_norm).abs();
-                let mut hit_bow = false;
-                for pl in &mut net.port_laws {
-                    if let PortLawKind::StribeckFriction {
-                        v_bow: vb,
-                        f_normal: fnm,
-                        ..
-                    } = &mut pl.kind
-                    {
-                        *vb = v_bow;
-                        *fnm = f_norm;
-                        hit_bow = true;
-                    }
-                }
-                if !hit_bow {
-                    let eff = f_norm * v_bow;
-                    if let Some(pl) = net
-                        .port_laws
-                        .iter_mut()
-                        .find(|p| matches!(p.kind, PortLawKind::FlowSource { .. }))
-                        && let PortLawKind::FlowSource { value } = &mut pl.kind
-                    {
-                        *value = eff;
-                    } else if let Some(m) = net.modals.first_mut() {
-                        for (k, vk) in m.v.iter_mut().enumerate() {
-                            *vk += eff * 0.5 / (1.0 + k as f64);
-                        }
-                    }
+                bow_count += 1;
+                bow_v_sum += v_bow;
+                bow_f_sum += f_norm;
+                if let Some(xp) = x_pos.filter(|v| v.is_finite()) {
+                    bow_x_opt = Some(xp.clamp(0.01, 0.99));
                 }
             }
             "hammer" | "strike" | "impulse" => {
-                let vel = ex
+                let raw = ex
                     .eval
                     .get_field("velocity", 0)
+                    .or_else(|| ex.eval.get_field("impulse", 0))
                     .unwrap_or_else(|| ex.eval.as_scalar());
+                let vel = if ex.is_impulse { raw * dt_sec } else { raw };
                 drive_effort += vel.abs();
                 if let Some(s) = net.storages.first_mut() {
                     s.e_prev += vel;
@@ -1280,65 +1244,144 @@ fn apply_excitations_to_atomic_net(
                 let p_sup = ex
                     .eval
                     .get_field("pressure", 0)
+                    .or_else(|| ex.eval.get_field("p", 0))
                     .unwrap_or_else(|| ex.eval.as_scalar());
                 let y_mod = ex.eval.get_field("embouchure", 1).unwrap_or(0.0);
                 drive_effort += p_sup.abs();
                 for pl in &mut net.port_laws {
-                    if let PortLawKind::BernoulliValve {
+                    if let K::BernoulliValve {
                         p_supply,
                         y_mod: ym,
                         ..
                     } = &mut pl.kind
                     {
-                        *p_supply = p_sup;
-                        *ym = y_mod;
+                        *p_supply += p_sup;
+                        *ym += y_mod;
                     }
                 }
             }
             "v_in" | "cv" | "audio_in" | "flow" | "current" => {
-                let val = ex
+                let v_pitch = ex.eval.get_field("v_pitch", usize::MAX);
+                let v_cutoff = ex
                     .eval
-                    .get_field("v_in", 0)
-                    .or_else(|| ex.eval.get_field("value", 0))
-                    .unwrap_or_else(|| ex.eval.as_scalar());
-                drive_effort += val.abs();
-                let mut set = false;
-                for pl in &mut net.port_laws {
-                    if let PortLawKind::FlowSource { value } = &mut pl.kind {
-                        *value = val;
-                        set = true;
-                        break;
+                    .get_field("v_cutoff", usize::MAX)
+                    .or_else(|| ex.eval.get_field("cutoff", usize::MAX));
+                if let Some(vp) = v_pitch.filter(|v| v.is_finite()) {
+                    let ratio = 2.0_f64.powf(vp.clamp(-4.0, 4.0));
+                    for m in &mut net.modals {
+                        m.omega_scale = (m.omega_scale * ratio).clamp(0.05, 16.0);
                     }
+                    drive_effort += vp.abs() * 0.25;
                 }
-                if !set && let Some(s) = net.storages.first_mut() {
-                    s.e_prev += val * 0.05;
+                if let Some(vc) = v_cutoff.filter(|v| v.is_finite()) {
+                    let mut hit = false;
+                    for pl in &mut net.port_laws {
+                        if let K::JfetChannel { ctrl, .. } = &mut pl.kind {
+                            *ctrl += vc;
+                            hit = true;
+                        }
+                    }
+                    if !hit {
+                        let scale = (1.0 / (0.25 + vc.abs())).clamp(0.15, 4.0);
+                        for m in &mut net.modals {
+                            for sig in &mut m.sigma {
+                                *sig = (*sig * scale).clamp(0.25, 400.0);
+                            }
+                        }
+                    }
+                    drive_effort += vc.abs() * 0.25;
+                }
+                let explicit = ex
+                    .eval
+                    .get_field("v_in", usize::MAX)
+                    .or_else(|| ex.eval.get_field("value", usize::MAX))
+                    .or_else(|| ex.eval.get_field("current", usize::MAX))
+                    .or_else(|| ex.eval.get_field("v", usize::MAX));
+                let val_opt = explicit.or_else(|| {
+                    if v_pitch.is_some() || v_cutoff.is_some() {
+                        Some(
+                            0.5 * v_cutoff
+                                .unwrap_or(0.0)
+                                .abs()
+                                .max(v_pitch.unwrap_or(0.0).abs())
+                                .clamp(0.1, 4.0),
+                        )
+                    } else {
+                        Some(ex.eval.as_scalar())
+                    }
+                });
+                if let Some(val) = val_opt.filter(|v| v.is_finite()) {
+                    drive_effort += val.abs();
+                    if !add_flow(net, val)
+                        && let Some(s) = net.storages.first_mut()
+                    {
+                        s.e_prev += val * 0.05;
+                    }
                 }
             }
             "ctrl" | "jfet_ctrl" | "cutoff" => {
-                let c = ex.eval.as_scalar();
+                let c = ex
+                    .eval
+                    .get_field("v_cutoff", 0)
+                    .or_else(|| ex.eval.get_field("cutoff", 0))
+                    .unwrap_or_else(|| ex.eval.as_scalar());
                 drive_effort += c.abs() * 0.1;
                 for pl in &mut net.port_laws {
-                    if let PortLawKind::JfetChannel { ctrl, .. } = &mut pl.kind {
-                        *ctrl = c;
+                    if let K::JfetChannel { ctrl, .. } = &mut pl.kind {
+                        *ctrl += c;
                     }
                 }
             }
             "pitch_ratio" | "pitch" => {
-                let r = ex.eval.as_scalar().clamp(0.05, 16.0);
+                let r = ex
+                    .eval
+                    .get_field("pitch_ratio", 0)
+                    .or_else(|| ex.eval.get_field("v_pitch", 0).map(|vp| 2.0_f64.powf(vp)))
+                    .unwrap_or_else(|| ex.eval.as_scalar())
+                    .clamp(0.05, 16.0);
                 for m in &mut net.modals {
-                    m.omega_scale = r;
+                    m.omega_scale = (m.omega_scale * r).clamp(0.05, 16.0);
                 }
             }
             _ => {
                 let v = ex.eval.as_scalar();
                 drive_effort += v.abs();
-                if let Some(pl) = net
-                    .port_laws
-                    .iter_mut()
-                    .find(|p| matches!(p.kind, PortLawKind::FlowSource { .. }))
-                    && let PortLawKind::FlowSource { value } = &mut pl.kind
-                {
-                    *value = v;
+                let _ = add_flow(net, v);
+            }
+        }
+    }
+
+    if bow_count > 0 {
+        let (v_bow, f_norm) = (bow_v_sum / bow_count as f64, bow_f_sum);
+        if let Some(x_bow) = bow_x_opt {
+            for m in &mut net.modals {
+                for (_, weights) in &mut m.ports {
+                    for (k, w) in weights.iter_mut().enumerate() {
+                        *w *= (std::f64::consts::PI * (k as f64 + 1.0) * x_bow).sin();
+                    }
+                }
+            }
+        }
+        let mut hit_bow = false;
+        for pl in &mut net.port_laws {
+            if let K::StribeckFriction {
+                v_bow: vb,
+                f_normal: fnm,
+                ..
+            } = &mut pl.kind
+            {
+                (*vb, *fnm, hit_bow) = (v_bow, f_norm, true);
+            }
+        }
+        if !hit_bow {
+            let eff = f_norm * v_bow;
+            if !add_flow(net, eff)
+                && let Some(m) = net.modals.first_mut()
+            {
+                for (k, vk) in m.v.iter_mut().enumerate() {
+                    let shape = bow_x_opt
+                        .map_or(1.0, |x| (std::f64::consts::PI * (k as f64 + 1.0) * x).sin());
+                    *vk += eff * 0.5 * shape / (1.0 + k as f64);
                 }
             }
         }
@@ -1346,8 +1389,6 @@ fn apply_excitations_to_atomic_net(
     drive_effort
 }
 
-/// Build a physically resonant default 5-Atom `AtomicGraphSpec` when an `AcousticBody` declares
-/// an empty or minimal spec, keyed to its acoustic material.
 fn default_resonant_body_spec(material: &str) -> crate::acoustics::AtomicGraphSpec {
     use crate::acoustics::{
         AtomicGraphSpec, MeshSourceSpec, ModalFieldSpec, OutputTapSpec, PortLawSpec, PortSpec,
@@ -1360,8 +1401,6 @@ fn default_resonant_body_spec(material: &str) -> crate::acoustics::AtomicGraphSp
         "concrete" | "stone" => (160.0, 9.0),
         _ => (310.0, 2.0),
     };
-    let freqs_hz = vec![f0, f0 * 2.01, f0 * 3.03, f0 * 4.18, f0 * 5.42];
-    let sigmas = vec![decay, decay * 1.4, decay * 2.0, decay * 2.8, decay * 3.8];
     let p1 = PortSpec { pos: 1, neg: 0 };
     AtomicGraphSpec {
         num_nodes: 2,
@@ -1374,8 +1413,8 @@ fn default_resonant_body_spec(material: &str) -> crate::acoustics::AtomicGraphSp
         wavelines: Vec::new(),
         modals: vec![ModalFieldSpec {
             source: MeshSourceSpec::RawModes {
-                freqs_hz,
-                sigmas,
+                freqs_hz: vec![f0, f0 * 2.01, f0 * 3.03, f0 * 4.18, f0 * 5.42],
+                sigmas: vec![decay, decay * 1.4, decay * 2.0, decay * 2.8, decay * 3.8],
                 ports: vec![(p1, vec![1.0, 0.85, 0.65, 0.45, 0.30])],
                 readout: vec![1.0, 0.8, 0.6, 0.4, 0.25],
             },
@@ -1410,8 +1449,6 @@ fn default_resonant_body_spec(material: &str) -> crate::acoustics::AtomicGraphSp
     }
 }
 
-/// Build a default passive-active RC + saturating diode nonlinear circuit 5-Atom spec when an
-/// `AnalogCircuit` supplies a minimal spec.
 fn default_circuit_spec() -> crate::acoustics::AtomicGraphSpec {
     use crate::acoustics::{AtomicGraphSpec, OutputTapSpec, PortLawSpec, PortSpec, StorageSpec};
     let p1 = PortSpec { pos: 1, neg: 0 };
@@ -1459,8 +1496,104 @@ fn default_circuit_spec() -> crate::acoustics::AtomicGraphSpec {
     }
 }
 
-/// 5-Atom Exterior-GENERIC sounding body box (`PhysicsDomainSpec::AcousticBody`) living in
-/// Layer-P 3D space and implementing [`ExergeticPortBox`].
+const MAX_EPISODE_STEREO_SAMPLES: usize = 48_000 * 2 * 60;
+
+fn recent_stereo_slice<'a>(episode: &'a [f32], last: &'a [f32], num_samples: usize) -> &'a [f32] {
+    let src = if !episode.is_empty() { episode } else { last };
+    &src[src.len().saturating_sub(num_samples * 2)..]
+}
+
+fn compile_atomic_box_graph(
+    spec: Option<&crate::acoustics::AtomicGraphSpec>,
+    fallback: impl FnOnce() -> crate::acoustics::AtomicGraphSpec,
+) -> Result<(crate::acoustics::CompiledAtomicGraph, BaseAtomicControls), String> {
+    let owned;
+    let active = match spec {
+        Some(s)
+            if !(s.storages.is_empty()
+                && s.modals.is_empty()
+                && s.wavelines.is_empty()
+                && s.port_laws.is_empty()) =>
+        {
+            s
+        }
+        _ => {
+            owned = fallback();
+            &owned
+        }
+    };
+    let graph = crate::acoustics::CompiledAtomicGraph::compile(active)?;
+    let base = BaseAtomicControls::capture(&graph.net);
+    Ok((graph, base))
+}
+
+struct AtomicBoxMut<'a> {
+    graph: &'a mut crate::acoustics::CompiledAtomicGraph,
+    base: &'a BaseAtomicControls,
+    z0: f64,
+    ambient_k: f64,
+    entropy: &'a mut f64,
+    last_stereo: &'a mut Vec<f32>,
+    episode_stereo: &'a mut Vec<f32>,
+    last_waves: &'a mut Vec<f64>,
+    last_rms: &'a mut f64,
+    flicks_rem: &'a mut i64,
+}
+
+fn step_atomic_box_ports(
+    b: AtomicBoxMut<'_>,
+    dt_flicks: i64,
+    incoming_waves: &[f64],
+    excitations: &[PortExcitation<'_>],
+) -> PortBoxStepOutput {
+    use kerf_model::time::FLICKS_PER_SECOND;
+    let a_in: f64 = incoming_waves.iter().copied().sum();
+    let e_before = atomic_network_energy(&b.graph.net);
+    let dt_sec = (dt_flicks.max(1) as f64) / (FLICKS_PER_SECOND as f64);
+    let drive =
+        apply_excitations_to_atomic_net(&mut b.graph.net, b.base, excitations, a_in, b.z0, dt_sec);
+    let num = (dt_flicks.max(1) as i128) * 48_000 + (*b.flicks_rem as i128);
+    let n_samples = (num / FLICKS_PER_SECOND as i128).max(1) as usize;
+    *b.flicks_rem = (num % FLICKS_PER_SECOND as i128) as i64;
+    let mut stereo = vec![0.0f32; n_samples * 2];
+    b.graph.render_block(n_samples, &mut stereo);
+    let sum_sq: f64 = stereo.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    let rms = (sum_sq / (stereo.len().max(1) as f64)).sqrt();
+    let mean_mono: f64 = stereo
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[l, r]| 0.5 * (f64::from(l) + f64::from(r)))
+        .sum::<f64>()
+        / (n_samples.max(1) as f64);
+    let e_after = atomic_network_energy(&b.graph.net);
+    let ext_work = drive * rms * dt_sec;
+    let ds = (e_before + ext_work - e_after).max(0.0) / b.ambient_k.max(1.0);
+    *b.entropy += ds;
+    *b.last_rms = rms;
+    *b.last_stereo = stereo.clone();
+    b.episode_stereo.extend_from_slice(&stereo);
+    if b.episode_stereo.len() > MAX_EPISODE_STEREO_SAMPLES {
+        let excess = b.episode_stereo.len() - MAX_EPISODE_STEREO_SAMPLES;
+        b.episode_stereo.drain(..(excess & !1));
+    }
+    let v_out = if mean_mono.abs() > 1e-9 {
+        mean_mono.signum() * rms
+    } else {
+        stereo.last().copied().map(f64::from).unwrap_or(0.0)
+    };
+    let b_out = (a_in - (2.0 / b.z0.max(1e-6)).sqrt() * v_out)
+        .clamp(-(a_in.abs() + rms + 1.0), a_in.abs() + rms + 1.0);
+    *b.last_waves = vec![b_out];
+    PortBoxStepOutput {
+        outgoing_waves: vec![b_out],
+        stereo_audio: stereo,
+        external_work: ext_work,
+        entropy_produced: ds,
+    }
+}
+
+/// 5-Atom Exterior-GENERIC sounding body box (`PhysicsDomainSpec::AcousticBody`).
 #[derive(Clone, Debug)]
 pub struct AtomicAcousticBox {
     pub id: String,
@@ -1471,19 +1604,14 @@ pub struct AtomicAcousticBox {
     pub ambient_k: f64,
     pub accumulated_entropy: f64,
     pub last_stereo: Vec<f32>,
-    /// Bounded episode-wide stereo PCM accumulation (interleaved 48 kHz `f32`, capped at 60 s).
     pub episode_stereo: Vec<f32>,
-    /// Most recent outgoing scattering waves emitted by `step_ports` for bilateral Dirac coupling.
     pub last_outgoing_waves: Vec<f64>,
     pub last_rms: f64,
     flicks_rem: i64,
+    base_controls: BaseAtomicControls,
 }
 
 impl AtomicAcousticBox {
-    const MAX_EPISODE_STEREO_SAMPLES: usize = 48_000 * 2 * 60;
-
-    /// Compile a 5-Atom `AtomicAcousticBox` from an optional [`crate::acoustics::AtomicGraphSpec`]
-    /// and `material` (falling back to a resonant 5-Atom modal body when `spec` is `None` or empty).
     pub fn from_spec(
         id: impl Into<String>,
         pose: kerf_geom::lie::Se3,
@@ -1491,22 +1619,8 @@ impl AtomicAcousticBox {
         spec: Option<&crate::acoustics::AtomicGraphSpec>,
     ) -> Result<Self, String> {
         let material = material.into();
-        let owned_default;
-        let active_spec = match spec {
-            Some(s)
-                if !(s.storages.is_empty()
-                    && s.modals.is_empty()
-                    && s.wavelines.is_empty()
-                    && s.port_laws.is_empty()) =>
-            {
-                s
-            }
-            _ => {
-                owned_default = default_resonant_body_spec(&material);
-                &owned_default
-            }
-        };
-        let graph = crate::acoustics::CompiledAtomicGraph::compile(active_spec)?;
+        let (graph, base_controls) =
+            compile_atomic_box_graph(spec, || default_resonant_body_spec(&material))?;
         Ok(Self {
             id: id.into(),
             pose,
@@ -1520,20 +1634,12 @@ impl AtomicAcousticBox {
             last_outgoing_waves: vec![0.0],
             last_rms: 0.0,
             flicks_rem: 0,
+            base_controls,
         })
     }
 
-    /// Return the most recent `num_samples` stereo frames (`2 * num_samples` interleaved `f32`)
-    /// from the episode accumulator (falling back to `last_stereo` when empty).
     pub fn recent_stereo(&self, num_samples: usize) -> &[f32] {
-        let want = num_samples * 2;
-        if !self.episode_stereo.is_empty() {
-            let start = self.episode_stereo.len().saturating_sub(want);
-            &self.episode_stereo[start..]
-        } else {
-            let start = self.last_stereo.len().saturating_sub(want);
-            &self.last_stereo[start..]
-        }
+        recent_stereo_slice(&self.episode_stereo, &self.last_stereo, num_samples)
     }
 }
 
@@ -1541,77 +1647,35 @@ impl ExergeticPortBox for AtomicAcousticBox {
     fn id(&self) -> &str {
         &self.id
     }
-
     fn energy(&self) -> f64 {
         atomic_network_energy(&self.graph.net)
     }
-
     fn entropy(&self) -> f64 {
         self.accumulated_entropy
     }
-
     fn step_ports(
         &mut self,
         dt_flicks: i64,
         incoming_waves: &[f64],
         excitations: &[PortExcitation<'_>],
     ) -> PortBoxStepOutput {
-        use kerf_model::time::FLICKS_PER_SECOND;
-        let a_in: f64 = incoming_waves.iter().copied().sum();
-        let e_before = self.energy();
-        let drive = apply_excitations_to_atomic_net(
-            &mut self.graph.net,
-            excitations,
-            a_in,
-            self.z0_impedance,
-        );
-        let num = (dt_flicks.max(1) as i128) * 48_000 + (self.flicks_rem as i128);
-        let n_samples = (num / FLICKS_PER_SECOND as i128).max(1) as usize;
-        self.flicks_rem = (num % FLICKS_PER_SECOND as i128) as i64;
-        let mut stereo = vec![0.0f32; n_samples * 2];
-        self.graph.render_block(n_samples, &mut stereo);
-        let sum_sq: f64 = stereo.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
-        let rms = (sum_sq / (stereo.len().max(1) as f64)).sqrt();
-        let mean_mono: f64 = stereo
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&[l, r]| 0.5 * (f64::from(l) + f64::from(r)))
-            .sum::<f64>()
-            / (n_samples.max(1) as f64);
-        let e_after = self.energy();
-        let dt_sec = (dt_flicks.max(1) as f64) / (FLICKS_PER_SECOND as f64);
-        let ext_work = drive * rms * dt_sec;
-        let diss = (e_before + ext_work - e_after).max(0.0);
-        let ds = diss / self.ambient_k.max(1.0);
-        self.accumulated_entropy += ds;
-        self.last_rms = rms;
-        self.last_stereo = stereo.clone();
-        self.episode_stereo.extend_from_slice(&stereo);
-        if self.episode_stereo.len() > Self::MAX_EPISODE_STEREO_SAMPLES {
-            let excess = self.episode_stereo.len() - Self::MAX_EPISODE_STEREO_SAMPLES;
-            self.episode_stereo.drain(..(excess & !1));
-        }
-        let v_out = if mean_mono.abs() > 1e-9 {
-            mean_mono.signum() * rms
-        } else {
-            stereo.last().copied().map(f64::from).unwrap_or(0.0)
+        let b = AtomicBoxMut {
+            graph: &mut self.graph,
+            base: &self.base_controls,
+            z0: self.z0_impedance,
+            ambient_k: self.ambient_k,
+            entropy: &mut self.accumulated_entropy,
+            last_stereo: &mut self.last_stereo,
+            episode_stereo: &mut self.episode_stereo,
+            last_waves: &mut self.last_outgoing_waves,
+            last_rms: &mut self.last_rms,
+            flicks_rem: &mut self.flicks_rem,
         };
-        let z0 = self.z0_impedance.max(1e-6);
-        let b_out = (a_in - (2.0 / z0).sqrt() * v_out)
-            .clamp(-(a_in.abs() + rms + 1.0), a_in.abs() + rms + 1.0);
-        self.last_outgoing_waves = vec![b_out];
-        PortBoxStepOutput {
-            outgoing_waves: vec![b_out],
-            stereo_audio: stereo,
-            external_work: ext_work,
-            entropy_produced: ds,
-        }
+        step_atomic_box_ports(b, dt_flicks, incoming_waves, excitations)
     }
 }
 
-/// 5-Atom Exterior-GENERIC nonlinear analog circuit box (`PhysicsDomainSpec::AnalogCircuit`)
-/// implementing [`ExergeticPortBox`].
+/// 5-Atom Exterior-GENERIC nonlinear analog circuit box (`PhysicsDomainSpec::AnalogCircuit`).
 #[derive(Clone, Debug)]
 pub struct AtomicCircuitBox {
     pub id: String,
@@ -1621,39 +1685,20 @@ pub struct AtomicCircuitBox {
     pub ambient_k: f64,
     pub accumulated_entropy: f64,
     pub last_stereo: Vec<f32>,
-    /// Bounded episode-wide stereo PCM accumulation (interleaved 48 kHz `f32`, capped at 60 s).
     pub episode_stereo: Vec<f32>,
-    /// Most recent outgoing scattering waves emitted by `step_ports` for bilateral Dirac coupling.
     pub last_outgoing_waves: Vec<f64>,
     pub last_rms: f64,
     flicks_rem: i64,
+    base_controls: BaseAtomicControls,
 }
 
 impl AtomicCircuitBox {
-    const MAX_EPISODE_STEREO_SAMPLES: usize = 48_000 * 2 * 60;
-
-    /// Compile a 5-Atom `AtomicCircuitBox` from an optional [`crate::acoustics::AtomicGraphSpec`].
     pub fn from_spec(
         id: impl Into<String>,
         pose: kerf_geom::lie::Se3,
         spec: Option<&crate::acoustics::AtomicGraphSpec>,
     ) -> Result<Self, String> {
-        let owned_default;
-        let active_spec = match spec {
-            Some(s)
-                if !(s.storages.is_empty()
-                    && s.modals.is_empty()
-                    && s.wavelines.is_empty()
-                    && s.port_laws.is_empty()) =>
-            {
-                s
-            }
-            _ => {
-                owned_default = default_circuit_spec();
-                &owned_default
-            }
-        };
-        let graph = crate::acoustics::CompiledAtomicGraph::compile(active_spec)?;
+        let (graph, base_controls) = compile_atomic_box_graph(spec, default_circuit_spec)?;
         Ok(Self {
             id: id.into(),
             pose,
@@ -1666,20 +1711,12 @@ impl AtomicCircuitBox {
             last_outgoing_waves: vec![0.0],
             last_rms: 0.0,
             flicks_rem: 0,
+            base_controls,
         })
     }
 
-    /// Return the most recent `num_samples` stereo frames (`2 * num_samples` interleaved `f32`)
-    /// from the episode accumulator (falling back to `last_stereo` when empty).
     pub fn recent_stereo(&self, num_samples: usize) -> &[f32] {
-        let want = num_samples * 2;
-        if !self.episode_stereo.is_empty() {
-            let start = self.episode_stereo.len().saturating_sub(want);
-            &self.episode_stereo[start..]
-        } else {
-            let start = self.last_stereo.len().saturating_sub(want);
-            &self.last_stereo[start..]
-        }
+        recent_stereo_slice(&self.episode_stereo, &self.last_stereo, num_samples)
     }
 }
 
@@ -1687,72 +1724,31 @@ impl ExergeticPortBox for AtomicCircuitBox {
     fn id(&self) -> &str {
         &self.id
     }
-
     fn energy(&self) -> f64 {
         atomic_network_energy(&self.graph.net)
     }
-
     fn entropy(&self) -> f64 {
         self.accumulated_entropy
     }
-
     fn step_ports(
         &mut self,
         dt_flicks: i64,
         incoming_waves: &[f64],
         excitations: &[PortExcitation<'_>],
     ) -> PortBoxStepOutput {
-        use kerf_model::time::FLICKS_PER_SECOND;
-        let a_in: f64 = incoming_waves.iter().copied().sum();
-        let e_before = self.energy();
-        let drive = apply_excitations_to_atomic_net(
-            &mut self.graph.net,
-            excitations,
-            a_in,
-            self.z0_impedance,
-        );
-        let num = (dt_flicks.max(1) as i128) * 48_000 + (self.flicks_rem as i128);
-        let n_samples = (num / FLICKS_PER_SECOND as i128).max(1) as usize;
-        self.flicks_rem = (num % FLICKS_PER_SECOND as i128) as i64;
-        let mut stereo = vec![0.0f32; n_samples * 2];
-        self.graph.render_block(n_samples, &mut stereo);
-        let sum_sq: f64 = stereo.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
-        let rms = (sum_sq / (stereo.len().max(1) as f64)).sqrt();
-        let mean_mono: f64 = stereo
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&[l, r]| 0.5 * (f64::from(l) + f64::from(r)))
-            .sum::<f64>()
-            / (n_samples.max(1) as f64);
-        let e_after = self.energy();
-        let dt_sec = (dt_flicks.max(1) as f64) / (FLICKS_PER_SECOND as f64);
-        let ext_work = drive * rms * dt_sec;
-        let diss = (e_before + ext_work - e_after).max(0.0);
-        let ds = diss / self.ambient_k.max(1.0);
-        self.accumulated_entropy += ds;
-        self.last_rms = rms;
-        self.last_stereo = stereo.clone();
-        self.episode_stereo.extend_from_slice(&stereo);
-        if self.episode_stereo.len() > Self::MAX_EPISODE_STEREO_SAMPLES {
-            let excess = self.episode_stereo.len() - Self::MAX_EPISODE_STEREO_SAMPLES;
-            self.episode_stereo.drain(..(excess & !1));
-        }
-        let v_out = if mean_mono.abs() > 1e-9 {
-            mean_mono.signum() * rms
-        } else {
-            stereo.last().copied().map(f64::from).unwrap_or(0.0)
+        let b = AtomicBoxMut {
+            graph: &mut self.graph,
+            base: &self.base_controls,
+            z0: self.z0_impedance,
+            ambient_k: self.ambient_k,
+            entropy: &mut self.accumulated_entropy,
+            last_stereo: &mut self.last_stereo,
+            episode_stereo: &mut self.episode_stereo,
+            last_waves: &mut self.last_outgoing_waves,
+            last_rms: &mut self.last_rms,
+            flicks_rem: &mut self.flicks_rem,
         };
-        let z0 = self.z0_impedance.max(1e-6);
-        let b_out = (a_in - (2.0 / z0).sqrt() * v_out)
-            .clamp(-(a_in.abs() + rms + 1.0), a_in.abs() + rms + 1.0);
-        self.last_outgoing_waves = vec![b_out];
-        PortBoxStepOutput {
-            outgoing_waves: vec![b_out],
-            stereo_audio: stereo,
-            external_work: ext_work,
-            entropy_produced: ds,
-        }
+        step_atomic_box_ports(b, dt_flicks, incoming_waves, excitations)
     }
 }
 
@@ -2128,6 +2124,7 @@ mod tests {
         let strike = [PortExcitation {
             port: "hammer",
             eval: EvaluatedAnnotation::Scalar(4.0),
+            is_impulse: false,
         }];
         let out1 = body.step_ports(dt_60, &[], &strike);
         assert_eq!(out1.stereo_audio.len(), 800 * 2);
@@ -2148,6 +2145,7 @@ mod tests {
         let drive = [PortExcitation {
             port: "v_in",
             eval: EvaluatedAnnotation::Scalar(2.5),
+            is_impulse: false,
         }];
         let out_c = circ.step_ports(dt_60, &[], &drive);
         let peak_circ = out_c
@@ -2161,6 +2159,225 @@ mod tests {
             "AnalogCircuit must output audible signal (peak={peak_circ})"
         );
         assert!(circ.entropy() >= 0.0);
+    }
+
+    #[test]
+    fn p0_pdf_annotation_keys_reset_impulse_invariance_and_spline_continuity() {
+        use kerf_geom::lie::{Quat, Se3};
+        use kerf_model::time::FLICKS_PER_SECOND;
+        use kerf_model::world::{
+            AnnotationInterpolation as Interp, AnnotationOrigin, AnnotationValue as Val,
+            ControlAnnotation,
+        };
+        use std::collections::BTreeMap;
+
+        let dt_60 = FLICKS_PER_SECOND / 60;
+        let dt_240 = FLICKS_PER_SECOND / 240;
+
+        // 1. PDF p.6 cello bow_contact keys `{"v_bow": 0.4, "f_n": 1.2, "x": 0.12}` must affect
+        //    output (vs default fallback) and reset cleanly once annotation expires.
+        let mut cello_a = AtomicAcousticBox::from_spec("cello", Se3::IDENTITY, "wood", None)
+            .expect("compile cello");
+        let mut cello_b = cello_a.clone();
+        let mut bow_map = BTreeMap::new();
+        bow_map.insert("v_bow".to_owned(), 0.9);
+        bow_map.insert("f_n".to_owned(), 2.5);
+        bow_map.insert("x".to_owned(), 0.12);
+        let out_a = cello_a.step_ports(
+            dt_60,
+            &[],
+            &[PortExcitation {
+                port: "bow_contact",
+                eval: EvaluatedAnnotation::Map(bow_map),
+                is_impulse: false,
+            }],
+        );
+        let mut bow_map_small = BTreeMap::new();
+        bow_map_small.insert("v_bow".to_owned(), 0.1);
+        bow_map_small.insert("f_n".to_owned(), 0.2);
+        bow_map_small.insert("x".to_owned(), 0.5);
+        let out_b = cello_b.step_ports(
+            dt_60,
+            &[],
+            &[PortExcitation {
+                port: "bow_contact",
+                eval: EvaluatedAnnotation::Map(bow_map_small),
+                is_impulse: false,
+            }],
+        );
+        let rms_a: f64 = (out_a
+            .stereo_audio
+            .iter()
+            .map(|&s| f64::from(s * s))
+            .sum::<f64>()
+            / out_a.stereo_audio.len() as f64)
+            .sqrt();
+        let rms_b: f64 = (out_b
+            .stereo_audio
+            .iter()
+            .map(|&s| f64::from(s * s))
+            .sum::<f64>()
+            / out_b.stereo_audio.len() as f64)
+            .sqrt();
+        assert!(
+            rms_a > rms_b * 1.5,
+            "v_bow/f_n/x must drive distinct amplitudes: rms_a={rms_a}, rms_b={rms_b}"
+        );
+        // After excitation ends, baseline FlowSource resets to 0 so energy decays cleanly.
+        for _ in 0..30 {
+            let _ = cello_a.step_ports(dt_60, &[], &[]);
+        }
+        assert!(
+            cello_a.last_rms < rms_a,
+            "excitation must reset after duration_flicks expires"
+        );
+
+        // 2. PDF p.6 moog_ladder `{"v_pitch": 1.0, "v_cutoff": 2.4}` drives circuit cleanly.
+        let mut moog =
+            AtomicCircuitBox::from_spec("moog_ladder", Se3::IDENTITY, None).expect("compile moog");
+        let mut moog_map = BTreeMap::new();
+        moog_map.insert("v_pitch".to_owned(), 1.0);
+        moog_map.insert("v_cutoff".to_owned(), 2.4);
+        let out_m = moog.step_ports(
+            dt_60,
+            &[],
+            &[PortExcitation {
+                port: "v_in",
+                eval: EvaluatedAnnotation::Map(moog_map),
+                is_impulse: false,
+            }],
+        );
+        assert!(
+            out_m.stereo_audio.iter().any(|&s| s.abs() > 1e-4),
+            "moog v_pitch/v_cutoff map must excite circuit"
+        );
+
+        // 3. Step-rate-invariant hammer Impulse: 60 Hz vs 240 Hz yield matching initial modal jump.
+        let imp_ann = ControlAnnotation {
+            id: "hit".into(),
+            domain: "cello".into(),
+            port: "hammer".into(),
+            t_flicks: 0,
+            duration_flicks: None,
+            value: Val::Scalar(2.0),
+            interpolation: Interp::Impulse,
+            origin: AnnotationOrigin::UserControl,
+            tags: BTreeMap::new(),
+        };
+        let ev60 = evaluate_annotation_at_flicks(&imp_ann, 0, dt_60).expect("ev60");
+        let ev240 = evaluate_annotation_at_flicks(&imp_ann, 0, dt_240).expect("ev240");
+        let mut b60 =
+            AtomicAcousticBox::from_spec("c60", Se3::IDENTITY, "wood", None).expect("c60");
+        let mut b240 =
+            AtomicAcousticBox::from_spec("c240", Se3::IDENTITY, "wood", None).expect("c240");
+        let o60 = b60.step_ports(
+            dt_60,
+            &[],
+            &[PortExcitation {
+                port: "hammer",
+                eval: ev60,
+                is_impulse: true,
+            }],
+        );
+        let o240 = b240.step_ports(
+            dt_240,
+            &[],
+            &[PortExcitation {
+                port: "hammer",
+                eval: ev240,
+                is_impulse: true,
+            }],
+        );
+        let p60 = o60
+            .stereo_audio
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+        let p240 = o240
+            .stereo_audio
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            (p60 - p240).abs() < 0.05 * p60.max(1e-4),
+            "hammer Impulse peak must be step-rate invariant: p60={p60}, p240={p240}"
+        );
+
+        // 4. PCHIP duplicate timestamps must remain bounded within [0, 1].
+        let dup_pchip = ControlAnnotation {
+            id: "dup".into(),
+            domain: "d".into(),
+            port: "p".into(),
+            t_flicks: 0,
+            duration_flicks: Some(FLICKS_PER_SECOND),
+            value: Val::Curve(vec![
+                (0, vec![0.0]),
+                (FLICKS_PER_SECOND / 2, vec![0.0]),
+                (FLICKS_PER_SECOND / 2, vec![1.0]),
+                (FLICKS_PER_SECOND, vec![1.0]),
+            ]),
+            interpolation: Interp::Pchip,
+            origin: AnnotationOrigin::UserControl,
+            tags: BTreeMap::new(),
+        };
+        for step in 0..=20 {
+            let t = (FLICKS_PER_SECOND * step) / 20;
+            let v = evaluate_annotation_at_flicks(&dup_pchip, t, dt_60)
+                .expect("dup sample")
+                .as_scalar();
+            assert!(
+                (-1e-12..=1.0 + 1e-12).contains(&v),
+                "duplicate-timestamp PCHIP overshot [0, 1]: {v}"
+            );
+        }
+
+        // 5. SE(3) spline must interpolate endpoints continuously with finite body twist.
+        let p0 = Se3::new(Quat::IDENTITY, [0.0, 1.0, 2.0]);
+        let p1 = Se3::new(Quat::IDENTITY, [1.0, 1.0, 2.0]);
+        let p2 = Se3::new(Quat::from_axis_angle([0.0, 1.0, 0.0], 0.4), [2.5, 1.2, 1.8]);
+        let p3 = Se3::new(Quat::from_axis_angle([0.0, 1.0, 0.0], 0.8), [4.0, 1.5, 1.5]);
+        let se3_ann = ControlAnnotation {
+            id: "cam".into(),
+            domain: "main_cam".into(),
+            port: "se3_pose".into(),
+            t_flicks: 0,
+            duration_flicks: Some(FLICKS_PER_SECOND),
+            value: Val::Se3Spline(vec![
+                (0, p0),
+                (FLICKS_PER_SECOND / 4, p1),
+                ((3 * FLICKS_PER_SECOND) / 4, p2),
+                (FLICKS_PER_SECOND, p3),
+            ]),
+            interpolation: Interp::Se3LieSpline,
+            origin: AnnotationOrigin::UserControl,
+            tags: BTreeMap::new(),
+        };
+        let near_start =
+            evaluate_annotation_at_flicks(&se3_ann, 100, dt_60).expect("se3 near start");
+        let at_end =
+            evaluate_annotation_at_flicks(&se3_ann, FLICKS_PER_SECOND, dt_60).expect("se3 at end");
+        if let EvaluatedAnnotation::Se3 { pose, body_twist } = near_start {
+            assert!(
+                (pose.trans[0] - p0.trans[0]).abs() < 1e-4,
+                "SE(3) spline jumped discontinuously at start: {:?}",
+                pose.trans
+            );
+            assert!(
+                body_twist.iter().all(|v| v.is_finite() && v.abs() < 50.0),
+                "SE(3) spline twist exploded at start: {body_twist:?}"
+            );
+        }
+        if let EvaluatedAnnotation::Se3 { pose, body_twist } = at_end {
+            assert!(
+                (pose.trans[0] - p3.trans[0]).abs() < 1e-6,
+                "SE(3) spline missed final keyframe: {:?}",
+                pose.trans
+            );
+            assert!(
+                body_twist.iter().all(|v| v.is_finite() && v.abs() < 50.0),
+                "SE(3) spline twist exploded at end: {body_twist:?}"
+            );
+        }
     }
 
     #[test]

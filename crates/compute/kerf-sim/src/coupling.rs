@@ -923,8 +923,7 @@ impl CoupledMultiphysicsWorld {
                     }
                 } else {
                     let prev_pos = cloth.state.positions.clone();
-                    let opt =
-                        crate::accel::default_physics_optimizer(accel.is_active().then_some(accel));
+                    let opt = crate::accel::default_physics_optimizer(Some(accel));
                     if let Ok(outcome) = crate::surface::step_surface_variational(
                         &cloth_spec,
                         &mut cloth.state,

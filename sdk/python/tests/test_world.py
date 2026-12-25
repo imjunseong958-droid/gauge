@@ -4633,6 +4633,40 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
         data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
         self.assertEqual(data["project"]["license"], {"text": "PolyForm-Noncommercial-1.0.0"})
 
+    def test_p0_annotate_dict_curve_legacy_collider_and_real2sim_kerf_bin(self) -> None:
+        """P0 audit fixes: PDF p.6 `curve={...}` map syntax, non-double-lifted `legacy_y_down`
+        collider poses, and `_run_scene_json(..., kerf_bin=...)` forwarding."""
+        import inspect
+        from kpy.glb import _run_scene_json
+
+        with tempfile.TemporaryDirectory(prefix="kerf_p0_sdk_") as td:
+            w = World(size=(320, 180), fps=30.0, duration_s=1.0, out_dir=Path(td) / "metric")
+            w.annotate("cello", "bow_contact", t_sec=0.1, duration_sec=0.5, curve={"v_bow": 0.4, "f_n": 0.6, "x": 0.12})
+            w.annotate("moog", "cv", t_sec=0.0, duration_sec=0.4, curve={"v_pitch": 1.0, "v_cutoff": 2.4})
+            w.annotate("soc_die", "vdd_pulse", t_sec=0.2, duration_sec=0.1, curve={"v": 0.85, "freq_hz": 1e6})
+            anns = w.physics_annotations
+            self.assertEqual(len(anns), 3)
+            self.assertEqual(anns[0]["value"], {"kind": "map", "data": {"f_n": 0.6, "v_bow": 0.4, "x": 0.12}})
+            self.assertEqual(anns[1]["value"], {"kind": "map", "data": {"v_cutoff": 2.4, "v_pitch": 1.0}})
+            self.assertEqual(anns[2]["value"], {"kind": "map", "data": {"freq_hz": 1000000.0, "v": 0.85}})
+
+            glb = self._write_box_glb(Path(td) / "crate.glb", size=(0.6, 0.2, 0.4))
+            w_leg = World(
+                frame="legacy_y_down",
+                size=(320, 180),
+                fps=30.0,
+                duration_s=1.0,
+                out_dir=Path(td) / "legacy",
+            )
+            w_leg.meters_per_frame_height = 2.0
+            obj = w_leg.add_scene3d("crate", glb, pos=(0.25, -0.5, 0.75))
+            obj.set_collider("dynamic", mass=1.5)
+            # Pose stays in the World's own legacy frame; `EnvSpec::from_world` lifts it once.
+            self.assertEqual(w_leg.physics_domains[0]["pos"], [0.25, -0.5, 0.75])
+
+        sig = inspect.signature(_run_scene_json)
+        self.assertIn("kerf_bin", sig.parameters)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -778,10 +778,17 @@ fn apply_articulation_annotation(
     ev: &kerf_sim::port_hamiltonian::EvaluatedAnnotation,
 ) {
     let vs = ev.to_vec();
+    let pick = |i: usize| -> Option<f64> {
+        if vs.len() == 1 {
+            vs.first().copied()
+        } else {
+            vs.get(i).copied()
+        }
+    };
     match port {
         "joint_torque" | "torque" => {
             for (i, act) in art.actuators.iter_mut().enumerate() {
-                if let Some(&tau) = vs.get(i).or_else(|| vs.first()) {
+                if let Some(tau) = pick(i).filter(|v| v.is_finite()) {
                     act.kp = 0.0;
                     act.kd = 0.0;
                     act.feedforward_tau += tau;
@@ -793,7 +800,7 @@ fn apply_articulation_annotation(
         }
         "joint_target" | "q_target" | "action" => {
             for (i, act) in art.actuators.iter_mut().enumerate() {
-                if let Some(&q) = vs.get(i).or_else(|| vs.first()) {
+                if let Some(q) = pick(i).filter(|v| v.is_finite()) {
                     act.target_q = q;
                     if act.kp <= 0.0 {
                         act.kp = 120.0;
@@ -803,6 +810,71 @@ fn apply_articulation_annotation(
                 }
             }
         }
+        "pd" | "pd_target" => {
+            let kp_ov = ev.get_field("kp", usize::MAX).filter(|v| v.is_finite());
+            let kd_ov = ev.get_field("kd", usize::MAX).filter(|v| v.is_finite());
+            let q_ov = ev
+                .get_field("q", usize::MAX)
+                .or_else(|| ev.get_field("target_q", usize::MAX))
+                .filter(|v| v.is_finite());
+            for (i, act) in art.actuators.iter_mut().enumerate() {
+                if let Some(q) = q_ov.or_else(|| pick(i)).filter(|v| v.is_finite()) {
+                    act.target_q = q;
+                }
+                if let Some(kp) = kp_ov {
+                    act.kp = kp.max(0.0);
+                } else if act.kp <= 0.0 {
+                    act.kp = 120.0;
+                }
+                if let Some(kd) = kd_ov {
+                    act.kd = kd.max(0.0);
+                } else if act.kd <= 0.0 {
+                    act.kd = 18.0;
+                }
+                if act.max_effort <= 0.0 {
+                    act.max_effort = 150.0;
+                }
+            }
+        }
+        "muscle" | "muscle_activation" => {
+            for (i, act) in art.actuators.iter_mut().enumerate() {
+                if let Some(a) = pick(i).filter(|v| v.is_finite()) {
+                    let max_e = if act.max_effort > 0.0 {
+                        act.max_effort
+                    } else {
+                        150.0
+                    };
+                    act.max_effort = max_e;
+                    act.kp = 0.0;
+                    act.kd = 0.0;
+                    act.feedforward_tau += a.clamp(-1.0, 1.0) * max_e;
+                }
+            }
+        }
         _ => {}
     }
+}
+
+/// Apply frame-0 control annotations during `SimEnv::reset` and sync `prev_*` poses so kinematic
+/// `se3_pose` overrides take effect immediately without bogus frame-0 velocity spikes.
+pub(super) fn apply_reset_annotations(env: &mut super::SimEnv) {
+    if env.spec.annotations.is_empty() {
+        return;
+    }
+    let f_sec = kerf_model::time::FLICKS_PER_SECOND;
+    let fps = if env.spec.fps.is_finite() && env.spec.fps > 0.0 {
+        env.spec.fps
+    } else {
+        24.0
+    };
+    let span0 = (f_sec as f64 / fps).round().max(1.0) as i64;
+    apply_annotation_controls(env, 0, span0);
+    env.prev_link_poses = env.articulation.link_poses().to_vec();
+    env.extra_prev_link_poses = env
+        .extra_articulations
+        .iter()
+        .map(|a| a.domain.link_poses().to_vec())
+        .collect();
+    env.prev_prop_poses = env.props.iter().map(|b| b.pose).collect();
+    env.prev_cam_poses = env.resolved_camera_poses();
 }

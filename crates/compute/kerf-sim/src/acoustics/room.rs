@@ -904,6 +904,7 @@ pub struct CoupledAcousticCavity {
     pub num_modes: usize,
     pub default_mic_pos: [f64; 3],
     ring_stereo: std::collections::VecDeque<[f32; 2]>,
+    total_samples_written: usize,
 }
 
 impl CoupledAcousticCavity {
@@ -970,6 +971,7 @@ impl CoupledAcousticCavity {
             num_modes,
             default_mic_pos,
             ring_stereo: std::collections::VecDeque::new(),
+            total_samples_written: 0,
         })
     }
 
@@ -1013,15 +1015,44 @@ impl CoupledAcousticCavity {
             self.material,
             self.crossover_hz,
         )?;
-        // Preserve modal displacement/velocity energy across voxel-boundary recompilation so
-        // moving solids do not abruptly silence active cavity resonance.
+        // Project old modal coordinates onto the new orthonormal eigenbasis over shared air voxels
+        // (q_new[j] = sum_k <phi_new_j, phi_old_k> q_old[k]) so eigenmode reordering / sign flips
+        // never cause arbitrary phase or energy jumps.
         if let (Some(old_m), Some(new_m)) = (
             self.room.lf_net.modals.first(),
             room.lf_net.modals.first_mut(),
         ) {
-            let n_copy = old_m.q.len().min(new_m.q.len());
-            new_m.q[..n_copy].copy_from_slice(&old_m.q[..n_copy]);
-            new_m.v[..n_copy].copy_from_slice(&old_m.v[..n_copy]);
+            let n_old = old_m.q.len().min(self.modal_data.mode_shapes.len());
+            let n_new = new_m.q.len().min(modal_data.mode_shapes.len());
+            let n_vox = self
+                .modal_data
+                .cell_index
+                .len()
+                .min(modal_data.cell_index.len());
+            for j in 0..n_new {
+                let phi_new = &modal_data.mode_shapes[j];
+                let mut qj = 0.0f64;
+                let mut vj = 0.0f64;
+                for k in 0..n_old {
+                    let phi_old = &self.modal_data.mode_shapes[k];
+                    let mut dot = 0.0f64;
+                    for v in 0..n_vox {
+                        let io = self.modal_data.cell_index[v];
+                        let inew = modal_data.cell_index[v];
+                        if io != usize::MAX
+                            && inew != usize::MAX
+                            && io < phi_old.len()
+                            && inew < phi_new.len()
+                        {
+                            dot += phi_new[inew] * phi_old[io];
+                        }
+                    }
+                    qj += dot * old_m.q[k];
+                    vj += dot * old_m.v[k];
+                }
+                new_m.q[j] = qj;
+                new_m.v[j] = vj;
+            }
         }
         self.grid = new_grid;
         self.modal_data = modal_data;
@@ -1035,29 +1066,72 @@ impl CoupledAcousticCavity {
         if samples.is_empty() {
             return;
         }
-        // Update low-frequency modal injection vector to match `pos_m`.
+        self.excite_superposed(&[(pos_m, samples)]);
+    }
+
+    /// Superpose multiple concurrent mono excitation streams from distinct 3D world positions in
+    /// the SAME macro tick and advance the cavity **once per audio sample** (preserving exact 48 kHz
+    /// timebase and pitch regardless of how many sounding bodies radiate into the room).
+    pub fn excite_superposed(&mut self, sources: &[([f64; 3], &[f32])]) {
+        let n_max = sources.iter().map(|(_, s)| s.len()).max().unwrap_or(0);
+        if n_max == 0 {
+            return;
+        }
         let z0_ref = (1.225 * SPEED_OF_SOUND_MPS).sqrt();
         let z0_med = (self.air_density * self.speed_of_sound).sqrt().max(1e-6);
         let gain = 4.5 * (z0_ref / z0_med).clamp(0.1, 10.0);
-        let port_vec = self.modal_data.port_vector_at(pos_m, gain);
+
+        let n_modes = self.modal_data.freqs_hz.len();
+        let mut combined_port = vec![0.0f64; n_modes];
+        let mut weight_sum = 0.0f64;
+        let mut superposed = vec![0.0f64; n_max];
+
+        for &(pos_m, samples) in sources {
+            if samples.is_empty() {
+                continue;
+            }
+            let rms = (samples
+                .iter()
+                .map(|&x| f64::from(x) * f64::from(x))
+                .sum::<f64>()
+                / (samples.len() as f64))
+                .sqrt();
+            let w = rms.max(1e-9);
+            let pv = self.modal_data.port_vector_at(pos_m, gain);
+            for (dst, &v) in combined_port.iter_mut().zip(&pv) {
+                *dst += w * v;
+            }
+            weight_sum += w;
+            for (dst, &s) in superposed.iter_mut().zip(samples) {
+                *dst += f64::from(s);
+            }
+        }
+        if weight_sum > 0.0 {
+            let inv = 1.0 / weight_sum;
+            for v in &mut combined_port {
+                *v *= inv;
+            }
+        }
         if let Some(modal) = self.room.lf_net.modals.first_mut()
             && let Some((_, vec_slot)) = modal.ports.first_mut()
-            && vec_slot.len() == port_vec.len()
+            && vec_slot.len() == combined_port.len()
         {
-            vec_slot.copy_from_slice(&port_vec);
+            vec_slot.copy_from_slice(&combined_port);
         }
-        for &s in samples {
-            let lr = self.room.process_sample(f64::from(s));
+        for s in superposed {
+            let lr = self.room.process_sample(s);
             if self.ring_stereo.len() >= Self::MAX_RING_SAMPLES {
                 let _ = self.ring_stereo.pop_front();
             }
             self.ring_stereo.push_back(lr);
+            self.total_samples_written = self.total_samples_written.saturating_add(1);
         }
     }
 
     /// Read `num_samples` stereo frames (`2 * num_samples` interleaved `f32`) at virtual microphone
     /// position `mic_pos_m`, draining queued excitations and continuing modal/FDN decay tails.
     pub fn render_at_mic(&mut self, mic_pos_m: [f64; 3], num_samples: usize) -> Vec<f32> {
+        let (gl, gr) = self.mic_pan_gains(mic_pos_m);
         self.default_mic_pos = mic_pos_m;
         let ear_l = [mic_pos_m[0] - 0.09, mic_pos_m[1], mic_pos_m[2]];
         let ear_r = [mic_pos_m[0] + 0.09, mic_pos_m[1], mic_pos_m[2]];
@@ -1069,23 +1143,24 @@ impl CoupledAcousticCavity {
         }
         let mut out = Vec::with_capacity(num_samples * 2);
         for _ in 0..num_samples {
-            let [l, r] = self
-                .ring_stereo
-                .pop_front()
-                .unwrap_or_else(|| self.room.process_sample(0.0));
+            let [l, r] = match self.ring_stereo.pop_front() {
+                Some([ql, qr]) => [ql * gl, qr * gr],
+                None => self.room.process_sample(0.0),
+            };
             out.push(l);
             out.push(r);
         }
         out
     }
 
-    /// Non-draining readout of the **most recent** `num_samples` stereo frames (`2 * num_samples`
-    /// interleaved `f32`) from the tail of the internal ring buffer, spatially evaluated at
-    /// `mic_pos_m` (and padding any remainder with live modal/FDN decay evaluated at `mic_pos_m`).
-    pub fn sample_latest_at_mic(&self, mic_pos_m: [f64; 3], num_samples: usize) -> Vec<f32> {
-        let mut out = Vec::with_capacity(num_samples * 2);
-        let take_n = num_samples.min(self.ring_stereo.len());
-        let start = self.ring_stereo.len() - take_n;
+    fn mic_pan_gains(&self, mic_pos_m: [f64; 3]) -> (f32, f32) {
+        let mic_moved = (mic_pos_m[0] - self.default_mic_pos[0]).abs()
+            + (mic_pos_m[1] - self.default_mic_pos[1]).abs()
+            + (mic_pos_m[2] - self.default_mic_pos[2]).abs()
+            > 1e-4;
+        if !mic_moved {
+            return (1.0, 1.0);
+        }
         let ear_l = [mic_pos_m[0] - 0.09, mic_pos_m[1], mic_pos_m[2]];
         let ear_r = [mic_pos_m[0] + 0.09, mic_pos_m[1], mic_pos_m[2]];
         let rl = self.modal_data.port_vector_at(ear_l, 1.0);
@@ -1093,51 +1168,83 @@ impl CoupledAcousticCavity {
         let l2 = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
         let ref_l = l2(&self.room.ear_readout_l).max(1e-6);
         let ref_r = l2(&self.room.ear_readout_r).max(1e-6);
-        let mic_moved = (mic_pos_m[0] - self.default_mic_pos[0]).abs()
-            + (mic_pos_m[1] - self.default_mic_pos[1]).abs()
-            + (mic_pos_m[2] - self.default_mic_pos[2]).abs()
-            > 1e-4;
-        let (gl, gr) = if mic_moved {
-            let ext = self.grid.extents_m();
-            let center = [
-                self.grid.origin_m[0] + 0.5 * ext[0],
-                self.grid.origin_m[1] + 0.5 * ext[1],
-                self.grid.origin_m[2] + 0.5 * ext[2],
-            ];
-            let dist_mic = ((mic_pos_m[0] - center[0]).powi(2)
-                + (mic_pos_m[1] - center[1]).powi(2)
-                + (mic_pos_m[2] - center[2]).powi(2))
-            .sqrt();
-            let dist_ref = ((self.default_mic_pos[0] - center[0]).powi(2)
-                + (self.default_mic_pos[1] - center[1]).powi(2)
-                + (self.default_mic_pos[2] - center[2]).powi(2))
-            .sqrt();
-            let dist_scale = ((1.0 + 0.5 * dist_ref) / (1.0 + 0.5 * dist_mic)).clamp(0.1, 3.0);
-            let nl = (l2(&rl) / ref_l).clamp(0.25, 2.5);
-            let nr = (l2(&rr) / ref_r).clamp(0.25, 2.5);
-            let pan = ((center[0] - mic_pos_m[0]) / (dist_mic + 1.0)).clamp(-1.0, 1.0);
-            let angle = (pan + 1.0) * std::f64::consts::FRAC_PI_4;
-            (
-                (dist_scale * nl * angle.cos() * std::f64::consts::SQRT_2) as f32,
-                (dist_scale * nr * angle.sin() * std::f64::consts::SQRT_2) as f32,
-            )
-        } else {
-            (1.0f32, 1.0f32)
-        };
-        for &[l, r] in self.ring_stereo.iter().skip(start) {
-            out.push(l * gl);
-            out.push(r * gr);
+        let ext = self.grid.extents_m();
+        let center = [
+            self.grid.origin_m[0] + 0.5 * ext[0],
+            self.grid.origin_m[1] + 0.5 * ext[1],
+            self.grid.origin_m[2] + 0.5 * ext[2],
+        ];
+        let dist_mic = ((mic_pos_m[0] - center[0]).powi(2)
+            + (mic_pos_m[1] - center[1]).powi(2)
+            + (mic_pos_m[2] - center[2]).powi(2))
+        .sqrt();
+        let dist_ref = ((self.default_mic_pos[0] - center[0]).powi(2)
+            + (self.default_mic_pos[1] - center[1]).powi(2)
+            + (self.default_mic_pos[2] - center[2]).powi(2))
+        .sqrt();
+        let dist_scale = ((1.0 + 0.5 * dist_ref) / (1.0 + 0.5 * dist_mic)).clamp(0.1, 3.0);
+        let nl = (l2(&rl) / ref_l).clamp(0.25, 2.5);
+        let nr = (l2(&rr) / ref_r).clamp(0.25, 2.5);
+        let pan = ((center[0] - mic_pos_m[0]) / (dist_mic + 1.0)).clamp(-1.0, 1.0);
+        let angle = (pan + 1.0) * std::f64::consts::FRAC_PI_4;
+        (
+            (dist_scale * nl * angle.cos() * std::f64::consts::SQRT_2) as f32,
+            (dist_scale * nr * angle.sin() * std::f64::consts::SQRT_2) as f32,
+        )
+    }
+
+    /// Non-draining readout of the **most recent** `num_samples` stereo frames (`2 * num_samples`
+    /// interleaved `f32`) from the tail of the internal ring buffer, spatially evaluated at
+    /// `mic_pos_m` (aligning the ring tail to its true episode timeline offset if the episode
+    /// exceeded `MAX_RING_SAMPLES`, and padding any remainder with gain-matched decay).
+    pub fn sample_latest_at_mic(&self, mic_pos_m: [f64; 3], num_samples: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; num_samples * 2];
+        let take_n = num_samples.min(self.ring_stereo.len());
+        let ring_start = self.ring_stereo.len() - take_n;
+        let (gl, gr) = self.mic_pan_gains(mic_pos_m);
+
+        // If the episode ran longer than MAX_RING_SAMPLES, the ring holds the trailing window
+        // `[total_samples_written - ring_len .. total_samples_written]`; place it at its true
+        // timeline offset rather than jumping back to t = 0.
+        let out_offset =
+            if self.total_samples_written > self.ring_stereo.len() && num_samples > take_n {
+                (self.total_samples_written - take_n).min(num_samples - take_n)
+            } else {
+                0
+            };
+        for (i, &[l, r]) in self.ring_stereo.iter().skip(ring_start).enumerate() {
+            let f = out_offset + i;
+            if f < num_samples {
+                out[2 * f] = l * gl;
+                out[2 * f + 1] = r * gr;
+            }
         }
-        if take_n < num_samples {
+        let tail_start = out_offset + take_n;
+        if tail_start < num_samples {
             let mut room_clone = self.room.clone();
+            let ear_l = [mic_pos_m[0] - 0.09, mic_pos_m[1], mic_pos_m[2]];
+            let ear_r = [mic_pos_m[0] + 0.09, mic_pos_m[1], mic_pos_m[2]];
+            let rl = self.modal_data.port_vector_at(ear_l, 1.0);
+            let rr = self.modal_data.port_vector_at(ear_r, 1.0);
             if rl.len() == room_clone.ear_readout_l.len() {
                 room_clone.ear_readout_l = rl;
                 room_clone.ear_readout_r = rr;
             }
-            for _ in take_n..num_samples {
+            // Match readout amplitude across the boundary to avoid a gain step click at `tail_start`.
+            let tail_scale_l = if gl.is_finite() {
+                gl.clamp(0.2, 2.0)
+            } else {
+                1.0
+            };
+            let tail_scale_r = if gr.is_finite() {
+                gr.clamp(0.2, 2.0)
+            } else {
+                1.0
+            };
+            for f in tail_start..num_samples {
                 let [l, r] = room_clone.process_sample(0.0);
-                out.push(l);
-                out.push(r);
+                out[2 * f] = l * tail_scale_l;
+                out[2 * f + 1] = r * tail_scale_r;
             }
         }
         out

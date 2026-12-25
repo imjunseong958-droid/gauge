@@ -501,6 +501,10 @@ fn combine_surface_and_ode(@builtin(global_invocation_id) gid: vec3<u32>) {
         buf_out[i] = clamp(buf_a[i] + du, -10.0, 10.0);
     } else if (cparams.mode_flag == 8u) {
         buf_out[i] = max(cparams.a * buf_a[i] + cparams.b * buf_b[i] + cparams.c * buf_c[i], 0.0);
+    } else if (cparams.mode_flag == 9u) {
+        buf_out[i] = abs(decode_log_rad(buf_a[i]));
+    } else if (cparams.mode_flag == 10u) {
+        buf_out[i] = max(decode_log_rad(buf_a[i]), 0.0);
     }
 }
 

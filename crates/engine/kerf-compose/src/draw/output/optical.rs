@@ -165,7 +165,7 @@ impl Drawing {
                 .optical_last_at
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let cut = last.is_none_or(|prev| (at - prev).flicks().abs() > self.step.flicks() * 2);
+            let cut = last.is_none_or(|prev| self.step.flicks() <= 0 || at != prev + self.step);
             *last = Some(at);
             cut
         };
@@ -195,7 +195,13 @@ impl Drawing {
         let (w, h) = (canvas.w as usize, canvas.h as usize);
         let has_meshes = self.has_active_3d_meshes(at);
         let has_env = self.has_active_sim_env();
-        let gpu_surface_aovs = (!has_env).then_some(gpu_surface_aovs).flatten();
+        let metric_out = self
+            .sequences
+            .first()
+            .is_some_and(|s| s.frame == kerf_model::world::SpatialFrame::MetricYUp);
+        let gpu_surface_aovs = (!has_env && !metric_out)
+            .then_some(gpu_surface_aovs)
+            .flatten();
 
         let mut uploaded: Vec<kerf_gpu::Picture> = Vec::new();
         let mut depth_pic: Option<usize> = None;
@@ -209,24 +215,27 @@ impl Drawing {
             let maovs = self.mesh_aovs(at, scale);
             if maovs.pixels.w == w && maovs.pixels.h == h {
                 let unpacked = unpack_surface_aovs(&maovs.pixels);
-                let prev_unpacked = (!is_cut_or_seek && at >= self.step)
-                    .then(|| self.mesh_aovs(at - self.step, scale))
-                    .filter(|p| p.pixels.w == w && p.pixels.h == h)
-                    .map(|p| unpack_surface_aovs(&p.pixels));
-                let disocc = compute_disocclusion(&unpacked, prev_unpacked.as_ref(), w, h);
-
                 let mut push_pic = |img: &Image| -> usize {
                     let pic = frame.image(img);
                     let idx = uploaded.len();
                     uploaded.push(pic);
                     idx
                 };
-                disocc_pic = Some(push_pic(&image_from_scalar(&disocc, w, h)));
+                if !is_cut_or_seek {
+                    let prev_unpacked = (at >= self.step)
+                        .then(|| self.mesh_aovs(at - self.step, scale))
+                        .filter(|p| p.pixels.w == w && p.pixels.h == h)
+                        .map(|p| unpack_surface_aovs(&p.pixels));
+                    let disocc = compute_disocclusion(&unpacked, prev_unpacked.as_ref(), w, h);
+                    disocc_pic = Some(push_pic(&image_from_scalar(&disocc, w, h)));
+                }
+                // `SurfaceAovsOnGpu` is emitted without canonical coordinates (`canonical = None`),
+                // so always supply exact canonical_xyz from `mesh_aovs` to match CPU/Python.
+                canon_pic = Some(push_pic(&image_from_rgb(&unpacked.canonical_xyz, w, h)));
                 if gpu_surface_aovs.is_none() {
                     depth_pic = Some(push_pic(&image_from_scalar(&unpacked.depth, w, h)));
                     normals_pic = Some(push_pic(&image_from_rgb(&unpacked.normals_cam, w, h)));
                     motion_pic = Some(push_pic(&image_from_vec2(&unpacked.motion_bwd, w, h)));
-                    canon_pic = Some(push_pic(&image_from_rgb(&unpacked.canonical_xyz, w, h)));
                     entity_ids = Some(unpacked.entity_id);
                 }
             }
@@ -346,7 +355,7 @@ impl Drawing {
                 .optical_last_at
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let cut = last.is_none_or(|prev| (at - prev).flicks().abs() > self.step.flicks() * 2);
+            let cut = last.is_none_or(|prev| self.step.flicks() <= 0 || at != prev + self.step);
             *last = Some(at);
             cut
         };
@@ -383,13 +392,17 @@ impl Drawing {
             .then(|| self.mesh_aovs(at, scale))
             .filter(|m| m.pixels.w == w && m.pixels.h == h)
             .map(|m| unpack_surface_aovs(&m.pixels));
-        let disocc_opt = surface_opt.as_ref().map(|cur| {
-            let prev = (!is_cut_or_seek && at >= self.step)
-                .then(|| self.mesh_aovs(at - self.step, scale))
-                .filter(|p| p.pixels.w == w && p.pixels.h == h)
-                .map(|p| unpack_surface_aovs(&p.pixels));
-            compute_disocclusion(cur, prev.as_ref(), w, h)
-        });
+        let disocc_opt = (!is_cut_or_seek)
+            .then(|| {
+                surface_opt.as_ref().map(|cur| {
+                    let prev = (at >= self.step)
+                        .then(|| self.mesh_aovs(at - self.step, scale))
+                        .filter(|p| p.pixels.w == w && p.pixels.h == h)
+                        .map(|p| unpack_surface_aovs(&p.pixels));
+                    compute_disocclusion(cur, prev.as_ref(), w, h)
+                })
+            })
+            .flatten();
         let parts_opt = has_meshes
             .then(|| self.scene_radiance_parts(at, scale))
             .filter(|p| p.direct.width as usize == w && p.direct.height as usize == h);

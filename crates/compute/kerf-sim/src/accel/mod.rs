@@ -879,8 +879,62 @@ pub fn register_physics_accelerator_loader(loader: Arc<dyn PhysicsAcceleratorLoa
     *guard = Some(loader);
 }
 
+static OVERRIDE_ACCELERATORS: RwLock<Vec<Arc<dyn PhysicsAccelerator>>> = RwLock::new(Vec::new());
+
+/// RAII guard restoring the previous scoped [`PhysicsAccelerator`] override on drop.
+pub struct PhysicsAcceleratorOverrideGuard {
+    active: bool,
+}
+
+impl Drop for PhysicsAcceleratorOverrideGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut stack = OVERRIDE_ACCELERATORS
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = stack.pop();
+        }
+    }
+}
+
+/// Temporarily override the process-wide [`PhysicsAccelerator`] for the lifetime of the returned
+/// guard (used by CLI `--geode` overrides without re-registering global backends).
+pub fn push_physics_accelerator_override(
+    accel: Arc<dyn PhysicsAccelerator>,
+) -> PhysicsAcceleratorOverrideGuard {
+    let mut stack = OVERRIDE_ACCELERATORS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    stack.push(accel);
+    PhysicsAcceleratorOverrideGuard { active: true }
+}
+
+/// Resolve a `--geode` / `geode` mode string (`auto`, `off`/`0`/`none`/`false`, or `.kmdl` path)
+/// into a [`PhysicsAccelerator`] instance.
+pub fn resolve_physics_accelerator_mode(raw: &str) -> Result<Arc<dyn PhysicsAccelerator>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(physics_accelerator());
+    }
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "off" | "0" | "none" | "false"
+    ) {
+        return Ok(Arc::new(ZeroModelAccelerator));
+    }
+    load_physics_accelerator_override(Path::new(trimmed))
+}
+
 /// Return the active process-wide [`PhysicsAccelerator`], defaulting to [`ZeroModelAccelerator`].
 pub fn physics_accelerator() -> Arc<dyn PhysicsAccelerator> {
+    {
+        let stack = OVERRIDE_ACCELERATORS
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(top) = stack.last() {
+            return Arc::clone(top);
+        }
+    }
     let guard = GLOBAL_ACCELERATOR
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

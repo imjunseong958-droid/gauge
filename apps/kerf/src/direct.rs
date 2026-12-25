@@ -278,20 +278,14 @@ fn project_folder(document: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn validate_geode_flag(raw: &str) -> Result<kerf_engine::OpticalMode> {
-    let mode = kerf_engine::OpticalMode::parse_str(raw);
-    if let kerf_engine::OpticalMode::Path(ref path) = mode
-        && !path.is_file()
-    {
-        bail!("--geode: capsule not found at {}", path.display());
-    }
-    Ok(mode)
+fn apply_geode_flag(raw: &str) -> Result<Option<kerf_engine::GeodeOverrideGuard>> {
+    kerf_engine::apply_physics_accelerator_mode(raw).map_err(|why| anyhow!("--geode: {why}"))
 }
 
 pub(crate) fn run_frame(args: &FrameArgs, requested_dir: Option<&Path>) -> Result<()> {
     let glint = kerf_engine::OpticalMode::parse_str(&args.glint);
     kerf_engine::resolve_optical_residual(&glint).map_err(|why| anyhow!("--glint: {why}"))?;
-    let _geode = validate_geode_flag(&args.geode)?;
+    let _geode_guard = apply_geode_flag(&args.geode)?;
     let path = resolve_document(args.project.as_deref(), requested_dir)?;
     let (project, catalog, _) = load_project_document_with_catalog(&path)?;
     if args.aov {
@@ -331,7 +325,7 @@ pub(crate) fn run_frame(args: &FrameArgs, requested_dir: Option<&Path>) -> Resul
 pub(crate) fn run_render(args: &RenderArgs, requested_dir: Option<&Path>) -> Result<()> {
     let glint = kerf_engine::OpticalMode::parse_str(&args.glint);
     kerf_engine::resolve_optical_residual(&glint).map_err(|why| anyhow!("--glint: {why}"))?;
-    let _geode = validate_geode_flag(&args.geode)?;
+    let _geode_guard = apply_geode_flag(&args.geode)?;
     let Some(preset) = kerf_engine::render::RenderPreset::parse(&args.preset) else {
         bail!(
             "unknown preset `{}`: use standard, review, prores_hq or hevc_hdr",

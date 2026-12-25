@@ -120,11 +120,13 @@ impl Drawing {
                 .warp
                 .as_ref()
                 .map_or(at, |w| w.eval(at).max(Time::ZERO));
+            let active_mesh_ids: std::collections::HashSet<&str> =
+                clips.iter().map(String::as_str).collect();
             let sample = {
                 let mut cache = env_arc
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                cache.sample_frame(world_at)
+                cache.sample_frame_excluding(world_at, &active_mesh_ids)
             };
             if let Some(sample) = sample {
                 let has_3d_tracks = !packed.tris.is_empty();

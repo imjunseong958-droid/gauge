@@ -1314,17 +1314,6 @@ class WorldObject:
             shape_spec = Collider.box((hx, hy, hz)).format_spec()
             inferred = True
         pose = self.effective_pose_at(0.0)
-        if is_legacy:
-            tx, ty, tz = pose.t
-            r0, r1, r2 = pose.R
-            pose = SE3(
-                R=(
-                    (r0[0], -r0[1], -r0[2]),
-                    (-r1[0], r1[1], r1[2]),
-                    (-r2[0], r2[1], r2[2]),
-                ),
-                t=(tx * mpfh, -ty * mpfh, -tz * mpfh),
-            )
         world.add_rigid(
             self.id,
             pose=pose,
@@ -3207,9 +3196,26 @@ class World:
             raise ValueError(f"annotation duration must be >= 0, got {eff_dur}")
 
         if curve is not None:
-            norm_val = _coerce_curve(curve)
-            if eff_t is None:
-                eff_t = int(norm_val["data"][0][0])
+            if isinstance(curve, dict):
+                if (
+                    set(curve.keys()) == {"kind", "data"}
+                    and str(curve["kind"]).lower() in ("scalar", "vec", "map", "curve", "se3_spline")
+                ):
+                    norm_val = _normalize_annotation_value(curve)
+                    if eff_t is None:
+                        eff_t = (
+                            int(norm_val["data"][0][0])
+                            if norm_val["kind"] in ("curve", "se3_spline") and norm_val["data"]
+                            else 0
+                        )
+                else:
+                    norm_val = _normalize_annotation_value({"kind": "map", "data": curve})
+                    if eff_t is None:
+                        eff_t = 0
+            else:
+                norm_val = _coerce_curve(curve)
+                if eff_t is None:
+                    eff_t = int(norm_val["data"][0][0])
         elif isinstance(value, SE3):
             if eff_t is None:
                 eff_t = 0

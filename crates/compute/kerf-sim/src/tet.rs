@@ -995,7 +995,7 @@ pub fn step_tet_fem_with_accelerator(
     accel: &Arc<dyn PhysicsAccelerator>,
     opt_cfg: &OptimizeConfig,
 ) -> SimSolveResult<(OptimizeOutcome, bool)> {
-    let opt = crate::accel::default_physics_optimizer(accel.is_active().then_some(accel));
+    let opt = crate::accel::default_physics_optimizer(Some(accel));
     let out = step_tet_fem(
         spec,
         state,

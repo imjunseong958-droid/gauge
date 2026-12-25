@@ -58,7 +58,7 @@ pub(crate) fn pack_frame_conditioning_gpu(
     let has_surf = frame.surface_aovs.is_some();
     let has_depth = frame.depth.is_some() || has_surf;
     let has_motion = frame.motion_bwd.is_some() || has_surf;
-    let has_disocc = frame.disocclusion.is_some();
+    let has_disocc = !frame.is_cut_or_seek && frame.disocclusion.is_some();
     let has_footage = frame.footage_rgb.is_some();
     let has_falpha = frame.footage_alpha.is_some();
     let has_prec = frame.precision.is_some();

@@ -1042,12 +1042,32 @@ fn inject_solid_reactions_into_env(
                     && b.is_dynamic()
                 {
                     let inv_m_eff = 1.0 / (1.0 / b.inv_mass + m_added);
+                    let r_c = solid.geometry.characteristic_radius();
+                    let i_add = 0.4 * m_added * r_c * r_c;
+                    let ang = b.pose.rot.inverse().rotate_vec(r.angular_impulse);
+                    let dw = b.pose.rot.rotate_vec(std::array::from_fn(|k| {
+                        let ii = b.inv_inertia[k];
+                        if ii > 0.0 {
+                            ang[k] / (1.0 / ii + i_add)
+                        } else {
+                            0.0
+                        }
+                    }));
                     for k in 0..3 {
                         b.twist.v[k] += r.linear_impulse[k] * inv_m_eff;
+                        b.twist.omega[k] += dw[k];
                     }
                 }
             }
             SolidOwner::Kinematic(_) => {}
+        }
+    }
+}
+
+fn restore_mpm_batch(envs: &mut [SimEnv], ids: Vec<String>, batch: Vec<kerf_sim::mpm::MpmSolver>) {
+    for ((env, id), mpm) in envs.iter_mut().zip(ids).zip(batch) {
+        if let Some(ref mut w) = env.multiphysics {
+            w.mpms.push(kerf_sim::NamedDomain::new(id, mpm));
         }
     }
 }
@@ -1066,27 +1086,30 @@ pub(crate) fn step_vec_env_mpm_coupled_batch(
 ) -> Option<kerf_media::error::Result<Vec<crate::env::EnvStepResult>>> {
     use rayon::prelude::*;
 
-    if envs.len() <= 1 {
-        return None;
-    }
-    let can_batch = envs.iter().all(|e| {
-        e.field_kernel.is_none()
-            && e.mpm_field_kernels.iter().all(Option::is_none)
-            && e.multiphysics.as_ref().is_some_and(|w| {
-                w.mpms.len() == 1
-                    && w.fluids.is_empty()
-                    && w.cloths.is_empty()
-                    && w.rods.is_empty()
-                    && w.tet_bodies.is_empty()
-                    && w.fractures.is_empty()
-                    && w.chip_fields.is_empty()
-                    && w.acoustic_cavities.is_empty()
-                    && w.acoustic_bodies.is_empty()
-                    && w.analog_circuits.is_empty()
-                    && w.dirac_ports.is_empty()
-            })
-    });
-    if !can_batch {
+    if envs.len() <= 1
+        || !envs.iter().all(|e| {
+            e.field_kernel.is_none()
+                && e.mpm_field_kernels.iter().all(Option::is_none)
+                && e.spec.annotations.is_empty()
+                && e.spec.static_planes.is_empty()
+                && !e.spec.record_foley
+                && (e.spec.fps - envs[0].spec.fps).abs() < 1e-9
+                && e.spec.substeps == envs[0].spec.substeps
+                && e.multiphysics.as_ref().is_some_and(|w| {
+                    w.mpms.len() == 1
+                        && w.fluids.is_empty()
+                        && w.cloths.is_empty()
+                        && w.rods.is_empty()
+                        && w.tet_bodies.is_empty()
+                        && w.fractures.is_empty()
+                        && w.chip_fields.is_empty()
+                        && w.acoustic_cavities.is_empty()
+                        && w.acoustic_bodies.is_empty()
+                        && w.analog_circuits.is_empty()
+                        && w.dirac_ports.is_empty()
+                })
+        })
+    {
         return None;
     }
     let fps = if envs[0].spec.fps.is_finite() && envs[0].spec.fps > 0.0 {
@@ -1095,15 +1118,11 @@ pub(crate) fn step_vec_env_mpm_coupled_batch(
         24.0
     };
     let substeps = envs[0].spec.substeps.max(1);
-    let same_clock = envs.iter().all(|e| {
-        (e.spec.fps - envs[0].spec.fps).abs() < 1e-9 && e.spec.substeps == envs[0].spec.substeps
-    });
-    if !same_clock {
-        return None;
-    }
     let dt = (1.0 / fps) / (substeps as f64);
-    let mut mpm_ids: Vec<String> = Vec::with_capacity(envs.len());
-    let mut mpm_batch: Vec<kerf_sim::mpm::MpmSolver> = Vec::with_capacity(envs.len());
+    let (mut mpm_ids, mut mpm_batch) = (
+        Vec::with_capacity(envs.len()),
+        Vec::with_capacity(envs.len()),
+    );
     for e in envs.iter_mut() {
         if let Some(w) = e.multiphysics.as_mut()
             && w.mpms.len() == 1
@@ -1114,14 +1133,9 @@ pub(crate) fn step_vec_env_mpm_coupled_batch(
         }
     }
     if mpm_batch.len() != envs.len() {
-        for ((env, id), mpm) in envs.iter_mut().zip(mpm_ids).zip(mpm_batch) {
-            if let Some(ref mut w) = env.multiphysics {
-                w.mpms.push(kerf_sim::NamedDomain::new(id, mpm));
-            }
-        }
+        restore_mpm_batch(envs, mpm_ids, mpm_batch);
         return None;
     }
-
     let solids_per_env: Vec<Vec<kerf_sim::DynamicSolid>> =
         envs.iter().map(build_env_dynamic_solids).collect();
     let any_solids = solids_per_env.iter().any(|s| !s.is_empty());
@@ -1129,67 +1143,51 @@ pub(crate) fn step_vec_env_mpm_coupled_batch(
         .iter()
         .map(|s| vec![kerf_sim::SolidReaction::default(); s.len()])
         .collect();
-    let mut all_ok = true;
     for _ in 0..substeps {
         if any_solids {
-            if let Some(per_env_r) = step_coupled(&mut mpm_batch, dt, &solids_per_env) {
-                for (acc_env, r_env) in accum_reactions.iter_mut().zip(per_env_r.iter()) {
-                    for (a, r) in acc_env.iter_mut().zip(r_env.iter()) {
-                        for k in 0..3 {
-                            a.linear_impulse[k] += r.linear_impulse[k];
-                            a.angular_impulse[k] += r.angular_impulse[k];
-                        }
-                        a.contact_samples += r.contact_samples;
-                        a.added_mass += r.added_mass;
+            let Some(per_env_r) = step_coupled(&mut mpm_batch, dt, &solids_per_env) else {
+                restore_mpm_batch(envs, mpm_ids, mpm_batch);
+                return None;
+            };
+            for (acc_env, r_env) in accum_reactions.iter_mut().zip(per_env_r.iter()) {
+                for (a, r) in acc_env.iter_mut().zip(r_env.iter()) {
+                    for k in 0..3 {
+                        a.linear_impulse[k] += r.linear_impulse[k];
+                        a.angular_impulse[k] += r.angular_impulse[k];
                     }
+                    a.contact_samples += r.contact_samples;
+                    a.added_mass += r.added_mass;
                 }
-            } else {
-                all_ok = false;
-                break;
             }
         } else if !step_solvers(&mut mpm_batch, dt) {
-            all_ok = false;
-            break;
+            restore_mpm_batch(envs, mpm_ids, mpm_batch);
+            return None;
         }
     }
-    if !all_ok {
-        for ((env, id), mpm) in envs.iter_mut().zip(mpm_ids).zip(mpm_batch) {
-            if let Some(ref mut w) = env.multiphysics {
-                w.mpms.push(kerf_sim::NamedDomain::new(id, mpm));
-            }
-        }
-        return None;
-    }
-
-    let dt_frame = 1.0 / fps;
+    let inv_sub = 1.0 / (substeps as f64);
     for ((env, solids), reactions) in envs
         .iter_mut()
         .zip(solids_per_env.iter())
-        .zip(accum_reactions.iter())
+        .zip(accum_reactions.iter_mut())
     {
-        inject_solid_reactions_into_env(env, solids, reactions, dt_frame);
+        for r in reactions.iter_mut() {
+            r.added_mass *= inv_sub;
+        }
+        inject_solid_reactions_into_env(env, solids, reactions, dt);
     }
-
     let default_action = crate::env::EnvAction::default();
     let results: kerf_media::error::Result<Vec<crate::env::EnvStepResult>> = envs
         .par_iter_mut()
         .enumerate()
         .map(|(i, env)| env.step(actions.get(i).unwrap_or(&default_action)))
         .collect();
-    for ((env, id), mpm) in envs.iter_mut().zip(mpm_ids).zip(mpm_batch) {
-        if let Some(ref mut w) = env.multiphysics {
-            w.mpms.push(kerf_sim::NamedDomain::new(id, mpm));
+    restore_mpm_batch(envs, mpm_ids, mpm_batch);
+    Some(results.map(|mut res| {
+        for (env, r) in envs.iter().zip(res.iter_mut()) {
+            r.obs = env.build_observation(None);
         }
-    }
-    match results {
-        Ok(mut res) => {
-            for (env, r) in envs.iter().zip(res.iter_mut()) {
-                r.obs = env.build_observation(None);
-            }
-            Some(Ok(res))
-        }
-        Err(e) => Some(Err(e)),
-    }
+        res
+    }))
 }
 
 /// Synchronize one [`SimEnv`] snapshot into a unified 6-buffer [`kerf_sim::WorldArena`].

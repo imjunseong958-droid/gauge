@@ -482,6 +482,70 @@ impl WorldArena {
         self.solve_active_contacts_al_ssn(&[], &f_rhs, accel, cache, cfg)
     }
 
+    /// Execute unilateral contact projection in the exact operator $K$-metric
+    /// ($\min_{C u \ge 0} \frac{1}{2}(u - u_0)^\top K (u - u_0)$ with $u_0 = \Delta t\, v_0$)
+    /// and write back certified non-penetrating velocities ($v_{\text{safe}} = u_{\text{safe}} / \Delta t$)
+    /// onto matching dynamic [`crate::RigidBody`]s whenever unilateral contact multipliers are active.
+    pub fn step_active_contacts_al_ssn_with_writeback(
+        &self,
+        accel: &dyn PhysicsAccelerator,
+        cache: &mut AmortizedDeflationCache,
+        cfg: ContactAlSsnConfig,
+        rigid_bodies: &mut [crate::RigidBody],
+    ) -> SimSolveResult<Option<ContactAlSsnSolution>> {
+        let (graph, map) = self.to_geode_active_graph(&[]);
+        if self.obs_out.events.is_empty() || graph.num_nodes == 0 {
+            return Ok(None);
+        }
+        let dt = f64::from(self.header.dt).max(1e-4);
+        let (k_mat, _, _) = graph_to_csr_and_floor(&graph)?;
+        let mut u0 = vec![0.0; graph.num_nodes * 3];
+        for (b, &node_opt) in map.body_lin_node.iter().enumerate() {
+            let inv_m = f64::from(self.bodies.pos_inv_mass[b][3]);
+            if let Some(nid) = node_opt
+                && graph.free_mask[nid as usize]
+                && inv_m > 0.0
+            {
+                for (a, &va) in self.bodies.lin_vel_fric[b][..3].iter().enumerate() {
+                    u0[nid as usize * 3 + a] = dt * f64::from(va);
+                }
+            }
+        }
+        let mut f_rhs = vec![0.0; graph.num_nodes * 3];
+        k_mat
+            .apply(&u0, &mut f_rhs)
+            .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+        let Some(sol) = self.solve_active_contacts_al_ssn(&[], &f_rhs, accel, cache, cfg)? else {
+            return Ok(None);
+        };
+        let has_active_contact = sol.lambda.iter().any(|&l| l.is_finite() && l > 1e-12);
+        if sol.certified && has_active_contact && sol.u_safe.len() == graph.num_nodes * 3 {
+            let inv_dt = 1.0 / dt;
+            for (b, &node_opt) in map.body_lin_node.iter().enumerate() {
+                if self.bodies.flags_owner[b][0] != BodyKind::Rigid as u32 {
+                    continue;
+                }
+                let bi = self.bodies.flags_owner[b][3] as usize;
+                if let Some(nid) = node_opt
+                    && graph.free_mask[nid as usize]
+                    && let Some(rb) = rigid_bodies.get_mut(bi)
+                    && rb.is_dynamic()
+                {
+                    let base = nid as usize * 3;
+                    let v_safe = [
+                        sol.u_safe[base] * inv_dt,
+                        sol.u_safe[base + 1] * inv_dt,
+                        sol.u_safe[base + 2] * inv_dt,
+                    ];
+                    if v_safe.iter().all(|v| v.is_finite()) {
+                        rb.twist.v = v_safe;
+                    }
+                }
+            }
+        }
+        Ok(Some(sol))
+    }
+
     /// Project only active [`ArenaSolverDomain::Geode`] entities (intrinsic cloth/rod nodes
     /// plus bodies promoted via active contact events or `extra_edges`) into a compact
     /// [`PhysicsGraph`] with Track 7A `rigid_pairs` for dynamic 6-DOF bodies.

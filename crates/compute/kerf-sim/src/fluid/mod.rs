@@ -343,8 +343,82 @@ impl FluidGrid {
         };
         let cell_vol = f64::from(self.cfg.voxel_size).powi(3);
         let n_cells = self.nx * self.ny * self.nz;
-        let mass = (n_cells as f64 * cell_vol * 1.225).max(1e-3);
+        let rho_avg = if let Some(mp) = self.multiphase.as_ref() {
+            let sum: f64 = mp.rho.iter().map(|&r| f64::from(r)).sum();
+            (sum / mp.rho.len().max(1) as f64).max(1e-3)
+        } else {
+            1.225
+        };
+        let mass = (n_cells as f64 * cell_vol * rho_avg).max(1e-3);
         ([mean(&self.u), mean(&self.v), mean(&self.w)], mass)
+    }
+
+    /// Inject thermal energy `heat_j` (Joules) into fluid cells within `shell_radius` of `center`
+    /// (falling back to the nearest cell if `center` lies outside the grid), updating `temperature`
+    /// consistently with cell heat capacity $m_{\text{cell}} c_p$.
+    pub fn add_localized_heat(&mut self, center: [f64; 3], shell_radius: f64, heat_j: f64) {
+        if !(heat_j.is_finite() && heat_j.abs() > 1e-18)
+            || self.nx == 0
+            || self.ny == 0
+            || self.nz == 0
+        {
+            return;
+        }
+        let h = f64::from(self.cfg.voxel_size).max(1e-4);
+        let r_eff = shell_radius.max(1.5 * h);
+        let r2 = r_eff * r_eff;
+        let orig = self.cfg.origin.map(f64::from);
+        let cell_vol = h * h * h;
+        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
+        let mut weights: Vec<(usize, f64)> = Vec::new();
+        let mut w_sum = 0.0f64;
+        for k in 0..nz {
+            let dz = orig[2] + (k as f64 + 0.5) * h - center[2];
+            if dz * dz > r2 {
+                continue;
+            }
+            for j in 0..ny {
+                let dy = orig[1] + (j as f64 + 0.5) * h - center[1];
+                if dy * dy + dz * dz > r2 {
+                    continue;
+                }
+                for i in 0..nx {
+                    let dx = orig[0] + (i as f64 + 0.5) * h - center[0];
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 <= r2 {
+                        let w = 0.25 + 0.75 * (1.0 - (d2.sqrt() / r_eff).clamp(0.0, 1.0));
+                        weights.push((i + nx * (j + ny * k), w));
+                        w_sum += w;
+                    }
+                }
+            }
+        }
+        if weights.is_empty() {
+            let ci = ((center[0] - orig[0]) / h - 0.5)
+                .round()
+                .clamp(0.0, (nx - 1) as f64) as usize;
+            let cj = ((center[1] - orig[1]) / h - 0.5)
+                .round()
+                .clamp(0.0, (ny - 1) as f64) as usize;
+            let ck = ((center[2] - orig[2]) / h - 0.5)
+                .round()
+                .clamp(0.0, (nz - 1) as f64) as usize;
+            weights.push((ci + nx * (cj + ny * ck), 1.0));
+            w_sum = 1.0;
+        }
+        for (idx, w) in weights {
+            let (rho, cp) = if let Some(mp) = self.multiphase.as_ref() {
+                let r = f64::from(mp.rho.get(idx).copied().unwrap_or(1.225)).max(1e-3);
+                (r, if r > 50.0 { 4184.0 } else { 1005.0 })
+            } else {
+                (1.225, 1005.0)
+            };
+            let c_cell = (cell_vol * rho * cp).max(1e-6);
+            let dt_k = (heat_j * (w / w_sum) / c_cell).clamp(-500.0, 500.0);
+            if let Some(t) = self.temperature.get_mut(idx) {
+                *t = (*t + dt_k as f32).max(1.0);
+            }
+        }
     }
 
     /// Inject a uniform velocity increment `dv` (m/s) into all MAC face velocity slices so total
@@ -368,10 +442,12 @@ impl FluidGrid {
         }
     }
 
-    /// Exchange localized Robin-Cayley FSI momentum strictly with MAC faces inside the coupling
-    /// shell $\|x - \text{center}\| \le R_{\text{shell}}$ (falling back to the nearest cell if
-    /// `center` lies outside the grid), returning the exact total momentum impulse (N·s) added
-    /// to the fluid so the caller applies `-imp` to the solid with machine-precision conservation.
+    /// Exchange localized Robin-Cayley FSI momentum symmetrically across interior MAC faces
+    /// inside the coupling shell $\|x - \text{center}\| \le R_{\text{shell}}$ (skipping domain
+    /// boundary walls `0` and `n`; falling back to the nearest interior face when an explicit
+    /// Dirac conduit connects a body outside the grid), returning the exact total momentum
+    /// impulse (N·s) added to the fluid so the caller applies `-imp` to the solid with
+    /// machine-precision conservation.
     pub fn exchange_localized_shell_momentum(
         &mut self,
         center: [f64; 3],
@@ -384,64 +460,113 @@ impl FluidGrid {
         let r_eff = shell_radius.max(1.5 * h);
         let r2 = r_eff * r_eff;
         let orig = self.cfg.origin.map(f64::from);
-        let cell_mass = (h * h * h * 1.225).max(1e-6);
         let (_, total_mass) = self.mean_velocity_and_mass();
+        let n_cells = (self.nx * self.ny * self.nz).max(1);
+        let cell_mass = (total_mass / n_cells as f64).max(1e-6);
         let m_u = total_mass / self.u.len().max(1) as f64;
         let m_v = total_mass / self.v.len().max(1) as f64;
         let m_w = total_mass / self.w.len().max(1) as f64;
         let alpha_max =
             (g_robin.max(0.0) * dt / (cell_mass + g_robin.max(0.0) * dt)).clamp(0.0, 0.5);
-        if alpha_max <= 0.0 {
+        if alpha_max <= 0.0 || self.nx == 0 || self.ny == 0 || self.nz == 0 {
             return [0.0; 3];
         }
         let mut net_imp = [0.0f64; 3];
         let mut touched = 0usize;
         let (nx, ny, nz) = (self.nx, self.ny, self.nz);
+        let i_lo = usize::from(nx > 1);
+        let j_lo = usize::from(ny > 1);
+        let k_lo = usize::from(nz > 1);
+
+        // Interior u-faces: x = orig[0] + i * h, i in 1..nx
         for k in 0..nz {
-            let cz = orig[2] + (k as f64 + 0.5) * h;
-            let dz = cz - center[2];
+            let dz = orig[2] + (k as f64 + 0.5) * h - center[2];
             if dz * dz > r2 {
                 continue;
             }
             for j in 0..ny {
-                let cy = orig[1] + (j as f64 + 0.5) * h;
-                let dy = cy - center[1];
+                let dy = orig[1] + (j as f64 + 0.5) * h - center[1];
+                if dy * dy + dz * dz > r2 {
+                    continue;
+                }
+                for i in i_lo..nx {
+                    let dx = orig[0] + i as f64 * h - center[0];
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 <= r2 {
+                        let a =
+                            alpha_max * (0.25 + 0.75 * (1.0 - (d2.sqrt() / r_eff).clamp(0.0, 1.0)));
+                        let idx = (k * ny + j) * (nx + 1) + i;
+                        let u0 = self.u[idx];
+                        self.u[idx] = u0 + (a * (solid_vel[0] - f64::from(u0))) as f32;
+                        net_imp[0] += m_u * (f64::from(self.u[idx]) - f64::from(u0));
+                        touched += 1;
+                    }
+                }
+            }
+        }
+        // Interior v-faces: y = orig[1] + j * h, j in 1..ny
+        for k in 0..nz {
+            let dz = orig[2] + (k as f64 + 0.5) * h - center[2];
+            if dz * dz > r2 {
+                continue;
+            }
+            for j in j_lo..ny {
+                let dy = orig[1] + j as f64 * h - center[1];
                 if dy * dy + dz * dz > r2 {
                     continue;
                 }
                 for i in 0..nx {
-                    let cx = orig[0] + (i as f64 + 0.5) * h;
-                    let dx = cx - center[0];
+                    let dx = orig[0] + (i as f64 + 0.5) * h - center[0];
                     let d2 = dx * dx + dy * dy + dz * dz;
-                    if d2 > r2 {
-                        continue;
+                    if d2 <= r2 {
+                        let a =
+                            alpha_max * (0.25 + 0.75 * (1.0 - (d2.sqrt() / r_eff).clamp(0.0, 1.0)));
+                        let idx = (k * (ny + 1) + j) * nx + i;
+                        let v0 = self.v[idx];
+                        self.v[idx] = v0 + (a * (solid_vel[1] - f64::from(v0))) as f32;
+                        net_imp[1] += m_v * (f64::from(self.v[idx]) - f64::from(v0));
+                        touched += 1;
                     }
-                    let w_loc = 1.0 - (d2.sqrt() / r_eff).clamp(0.0, 1.0);
-                    let a = alpha_max * (0.25 + 0.75 * w_loc);
-                    let u_i = (k * ny + j) * (nx + 1) + i;
-                    let v_i = (k * (ny + 1) + j) * nx + i;
-                    let w_i = (k * ny + j) * nx + i;
-                    let (u0, v0, w0) = (self.u[u_i], self.v[v_i], self.w[w_i]);
-                    self.u[u_i] = u0 + (a * (solid_vel[0] - f64::from(u0))) as f32;
-                    self.v[v_i] = v0 + (a * (solid_vel[1] - f64::from(v0))) as f32;
-                    self.w[w_i] = w0 + (a * (solid_vel[2] - f64::from(w0))) as f32;
-                    net_imp[0] += m_u * (f64::from(self.u[u_i]) - f64::from(u0));
-                    net_imp[1] += m_v * (f64::from(self.v[v_i]) - f64::from(v0));
-                    net_imp[2] += m_w * (f64::from(self.w[w_i]) - f64::from(w0));
-                    touched += 1;
                 }
             }
         }
-        if touched == 0 && nx > 0 && ny > 0 && nz > 0 {
-            let ci = ((center[0] - orig[0]) / h - 0.5)
+        // Interior w-faces: z = orig[2] + k * h, k in 1..nz
+        for k in k_lo..nz {
+            let dz = orig[2] + k as f64 * h - center[2];
+            if dz * dz > r2 {
+                continue;
+            }
+            for j in 0..ny {
+                let dy = orig[1] + (j as f64 + 0.5) * h - center[1];
+                if dy * dy + dz * dz > r2 {
+                    continue;
+                }
+                for i in 0..nx {
+                    let dx = orig[0] + (i as f64 + 0.5) * h - center[0];
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 <= r2 {
+                        let a =
+                            alpha_max * (0.25 + 0.75 * (1.0 - (d2.sqrt() / r_eff).clamp(0.0, 1.0)));
+                        let idx = (k * ny + j) * nx + i;
+                        let w0 = self.w[idx];
+                        self.w[idx] = w0 + (a * (solid_vel[2] - f64::from(w0))) as f32;
+                        net_imp[2] += m_w * (f64::from(self.w[idx]) - f64::from(w0));
+                        touched += 1;
+                    }
+                }
+            }
+        }
+        if touched == 0 {
+            // Explicit Dirac conduit connecting a remote body: couple through nearest interior MAC faces.
+            let ci = ((center[0] - orig[0]) / h)
                 .round()
-                .clamp(0.0, (nx - 1) as f64) as usize;
-            let cj = ((center[1] - orig[1]) / h - 0.5)
+                .clamp(i_lo as f64, (nx - 1) as f64) as usize;
+            let cj = ((center[1] - orig[1]) / h)
                 .round()
-                .clamp(0.0, (ny - 1) as f64) as usize;
-            let ck = ((center[2] - orig[2]) / h - 0.5)
+                .clamp(j_lo as f64, (ny - 1) as f64) as usize;
+            let ck = ((center[2] - orig[2]) / h)
                 .round()
-                .clamp(0.0, (nz - 1) as f64) as usize;
+                .clamp(k_lo as f64, (nz - 1) as f64) as usize;
             let u_i = (ck * ny + cj) * (nx + 1) + ci;
             let v_i = (ck * (ny + 1) + cj) * nx + ci;
             let w_i = (ck * ny + cj) * nx + ci;

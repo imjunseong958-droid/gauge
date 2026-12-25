@@ -1023,24 +1023,21 @@ impl EnvSpec {
                         is_static,
                     } => {
                         if let ColliderDecl::Plane { normal, offset } = *collider {
-                            let n_len = (normal[0] * normal[0]
-                                + normal[1] * normal[1]
-                                + normal[2] * normal[2])
-                                .sqrt();
+                            let n_len =
+                                (normal[0].powi(2) + normal[1].powi(2) + normal[2].powi(2)).sqrt();
                             let (n, eff_offset) = if n_len > 1e-12 && n_len.is_finite() {
-                                (
-                                    [normal[0] / n_len, normal[1] / n_len, normal[2] / n_len],
-                                    offset / n_len,
-                                )
+                                (normal.map(|c| c / n_len), offset / n_len)
                             } else {
                                 ([0.0, 1.0, 0.0], offset)
                             };
-                            let is_horiz_up =
-                                n[1] > 0.999 && n[0].abs() < 1e-4 && n[2].abs() < 1e-4;
-                            if *is_static && is_horiz_up && !has_ground {
-                                ground_y = eff_offset / n[1];
-                                has_ground = true;
+                            let horiz = n[1] > 0.999 && n[0].abs() < 1e-4 && n[2].abs() < 1e-4;
+                            let def_mat = (*friction - 0.5).abs() < 1e-6 && *restitution <= 1e-6;
+                            if *is_static && horiz && !has_ground && def_mat {
+                                (ground_y, has_ground) = (eff_offset / n[1], true);
                             } else {
+                                if *is_static && horiz && !has_ground {
+                                    (ground_y, has_ground) = (f64::NEG_INFINITY, true);
+                                }
                                 static_planes.push(NamedDomain::new(
                                     id.clone(),
                                     PlaneColliderSpec {
@@ -1269,7 +1266,7 @@ impl EnvSpec {
                                 restitution: *restitution,
                                 friction: *friction,
                                 pinned_pieces: Vec::new(),
-                                enable_static_equilibrium: false,
+                                enable_static_equilibrium: true,
                             },
                         ));
                     }

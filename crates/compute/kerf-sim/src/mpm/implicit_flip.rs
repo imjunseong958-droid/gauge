@@ -703,6 +703,7 @@ fn impm_cg(
     let stride_y = impm_grid.dims[0];
     let stride_z = impm_grid.dims[0] * impm_grid.dims[1];
     let mut dv = vec![[0.0; 3]; n_act];
+    let rhs_orig = precond.map(|_| rhs.clone());
     let mut r = rhs;
     let mut z = vec![[0.0; 3]; n_act];
     let n_flat = if precond.is_some() { n_act * 3 } else { 0 };
@@ -789,6 +790,26 @@ fn impm_cg(
                 }
             }
             rz = rz_new;
+        }
+    }
+    if let Some(ref b0) = rhs_orig {
+        let all_fin = dv.iter().all(|v| v.iter().all(|c| c.is_finite()));
+        if !all_fin {
+            left = f64::INFINITY;
+        } else {
+            apply_impm_operator(impm_grid, impm_scratch, &dv, &mut ap);
+            let mut r_true = vec![[0.0; 3]; n_act];
+            for k in 0..n_act {
+                for c in 0..3 {
+                    r_true[k][c] = b0[k][c] - ap[k][c];
+                }
+            }
+            let true_left = far(&r_true);
+            left = if true_left.is_finite() {
+                left.max(true_left)
+            } else {
+                f64::INFINITY
+            };
         }
     }
     let far = if left <= tol_sq || left <= 1e-24 {

@@ -651,7 +651,27 @@ pub(super) fn solve_static_equilibrium_with_preconditioner(
                         }
                     }
                     if r_norm2 <= tol2 {
-                        solved = true;
+                        if helped {
+                            let all_fin = u.iter().all(|v| v.iter().all(|c| c.is_finite()));
+                            if all_fin {
+                                matvec(&u, &mut ap);
+                                let mut true_norm2 = 0.0;
+                                for li in 0..m {
+                                    if pinned[li] {
+                                        continue;
+                                    }
+                                    for k in 0..6 {
+                                        let d = rhs[li][k] - ap[li][k];
+                                        true_norm2 += d * d;
+                                    }
+                                }
+                                if true_norm2.is_finite() && true_norm2 <= 4.0 * tol2 {
+                                    solved = true;
+                                }
+                            }
+                        } else {
+                            solved = true;
+                        }
                         break;
                     }
                     let rz_new = apply_precond(helped, &r, &mut z);

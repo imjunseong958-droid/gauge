@@ -31,7 +31,11 @@ impl SubgridClosureState for GeodeMzState {
     }
 
     fn total_subgrid_energy(&self) -> f32 {
-        0.0
+        (0.5 * self
+            .mz_internal
+            .iter()
+            .map(|&z| f64::from(z) * f64::from(z))
+            .sum::<f64>()) as f32
     }
 
     fn internal_state(&self) -> Option<&[f32]> {
@@ -44,5 +48,20 @@ impl SubgridClosureState for GeodeMzState {
 
     fn clone_box(&self) -> Box<dyn SubgridClosureState> {
         Box::new(self.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mz_state_reports_true_quadratic_subgrid_energy() {
+        let mut st = GeodeMzState::new(3);
+        assert_eq!(st.total_subgrid_energy(), 0.0);
+        st.mz_internal.copy_from_slice(&[3.0, -4.0, 0.0]);
+        assert!((st.total_subgrid_energy() - 12.5).abs() < 1e-6);
+        st.reset();
+        assert_eq!(st.total_subgrid_energy(), 0.0);
     }
 }

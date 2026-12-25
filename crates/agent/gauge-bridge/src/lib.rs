@@ -1,7 +1,7 @@
 //! The editor's bridge to Gauge: [`Command`]s in, [`Event`]s out, over gauged and Rust
 //! workers.
 //!
-//! gauge-editor opens a project with [`Bridge::open`], sends it [`Command`]s with
+//! Out-of-process studios (`grain`) or in-process callers open a project with [`Bridge::open`], sends it [`Command`]s with
 //! [`Bridge::send`], and takes its [`Event`]s with [`Bridge::poll`] and its pictures with
 //! [`Bridge::frame`], waiting for them on [`Bridge::wake`]. Every
 //! call returns at once and never waits on

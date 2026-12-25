@@ -102,7 +102,7 @@ class GpyEngineIntegrationTests(unittest.TestCase):
     def test_sequence_builders_masks_aux_matte_and_27_blends_validate(self) -> None:
         gauge_bin = self._require_gauge()
         with tempfile.TemporaryDirectory(prefix="gpy_seq_") as tmp:
-            proj = Project("KpySurface", dir=tmp, rate=24, size=(320, 180))
+            proj = Project("GpySurface", dir=tmp, rate=24, size=(320, 180))
             seq = proj.sequence("main", metres=2.2, color="rec2100-pq", start="00:00:00:00")
             seq.bus("B1", name="Mix", gain=-1.5)
             seq.track("V4", kind="video", enabled=False)
@@ -137,7 +137,7 @@ class GpyEngineIntegrationTests(unittest.TestCase):
             self.assertEqual(res.get("warnings"), [], res)
 
             # Verify incremental edit script compiles cleanly onto a bare project (deferring locked=true).
-            script = proj.to_edit_script(existing_doc='gauge 1\nproject name="KpySurface"\n')
+            script = proj.to_edit_script(existing_doc='gauge 1\nproject name="GpySurface"\n')
             self.assertIn("metres=2.2", script)
             self.assertIn("track set V4 enabled=false", script)
             self.assertIn("mask title1 add win", script)
@@ -168,7 +168,7 @@ class GpyEngineIntegrationTests(unittest.TestCase):
         self.assertEqual(wire.get("container", {}).get("magic", {}).get("file"), "GPB2", wire)
 
         with tempfile.TemporaryDirectory(prefix="gpy_gpb2_") as tmp:
-            proj = Project("KpyPosterior", dir=tmp, rate=24, size=(160, 90))
+            proj = Project("GpyPosterior", dir=tmp, rate=24, size=(160, 90))
             seq = proj.sequence("main", metres=1.8)
             seq.camera("cam", at="0f", dur="6f", z=-1.0, fov=42)
             seq.mesh("cube", kind="box", at="0f", dur="6f", z=2.0, width=0.5, height=0.5, length=0.5)
@@ -272,7 +272,7 @@ class GpyEngineIntegrationTests(unittest.TestCase):
             gpy.AudioKernel.dsl("vec2(left, right)", bogus=1.0)
 
         with tempfile.TemporaryDirectory(prefix="gpy_phase4_") as tmp:
-            proj = Project("KpyPhase4", dir=tmp, rate=24, size=(320, 180))
+            proj = Project("GpyPhase4", dir=tmp, rate=24, size=(320, 180))
             seq = proj.sequence("main")
             seq.tempo(points=[(0, 120), (8, 136)])
             seq.warp([(0, 0), (24, 12, "smoothstep")], after=0.5)
@@ -310,7 +310,7 @@ class GpyEngineIntegrationTests(unittest.TestCase):
             res = proj.check()
             self.assertTrue(res["ok"], res)
 
-            script = proj.to_edit_script(existing_doc='gauge 1\nproject name="KpyPhase4"\n')
+            script = proj.to_edit_script(existing_doc='gauge 1\nproject name="GpyPhase4"\n')
             self.assertIn("tempo points={0:120 8:136}", script)
             self.assertIn("warp knots={0f->0f 24f->12f@smoothstep} after=0.5", script)
             self.assertIn("bus fx STEM add audio.kernel@1", script)

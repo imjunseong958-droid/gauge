@@ -1,8 +1,8 @@
 //! A program played: a topological streaming audio DAG pulled block by block from any sample on.
 //!
-//! Tracks (with clip-level sources — decoded media, nested sequences, pure-code Sound Physics
-//! instruments, native procedural SFX, and physics modal foley — plus track insert effects and
-//! fader/pan) route into primary buses and parallel auxiliary sends (`pre_fader` or `post_fader`).
+//! Tracks (with clip-level sources — decoded media, nested sequences, 5-Atom Sound Physics
+//! graphs (`audio.atomic`), and physics modal foley (`audio.foley`) — plus track insert effects
+//! and fader/pan) route into primary buses and parallel auxiliary sends (`pre_fader` or `post_fader`).
 //!
 //! **Exact Longest-Path Delay Compensation (DAG Retiming):**
 //! Every node computes its downstream lookahead advance $A(u) = \max_{(u \to v)} (A(v) + d(v))$

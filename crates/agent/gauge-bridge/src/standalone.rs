@@ -91,10 +91,10 @@ pub fn ffmpeg_bin() -> &'static str {
 // ---- Gauge's tools, served by the editor ------------------------------------------
 
 /// Serve Gauge's tools over MCP on stdin and stdout, as `gauge-mcp` does, when `args` (the
-/// program's, without its name) begin with [`SERVE_MCP`]: `gauge-editor --serve-mcp --dir
-/// <project>`. Claude Code is given the editor to run this way where no `gauge-mcp` is found.
+/// program's, without its name) begin with [`SERVE_MCP`]: `grain --serve-mcp --dir
+/// <project>`. Claude Code is given the studio to run this way where no `gauge-mcp` is found.
 /// Returns the status to exit with, or `None` when the arguments ask for no such thing and
-/// the editor should start.
+/// the studio should start.
 pub fn serve_mcp(args: &[String]) -> Option<i32> {
     let directory = served_directory(args)?;
     gauge_engine::process::sidecar::forward_termination_signals();
@@ -104,7 +104,7 @@ pub fn serve_mcp(args: &[String]) -> Option<i32> {
         {
             Ok(()) => 0,
             Err(error) => {
-                eprintln!("gauge-editor {SERVE_MCP}: {error}");
+                eprintln!("grain {SERVE_MCP}: {error}");
                 1
             }
         },

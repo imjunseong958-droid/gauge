@@ -834,7 +834,7 @@ mod windows {
         }
     }
 
-    /// `gauge-editor.exe+0x1a2b`, or the bare address outside any module.
+    /// `gauge.exe+0x1a2b`, or the bare address outside any module.
     // SAFETY: asks nothing of the caller: `address` is only looked up among the loaded modules,
     // never read, and `GetModuleFileNameW` is given a buffer on this stack and its length.
     unsafe fn module_and_offset<const N: usize>(text: &mut Text<N>, address: usize) {

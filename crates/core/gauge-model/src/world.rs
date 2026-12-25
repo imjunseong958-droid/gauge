@@ -194,6 +194,64 @@ impl World {
         }
     }
 
+    /// Ensure this world carries a declarative Layer-P [`PhysicsSystem`] and return a mutable
+    /// reference to it.
+    pub fn physics_mut(&mut self) -> &mut PhysicsSystem {
+        self.physics
+            .get_or_insert_with(|| Box::new(PhysicsSystem::default()))
+    }
+
+    /// Register or replace a Layer-P [`PhysicsDomainSpec`] EPHS box by its domain `id`.
+    pub fn add_domain(&mut self, domain: PhysicsDomainSpec) -> &mut Self {
+        let physics = self.physics_mut();
+        if let Some(existing) = physics
+            .domains
+            .iter_mut()
+            .find(|existing| existing.id() == domain.id())
+        {
+            *existing = domain;
+        } else {
+            physics.domains.push(domain);
+        }
+        self
+    }
+
+    /// Append a Post-DAW [`ControlAnnotation`] stream record to this world's [`PhysicsSystem`].
+    pub fn annotate(&mut self, annotation: ControlAnnotation) -> &mut Self {
+        self.physics_mut().annotations.push(annotation);
+        self
+    }
+
+    /// Register or replace a 5-Atom Port-Hamiltonian [`PhysicsDomainSpec::AcousticBody`] domain.
+    pub fn add_acoustic_body(
+        &mut self,
+        id: impl Into<String>,
+        pose: physics::Se3,
+        graph_json: impl Into<String>,
+        material: impl Into<String>,
+    ) -> &mut Self {
+        self.add_domain(PhysicsDomainSpec::AcousticBody {
+            id: id.into(),
+            pose,
+            graph_json: graph_json.into(),
+            material: material.into(),
+        })
+    }
+
+    /// Register or replace a 5-Atom Port-Hamiltonian [`PhysicsDomainSpec::AnalogCircuit`] domain.
+    pub fn add_circuit(
+        &mut self,
+        id: impl Into<String>,
+        pose: physics::Se3,
+        graph_json: impl Into<String>,
+    ) -> &mut Self {
+        self.add_domain(PhysicsDomainSpec::AnalogCircuit {
+            id: id.into(),
+            pose,
+            graph_json: graph_json.into(),
+        })
+    }
+
     pub fn entity(&self, id: &str) -> Option<&Entity> {
         self.entities.iter().find(|entity| entity.id == id)
     }
@@ -458,5 +516,38 @@ mod tests {
         assert_eq!(words.iter().map(String::as_str).collect::<Vec<_>>(), read);
         // What a clip that says nothing is: the catalog's own default.
         assert_eq!(def.default, Value::Enum(Physics::default().id().to_owned()));
+    }
+
+    #[test]
+    fn post_daw_world_builders_register_replace_domains_and_append_annotations() {
+        let mut world = World::metric_y_up();
+        world
+            .add_acoustic_body("cello", physics::Se3::IDENTITY, "{}", "spruce")
+            .add_circuit("ladder", physics::Se3::IDENTITY, "{}")
+            .add_acoustic_body("cello", physics::Se3::IDENTITY, "{}", "maple")
+            .annotate(ControlAnnotation {
+                id: "ann_bow_1".into(),
+                domain: "cello".into(),
+                port: "bow_contact".into(),
+                t_flicks: 705_600_000,
+                duration_flicks: None,
+                value: AnnotationValue::Scalar(0.4),
+                interpolation: AnnotationInterpolation::StepZoh,
+                origin: AnnotationOrigin::UserControl,
+                tags: std::collections::BTreeMap::new(),
+            });
+        let physics = world.physics.as_deref().expect("physics initialized");
+        assert_eq!(physics.domains.len(), 2);
+        assert!(matches!(
+            &physics.domains[0],
+            PhysicsDomainSpec::AcousticBody { id, material, .. }
+                if id == "cello" && material == "maple"
+        ));
+        assert!(matches!(
+            &physics.domains[1],
+            PhysicsDomainSpec::AnalogCircuit { id, .. } if id == "ladder"
+        ));
+        assert_eq!(physics.annotations.len(), 1);
+        assert_eq!(physics.annotations[0].domain, "cello");
     }
 }

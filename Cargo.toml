@@ -65,38 +65,27 @@ license = "PolyForm-Noncommercial-1.0.0"
 # Nothing here goes to crates.io: every crate takes `publish.workspace = true`.
 publish = false
 
-# Every external dependency two or more crates use (or shared with the editor),
-# declared once: a crate takes it with `x.workspace = true` and names its own features.
+# Every external dependency two or more crates use, declared once: a crate takes it
+# with `x.workspace = true` and names its own features.
 [workspace.dependencies]
 anyhow = "1"
 async-channel = "2"
 base64 = "0.23"
 clap = "4"
 ffmpeg-next = { version = "9.0", default-features = false }
-# runtime_shaders: on macOS GPUI otherwise compiles its Metal shaders as it
-# builds, with a `metal` only Xcode has; with it the editor compiles them as it
-# opens, and builds with the Command Line Tools alone. Elsewhere it does nothing.
 hex = "0.4"
-# gauge:// links: a project named outside ASCII, as a browser's punycode
-# (xn--) or as NFD text, still finds its folder.
-# The version gpui draws pictures with: its RenderImage holds these frames
-# (and `--screenshot` writes its PNG with it).
+# Image encoding/decoding for frame export, AOVs, and texture loading.
 image = { version = "0.25", default-features = false }
-# "Edited … ago" counts days on the person's own calendar: the system's
-# time zone (its zoneinfo on Unix; on Windows the zone's rules come bundled).
 kurbo = "0.13"
 libc = "0.2"
 linesweeper = "0.5"
 log = "0.4"
-# The allocator of whatever draws frames in its own process: gauge-engine, gauge-mcp, gauge,
-# and gauge-editor. A frame is made of pictures the size of the frame, and the system's
-# allocator gives memory that large back to the system as each is dropped, to be handed
-# out new, and paid for a page at a time, for the next: a 4K frame with an effect on it
-# took 1.5 to 2.4 times as long under it. gauged draws nothing and keeps the system's.
+# The allocator of whatever draws frames in its own process: gauge-engine, gauge-mcp, and gauge.
+# A frame is made of pictures the size of the frame, and the system's allocator gives memory that
+# large back to the system as each is dropped, to be handed out new, and paid for a page at a
+# time, for the next: a 4K frame with an effect on it took 1.5 to 2.4 times as long under it.
+# gauged draws nothing and keeps the system's.
 mimalloc = { version = "0.1", default-features = false }
-# On macOS a project's window represents its project.gauge (the title bar's proxy icon),
-# and a drag on the toolbar moves the window: AppKit through its safe bindings at the
-# versions gpui already brings, and the window's view through raw-window-handle.
 proptest = "1"
 rayon = "1"
 # The input schema gauge-mcp shows an agent for each tool, derived from the type
@@ -112,12 +101,8 @@ thiserror = "2"
 unicode-normalization = "0.1"
 unicode-segmentation = "1"
 ureq = "3"
-# Matches gpui_renderer_wgpu 0.3.0 so the editor and workspace compile one copy
-# of wgpu/naga instead of both 30 and 31.
 wgpu = { version = "31", default-features = false }
 windows-sys = "0.101"
-# `--screenshot` reads the window back from the X server (a GPUI window on X11 gives
-# no raw handle of its own), with the x11rb gpui already brings.
 
 # Every crate takes these with `[lints] workspace = true`. Unsafe code is
 # denied, not forbidden, so the few places that need it (calls into the

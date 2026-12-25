@@ -1,62 +1,60 @@
 [workspace]
 members = [
     # core (Layer 0: pure IR, 4D math, color, text, paths, protocol, secrets, sidecar, generate-api, kmdl, interchange, collab)
-    "crates/core/kerf-model",
-    "crates/core/kerf-paths",
-    "crates/core/kerf-protocol",
-    "crates/core/kerf-lang",
-    "crates/core/kerf-geom",
-    "crates/core/kerf-color",
-    "crates/core/kerf-text",
-    "crates/core/kerf-sidecar",
-    "crates/core/kerf-secrets",
-    "crates/core/kerf-generate-api",
-    "crates/core/kerf-kmdl",
-    "crates/core/kerf-interchange",
-    "crates/core/kerf-collab",
+    "crates/core/gauge-spacetime",
+    "crates/core/gauge-model",
+    "crates/core/gauge-paths",
+    "crates/core/gauge-protocol",
+    "crates/core/gauge-lang",
+    "crates/core/gauge-geom",
+    "crates/core/gauge-color",
+    "crates/core/gauge-text",
+    "crates/core/gauge-sidecar",
+    "crates/core/gauge-secrets",
+    "crates/core/gauge-generate-api",
+    "crates/core/gauge-gmdl",
+    "crates/core/gauge-interchange",
+    "crates/core/gauge-collab",
     # compute (Layer 1: CPU/GPU kernels, rasterizers, physics, GEODE, tracking, motion, scopes)
-    "crates/compute/kerf-kernel",
-    "crates/compute/kerf-raster",
-    "crates/compute/kerf-draw",
-    "crates/compute/kerf-gpu-cl",
-    "crates/compute/kerf-sim",
-    "crates/compute/kerf-gpu",
-    "crates/compute/kerf-geode",
-    "crates/compute/kerf-glint",
-    "crates/compute/kerf-motion",
-    "crates/compute/kerf-track",
-    "crates/compute/kerf-scopes",
-    "crates/compute/kerf-audio",
+    "crates/compute/gauge-kernel",
+    "crates/compute/gauge-raster",
+    "crates/compute/gauge-draw",
+    "crates/compute/gauge-gpu-cl",
+    "crates/compute/gauge-sim",
+    "crates/compute/gauge-gpu",
+    "crates/compute/gauge-geode",
+    "crates/compute/gauge-glint",
+    "crates/compute/gauge-motion",
+    "crates/compute/gauge-track",
+    "crates/compute/gauge-scopes",
+    "crates/compute/gauge-audio",
     # engine (Layer 2: 4D world, decode, media, compositor, playback, render, recipe, 4D solvers, facade)
-    "crates/engine/kerf-media",
-    "crates/engine/kerf-decode",
-    "crates/engine/kerf-world",
-    "crates/engine/kerf-compose",
-    "crates/engine/kerf-render",
-    "crates/engine/kerf-playback",
-    "crates/engine/kerf-recipe",
-    "crates/engine/kerf-solve",
-    "crates/engine/kerf-engine",
+    "crates/engine/gauge-media",
+    "crates/engine/gauge-decode",
+    "crates/engine/gauge-world",
+    "crates/engine/gauge-compose",
+    "crates/engine/gauge-render",
+    "crates/engine/gauge-playback",
+    "crates/engine/gauge-recipe",
+    "crates/engine/gauge-solve",
+    "crates/engine/gauge-engine",
     # agent (Layer 3: runtime library, providers, QC, shots, tools, MCP server library, bridge)
-    "crates/agent/kerf-cloud",
-    "crates/agent/kerf-generate",
-    "crates/agent/kerf-runtime",
-    "crates/agent/kerf-skills",
-    "crates/agent/kerf-providers",
-    "crates/agent/kerf-shots",
-    "crates/agent/kerf-qc",
-    "crates/agent/kerf-tools",
-    "crates/agent/kerf-mcp-server",
-    "crates/agent/kerf-bridge",
+    "crates/agent/gauge-cloud",
+    "crates/agent/gauge-generate",
+    "crates/agent/gauge-runtime",
+    "crates/agent/gauge-skills",
+    "crates/agent/gauge-providers",
+    "crates/agent/gauge-shots",
+    "crates/agent/gauge-qc",
+    "crates/agent/gauge-tools",
+    "crates/agent/gauge-mcp-server",
+    "crates/agent/gauge-bridge",
     # apps (Layer 4: shipped binaries and desktop editor)
-    "apps/kerf",
-    "apps/kerfd",
-    "apps/kerf-mcp",
-    "apps/kerf-editor",
-    "apps/kerf-editor/crates/*",
+    "apps/gauge",
+    "apps/gauged",
+    "apps/gauge-mcp",
     # tools
-    "tools/kerf-layers",
-    "tools/kerf-icon",
+    "tools/gauge-layers",
 ]
 resolver = "2"
 
@@ -74,44 +72,34 @@ anyhow = "1"
 async-channel = "2"
 base64 = "0.23"
 clap = "4"
-embed-resource = "3"
-env_logger = "0.11"
 ffmpeg-next = { version = "9.0", default-features = false }
-gpui = "0.3.0"
 # runtime_shaders: on macOS GPUI otherwise compiles its Metal shaders as it
 # builds, with a `metal` only Xcode has; with it the editor compiles them as it
 # opens, and builds with the Command Line Tools alone. Elsewhere it does nothing.
-gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
 hex = "0.4"
-# kerf:// links: a project named outside ASCII, as a browser's punycode
+# gauge:// links: a project named outside ASCII, as a browser's punycode
 # (xn--) or as NFD text, still finds its folder.
-idna = "1"
 # The version gpui draws pictures with: its RenderImage holds these frames
 # (and `--screenshot` writes its PNG with it).
 image = { version = "0.25", default-features = false }
 # "Edited … ago" counts days on the person's own calendar: the system's
 # time zone (its zoneinfo on Unix; on Windows the zone's rules come bundled).
-jiff = { version = "1", default-features = false }
 kurbo = "0.13"
 libc = "0.2"
 linesweeper = "0.5"
 log = "0.4"
-# The allocator of whatever draws frames in its own process: kerf-engine, kerf-mcp, kerf,
-# and kerf-editor. A frame is made of pictures the size of the frame, and the system's
+# The allocator of whatever draws frames in its own process: gauge-engine, gauge-mcp, gauge,
+# and gauge-editor. A frame is made of pictures the size of the frame, and the system's
 # allocator gives memory that large back to the system as each is dropped, to be handed
 # out new, and paid for a page at a time, for the next: a 4K frame with an effect on it
-# took 1.5 to 2.4 times as long under it. kerfd draws nothing and keeps the system's.
+# took 1.5 to 2.4 times as long under it. gauged draws nothing and keeps the system's.
 mimalloc = { version = "0.1", default-features = false }
-# On macOS a project's window represents its project.kerf (the title bar's proxy icon),
+# On macOS a project's window represents its project.gauge (the title bar's proxy icon),
 # and a drag on the toolbar moves the window: AppKit through its safe bindings at the
 # versions gpui already brings, and the window's view through raw-window-handle.
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false }
-objc2-foundation = { version = "0.3", default-features = false }
 proptest = "1"
-raw-window-handle = "0.6"
 rayon = "1"
-# The input schema kerf-mcp shows an agent for each tool, derived from the type
+# The input schema gauge-mcp shows an agent for each tool, derived from the type
 # the tool reads its arguments into: a field, its type and its description are
 # said once, where the tool reads them.
 schemars = "1"
@@ -121,7 +109,6 @@ sha2 = "0.11"
 signal-hook = "0.4"
 tempfile = "3"
 thiserror = "2"
-toml = "1"
 unicode-normalization = "0.1"
 unicode-segmentation = "1"
 ureq = "3"
@@ -131,7 +118,6 @@ wgpu = { version = "31", default-features = false }
 windows-sys = "0.101"
 # `--screenshot` reads the window back from the X server (a GPUI window on X11 gives
 # no raw handle of its own), with the x11rb gpui already brings.
-x11rb = "0.13"
 
 # Every crate takes these with `[lints] workspace = true`. Unsafe code is
 # denied, not forbidden, so the few places that need it (calls into the
@@ -164,14 +150,14 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 # Unwind, not abort: a panic in one editor task or one media file's index is
-# caught (kerf-bridge tasks.rs, kerf-runtime kernel.rs) and becomes an
-# error, where abort would take the editor or kerfd down with it.
+# caught (gauge-bridge tasks.rs, gauge-runtime kernel.rs) and becomes an
+# error, where abort would take the editor or gauged down with it.
 # Keep symbol names, dropping only debug info, so a crash report's backtrace
-# (kerf-runtime crash.rs) says which function it was in.
+# (gauge-runtime crash.rs) says which function it was in.
 strip = "debuginfo"
 
 # Whole-program LTO for a local max-speed binary:
-#   cargo build --profile maxperf -p kerf-engine
+#   cargo build --profile maxperf -p gauge-engine
 [profile.maxperf]
 inherits = "release"
 lto = "fat"
@@ -191,42 +177,42 @@ debug = 0
 
 # External dependencies rarely need DWARF line tables in local dev/test builds;
 # keeping `debug = 1` on workspace crates preserves exact file:line backtraces in
-# Kerf while reducing target/ size and link times.
+# Gauge while reducing target/ size and link times.
 [profile.dev.package."*"]
 debug = 0
 
 # Core pixel, kernel, and geometry loops stay optimized in debug builds so interactive
 # previews and CPU/GPU parity tests stay fast.
-[profile.dev.package.kerf-raster]
+[profile.dev.package.gauge-raster]
 opt-level = 3
 
-[profile.dev.package.kerf-kernel]
+[profile.dev.package.gauge-kernel]
 opt-level = 2
 
 # A camera solve is many small bundle adjustments, which take minutes unoptimized.
-[profile.dev.package.kerf-track]
+[profile.dev.package.gauge-track]
 opt-level = 3
 
-[profile.dev.package.kerf-draw]
+[profile.dev.package.gauge-draw]
 opt-level = 2
 
-[profile.dev.package.kerf-sim]
+[profile.dev.package.gauge-sim]
 opt-level = 2
 
-[profile.dev.package.kerf-decode]
+[profile.dev.package.gauge-decode]
 opt-level = 2
 
-[profile.dev.package.kerf-compose]
+[profile.dev.package.gauge-compose]
 opt-level = 2
 
 # 48 kHz sample-by-sample mixing and stretching loops dominate audio and sound E2E tests.
-[profile.dev.package.kerf-audio]
+[profile.dev.package.gauge-audio]
 opt-level = 2
 
 # The architecture check reads every source file of the workspace each time it runs, which
 # an agent does before every push: optimized, with the lexer it reads them with, that takes a
 # second, not ten.
-[profile.dev.package.kerf-layers]
+[profile.dev.package.gauge-layers]
 opt-level = 3
 
 [profile.dev.package.proc-macro2]

@@ -1,0 +1,18 @@
+[package]
+name = "gauge-track"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Following what moves in a picture"
+
+[dependencies]
+gauge-geom = { path = "../../core/gauge-geom" }
+gauge-raster = { path = "../gauge-raster" }
+rayon.workspace = true
+
+[dev-dependencies]
+gauge-draw = { path = "../gauge-draw" }
+
+[lints]
+workspace = true

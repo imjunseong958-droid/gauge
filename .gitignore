@@ -2,10 +2,10 @@
 .cursor/
 .claude/
 .env
-.kerf/config.json
-.kerf/vision.json
-.kerf/cache/
-.kerf/experiments/
+.gauge/config.json
+.gauge/vision.json
+.gauge/cache/
+.gauge/experiments/
 *.mp4
 *.mov
 *.mkv
@@ -16,17 +16,18 @@
 *.m4a
 *.srt
 *.vtt
-*.kmdl
-!crates/compute/kerf-geode/models/geode_nano.kmdl
-*.kmdl.bin
+*.gmdl
+!crates/compute/gauge-geode/models/geode_nano.gmdl
+*.gmdl.bin
 target/
 __pycache__/
 *.py[cod]
 
-# kerfd state from local runs
-.kerf-runtime.*
-.kerfd.sock
-.kerf-render-*
-project.kerf
-.kerf/runtime/
-.kerf/native-project/
+# gauged state from local runs
+.gauge-runtime.*
+.gauged.sock
+.gauge-render-*
+/project.gauge
+.gauge/runtime/
+.gauge/native-project/
+lean/.lake/

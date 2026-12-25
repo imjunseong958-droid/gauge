@@ -1,0 +1,31 @@
+[package]
+name = "gauge-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Gauge's drawing on the GPU: pictures in textures, and the kernels that composite them"
+
+[dependencies]
+bytemuck = "1"
+gauge-color = { path = "../../core/gauge-color" }
+gauge-draw = { path = "../gauge-draw", default-features = false }
+gauge-gpu-cl = { path = "../gauge-gpu-cl" }
+gauge-raster = { path = "../gauge-raster" }
+pollster = "1.0"
+rayon.workspace = true
+serde = { workspace = true, features = ["derive"] }
+# `custom` is what lets gauge-gpu-cl hand wgpu a device of its own.
+wgpu = { workspace = true, features = ["wgsl", "custom"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { workspace = true, features = ["metal"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { workspace = true, features = ["dx12", "vulkan"] }
+
+[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
+wgpu = { workspace = true, features = ["vulkan"] }
+
+[lints]
+workspace = true

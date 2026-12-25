@@ -1,0 +1,52 @@
+[package]
+name = "gauge-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Single-owner durable runtime and command mailbox for Gauge"
+
+[lib]
+name = "gauge_runtime"
+path = "src/lib.rs"
+
+[dependencies]
+gauge-collab = { path = "../../core/gauge-collab" }
+gauge-engine = { path = "../../engine/gauge-engine", default-features = false }
+gauge-lang = { path = "../../core/gauge-lang" }
+gauge-model = { path = "../../core/gauge-model" }
+gauge-paths = { path = "../../core/gauge-paths" }
+gauge-protocol = { path = "../../core/gauge-protocol" }
+# The log gauged, gauge-mcp and gauge write (`logging`): RUST_LOG's filter, and
+# each line's time. No colour: gauged's log is a file. env_filter, which
+# env_logger reads RUST_LOG with, reads gauged's without a word on stderr.
+env_filter = { version = "2", default-features = false }
+env_logger = { version = "0.11", default-features = false, features = ["humantime"] }
+fs2 = "0.4"
+libc.workspace = true
+log.workspace = true
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

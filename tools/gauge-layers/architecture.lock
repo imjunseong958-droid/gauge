@@ -1,0 +1,1551 @@
+# Gauge's architecture as the tree has it, checked by `cargo test -p gauge-layers`.
+#
+#   crate    a member of the workspace
+#   wire     a crate names another in its manifest (`dev`: for its tests alone)
+#   door     a crate's code names a module of another crate, read through whatever
+#            brings it in (gauge_engine::world::env is gauge_world::env)
+#   edge     in an engine crate, a module names one beside it
+#   module   a source file under `src`, a build script, or a module written out in a file
+#            (`file.rs::name`); `pub` where other crates may name it; `lines=` where it
+#            has more than 1600 lines of code, which is then as long as it may be
+#   excused  how many lints a crate's code excuses (`expect`, `allow`)
+#   guard    a lint the workspace turns on, with its level; a thing clippy.toml refuses;
+#            a setting of clippy's
+#
+# Tests are not held: `#[cfg(test)]`, `tests/`, `benches/`, `examples/`.
+#
+# More in the tree than here is a change to the architecture, and fails. Undo it, or,
+# where the task is to make that change, take it by its line and say so in the pull
+# request:            cargo run -p gauge-layers -- accept '<line>'
+# Less in the tree than here fails nothing:
+#                     cargo run -p gauge-layers -- tighten
+# Never edited by hand. A conflict in it is settled by taking the base branch's and
+# running `tighten`, then `accept` for each line the change itself adds.
+
+crate apps/gauge
+crate apps/gauge-mcp
+crate apps/gauged
+crate crates/agent/gauge-bridge
+crate crates/agent/gauge-cloud
+crate crates/agent/gauge-generate
+crate crates/agent/gauge-mcp-server
+crate crates/agent/gauge-providers
+crate crates/agent/gauge-qc
+crate crates/agent/gauge-runtime
+crate crates/agent/gauge-shots
+crate crates/agent/gauge-skills
+crate crates/agent/gauge-tools
+crate crates/compute/gauge-audio
+crate crates/compute/gauge-draw
+crate crates/compute/gauge-geode
+crate crates/compute/gauge-glint
+crate crates/compute/gauge-gpu
+crate crates/compute/gauge-gpu-cl
+crate crates/compute/gauge-kernel
+crate crates/compute/gauge-motion
+crate crates/compute/gauge-raster
+crate crates/compute/gauge-scopes
+crate crates/compute/gauge-sim
+crate crates/compute/gauge-track
+crate crates/core/gauge-collab
+crate crates/core/gauge-color
+crate crates/core/gauge-generate-api
+crate crates/core/gauge-geom
+crate crates/core/gauge-gmdl
+crate crates/core/gauge-interchange
+crate crates/core/gauge-lang
+crate crates/core/gauge-model
+crate crates/core/gauge-paths
+crate crates/core/gauge-protocol
+crate crates/core/gauge-secrets
+crate crates/core/gauge-sidecar
+crate crates/core/gauge-spacetime
+crate crates/core/gauge-text
+crate crates/engine/gauge-compose
+crate crates/engine/gauge-decode
+crate crates/engine/gauge-engine
+crate crates/engine/gauge-media
+crate crates/engine/gauge-playback
+crate crates/engine/gauge-recipe
+crate crates/engine/gauge-render
+crate crates/engine/gauge-solve
+crate crates/engine/gauge-world
+crate tools/gauge-layers
+
+wire apps/gauge -> gauge-collab
+wire apps/gauge -> gauge-engine
+wire apps/gauge -> gauge-generate
+wire apps/gauge -> gauge-interchange
+wire apps/gauge -> gauge-lang
+wire apps/gauge -> gauge-mcp-server
+wire apps/gauge -> gauge-model
+wire apps/gauge -> gauge-paths
+wire apps/gauge -> gauge-protocol
+wire apps/gauge -> gauge-providers
+wire apps/gauge -> gauge-runtime
+wire apps/gauge -> gauge-skills
+wire apps/gauge -> gauge-tools
+wire apps/gauge-mcp -> gauge-mcp-server
+wire apps/gauge-mcp -> gauge-paths
+wire apps/gauge-mcp -> gauge-runtime
+wire apps/gauge-mcp -> gauge-sidecar
+wire apps/gauge-mcp -> gauge-tools
+wire apps/gauged -> gauge-collab
+wire apps/gauged -> gauge-engine dev
+wire apps/gauged -> gauge-lang dev
+wire apps/gauged -> gauge-model dev
+wire apps/gauged -> gauge-protocol dev
+wire apps/gauged -> gauge-runtime
+wire apps/gauged -> gauge-sidecar
+wire gauge-audio -> gauge-geom
+wire gauge-audio -> gauge-kernel
+wire gauge-audio -> gauge-lang dev
+wire gauge-audio -> gauge-model
+wire gauge-audio -> gauge-sim
+wire gauge-bridge -> gauge-cloud
+wire gauge-bridge -> gauge-collab
+wire gauge-bridge -> gauge-compose
+wire gauge-bridge -> gauge-engine
+wire gauge-bridge -> gauge-generate
+wire gauge-bridge -> gauge-lang
+wire gauge-bridge -> gauge-mcp-server
+wire gauge-bridge -> gauge-model
+wire gauge-bridge -> gauge-paths
+wire gauge-bridge -> gauge-playback
+wire gauge-bridge -> gauge-protocol
+wire gauge-bridge -> gauge-providers
+wire gauge-bridge -> gauge-runtime
+wire gauge-bridge -> gauge-secrets
+wire gauge-bridge -> gauge-tools
+wire gauge-cloud -> gauge-paths
+wire gauge-collab -> gauge-lang
+wire gauge-collab -> gauge-model
+wire gauge-collab -> gauge-paths
+wire gauge-compose -> gauge-audio
+wire gauge-compose -> gauge-color
+wire gauge-compose -> gauge-decode
+wire gauge-compose -> gauge-draw
+wire gauge-compose -> gauge-generate-api dev
+wire gauge-compose -> gauge-geom
+wire gauge-compose -> gauge-gpu
+wire gauge-compose -> gauge-interchange
+wire gauge-compose -> gauge-kernel
+wire gauge-compose -> gauge-lang dev
+wire gauge-compose -> gauge-model
+wire gauge-compose -> gauge-motion
+wire gauge-compose -> gauge-paths
+wire gauge-compose -> gauge-raster
+wire gauge-compose -> gauge-sim
+wire gauge-compose -> gauge-text dev
+wire gauge-compose -> gauge-world
+wire gauge-decode -> gauge-color
+wire gauge-decode -> gauge-draw
+wire gauge-decode -> gauge-generate-api
+wire gauge-decode -> gauge-model
+wire gauge-decode -> gauge-raster
+wire gauge-draw -> gauge-color
+wire gauge-draw -> gauge-geom
+wire gauge-draw -> gauge-model
+wire gauge-draw -> gauge-raster
+wire gauge-draw -> gauge-text
+wire gauge-engine -> gauge-audio
+wire gauge-engine -> gauge-color dev
+wire gauge-engine -> gauge-compose
+wire gauge-engine -> gauge-generate-api dev
+wire gauge-engine -> gauge-geode
+wire gauge-engine -> gauge-glint
+wire gauge-engine -> gauge-gpu
+wire gauge-engine -> gauge-lang dev
+wire gauge-engine -> gauge-media
+wire gauge-engine -> gauge-model
+wire gauge-engine -> gauge-playback dev
+wire gauge-engine -> gauge-recipe
+wire gauge-engine -> gauge-render
+wire gauge-engine -> gauge-sidecar dev
+wire gauge-engine -> gauge-sim
+wire gauge-engine -> gauge-solve
+wire gauge-engine -> gauge-world
+wire gauge-generate -> gauge-engine dev
+wire gauge-generate -> gauge-generate-api
+wire gauge-generate -> gauge-lang dev
+wire gauge-generate -> gauge-model
+wire gauge-generate -> gauge-paths
+wire gauge-generate -> gauge-sidecar
+wire gauge-generate-api -> gauge-model
+wire gauge-generate-api -> gauge-protocol
+wire gauge-generate-api -> gauge-sidecar
+wire gauge-geode -> gauge-geom dev
+wire gauge-geode -> gauge-gmdl
+wire gauge-geode -> gauge-model dev
+wire gauge-geode -> gauge-paths
+wire gauge-geode -> gauge-sim
+wire gauge-glint -> gauge-gmdl
+wire gauge-glint -> gauge-gpu
+wire gauge-glint -> gauge-paths
+wire gauge-gpu -> gauge-color
+wire gauge-gpu -> gauge-draw
+wire gauge-gpu -> gauge-gpu-cl
+wire gauge-gpu -> gauge-raster
+wire gauge-gpu-cl -> gauge-paths
+wire gauge-interchange -> gauge-color
+wire gauge-interchange -> gauge-geom
+wire gauge-interchange -> gauge-lang dev
+wire gauge-interchange -> gauge-model
+wire gauge-kernel -> gauge-geom
+wire gauge-lang -> gauge-model
+wire gauge-mcp-server -> gauge-compose dev
+wire gauge-mcp-server -> gauge-engine dev
+wire gauge-mcp-server -> gauge-generate dev
+wire gauge-mcp-server -> gauge-geom dev
+wire gauge-mcp-server -> gauge-lang
+wire gauge-mcp-server -> gauge-model dev
+wire gauge-mcp-server -> gauge-paths
+wire gauge-mcp-server -> gauge-protocol dev
+wire gauge-mcp-server -> gauge-providers
+wire gauge-mcp-server -> gauge-qc
+wire gauge-mcp-server -> gauge-runtime
+wire gauge-mcp-server -> gauge-shots dev
+wire gauge-mcp-server -> gauge-sidecar
+wire gauge-mcp-server -> gauge-skills
+wire gauge-mcp-server -> gauge-text dev
+wire gauge-mcp-server -> gauge-tools
+wire gauge-mcp-server -> gauge-track dev
+wire gauge-media -> gauge-generate-api
+wire gauge-media -> gauge-geom
+wire gauge-media -> gauge-lang
+wire gauge-media -> gauge-model
+wire gauge-media -> gauge-paths
+wire gauge-media -> gauge-sidecar
+wire gauge-model -> gauge-color
+wire gauge-model -> gauge-geom
+wire gauge-model -> gauge-spacetime
+wire gauge-motion -> gauge-draw
+wire gauge-motion -> gauge-model
+wire gauge-motion -> gauge-sim
+wire gauge-playback -> gauge-audio
+wire gauge-playback -> gauge-compose
+wire gauge-playback -> gauge-draw
+wire gauge-playback -> gauge-lang dev
+wire gauge-playback -> gauge-model
+wire gauge-protocol -> gauge-model
+wire gauge-protocol -> gauge-paths
+wire gauge-providers -> gauge-paths
+wire gauge-providers -> gauge-protocol
+wire gauge-providers -> gauge-sidecar
+wire gauge-providers -> gauge-skills
+wire gauge-qc -> gauge-compose
+wire gauge-qc -> gauge-engine
+wire gauge-qc -> gauge-lang
+wire gauge-qc -> gauge-model
+wire gauge-qc -> gauge-runtime
+wire gauge-qc -> gauge-text
+wire gauge-raster -> gauge-color
+wire gauge-raster -> gauge-geom
+wire gauge-recipe -> gauge-compose
+wire gauge-recipe -> gauge-generate-api
+wire gauge-recipe -> gauge-lang
+wire gauge-recipe -> gauge-media
+wire gauge-recipe -> gauge-model
+wire gauge-recipe -> gauge-render
+wire gauge-render -> gauge-audio
+wire gauge-render -> gauge-color
+wire gauge-render -> gauge-compose
+wire gauge-render -> gauge-decode dev
+wire gauge-render -> gauge-generate-api
+wire gauge-render -> gauge-geom
+wire gauge-render -> gauge-interchange
+wire gauge-render -> gauge-lang
+wire gauge-render -> gauge-media
+wire gauge-render -> gauge-model
+wire gauge-render -> gauge-paths
+wire gauge-render -> gauge-protocol
+wire gauge-render -> gauge-sidecar
+wire gauge-render -> gauge-text
+wire gauge-render -> gauge-track
+wire gauge-runtime -> gauge-collab
+wire gauge-runtime -> gauge-engine
+wire gauge-runtime -> gauge-lang
+wire gauge-runtime -> gauge-model
+wire gauge-runtime -> gauge-paths
+wire gauge-runtime -> gauge-protocol
+wire gauge-scopes -> gauge-color
+wire gauge-shots -> gauge-draw
+wire gauge-shots -> gauge-engine
+wire gauge-shots -> gauge-geom
+wire gauge-shots -> gauge-gpu
+wire gauge-shots -> gauge-model
+wire gauge-shots -> gauge-runtime dev
+wire gauge-shots -> gauge-track
+wire gauge-sim -> gauge-geom
+wire gauge-sim -> gauge-spacetime
+wire gauge-solve -> gauge-color
+wire gauge-solve -> gauge-compose
+wire gauge-solve -> gauge-geom
+wire gauge-solve -> gauge-lang
+wire gauge-solve -> gauge-media
+wire gauge-solve -> gauge-model
+wire gauge-solve -> gauge-raster
+wire gauge-solve -> gauge-render
+wire gauge-solve -> gauge-sidecar
+wire gauge-solve -> gauge-track
+wire gauge-spacetime -> gauge-geom
+wire gauge-tools -> gauge-color
+wire gauge-tools -> gauge-compose
+wire gauge-tools -> gauge-engine
+wire gauge-tools -> gauge-generate
+wire gauge-tools -> gauge-geom
+wire gauge-tools -> gauge-interchange
+wire gauge-tools -> gauge-kernel
+wire gauge-tools -> gauge-lang
+wire gauge-tools -> gauge-model
+wire gauge-tools -> gauge-paths
+wire gauge-tools -> gauge-protocol
+wire gauge-tools -> gauge-providers
+wire gauge-tools -> gauge-qc
+wire gauge-tools -> gauge-runtime
+wire gauge-tools -> gauge-scopes
+wire gauge-tools -> gauge-shots
+wire gauge-tools -> gauge-sim
+wire gauge-tools -> gauge-skills
+wire gauge-tools -> gauge-text
+wire gauge-tools -> gauge-track
+wire gauge-track -> gauge-draw dev
+wire gauge-track -> gauge-geom
+wire gauge-track -> gauge-raster
+wire gauge-world -> gauge-audio dev
+wire gauge-world -> gauge-color
+wire gauge-world -> gauge-generate-api
+wire gauge-world -> gauge-geom
+wire gauge-world -> gauge-interchange
+wire gauge-world -> gauge-kernel
+wire gauge-world -> gauge-media
+wire gauge-world -> gauge-model
+wire gauge-world -> gauge-raster
+wire gauge-world -> gauge-sim
+
+door apps/gauge -> gauge_audio
+door apps/gauge -> gauge_compose
+door apps/gauge -> gauge_engine
+door apps/gauge -> gauge_generate
+door apps/gauge -> gauge_gpu::optical
+door apps/gauge -> gauge_mcp::inbound
+door apps/gauge -> gauge_media::error
+door apps/gauge -> gauge_media::media
+door apps/gauge -> gauge_providers
+door apps/gauge -> gauge_providers::config
+door apps/gauge -> gauge_providers::web
+door apps/gauge -> gauge_recipe
+door apps/gauge -> gauge_recipe::shots
+door apps/gauge -> gauge_recipe::takes
+door apps/gauge -> gauge_render
+door apps/gauge -> gauge_render::gpb2
+door apps/gauge -> gauge_render::still
+door apps/gauge -> gauge_runtime
+door apps/gauge -> gauge_runtime::crash
+door apps/gauge -> gauge_runtime::logging
+door apps/gauge -> gauge_skills
+door apps/gauge -> gauge_solve::camera_track
+door apps/gauge -> gauge_solve::loudness
+door apps/gauge -> gauge_solve::qc
+door apps/gauge -> gauge_solve::shows
+door apps/gauge -> gauge_solve::world_frames
+door apps/gauge -> gauge_solve::world_segment
+door apps/gauge -> gauge_solve::world_sheet
+door apps/gauge -> gauge_tools
+door apps/gauge -> gauge_tools::docs
+door apps/gauge -> gauge_tools::script
+door apps/gauge -> gauge_tools::worker
+door apps/gauge -> gauge_world::picture
+door apps/gauge -> gauge_world::scene_glb
+door apps/gauge-mcp -> gauge_runtime::logging
+door apps/gauge-mcp -> gauge_tools
+door apps/gauged -> gauge_runtime
+door apps/gauged -> gauge_runtime::crash
+door apps/gauged -> gauge_runtime::logging
+door gauge-audio -> gauge_kernel::program
+door gauge-audio -> gauge_sim::accel
+door gauge-audio -> gauge_sim::acoustics
+door gauge-bridge -> gauge_cloud::updates
+door gauge-bridge -> gauge_compose
+door gauge-bridge -> gauge_generate
+door gauge-bridge -> gauge_mcp
+door gauge-bridge -> gauge_mcp::inbound
+door gauge-bridge -> gauge_media::error
+door gauge-bridge -> gauge_media::media
+door gauge-bridge -> gauge_media::process
+door gauge-bridge -> gauge_playback
+door gauge-bridge -> gauge_providers
+door gauge-bridge -> gauge_providers::claude_code
+door gauge-bridge -> gauge_providers::codex
+door gauge-bridge -> gauge_providers::config
+door gauge-bridge -> gauge_providers::server
+door gauge-bridge -> gauge_providers::web
+door gauge-bridge -> gauge_recipe
+door gauge-bridge -> gauge_recipe::told
+door gauge-bridge -> gauge_render
+door gauge-bridge -> gauge_render::still
+door gauge-bridge -> gauge_runtime
+door gauge-bridge -> gauge_runtime::author
+door gauge-bridge -> gauge_runtime::crash
+door gauge-bridge -> gauge_solve::interaction_report
+door gauge-bridge -> gauge_tools
+door gauge-bridge -> gauge_tools::harness
+door gauge-bridge -> gauge_tools::script
+door gauge-bridge -> gauge_tools::worker
+door gauge-compose -> gauge_audio
+door gauge-compose -> gauge_decode
+door gauge-compose -> gauge_decode::footage
+door gauge-compose -> gauge_decode::packets
+door gauge-compose -> gauge_decode::sound
+door gauge-compose -> gauge_draw
+door gauge-compose -> gauge_draw::blend
+door gauge-compose -> gauge_draw::effect
+door gauge-compose -> gauge_draw::mask
+door gauge-compose -> gauge_draw::source
+door gauge-compose -> gauge_draw::text
+door gauge-compose -> gauge_gpu
+door gauge-compose -> gauge_gpu::depth
+door gauge-compose -> gauge_gpu::fluid
+door gauge-compose -> gauge_gpu::focus
+door gauge-compose -> gauge_gpu::kept
+door gauge-compose -> gauge_gpu::motion
+door gauge-compose -> gauge_gpu::optical
+door gauge-compose -> gauge_gpu::pass
+door gauge-compose -> gauge_kernel::program
+door gauge-compose -> gauge_kernel::stdlib
+door gauge-compose -> gauge_kernel::wrangle
+door gauge-compose -> gauge_motion
+door gauge-compose -> gauge_raster
+door gauge-compose -> gauge_raster::pyramid
+door gauge-compose -> gauge_raster::transfer
+door gauge-compose -> gauge_raster::volume
+door gauge-compose -> gauge_raster::zbuf
+door gauge-compose -> gauge_sim
+door gauge-compose -> gauge_sim::accel
+door gauge-compose -> gauge_sim::acoustics
+door gauge-compose -> gauge_sim::fluid
+door gauge-compose -> gauge_sim::mpm
+door gauge-compose -> gauge_sim::surface
+door gauge-compose -> gauge_world
+door gauge-compose -> gauge_world::backend
+door gauge-compose -> gauge_world::env
+door gauge-compose -> gauge_world::geo_graph
+door gauge-compose -> gauge_world::volume
+door gauge-decode -> gauge_raster
+door gauge-decode -> gauge_raster::flow
+door gauge-decode -> gauge_raster::transfer
+door gauge-draw -> gauge_raster
+door gauge-draw -> gauge_raster::transfer
+door gauge-engine -> gauge_audio
+door gauge-engine -> gauge_compose
+door gauge-engine -> gauge_compose::sim_gpu
+door gauge-engine -> gauge_geode
+door gauge-engine -> gauge_glint
+door gauge-engine -> gauge_gpu::optical
+door gauge-engine -> gauge_media::encoder
+door gauge-engine -> gauge_media::error
+door gauge-engine -> gauge_media::ffmpeg_encode
+door gauge-engine -> gauge_media::media
+door gauge-engine -> gauge_media::process
+door gauge-engine -> gauge_recipe
+door gauge-engine -> gauge_render
+door gauge-engine -> gauge_render::still
+door gauge-engine -> gauge_sim::accel
+door gauge-engine -> gauge_solve::adjoint_fit
+door gauge-engine -> gauge_solve::cage_fit
+door gauge-engine -> gauge_solve::camera_track
+door gauge-engine -> gauge_solve::eye
+door gauge-engine -> gauge_solve::flicker
+door gauge-engine -> gauge_solve::follows
+door gauge-engine -> gauge_solve::interaction_report
+door gauge-engine -> gauge_solve::interior_flow
+door gauge-engine -> gauge_solve::loudness
+door gauge-engine -> gauge_solve::placed
+door gauge-engine -> gauge_solve::proxy
+door gauge-engine -> gauge_solve::qc
+door gauge-engine -> gauge_solve::scene_match
+door gauge-engine -> gauge_solve::sensor
+door gauge-engine -> gauge_solve::shows
+door gauge-engine -> gauge_solve::stands
+door gauge-engine -> gauge_solve::sync
+door gauge-engine -> gauge_solve::transcription
+door gauge-engine -> gauge_solve::unheard
+door gauge-engine -> gauge_solve::world_frames
+door gauge-engine -> gauge_solve::world_segment
+door gauge-engine -> gauge_solve::world_sheet
+door gauge-engine -> gauge_track::homography_motion
+door gauge-engine -> gauge_world
+door gauge-engine -> gauge_world::backend
+door gauge-engine -> gauge_world::picture
+door gauge-engine -> gauge_world::projection
+door gauge-engine -> gauge_world::scene_glb
+door gauge-geode -> gauge_sim::accel
+door gauge-glint -> gauge_gpu
+door gauge-glint -> gauge_gpu::optical
+door gauge-gpu -> gauge_draw
+door gauge-gpu -> gauge_gpu_cl
+door gauge-gpu -> gauge_raster
+door gauge-gpu -> gauge_raster::pyramid
+door gauge-gpu -> gauge_raster::volume
+door gauge-gpu -> gauge_raster::zbuf
+door gauge-mcp-server -> gauge_providers
+door gauge-mcp-server -> gauge_providers::server
+door gauge-mcp-server -> gauge_qc
+door gauge-mcp-server -> gauge_qc::qc
+door gauge-mcp-server -> gauge_skills
+door gauge-mcp-server -> gauge_tools
+door gauge-mcp-server -> gauge_tools::docs
+door gauge-mcp-server -> gauge_tools::harness
+door gauge-mcp-server -> gauge_tools::worker
+door gauge-motion -> gauge_draw::source
+door gauge-motion -> gauge_raster
+door gauge-motion -> gauge_raster::transfer
+door gauge-motion -> gauge_sim
+door gauge-playback -> gauge_audio
+door gauge-playback -> gauge_compose
+door gauge-playback -> gauge_draw::mask
+door gauge-playback -> gauge_raster::transfer
+door gauge-providers -> gauge_skills
+door gauge-qc -> gauge_audio
+door gauge-qc -> gauge_compose
+door gauge-qc -> gauge_media::error
+door gauge-qc -> gauge_media::process
+door gauge-qc -> gauge_recipe
+door gauge-qc -> gauge_render
+door gauge-qc -> gauge_render::still
+door gauge-qc -> gauge_runtime
+door gauge-qc -> gauge_solve::loudness
+door gauge-qc -> gauge_solve::qc
+door gauge-qc -> gauge_solve::sync
+door gauge-recipe -> gauge_compose
+door gauge-recipe -> gauge_media::encoder
+door gauge-recipe -> gauge_media::error
+door gauge-recipe -> gauge_media::ffmpeg_encode
+door gauge-recipe -> gauge_media::process
+door gauge-recipe -> gauge_render
+door gauge-recipe -> gauge_render::gpb2
+door gauge-render -> gauge_audio
+door gauge-render -> gauge_compose
+door gauge-render -> gauge_decode::footage
+door gauge-render -> gauge_gpu::optical
+door gauge-render -> gauge_media::encoder
+door gauge-render -> gauge_media::error
+door gauge-render -> gauge_media::ffmpeg_encode
+door gauge-render -> gauge_media::process
+door gauge-render -> gauge_raster::zbuf
+door gauge-render -> gauge_track::homography_motion
+door gauge-runtime -> gauge_compose
+door gauge-runtime -> gauge_engine
+door gauge-runtime -> gauge_media::encoder
+door gauge-runtime -> gauge_media::error
+door gauge-runtime -> gauge_media::ffmpeg_encode
+door gauge-runtime -> gauge_media::media
+door gauge-runtime -> gauge_recipe::cast
+door gauge-runtime -> gauge_recipe::takes
+door gauge-runtime -> gauge_render
+door gauge-runtime -> gauge_render::still
+door gauge-runtime -> gauge_solve::transcription
+door gauge-runtime -> gauge_solve::unheard
+door gauge-shots -> gauge_compose
+door gauge-shots -> gauge_gpu
+door gauge-shots -> gauge_media::error
+door gauge-shots -> gauge_media::media
+door gauge-shots -> gauge_raster
+door gauge-shots -> gauge_recipe
+door gauge-shots -> gauge_recipe::graph
+door gauge-shots -> gauge_recipe::takes
+door gauge-shots -> gauge_recipe::text
+door gauge-shots -> gauge_render::still
+door gauge-shots -> gauge_solve::placed
+door gauge-shots -> gauge_track
+door gauge-solve -> gauge_compose
+door gauge-solve -> gauge_media::encoder
+door gauge-solve -> gauge_media::error
+door gauge-solve -> gauge_media::ffmpeg_encode
+door gauge-solve -> gauge_media::media
+door gauge-solve -> gauge_media::process
+door gauge-solve -> gauge_media::said
+door gauge-solve -> gauge_raster::klt
+door gauge-solve -> gauge_raster::plane
+door gauge-solve -> gauge_raster::zbuf
+door gauge-solve -> gauge_render
+door gauge-solve -> gauge_render::still
+door gauge-solve -> gauge_track
+door gauge-solve -> gauge_track::camera
+door gauge-solve -> gauge_track::homography_motion
+door gauge-solve -> gauge_track::planar
+door gauge-solve -> gauge_track::roto
+door gauge-tools -> gauge_audio
+door gauge-tools -> gauge_compose
+door gauge-tools -> gauge_decode::footage
+door gauge-tools -> gauge_engine
+door gauge-tools -> gauge_generate
+door gauge-tools -> gauge_gpu::optical
+door gauge-tools -> gauge_kernel::autograde
+door gauge-tools -> gauge_media::error
+door gauge-tools -> gauge_media::media
+door gauge-tools -> gauge_media::process
+door gauge-tools -> gauge_providers
+door gauge-tools -> gauge_qc
+door gauge-tools -> gauge_qc::brand
+door gauge-tools -> gauge_qc::cuts
+door gauge-tools -> gauge_qc::lined_up
+door gauge-tools -> gauge_qc::qc
+door gauge-tools -> gauge_qc::text_lint
+door gauge-tools -> gauge_recipe
+door gauge-tools -> gauge_recipe::cast
+door gauge-tools -> gauge_recipe::takes
+door gauge-tools -> gauge_render
+door gauge-tools -> gauge_render::gpb2
+door gauge-tools -> gauge_render::still
+door gauge-tools -> gauge_runtime
+door gauge-tools -> gauge_runtime::author
+door gauge-tools -> gauge_runtime::cas
+door gauge-tools -> gauge_scopes
+door gauge-tools -> gauge_shots
+door gauge-tools -> gauge_shots::graph
+door gauge-tools -> gauge_shots::signals
+door gauge-tools -> gauge_shots::takes
+door gauge-tools -> gauge_shots::tracks
+door gauge-tools -> gauge_sim
+door gauge-tools -> gauge_skills
+door gauge-tools -> gauge_solve::adjoint_fit
+door gauge-tools -> gauge_solve::cage_fit
+door gauge-tools -> gauge_solve::camera_track
+door gauge-tools -> gauge_solve::eye
+door gauge-tools -> gauge_solve::flicker
+door gauge-tools -> gauge_solve::follows
+door gauge-tools -> gauge_solve::interaction_report
+door gauge-tools -> gauge_solve::loudness
+door gauge-tools -> gauge_solve::placed
+door gauge-tools -> gauge_solve::proxy
+door gauge-tools -> gauge_solve::scene_match
+door gauge-tools -> gauge_solve::sensor
+door gauge-tools -> gauge_solve::shows
+door gauge-tools -> gauge_solve::stands
+door gauge-tools -> gauge_solve::sync
+door gauge-tools -> gauge_solve::transcription
+door gauge-tools -> gauge_solve::unheard
+door gauge-tools -> gauge_solve::world_frames
+door gauge-tools -> gauge_solve::world_segment
+door gauge-tools -> gauge_solve::world_sheet
+door gauge-tools -> gauge_track
+door gauge-tools -> gauge_track::camera
+door gauge-tools -> gauge_track::shot
+door gauge-tools -> gauge_world::env
+door gauge-tools -> gauge_world::picture
+door gauge-tools -> gauge_world::projection
+door gauge-tools -> gauge_world::scene_glb
+door gauge-track -> gauge_raster
+door gauge-track -> gauge_raster::flow
+door gauge-track -> gauge_raster::klt
+door gauge-track -> gauge_raster::plane
+door gauge-world -> gauge_kernel::program
+door gauge-world -> gauge_kernel::wrangle
+door gauge-world -> gauge_media::error
+door gauge-world -> gauge_raster::ewa
+door gauge-world -> gauge_raster::volume
+door gauge-world -> gauge_raster::zbuf
+door gauge-world -> gauge_sim
+door gauge-world -> gauge_sim::accel
+door gauge-world -> gauge_sim::acoustics
+door gauge-world -> gauge_sim::articulation
+door gauge-world -> gauge_sim::coupling
+door gauge-world -> gauge_sim::fluid
+door gauge-world -> gauge_sim::fracture
+door gauge-world -> gauge_sim::ipc
+door gauge-world -> gauge_sim::mpm
+door gauge-world -> gauge_sim::port_hamiltonian
+door gauge-world -> gauge_sim::rod
+door gauge-world -> gauge_sim::sensors
+door gauge-world -> gauge_sim::surface
+door gauge-world -> gauge_sim::world
+
+edge gauge-compose alone -> domains
+edge gauge-compose alone -> draw::kernel
+edge gauge-compose domains -> draw::kernel
+edge gauge-compose draw -> disk
+edge gauge-compose draw -> domains
+edge gauge-compose draw -> frames
+edge gauge-compose draw -> worldsheet
+edge gauge-compose draw::audio_signals -> draw::kernel
+edge gauge-compose draw::audio_signals -> draw::plan
+edge gauge-compose draw::builder -> domains
+edge gauge-compose draw::builder -> draw::kernel
+edge gauge-compose draw::builder -> draw::three_d
+edge gauge-compose draw::effects -> domains
+edge gauge-compose draw::effects -> draw::kernel
+edge gauge-compose draw::gpu -> draw::bevel
+edge gauge-compose draw::gpu -> draw::dod
+edge gauge-compose draw::gpu -> draw::effects
+edge gauge-compose draw::gpu -> draw::focus
+edge gauge-compose draw::gpu -> draw::kernel
+edge gauge-compose draw::gpu -> draw::output
+edge gauge-compose draw::gpu -> draw::three_d
+edge gauge-compose draw::kernel -> draw::bevel
+edge gauge-compose draw::kernel -> draw::three_d
+edge gauge-compose draw::output -> disk
+edge gauge-compose draw::output -> draw::kernel
+edge gauge-compose draw::output -> draw::spare
+edge gauge-compose draw::output -> frames
+edge gauge-compose draw::plan -> draw::three_d
+edge gauge-compose draw::ready -> draw::bevel
+edge gauge-compose draw::ready -> draw::spare
+edge gauge-compose draw::ready -> draw::three_d
+edge gauge-compose draw::share -> draw::three_d
+edge gauge-compose draw::stack -> draw::kernel
+edge gauge-compose draw::stack -> draw::output
+edge gauge-compose draw::stack -> draw::spare
+edge gauge-compose draw::stack -> draw::three_d
+edge gauge-compose draw::three_d -> draw::bevel
+edge gauge-compose draw::three_d -> draw::focus
+edge gauge-compose draw::three_d -> draw::kernel
+edge gauge-compose draw::three_d -> draw::plan
+edge gauge-compose draw::three_d -> draw::spare
+edge gauge-compose draw::three_d -> sim_gpu
+edge gauge-compose draw::titles -> draw::dod
+edge gauge-compose worldsheet -> draw
+edge gauge-decode footage -> packets
+edge gauge-decode sound -> footage
+edge gauge-media ffmpeg_encode -> encoder
+edge gauge-media ffmpeg_encode -> error
+edge gauge-media ffmpeg_encode -> process::ffmpeg
+edge gauge-media ffmpeg_encode -> process::resources
+edge gauge-media ffmpeg_encode -> process::sidecar
+edge gauge-media media::derivatives -> error
+edge gauge-media media::index -> error
+edge gauge-media media::index -> media::derivatives
+edge gauge-media media::index -> media::probe
+edge gauge-media media::index -> process::ffmpeg
+edge gauge-media media::index -> process::sidecar
+edge gauge-media media::probe -> error
+edge gauge-media media::probe -> media::derivatives
+edge gauge-media media::probe -> process::ffmpeg
+edge gauge-media media::probe -> process::resources
+edge gauge-media media::probe -> said
+edge gauge-media media::proxy -> encoder
+edge gauge-media media::proxy -> error
+edge gauge-media media::proxy -> ffmpeg_encode
+edge gauge-media media::proxy -> media::derivatives
+edge gauge-media media::proxy -> media::probe
+edge gauge-media media::proxy -> process::ffmpeg
+edge gauge-media media::proxy -> process::resources
+edge gauge-media media::proxy -> process::sidecar
+edge gauge-media process::ffmpeg -> error
+edge gauge-media process::ffmpeg -> process::resources
+edge gauge-media process::ffmpeg -> process::sidecar
+edge gauge-media process::resources -> process::ffmpeg
+edge gauge-media process::sidecar -> error
+edge gauge-playback audio -> loudness
+edge gauge-playback audio -> mix
+edge gauge-playback audio -> timeline
+edge gauge-playback decoder -> libav
+edge gauge-playback decoder -> timeline
+edge gauge-playback drawn -> timeline
+edge gauge-playback mix -> libav
+edge gauge-playback mix -> timeline
+edge gauge-playback timeline -> mix
+edge gauge-playback timeline -> preview
+edge gauge-recipe cast -> model
+edge gauge-recipe graph -> cast
+edge gauge-recipe graph -> model
+edge gauge-recipe graph -> signal
+edge gauge-recipe graph -> takes
+edge gauge-recipe graph -> text
+edge gauge-recipe model -> moves
+edge gauge-recipe model -> signal
+edge gauge-recipe shots -> cast
+edge gauge-recipe shots -> takes
+edge gauge-recipe takes -> cast
+edge gauge-recipe takes -> moves
+edge gauge-recipe takes -> signal
+edge gauge-recipe takes -> text
+edge gauge-render kept_sound -> mixed
+edge gauge-render kept_sound -> sections
+edge gauge-render mixed -> sections
+edge gauge-solve adjoint_fit -> cage_fit
+edge gauge-solve adjoint_fit -> interior_flow
+edge gauge-solve adjoint_fit -> proxy
+edge gauge-solve cage_fit -> adjoint_fit
+edge gauge-solve cage_fit -> interior_flow
+edge gauge-solve cage_fit -> proxy
+edge gauge-solve camera_track -> interior_flow
+edge gauge-solve eye -> placed
+edge gauge-solve interior_flow -> adjoint_fit
+edge gauge-solve loudness -> qc::kept
+edge gauge-solve scene_match -> interior_flow
+edge gauge-solve scene_match -> proxy
+edge gauge-solve unheard -> transcription
+edge gauge-solve world_frames -> camera_track
+edge gauge-solve world_segment -> camera_track
+edge gauge-solve world_segment -> interior_flow
+edge gauge-world backend -> env
+edge gauge-world backend -> transport
+edge gauge-world backend -> volume
+edge gauge-world env -> backend
+edge gauge-world env -> geo_graph
+edge gauge-world env -> sensors_foley
+edge gauge-world env -> sim_graph
+edge gauge-world env -> transport
+edge gauge-world env -> volume
+edge gauge-world env::from_world -> geo_graph
+edge gauge-world env::from_world -> sensors_foley
+edge gauge-world env::from_world -> sim_graph
+edge gauge-world env::gpb2_export -> env::holdout
+edge gauge-world geo_graph -> backend
+edge gauge-world geo_graph -> scene_glb
+edge gauge-world inverse_design -> geo_graph
+edge gauge-world picture -> resample
+edge gauge-world projection::intrinsic -> projection::lighting
+edge gauge-world projection::intrinsic -> projection::math
+edge gauge-world projection::intrinsic -> projection::sheaf
+edge gauge-world projection::intrinsic -> projection::vdtm
+edge gauge-world projection::intrinsic -> transport
+edge gauge-world projection::lighting -> projection::math
+edge gauge-world projection::sheaf -> projection::math
+edge gauge-world projection::spec -> projection::intrinsic
+edge gauge-world projection::spec -> projection::lighting
+edge gauge-world projection::spec -> projection::sheaf
+edge gauge-world projection::spec -> projection::vdtm
+edge gauge-world projection::spec -> scene_glb::textures
+edge gauge-world projection::specular -> projection::math
+edge gauge-world projection::vdtm -> projection::field
+edge gauge-world projection::vdtm -> projection::math
+edge gauge-world projection::vdtm -> projection::sheaf
+edge gauge-world scene_glb -> env
+edge gauge-world scene_glb -> geo_graph
+edge gauge-world scene_glb -> inverse_design
+edge gauge-world scene_glb -> projection
+edge gauge-world scene_glb -> sim_graph
+edge gauge-world sensors_foley -> env
+edge gauge-world sim_graph -> backend
+edge gauge-world sim_graph -> geo_graph
+edge gauge-world sim_graph -> volume
+edge gauge-world sim_graph::coupled -> geo_graph
+edge gauge-world volume -> backend
+
+module apps/gauge-mcp/src/main.rs
+module apps/gauge/src/acting.rs
+module apps/gauge/src/agent.rs
+module apps/gauge/src/direct.rs
+module apps/gauge/src/editor.rs
+module apps/gauge/src/files.rs
+module apps/gauge/src/kernel_contract.rs
+module apps/gauge/src/llm.rs
+module apps/gauge/src/main.rs
+module apps/gauge/src/making.rs
+module apps/gauge/src/media.rs
+module apps/gauge/src/posterior.rs
+module apps/gauge/src/proposals.rs
+module apps/gauge/src/sharing.rs
+module apps/gauge/src/worker.rs
+module apps/gauged/src/main.rs
+module crates/agent/gauge-bridge/src/agent.rs
+module crates/agent/gauge-bridge/src/agent/backend.rs
+module crates/agent/gauge-bridge/src/agent/native.rs
+module crates/agent/gauge-bridge/src/bin/gauge-bridge.rs
+module crates/agent/gauge-bridge/src/collab.rs
+module crates/agent/gauge-bridge/src/command.rs
+module crates/agent/gauge-bridge/src/command.rs::mode_named
+module crates/agent/gauge-bridge/src/conversations.rs
+module crates/agent/gauge-bridge/src/error.rs
+module crates/agent/gauge-bridge/src/event.rs pub
+module crates/agent/gauge-bridge/src/lib.rs
+module crates/agent/gauge-bridge/src/media.rs
+module crates/agent/gauge-bridge/src/meter.rs
+module crates/agent/gauge-bridge/src/paperwork.rs
+module crates/agent/gauge-bridge/src/presets.rs
+module crates/agent/gauge-bridge/src/preview_turns.rs
+module crates/agent/gauge-bridge/src/previews.rs
+module crates/agent/gauge-bridge/src/proposed.rs
+module crates/agent/gauge-bridge/src/queue.rs
+module crates/agent/gauge-bridge/src/registry.rs
+module crates/agent/gauge-bridge/src/runtime.rs
+module crates/agent/gauge-bridge/src/secrets.rs
+module crates/agent/gauge-bridge/src/serve.rs
+module crates/agent/gauge-bridge/src/sessions.rs
+module crates/agent/gauge-bridge/src/standalone.rs
+module crates/agent/gauge-bridge/src/steps.rs
+module crates/agent/gauge-bridge/src/tasks.rs
+module crates/agent/gauge-bridge/src/tests_support.rs
+module crates/agent/gauge-bridge/src/tools.rs
+module crates/agent/gauge-bridge/src/viewer.rs
+module crates/agent/gauge-bridge/src/viewer/live.rs
+module crates/agent/gauge-bridge/src/viewer/preview.rs
+module crates/agent/gauge-bridge/src/wake.rs
+module crates/agent/gauge-bridge/src/workers.rs
+module crates/agent/gauge-cloud/src/lib.rs
+module crates/agent/gauge-cloud/src/updates.rs pub
+module crates/agent/gauge-generate/src/command.rs pub
+module crates/agent/gauge-generate/src/lib.rs
+module crates/agent/gauge-generate/src/settings.rs pub
+module crates/agent/gauge-mcp-server/src/inbound.rs pub
+module crates/agent/gauge-mcp-server/src/lib.rs
+module crates/agent/gauge-providers/src/backend.rs
+module crates/agent/gauge-providers/src/claude_code.rs pub
+module crates/agent/gauge-providers/src/codex.rs pub
+module crates/agent/gauge-providers/src/config.rs pub
+module crates/agent/gauge-providers/src/context.rs
+module crates/agent/gauge-providers/src/focus.rs
+module crates/agent/gauge-providers/src/lib.rs
+module crates/agent/gauge-providers/src/program.rs pub
+module crates/agent/gauge-providers/src/provider.rs
+module crates/agent/gauge-providers/src/provider/anthropic.rs
+module crates/agent/gauge-providers/src/provider/chat.rs
+module crates/agent/gauge-providers/src/provider/responses.rs
+module crates/agent/gauge-providers/src/provider/said.rs
+module crates/agent/gauge-providers/src/provider/transcript.rs
+module crates/agent/gauge-providers/src/server.rs pub
+module crates/agent/gauge-providers/src/summary.rs
+module crates/agent/gauge-providers/src/summary.rs::status pub
+module crates/agent/gauge-providers/src/web.rs pub
+module crates/agent/gauge-qc/src/brand.rs pub
+module crates/agent/gauge-qc/src/cuts.rs pub
+module crates/agent/gauge-qc/src/lib.rs
+module crates/agent/gauge-qc/src/lined_up.rs pub
+module crates/agent/gauge-qc/src/lint.rs pub lines=1706
+module crates/agent/gauge-qc/src/qc.rs pub
+module crates/agent/gauge-qc/src/qc_full.rs pub
+module crates/agent/gauge-qc/src/text_lint.rs pub
+module crates/agent/gauge-runtime/src/author.rs pub
+module crates/agent/gauge-runtime/src/cas.rs pub
+module crates/agent/gauge-runtime/src/crash.rs pub
+module crates/agent/gauge-runtime/src/crash/native.rs
+module crates/agent/gauge-runtime/src/crash/native.rs::unix
+module crates/agent/gauge-runtime/src/crash/native.rs::windows
+module crates/agent/gauge-runtime/src/ipc.rs lines=2220
+module crates/agent/gauge-runtime/src/kernel.rs lines=2337
+module crates/agent/gauge-runtime/src/lib.rs
+module crates/agent/gauge-runtime/src/logging.rs pub
+module crates/agent/gauge-runtime/src/named_pipe.rs
+module crates/agent/gauge-runtime/src/projection.rs pub
+module crates/agent/gauge-runtime/src/render.rs
+module crates/agent/gauge-runtime/src/runtime.rs
+module crates/agent/gauge-runtime/src/runtime/edit_render_tests.rs
+module crates/agent/gauge-runtime/src/runtime/edits.rs
+module crates/agent/gauge-runtime/src/runtime/forward_tests.rs
+module crates/agent/gauge-runtime/src/runtime/projection.rs
+module crates/agent/gauge-runtime/src/runtime/proposal_tests.rs
+module crates/agent/gauge-runtime/src/runtime/proposals.rs
+module crates/agent/gauge-runtime/src/runtime/recovery.rs
+module crates/agent/gauge-runtime/src/runtime/renders.rs
+module crates/agent/gauge-runtime/src/runtime/tests.rs
+module crates/agent/gauge-runtime/src/store.rs
+module crates/agent/gauge-runtime/src/timeline.rs
+module crates/agent/gauge-shots/src/error.rs
+module crates/agent/gauge-shots/src/graph.rs pub
+module crates/agent/gauge-shots/src/lib.rs
+module crates/agent/gauge-shots/src/signals.rs pub
+module crates/agent/gauge-shots/src/takes.rs pub
+module crates/agent/gauge-shots/src/tracks.rs pub
+module crates/agent/gauge-skills/src/lib.rs
+module crates/agent/gauge-tools/src/camera_file.rs
+module crates/agent/gauge-tools/src/docs.rs pub
+module crates/agent/gauge-tools/src/eye.rs
+module crates/agent/gauge-tools/src/harness.rs pub
+module crates/agent/gauge-tools/src/harness/autograde.rs
+module crates/agent/gauge-tools/src/harness/director.rs
+module crates/agent/gauge-tools/src/harness/edit.rs
+module crates/agent/gauge-tools/src/harness/footage.rs
+module crates/agent/gauge-tools/src/harness/former.rs
+module crates/agent/gauge-tools/src/harness/look.rs
+module crates/agent/gauge-tools/src/harness/manual.rs pub
+module crates/agent/gauge-tools/src/harness/mesh.rs
+module crates/agent/gauge-tools/src/harness/neural_preview.rs
+module crates/agent/gauge-tools/src/harness/preview.rs
+module crates/agent/gauge-tools/src/harness/project.rs
+module crates/agent/gauge-tools/src/harness/projection.rs
+module crates/agent/gauge-tools/src/harness/proxy.rs
+module crates/agent/gauge-tools/src/harness/readings.rs
+module crates/agent/gauge-tools/src/harness/render.rs
+module crates/agent/gauge-tools/src/harness/shots.rs
+module crates/agent/gauge-tools/src/harness/stability.rs
+module crates/agent/gauge-tools/src/harness/surface.rs
+module crates/agent/gauge-tools/src/harness/tools.rs
+module crates/agent/gauge-tools/src/harness/track.rs
+module crates/agent/gauge-tools/src/harness/tx.rs lines=1622
+module crates/agent/gauge-tools/src/lib.rs
+module crates/agent/gauge-tools/src/making.rs
+module crates/agent/gauge-tools/src/media_facts.rs
+module crates/agent/gauge-tools/src/mesh_camera.rs
+module crates/agent/gauge-tools/src/neural_preview.rs pub
+module crates/agent/gauge-tools/src/presets.rs
+module crates/agent/gauge-tools/src/script.rs pub
+module crates/agent/gauge-tools/src/set_scale.rs
+module crates/agent/gauge-tools/src/stands.rs
+module crates/agent/gauge-tools/src/three_d.rs pub
+module crates/agent/gauge-tools/src/worker.rs pub lines=3225
+module crates/agent/gauge-tools/src/worker/world_rpc.rs
+module crates/compute/gauge-audio/src/atlas.rs pub
+module crates/compute/gauge-audio/src/atomic/daw_clip.rs
+module crates/compute/gauge-audio/src/atomic/mod.rs pub
+module crates/compute/gauge-audio/src/atomic/perform.rs
+module crates/compute/gauge-audio/src/curve.rs
+module crates/compute/gauge-audio/src/fx/biquad.rs
+module crates/compute/gauge-audio/src/fx/denoise.rs
+module crates/compute/gauge-audio/src/fx/dynamics.rs
+module crates/compute/gauge-audio/src/fx/echo.rs
+module crates/compute/gauge-audio/src/fx/mod.rs
+module crates/compute/gauge-audio/src/lib.rs
+module crates/compute/gauge-audio/src/mixer.rs
+module crates/compute/gauge-audio/src/program.rs
+module crates/compute/gauge-audio/src/source.rs
+module crates/compute/gauge-audio/src/spatial.rs pub
+module crates/compute/gauge-audio/src/stretch.rs
+module crates/compute/gauge-audio/src/studio.rs pub
+module crates/compute/gauge-draw/src/blend.rs pub
+module crates/compute/gauge-draw/src/color.rs pub
+module crates/compute/gauge-draw/src/effect.rs pub
+module crates/compute/gauge-draw/src/image.rs pub
+module crates/compute/gauge-draw/src/lib.rs
+module crates/compute/gauge-draw/src/mask.rs pub
+module crates/compute/gauge-draw/src/source.rs pub
+module crates/compute/gauge-draw/src/text.rs pub
+module crates/compute/gauge-geode/src/deflation.rs
+module crates/compute/gauge-geode/src/generated/mod.rs
+module crates/compute/gauge-geode/src/generated/schema.rs
+module crates/compute/gauge-geode/src/lib.rs
+module crates/compute/gauge-geode/src/sgs.rs
+module crates/compute/gauge-geode/src/sgs/mori_zwanzig.rs
+module crates/compute/gauge-geode/src/weights.rs
+module crates/compute/gauge-glint/src/flow.rs
+module crates/compute/gauge-glint/src/flow/gpu/cond.rs
+module crates/compute/gauge-glint/src/flow/gpu/mod.rs
+module crates/compute/gauge-glint/src/flow/gpu/nyquist.rs
+module crates/compute/gauge-glint/src/flow/gpu/refs.rs
+module crates/compute/gauge-glint/src/generated/mod.rs
+module crates/compute/gauge-glint/src/generated/schema.rs
+module crates/compute/gauge-glint/src/lib.rs
+module crates/compute/gauge-glint/src/projector.rs
+module crates/compute/gauge-glint/src/unet.rs
+module crates/compute/gauge-glint/src/weights.rs
+module crates/compute/gauge-gpu-cl/src/backend.rs lines=1983
+module crates/compute/gauge-gpu-cl/src/cl.rs
+module crates/compute/gauge-gpu-cl/src/format.rs pub
+module crates/compute/gauge-gpu-cl/src/lib.rs
+module crates/compute/gauge-gpu-cl/src/translate.rs pub lines=1808
+module crates/compute/gauge-gpu/src/cascade.rs
+module crates/compute/gauge-gpu/src/depth.rs pub lines=2605
+module crates/compute/gauge-gpu/src/flow.rs
+module crates/compute/gauge-gpu/src/fluid/brick_pool.rs
+module crates/compute/gauge-gpu/src/fluid/mod.rs pub
+module crates/compute/gauge-gpu/src/fluid/sparse.rs
+module crates/compute/gauge-gpu/src/fluid/sparse_ref.rs
+module crates/compute/gauge-gpu/src/focus.rs pub
+module crates/compute/gauge-gpu/src/kept.rs pub
+module crates/compute/gauge-gpu/src/lib.rs lines=3711
+module crates/compute/gauge-gpu/src/motion.rs pub
+module crates/compute/gauge-gpu/src/mpm.rs pub
+module crates/compute/gauge-gpu/src/optical.rs pub
+module crates/compute/gauge-gpu/src/pass.rs pub
+module crates/compute/gauge-gpu/src/pyramid.rs pub
+module crates/compute/gauge-gpu/src/slab_cache.rs
+module crates/compute/gauge-gpu/src/vbd.rs pub
+module crates/compute/gauge-gpu/src/volume.rs pub
+module crates/compute/gauge-kernel/src/autograde.rs pub
+module crates/compute/gauge-kernel/src/dual.rs pub
+module crates/compute/gauge-kernel/src/egraph.rs pub
+module crates/compute/gauge-kernel/src/ir.rs pub lines=1703
+module crates/compute/gauge-kernel/src/lib.rs
+module crates/compute/gauge-kernel/src/program.rs pub lines=3557
+module crates/compute/gauge-kernel/src/stdlib.rs pub
+module crates/compute/gauge-kernel/src/wrangle.rs pub
+module crates/compute/gauge-motion/src/lib.rs
+module crates/compute/gauge-motion/src/outline.rs pub
+module crates/compute/gauge-motion/src/particles.rs pub
+module crates/compute/gauge-motion/src/shape.rs pub
+module crates/compute/gauge-motion/src/sources.rs
+module crates/compute/gauge-raster/src/blur.rs pub
+module crates/compute/gauge-raster/src/buffer.rs pub
+module crates/compute/gauge-raster/src/ewa.rs pub
+module crates/compute/gauge-raster/src/flow.rs pub
+module crates/compute/gauge-raster/src/flow/dense.rs
+module crates/compute/gauge-raster/src/klt.rs pub
+module crates/compute/gauge-raster/src/lib.rs
+module crates/compute/gauge-raster/src/plane.rs pub
+module crates/compute/gauge-raster/src/pyramid.rs pub
+module crates/compute/gauge-raster/src/transfer.rs pub
+module crates/compute/gauge-raster/src/volume.rs pub
+module crates/compute/gauge-raster/src/zbuf.rs pub
+module crates/compute/gauge-scopes/src/lib.rs
+module crates/compute/gauge-sim/src/accel/deflation/contact_patch.rs
+module crates/compute/gauge-sim/src/accel/deflation/dirac_schur.rs
+module crates/compute/gauge-sim/src/accel/deflation/etg_partition.rs
+module crates/compute/gauge-sim/src/accel/deflation/mod.rs
+module crates/compute/gauge-sim/src/accel/deflation/ritz.rs
+module crates/compute/gauge-sim/src/accel/deflation/skew_gmres.rs
+module crates/compute/gauge-sim/src/accel/driver.rs
+module crates/compute/gauge-sim/src/accel/lbfgs.rs
+module crates/compute/gauge-sim/src/accel/minres.rs
+module crates/compute/gauge-sim/src/accel/mod.rs pub
+module crates/compute/gauge-sim/src/accel/transport.rs
+module crates/compute/gauge-sim/src/accel/transport/acoustics.rs
+module crates/compute/gauge-sim/src/accel/transport/pcg.rs
+module crates/compute/gauge-sim/src/accel/transport/sss.rs
+module crates/compute/gauge-sim/src/accel/transport/volumetric.rs
+module crates/compute/gauge-sim/src/accel/transport/volumetric/posed.rs
+module crates/compute/gauge-sim/src/accel/transport/volumetric/sweep.rs
+module crates/compute/gauge-sim/src/accel/transport/volumetric/walls.rs
+module crates/compute/gauge-sim/src/acoustics/adaa.rs
+module crates/compute/gauge-sim/src/acoustics/adjoint.rs
+module crates/compute/gauge-sim/src/acoustics/atoms.rs
+module crates/compute/gauge-sim/src/acoustics/compiler.rs
+module crates/compute/gauge-sim/src/acoustics/dec.rs
+module crates/compute/gauge-sim/src/acoustics/dsp.rs
+module crates/compute/gauge-sim/src/acoustics/fdn.rs
+module crates/compute/gauge-sim/src/acoustics/foley.rs pub
+module crates/compute/gauge-sim/src/acoustics/foley.rs::time_secs_serde
+module crates/compute/gauge-sim/src/acoustics/foley_bodies.rs
+module crates/compute/gauge-sim/src/acoustics/mod.rs pub
+module crates/compute/gauge-sim/src/acoustics/modal.rs
+module crates/compute/gauge-sim/src/acoustics/multirate.rs
+module crates/compute/gauge-sim/src/acoustics/oracle.rs
+module crates/compute/gauge-sim/src/acoustics/radiation.rs
+module crates/compute/gauge-sim/src/acoustics/radiation_spr.rs
+module crates/compute/gauge-sim/src/acoustics/recipes.rs
+module crates/compute/gauge-sim/src/acoustics/room.rs
+module crates/compute/gauge-sim/src/acoustics/runtime.rs
+module crates/compute/gauge-sim/src/acoustics/solver.rs
+module crates/compute/gauge-sim/src/acoustics/spatial_transfer.rs
+module crates/compute/gauge-sim/src/acoustics/spec.rs
+module crates/compute/gauge-sim/src/acoustics/vocal.rs
+module crates/compute/gauge-sim/src/arena/geode.rs
+module crates/compute/gauge-sim/src/arena/mod.rs pub
+module crates/compute/gauge-sim/src/arena/sync.rs
+module crates/compute/gauge-sim/src/articulation/bio_actuators.rs
+module crates/compute/gauge-sim/src/articulation/hydroelastic.rs
+module crates/compute/gauge-sim/src/articulation/kkt.rs
+module crates/compute/gauge-sim/src/articulation/mod.rs pub
+module crates/compute/gauge-sim/src/avoid.rs pub
+module crates/compute/gauge-sim/src/cache.rs pub
+module crates/compute/gauge-sim/src/corot.rs
+module crates/compute/gauge-sim/src/coupling.rs pub
+module crates/compute/gauge-sim/src/coupling/ports.rs
+module crates/compute/gauge-sim/src/diff_rollout/contact_saltation.rs
+module crates/compute/gauge-sim/src/diff_rollout/mod.rs
+module crates/compute/gauge-sim/src/diff_rollout/nilsas.rs
+module crates/compute/gauge-sim/src/director.rs pub
+module crates/compute/gauge-sim/src/fluid/advect.rs
+module crates/compute/gauge-sim/src/fluid/brick_precond.rs
+module crates/compute/gauge-sim/src/fluid/mgpcg.rs
+module crates/compute/gauge-sim/src/fluid/mod.rs pub
+module crates/compute/gauge-sim/src/fluid/multiphase.rs
+module crates/compute/gauge-sim/src/fluid/rhd.rs
+module crates/compute/gauge-sim/src/fluid/sgs.rs
+module crates/compute/gauge-sim/src/fluid/sgs/reservoir.rs
+module crates/compute/gauge-sim/src/fracture/equilibrium.rs
+module crates/compute/gauge-sim/src/fracture/mod.rs pub
+module crates/compute/gauge-sim/src/fracture/narrowphase.rs
+module crates/compute/gauge-sim/src/ipc/contact_al.rs
+module crates/compute/gauge-sim/src/ipc/friction.rs
+module crates/compute/gauge-sim/src/ipc/mod.rs pub
+module crates/compute/gauge-sim/src/ipc/pairs.rs
+module crates/compute/gauge-sim/src/ipc/planar_dat.rs
+module crates/compute/gauge-sim/src/lib.rs
+module crates/compute/gauge-sim/src/mpm/implicit_flip.rs
+module crates/compute/gauge-sim/src/mpm/mod.rs pub
+module crates/compute/gauge-sim/src/mpm/transfer.rs
+module crates/compute/gauge-sim/src/obstacle.rs
+module crates/compute/gauge-sim/src/port_hamiltonian/atoms.rs
+module crates/compute/gauge-sim/src/port_hamiltonian/fsi.rs
+module crates/compute/gauge-sim/src/port_hamiltonian/generic/contact_ssn.rs
+module crates/compute/gauge-sim/src/port_hamiltonian/generic/mod.rs
+module crates/compute/gauge-sim/src/port_hamiltonian/hodge.rs
+module crates/compute/gauge-sim/src/port_hamiltonian/mod.rs pub
+module crates/compute/gauge-sim/src/rod.rs pub
+module crates/compute/gauge-sim/src/sensors/mod.rs pub
+module crates/compute/gauge-sim/src/sensors/operators.rs
+module crates/compute/gauge-sim/src/sensors/real2sim.rs
+module crates/compute/gauge-sim/src/sensors/real2sim_mf.rs
+module crates/compute/gauge-sim/src/sensors/real2sim_spec.rs
+module crates/compute/gauge-sim/src/solver/ccd.rs
+module crates/compute/gauge-sim/src/solver/extended_contacts.rs
+module crates/compute/gauge-sim/src/solver/mod.rs pub lines=2071
+module crates/compute/gauge-sim/src/stl.rs pub
+module crates/compute/gauge-sim/src/surface.rs pub lines=1725
+module crates/compute/gauge-sim/src/tet.rs
+module crates/compute/gauge-sim/src/world.rs pub
+module crates/compute/gauge-track/src/camera.rs pub
+module crates/compute/gauge-track/src/camera/adjust.rs
+module crates/compute/gauge-track/src/camera/align.rs pub
+module crates/compute/gauge-track/src/camera/cuts.rs pub
+module crates/compute/gauge-track/src/camera/follow.rs
+module crates/compute/gauge-track/src/camera/gric.rs
+module crates/compute/gauge-track/src/camera/math.rs
+module crates/compute/gauge-track/src/camera/reconstruct.rs
+module crates/compute/gauge-track/src/camera/scene.rs pub
+module crates/compute/gauge-track/src/camera/tests.rs
+module crates/compute/gauge-track/src/camera/views.rs
+module crates/compute/gauge-track/src/homography_motion.rs pub
+module crates/compute/gauge-track/src/lib.rs
+module crates/compute/gauge-track/src/planar.rs pub
+module crates/compute/gauge-track/src/roto.rs pub
+module crates/compute/gauge-track/src/roto/gmm.rs pub
+module crates/compute/gauge-track/src/roto/matting.rs pub
+module crates/compute/gauge-track/src/roto/maxflow.rs pub
+module crates/compute/gauge-track/src/roto/shutter.rs
+module crates/compute/gauge-track/src/roto/soft.rs
+module crates/compute/gauge-track/src/roto/tests.rs
+module crates/compute/gauge-track/src/shot.rs pub
+module crates/core/gauge-collab/src/driver.rs
+module crates/core/gauge-collab/src/git.rs pub
+module crates/core/gauge-collab/src/lib.rs
+module crates/core/gauge-collab/src/media.rs pub
+module crates/core/gauge-collab/src/merge.rs
+module crates/core/gauge-collab/src/merge/collisions.rs
+module crates/core/gauge-collab/src/merge/elements.rs
+module crates/core/gauge-collab/src/merge/repairs.rs
+module crates/core/gauge-collab/src/merge/summary.rs
+module crates/core/gauge-collab/src/merge/tests.rs
+module crates/core/gauge-collab/src/merge/three_way.rs
+module crates/core/gauge-collab/src/merge/worlds.rs
+module crates/core/gauge-collab/src/scaffold.rs pub
+module crates/core/gauge-color/src/grade.rs pub
+module crates/core/gauge-color/src/lib.rs
+module crates/core/gauge-color/src/log.rs pub
+module crates/core/gauge-color/src/lut.rs pub
+module crates/core/gauge-color/src/spaces.rs pub
+module crates/core/gauge-color/src/transform.rs pub
+module crates/core/gauge-generate-api/src/gpb2.rs pub
+module crates/core/gauge-generate-api/src/gpb2/canonical_seq.rs
+module crates/core/gauge-generate-api/src/host.rs pub
+module crates/core/gauge-generate-api/src/lib.rs
+module crates/core/gauge-generate-api/src/lib.rs::in_order
+module crates/core/gauge-generate-api/src/lib.rs::reads pub
+module crates/core/gauge-generate-api/src/posterior.rs pub
+module crates/core/gauge-generate-api/src/posterior/catalog.rs
+module crates/core/gauge-geom/src/acoustics.rs pub
+module crates/core/gauge-geom/src/acoustics/cascade.rs
+module crates/core/gauge-geom/src/acoustics/diffraction.rs
+module crates/core/gauge-geom/src/bvh.rs pub
+module crates/core/gauge-geom/src/bvh/tree.rs
+module crates/core/gauge-geom/src/dec/complex.rs
+module crates/core/gauge-geom/src/dec/hodge.rs
+module crates/core/gauge-geom/src/dec/mod.rs pub
+module crates/core/gauge-geom/src/dual.rs pub
+module crates/core/gauge-geom/src/epistemic.rs pub
+module crates/core/gauge-geom/src/fft.rs pub
+module crates/core/gauge-geom/src/gauge.rs pub
+module crates/core/gauge-geom/src/geo.rs pub lines=1666
+module crates/core/gauge-geom/src/glb.rs pub
+module crates/core/gauge-geom/src/glb/json.rs pub
+module crates/core/gauge-geom/src/graph.rs pub
+module crates/core/gauge-geom/src/lib.rs
+module crates/core/gauge-geom/src/lie.rs pub
+module crates/core/gauge-geom/src/linalg.rs pub
+module crates/core/gauge-geom/src/mat4.rs pub
+module crates/core/gauge-geom/src/place.rs pub
+module crates/core/gauge-geom/src/skel.rs pub
+module crates/core/gauge-geom/src/sop/mod.rs pub lines=1630
+module crates/core/gauge-geom/src/sop/voronoi.rs
+module crates/core/gauge-geom/src/space.rs pub
+module crates/core/gauge-geom/src/vdb.rs pub
+module crates/core/gauge-gmdl/src/lib.rs
+module crates/core/gauge-interchange/src/exr.rs pub
+module crates/core/gauge-interchange/src/fcpxml.rs pub
+module crates/core/gauge-interchange/src/gvdb.rs pub
+module crates/core/gauge-interchange/src/lib.rs
+module crates/core/gauge-interchange/src/mjcf.rs
+module crates/core/gauge-interchange/src/otio.rs pub
+module crates/core/gauge-interchange/src/otio_json.rs pub
+module crates/core/gauge-interchange/src/urdf.rs pub
+module crates/core/gauge-interchange/src/usd.rs pub lines=2209
+module crates/core/gauge-interchange/src/usd_physics.rs
+module crates/core/gauge-lang/src/captions.rs
+module crates/core/gauge-lang/src/diff.rs
+module crates/core/gauge-lang/src/doc.rs lines=2381
+module crates/core/gauge-lang/src/facts.rs
+module crates/core/gauge-lang/src/forward.rs
+module crates/core/gauge-lang/src/forward/tests.rs
+module crates/core/gauge-lang/src/legacy.rs pub
+module crates/core/gauge-lang/src/lex.rs
+module crates/core/gauge-lang/src/lib.rs
+module crates/core/gauge-lang/src/making.rs
+module crates/core/gauge-lang/src/preset.rs pub lines=2160
+module crates/core/gauge-lang/src/reference.rs
+module crates/core/gauge-lang/src/script.rs
+module crates/core/gauge-lang/src/script/edits.rs
+module crates/core/gauge-lang/src/script/macros.rs pub
+module crates/core/gauge-lang/src/script/parts.rs
+module crates/core/gauge-lang/src/script/positions.rs
+module crates/core/gauge-lang/src/script/print.rs
+module crates/core/gauge-lang/src/script/snap.rs
+module crates/core/gauge-lang/src/script/speech.rs
+module crates/core/gauge-lang/src/script/tests.rs
+module crates/core/gauge-lang/src/sound.rs
+module crates/core/gauge-lang/src/text.rs
+module crates/core/gauge-lang/src/world.rs
+module crates/core/gauge-lang/src/world/physics.rs
+module crates/core/gauge-model/src/catalog.rs pub lines=1652
+module crates/core/gauge-model/src/clock.rs pub
+module crates/core/gauge-model/src/clock/tests.rs
+module crates/core/gauge-model/src/diag.rs pub
+module crates/core/gauge-model/src/expr.rs pub
+module crates/core/gauge-model/src/features.rs
+module crates/core/gauge-model/src/handles.rs pub
+module crates/core/gauge-model/src/id.rs pub
+module crates/core/gauge-model/src/kernel_stdlib.rs pub
+module crates/core/gauge-model/src/lib.rs
+module crates/core/gauge-model/src/making.rs pub
+module crates/core/gauge-model/src/merkle.rs pub
+module crates/core/gauge-model/src/model.rs pub
+module crates/core/gauge-model/src/ops.rs pub lines=1621
+module crates/core/gauge-model/src/ops/clip.rs
+module crates/core/gauge-model/src/ops/follow.rs
+module crates/core/gauge-model/src/ops/lookup.rs
+module crates/core/gauge-model/src/ops/media.rs
+module crates/core/gauge-model/src/ops/sequence.rs
+module crates/core/gauge-model/src/ops/timeline.rs
+module crates/core/gauge-model/src/ops/trim.rs
+module crates/core/gauge-model/src/path.rs
+module crates/core/gauge-model/src/program.rs pub
+module crates/core/gauge-model/src/speed.rs pub
+module crates/core/gauge-model/src/time_map.rs pub
+module crates/core/gauge-model/src/validate.rs pub lines=1921
+module crates/core/gauge-model/src/value.rs pub
+module crates/core/gauge-model/src/world.rs pub
+module crates/core/gauge-paths/src/canonical.rs
+module crates/core/gauge-paths/src/kept.rs
+module crates/core/gauge-paths/src/lib.rs
+module crates/core/gauge-protocol/src/author.rs
+module crates/core/gauge-protocol/src/canonical.rs
+module crates/core/gauge-protocol/src/edit.rs
+module crates/core/gauge-protocol/src/error.rs
+module crates/core/gauge-protocol/src/lib.rs
+module crates/core/gauge-protocol/src/named.rs
+module crates/core/gauge-protocol/src/permissions.rs pub
+module crates/core/gauge-protocol/src/render.rs
+module crates/core/gauge-protocol/src/request.rs
+module crates/core/gauge-protocol/src/state.rs
+module crates/core/gauge-protocol/src/status.rs
+module crates/core/gauge-protocol/src/view.rs
+module crates/core/gauge-protocol/src/view.rs::interp_name
+module crates/core/gauge-secrets/src/lib.rs
+module crates/core/gauge-sidecar/src/job.rs
+module crates/core/gauge-sidecar/src/lib.rs
+module crates/core/gauge-sidecar/src/run.rs
+module crates/core/gauge-spacetime/src/lib.rs
+module crates/core/gauge-spacetime/src/physics.rs pub
+module crates/core/gauge-spacetime/src/recent.rs pub
+module crates/core/gauge-spacetime/src/time.rs pub
+module crates/core/gauge-spacetime/src/time_warp.rs pub
+module crates/core/gauge-text/src/color.rs pub
+module crates/core/gauge-text/src/fonts.rs pub
+module crates/core/gauge-text/src/layout.rs pub
+module crates/core/gauge-text/src/lib.rs
+module crates/core/gauge-text/src/mask.rs pub
+module crates/core/gauge-text/src/raster.rs pub
+module crates/core/gauge-text/src/render.rs pub
+module crates/core/gauge-text/src/sfnt.rs pub
+module crates/engine/gauge-compose/build.rs
+module crates/engine/gauge-compose/src/alone.rs
+module crates/engine/gauge-compose/src/disk.rs
+module crates/engine/gauge-compose/src/domains.rs
+module crates/engine/gauge-compose/src/draw.rs
+module crates/engine/gauge-compose/src/draw/audio_signals.rs
+module crates/engine/gauge-compose/src/draw/bevel.rs
+module crates/engine/gauge-compose/src/draw/builder.rs
+module crates/engine/gauge-compose/src/draw/dod.rs
+module crates/engine/gauge-compose/src/draw/effects.rs
+module crates/engine/gauge-compose/src/draw/focus.rs
+module crates/engine/gauge-compose/src/draw/geometry.rs
+module crates/engine/gauge-compose/src/draw/gpu.rs lines=4140
+module crates/engine/gauge-compose/src/draw/heard.rs
+module crates/engine/gauge-compose/src/draw/ids.rs
+module crates/engine/gauge-compose/src/draw/kernel.rs lines=1670
+module crates/engine/gauge-compose/src/draw/kernel/transition.rs
+module crates/engine/gauge-compose/src/draw/output.rs
+module crates/engine/gauge-compose/src/draw/output/optical.rs
+module crates/engine/gauge-compose/src/draw/plan.rs
+module crates/engine/gauge-compose/src/draw/ready.rs
+module crates/engine/gauge-compose/src/draw/share.rs
+module crates/engine/gauge-compose/src/draw/spare.rs
+module crates/engine/gauge-compose/src/draw/stack.rs
+module crates/engine/gauge-compose/src/draw/stack/radiance.rs
+module crates/engine/gauge-compose/src/draw/three_d.rs lines=3263
+module crates/engine/gauge-compose/src/draw/three_d/gltf.rs lines=2612
+module crates/engine/gauge-compose/src/draw/three_d/gltf.rs::json
+module crates/engine/gauge-compose/src/draw/three_d/handles_query.rs
+module crates/engine/gauge-compose/src/draw/three_d/irradiance.rs
+module crates/engine/gauge-compose/src/draw/three_d/mesh.rs lines=4435
+module crates/engine/gauge-compose/src/draw/three_d/mesh/indirect.rs
+module crates/engine/gauge-compose/src/draw/three_d/mesh_aovs.rs
+module crates/engine/gauge-compose/src/draw/three_d/physics.rs
+module crates/engine/gauge-compose/src/draw/three_d/physics/env_cache.rs
+module crates/engine/gauge-compose/src/draw/three_d/seen.rs
+module crates/engine/gauge-compose/src/draw/three_d/surface.rs
+module crates/engine/gauge-compose/src/draw/three_d/texture.rs
+module crates/engine/gauge-compose/src/draw/three_d/volume.rs
+module crates/engine/gauge-compose/src/draw/three_d/world.rs
+module crates/engine/gauge-compose/src/draw/titles.rs
+module crates/engine/gauge-compose/src/frames.rs
+module crates/engine/gauge-compose/src/lib.rs
+module crates/engine/gauge-compose/src/sim_gpu/aov.rs
+module crates/engine/gauge-compose/src/sim_gpu/mod.rs pub
+module crates/engine/gauge-compose/src/worldsheet.rs
+module crates/engine/gauge-decode/src/footage.rs pub
+module crates/engine/gauge-decode/src/lib.rs
+module crates/engine/gauge-decode/src/packets.rs pub
+module crates/engine/gauge-decode/src/sound.rs pub
+module crates/engine/gauge-engine/src/analysis.rs pub
+module crates/engine/gauge-engine/src/bin/gauge-engine.rs
+module crates/engine/gauge-engine/src/lib.rs
+module crates/engine/gauge-media/src/encoder.rs pub
+module crates/engine/gauge-media/src/error.rs pub
+module crates/engine/gauge-media/src/ffmpeg_encode.rs pub
+module crates/engine/gauge-media/src/lib.rs
+module crates/engine/gauge-media/src/media.rs pub
+module crates/engine/gauge-media/src/media/derivatives.rs pub
+module crates/engine/gauge-media/src/media/index.rs pub
+module crates/engine/gauge-media/src/media/probe.rs pub
+module crates/engine/gauge-media/src/media/proxy.rs pub
+module crates/engine/gauge-media/src/process.rs pub
+module crates/engine/gauge-media/src/process/ffmpeg.rs pub
+module crates/engine/gauge-media/src/process/resources.rs pub
+module crates/engine/gauge-media/src/process/sidecar.rs pub
+module crates/engine/gauge-media/src/said.rs pub
+module crates/engine/gauge-playback/src/audio.rs
+module crates/engine/gauge-playback/src/decoder.rs
+module crates/engine/gauge-playback/src/drawn.rs
+module crates/engine/gauge-playback/src/lib.rs
+module crates/engine/gauge-playback/src/libav.rs
+module crates/engine/gauge-playback/src/loudness.rs
+module crates/engine/gauge-playback/src/mix.rs
+module crates/engine/gauge-playback/src/preview.rs
+module crates/engine/gauge-playback/src/timeline.rs
+module crates/engine/gauge-recipe/src/cast.rs pub
+module crates/engine/gauge-recipe/src/graph.rs pub
+module crates/engine/gauge-recipe/src/lib.rs
+module crates/engine/gauge-recipe/src/model.rs pub
+module crates/engine/gauge-recipe/src/moves.rs pub
+module crates/engine/gauge-recipe/src/regions.rs pub
+module crates/engine/gauge-recipe/src/shots.rs pub
+module crates/engine/gauge-recipe/src/signal.rs pub
+module crates/engine/gauge-recipe/src/takes.rs pub
+module crates/engine/gauge-recipe/src/tests.rs
+module crates/engine/gauge-recipe/src/text.rs pub
+module crates/engine/gauge-recipe/src/told.rs pub
+module crates/engine/gauge-render/src/gpb2.rs pub lines=1726
+module crates/engine/gauge-render/src/gpb2/asked.rs
+module crates/engine/gauge-render/src/gpb2/footage.rs
+module crates/engine/gauge-render/src/gpb2/tests.rs
+module crates/engine/gauge-render/src/kept_sound.rs
+module crates/engine/gauge-render/src/lib.rs lines=2368
+module crates/engine/gauge-render/src/mixed.rs
+module crates/engine/gauge-render/src/sections.rs pub
+module crates/engine/gauge-render/src/still.rs pub
+module crates/engine/gauge-solve/src/adjoint_fit.rs pub lines=3092
+module crates/engine/gauge-solve/src/cage_fit.rs pub
+module crates/engine/gauge-solve/src/camera_track.rs pub lines=1676
+module crates/engine/gauge-solve/src/eye.rs pub
+module crates/engine/gauge-solve/src/flicker.rs pub
+module crates/engine/gauge-solve/src/follows.rs pub
+module crates/engine/gauge-solve/src/interaction_report.rs pub
+module crates/engine/gauge-solve/src/interior_flow.rs pub
+module crates/engine/gauge-solve/src/lib.rs
+module crates/engine/gauge-solve/src/loudness.rs pub
+module crates/engine/gauge-solve/src/placed.rs pub
+module crates/engine/gauge-solve/src/proxy.rs pub lines=3522
+module crates/engine/gauge-solve/src/qc.rs pub
+module crates/engine/gauge-solve/src/qc/kept.rs
+module crates/engine/gauge-solve/src/scene_match.rs pub lines=1928
+module crates/engine/gauge-solve/src/sensor.rs pub
+module crates/engine/gauge-solve/src/shows.rs pub
+module crates/engine/gauge-solve/src/stands.rs pub
+module crates/engine/gauge-solve/src/sync.rs pub
+module crates/engine/gauge-solve/src/transcription.rs pub lines=1786
+module crates/engine/gauge-solve/src/unheard.rs pub
+module crates/engine/gauge-solve/src/world_frames.rs pub
+module crates/engine/gauge-solve/src/world_segment.rs pub
+module crates/engine/gauge-solve/src/world_sheet.rs pub
+module crates/engine/gauge-world/src/backend.rs pub
+module crates/engine/gauge-world/src/env.rs pub lines=2125
+module crates/engine/gauge-world/src/env/from_world.rs
+module crates/engine/gauge-world/src/env/gpb2_export.rs
+module crates/engine/gauge-world/src/env/holdout.rs
+module crates/engine/gauge-world/src/geo_graph.rs pub
+module crates/engine/gauge-world/src/inverse_design/mod.rs pub
+module crates/engine/gauge-world/src/inverse_design/rollout.rs
+module crates/engine/gauge-world/src/lib.rs
+module crates/engine/gauge-world/src/picture.rs pub
+module crates/engine/gauge-world/src/projection.rs pub lines=1948
+module crates/engine/gauge-world/src/projection/field.rs
+module crates/engine/gauge-world/src/projection/hole_fill.rs
+module crates/engine/gauge-world/src/projection/intrinsic.rs
+module crates/engine/gauge-world/src/projection/intrinsic/between.rs
+module crates/engine/gauge-world/src/projection/lighting.rs
+module crates/engine/gauge-world/src/projection/math.rs
+module crates/engine/gauge-world/src/projection/sheaf.rs
+module crates/engine/gauge-world/src/projection/spec.rs
+module crates/engine/gauge-world/src/projection/specular.rs
+module crates/engine/gauge-world/src/projection/vdtm.rs
+module crates/engine/gauge-world/src/resample.rs
+module crates/engine/gauge-world/src/scene_glb.rs pub
+module crates/engine/gauge-world/src/scene_glb/json.rs pub
+module crates/engine/gauge-world/src/scene_glb/shapes.rs pub
+module crates/engine/gauge-world/src/scene_glb/textures.rs pub
+module crates/engine/gauge-world/src/sensors_foley.rs pub
+module crates/engine/gauge-world/src/sim_graph.rs pub lines=2408
+module crates/engine/gauge-world/src/sim_graph/coupled.rs
+module crates/engine/gauge-world/src/transport.rs
+module crates/engine/gauge-world/src/transport/paths.rs
+module crates/engine/gauge-world/src/transport/rc_gi.rs
+module crates/engine/gauge-world/src/transport/secondary.rs
+module crates/engine/gauge-world/src/volume.rs pub
+module tools/gauge-layers/src/lib.rs
+module tools/gauge-layers/src/lock.rs pub
+module tools/gauge-layers/src/lock/moved.rs
+module tools/gauge-layers/src/main.rs
+module tools/gauge-layers/src/source.rs pub
+module tools/gauge-layers/src/tree.rs pub
+module tools/gauge-layers/src/wiring.rs pub
+
+excused apps/gauge 2
+excused gauge-bridge 4
+excused gauge-cloud 14
+excused gauge-collab 4
+excused gauge-color 3
+excused gauge-compose 11
+excused gauge-decode 1
+excused gauge-draw 1
+excused gauge-engine 1
+excused gauge-geom 2
+excused gauge-gpu 2
+excused gauge-gpu-cl 18
+excused gauge-lang 1
+excused gauge-mcp-server 5
+excused gauge-media 5
+excused gauge-model 1
+excused gauge-paths 1
+excused gauge-playback 3
+excused gauge-providers 2
+excused gauge-render 9
+excused gauge-runtime 14
+excused gauge-sidecar 9
+excused gauge-sim 4
+excused gauge-solve 9
+excused gauge-text 1
+excused gauge-tools 3
+excused gauge-track 6
+excused gauge-world 5
+
+guard clippy.toml::allow-expect-in-tests true
+guard clippy.toml::allow-indexing-slicing-in-tests true
+guard clippy.toml::allow-panic-in-tests true
+guard clippy.toml::allow-unwrap-in-tests true
+guard clippy::allow_attributes warn
+guard clippy::allow_attributes_without_reason warn
+guard clippy::dbg_macro warn
+guard clippy::todo warn
+guard disallowed-methods::gauge_gpu::optical::register_optical_residual on
+guard disallowed-methods::gauge_gpu::optical::register_optical_residual_loader on
+guard disallowed-methods::gauge_sim::accel::register_physics_accelerator on
+guard disallowed-methods::gauge_sim::accel::register_physics_accelerator_loader on
+guard disallowed-methods::gauge_world::backend::register_aov_render_backend on
+guard disallowed-methods::gauge_world::backend::register_sim_gpu_backend on
+guard disallowed-methods::std::fs::canonicalize on
+guard disallowed-methods::std::path::Path::canonicalize on
+guard disallowed-methods::std::process::Command::output on
+guard disallowed-methods::std::process::Command::spawn on
+guard disallowed-methods::std::process::Command::status on
+guard rust::unsafe_code deny

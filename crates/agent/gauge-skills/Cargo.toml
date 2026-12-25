@@ -1,0 +1,13 @@
+[package]
+name = "gauge-skills"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Loadable SKILL.md playbooks for the native Gauge agent"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

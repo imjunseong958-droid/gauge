@@ -42,7 +42,7 @@
 
 ## Architecture lock
 
-`tools/kerf-layers/architecture.lock` holds how the workspace is built: its crates, which
+`tools/gauge-layers/architecture.lock` holds how the workspace is built: its crates, which
 crate names which, which modules of another crate a crate's code reaches, which modules of an
 engine crate name each other, every source file under a crate's `src` and its build script,
 how long the files past 1600 lines of code are, how many lints each crate excuses, and the
@@ -52,21 +52,21 @@ and of the editor's crates only that they exist. Check before you push, in secon
 nothing else built:
 
 ```bash
-cargo test -q -p kerf-layers
+cargo test -q -p gauge-layers
 ```
 
 1. A feature goes where its kind already lives. Before adding a module, a cache, a registry,
    a reader or writer of a format, or a second function that answers a question the engine
    already answers, find the one that exists and extend it. The engine's backends and oracles
-   are installed in `kerf_engine::init_unified_backends()`: clippy refuses a call that
+   are installed in `gauge_engine::init_unified_backends()`: clippy refuses a call that
    installs one anywhere else, and excusing it there is a line of the lock.
 2. Where the tree has more, the check names each thing and why it matters. Undo what the task
    did not set out to add. Only what the task itself is to add is taken, one line to a
-   command, with `cargo run -q -p kerf-layers -- accept '<line>'`, and every line taken is
+   command, with `cargo run -q -p gauge-layers -- accept '<line>'`, and every line taken is
    listed in your reply or PR. Never edit the lock by hand, and never take a line to get a
    pass: that is weakening a check.
 3. Where the tree has less or has only moved (a module gone, a long file shorter, a file at a
-   new path), nothing fails. Run `cargo run -q -p kerf-layers -- tighten` and commit the lock
+   new path), nothing fails. Run `cargo run -q -p gauge-layers -- tighten` and commit the lock
    with the change, so that what was given up is not left for a later change to take.
 4. A file past 1600 lines of code is held to the length it has, with 64 lines of room for a
    fix. To add more, move a part of it into a module right under it: the parts are not new
@@ -76,13 +76,14 @@ cargo test -q -p kerf-layers
 
 ## Editor
 
-To launch, drive, or screenshot the editor in a real window, follow
-`.agents/skills/run-kerf-editor/SKILL.md`.
+The native GPUI desktop studio & coding app lives in the standalone
+`imjunseong958-droid/grain` repository and communicates with GAUGE over `gauge-bridge`
+(`WIRE_VERSION = 2` JSON-lines + atomic `GFM1` SHM RGBA8 frame slot).
 
 ## Home folder
 
-Find a person's home folder with `kerf_paths::home()`, their `~/.kerf` with
-`kerf_paths::user_dir()`, Kerf's cache folder with `kerf_paths::cache_dir()` and its crash
-folder with `kerf_paths::crash_dir()`, never by reading `HOME`: Windows sets none, so code
+Find a person's home folder with `gauge_paths::home()`, their `~/.gauge` with
+`gauge_paths::user_dir()`, Gauge's cache folder with `gauge_paths::cache_dir()` and its crash
+folder with `gauge_paths::crash_dir()`, never by reading `HOME`: Windows sets none, so code
 that reads it finds nothing there. A font folder that each system places by its own rule
 may name `HOME` in its macOS and Linux branches.

@@ -1,17 +1,17 @@
 # Licenses
 
-Kerf is licensed under the PolyForm Noncommercial License 1.0.0 (`LICENSE` at
+Gauge is licensed under the PolyForm Noncommercial License 1.0.0 (`LICENSE` at
 the root; noncommercial use only).
 
-Required Notice: Copyright (c) 2026 LIM JUN SEONG (https://github.com/imjunseong958-droid/industrial-kerf)
+Required Notice: Copyright (c) 2026 LIM JUN SEONG (https://github.com/imjunseong958-droid/gauge)
 
-This folder holds the licenses and notices of what Kerf carries from elsewhere:
+This folder holds the licenses and notices of what Gauge carries from elsewhere:
 the fonts its text engine bundles, and what packaged releases ship beside FFmpeg.
 `NOTICE` gathers their notices.
 
 ## Fonts
 
-`crates/core/kerf-text/fonts` holds these fonts, unmodified. The text engine
+`crates/core/gauge-text/fonts` holds these fonts, unmodified. The text engine
 embeds them with `include_bytes!`.
 
 | Font | Author | Source | License |
@@ -20,7 +20,7 @@ embeds them with `include_bytes!`.
 | `NotoSerif-Regular.ttf` | The Noto Project Authors | https://github.com/notofonts/latin-greek-cyrillic | OFL-1.1 (`OFL-NotoSerif.txt`) |
 | `JetBrainsMono-Regular.ttf` | The JetBrains Mono Project Authors | https://github.com/JetBrains/JetBrainsMono | OFL-1.1 (`OFL-JetBrainsMono.txt`) |
 
-`apps/kerf-editor/assets/fonts` holds the faces the editor's own interface is set
+`apps/gauge-editor/assets/fonts` holds the faces the editor's own interface is set
 in, unmodified, each with its license beside it (`<Font>-LICENSE.txt`). The editor
 compiles them in, and every package carries the licenses in its `fonts` folder.
 
@@ -35,17 +35,17 @@ compiles them in, and every package carries the licenses in its `fonts` folder.
 
 ## The photographs in the icon
 
-Kerf's icon (`apps/kerf-editor/assets/icon/industrial-kerf.svg`, and the PNG, `.ico` and
+Gauge's icon (`apps/gauge-editor/assets/icon/gauge.svg`, and the PNG, `.ico` and
 `.icns` files made from it, which the editor and every package carry) holds five
 photographs of Hong Kong, Tokyo and New York at night, cropped, scaled down and tinted.
 Their authors dedicated each to the public domain on Wikimedia Commons (CC0 1.0), so
-they come with no condition; `apps/kerf-editor/assets/icon/README.md` names each, its
+they come with no condition; `apps/gauge-editor/assets/icon/README.md` names each, its
 author and its page.
 
 ## Footage the measurements run on
 
 `scripts/fetch-real-footage.sh` fetches it into `target/real-footage`, outside
-Git; none of it is in the repository or in what Kerf ships. It is used only by
+Git; none of it is in the repository or in what Gauge ships. It is used only by
 the ignored tests named `real_footage_*`.
 
 | Footage | Author | Source | License |
@@ -63,5 +63,5 @@ GNU LGPL version 3 build of FFmpeg (with no `--enable-gpl` or `--enable-nonfree`
 so users may replace the shared FFmpeg libraries with compatible modified versions per
 LGPLv3 §4(d)(1). Because LGPLv3 is a supplement to GPLv3 and §4(b) requires distributing
 both license texts alongside a Combined Work, `COPYING-GPLv3.txt` is kept here for the
-packaging scripts to copy beside FFmpeg's `COPYING-LGPLv3.txt`. Industrial Kerf's own code
+packaging scripts to copy beside FFmpeg's `COPYING-LGPLv3.txt`. GAUGE's own code
 remains under the PolyForm Noncommercial License 1.0.0 (`LICENSE`).

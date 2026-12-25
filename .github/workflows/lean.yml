@@ -1,0 +1,30 @@
+name: Lean 4 Formal Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lean-formal:
+    name: Lean 4 Formal Verification (GaugeProofs + Axiom Audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: lean
+          use-mathlib-cache: false
+          build: true
+          test: true
+          lint: false
+          leanchecker: true
+          leanchecker-args: GaugeProofs

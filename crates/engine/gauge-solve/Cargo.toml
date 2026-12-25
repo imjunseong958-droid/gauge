@@ -1,0 +1,28 @@
+[package]
+name = "gauge-solve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "4D inverse solvers (adjoint fit, cage fit, camera tracking and sampling, interior flow, world segment/sheet) and media/audio QC"
+
+[dependencies]
+gauge-color = { path = "../../core/gauge-color" }
+gauge-compose = { path = "../gauge-compose" }
+gauge-geom = { path = "../../core/gauge-geom" }
+gauge-lang = { path = "../../core/gauge-lang" }
+gauge-media = { path = "../gauge-media" }
+gauge-model = { path = "../../core/gauge-model" }
+gauge-raster = { path = "../../compute/gauge-raster" }
+gauge-render = { path = "../gauge-render" }
+gauge-sidecar = { path = "../../core/gauge-sidecar" }
+gauge-track = { path = "../../compute/gauge-track" }
+rayon.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

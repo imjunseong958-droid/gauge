@@ -1,35 +1,35 @@
-# Clippy's settings for every crate in the unified workspace, including `apps/kerf-editor`.
+# Clippy's settings for every crate in the unified workspace, including `apps/gauge-editor`.
 # Clippy reads only the clippy.toml nearest a crate, so a crate with one of
 # its own would lose all of these: a setting goes here.
 
 # On Windows, std's canonicalize returns a verbatim path, `\\?\C:\project`, which takes
 # `/` literally, so a project-relative `media/a.mov` joined to it names nothing; nor is
-# it equal to the same folder written plainly. kerf_paths::canonicalize returns a drive's
+# it equal to the same folder written plainly. gauge_paths::canonicalize returns a drive's
 # path plainly.
 #
 # A child started with a plain spawn outlives the cancellation of the work that started it,
 # and what it starts in turn outlives it: FFmpeg's helpers, a model program's workers. A
-# kerf_sidecar::Sidecar runs it in a process group (a job on Windows) of its own, asks it to
+# gauge_sidecar::Sidecar runs it in a process group (a job on Windows) of its own, asks it to
 # end on cancel and kills what is left after a grace. Where a plain spawn is right (a short
-# child waited on at once, or one meant to outlive us, as kerfd is), that line expects the
+# child waited on at once, or one meant to outlive us, as gauged is), that line expects the
 # lint and says why.
 #
 # The GPU simulation and AOV backends and the oracle registry are each one for the process,
 # and the first registration wins: a second place that installs them decides, by which runs
-# first, what every other part of the engine draws and solves with. kerf-engine installs them
+# first, what every other part of the engine draws and solves with. gauge-engine installs them
 # (init_unified_backends), and each entry point calls that.
 disallowed-methods = [
-    { path = "std::fs::canonicalize", reason = 'Windows makes it a verbatim path (\\?\C:\...); use kerf_paths::canonicalize' },
-    { path = "std::path::Path::canonicalize", reason = 'Windows makes it a verbatim path (\\?\C:\...); use kerf_paths::canonicalize' },
-    { path = "std::process::Command::spawn", reason = "a plain child outlives cancellation, and its own children outlive it; start it as a kerf_sidecar::Sidecar" },
+    { path = "std::fs::canonicalize", reason = 'Windows makes it a verbatim path (\\?\C:\...); use gauge_paths::canonicalize' },
+    { path = "std::path::Path::canonicalize", reason = 'Windows makes it a verbatim path (\\?\C:\...); use gauge_paths::canonicalize' },
+    { path = "std::process::Command::spawn", reason = "a plain child outlives cancellation, and its own children outlive it; start it as a gauge_sidecar::Sidecar" },
     { path = "std::process::Command::output", reason = "a plain child outlives cancellation, and its own children outlive it; run it as a sidecar" },
     { path = "std::process::Command::status", reason = "a plain child outlives cancellation, and its own children outlive it; run it as a sidecar" },
-    { path = "kerf_world::backend::register_sim_gpu_backend", reason = "the engine's backends are installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
-    { path = "kerf_world::backend::register_aov_render_backend", reason = "the engine's backends are installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
-    { path = "kerf_sim::accel::register_physics_accelerator", reason = "the physics accelerator is installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
-    { path = "kerf_sim::accel::register_physics_accelerator_loader", reason = "the physics accelerator loader is installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
-    { path = "kerf_gpu::optical::register_optical_residual", reason = "the optical residual oracle is installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
-    { path = "kerf_gpu::optical::register_optical_residual_loader", reason = "the optical residual loader is installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
+    { path = "gauge_world::backend::register_sim_gpu_backend", reason = "the engine's backends are installed in one place; call gauge_engine::init_unified_backends() where the process starts" },
+    { path = "gauge_world::backend::register_aov_render_backend", reason = "the engine's backends are installed in one place; call gauge_engine::init_unified_backends() where the process starts" },
+    { path = "gauge_sim::accel::register_physics_accelerator", reason = "the physics accelerator is installed in one place; call gauge_engine::init_unified_backends() where the process starts" },
+    { path = "gauge_sim::accel::register_physics_accelerator_loader", reason = "the physics accelerator loader is installed in one place; call gauge_engine::init_unified_backends() where the process starts" },
+    { path = "gauge_gpu::optical::register_optical_residual", reason = "the optical residual oracle is installed in one place; call gauge_engine::init_unified_backends() where the process starts" },
+    { path = "gauge_gpu::optical::register_optical_residual_loader", reason = "the optical residual loader is installed in one place; call gauge_engine::init_unified_backends() where the process starts" },
 ]
 
 # Some crates deny unwrap, expect and panics, and turn those lints on themselves. Their tests may use them.

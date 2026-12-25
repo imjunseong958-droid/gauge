@@ -1,0 +1,10 @@
+[package]
+name = "gauge-paths"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Where a person's own Gauge files are kept: their home folder, ~/.gauge in it, and Gauge's cache and crash folders; and where a named program is"
+
+[lints]
+workspace = true

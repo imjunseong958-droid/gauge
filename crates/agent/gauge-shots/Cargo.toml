@@ -1,0 +1,26 @@
+[package]
+name = "gauge-shots"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A shot's graph, read and changed the same way by the editor and by an agent"
+publish.workspace = true
+
+[dependencies]
+gauge-draw = { path = "../../compute/gauge-draw" }
+gauge-engine = { path = "../../engine/gauge-engine", default-features = false }
+gauge-geom = { path = "../../core/gauge-geom" }
+gauge-gpu = { path = "../../compute/gauge-gpu" }
+gauge-model = { path = "../../core/gauge-model" }
+# What follows a point and cuts an object out of footage.
+gauge-track = { path = "../../compute/gauge-track" }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+gauge-runtime = { path = "../gauge-runtime" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

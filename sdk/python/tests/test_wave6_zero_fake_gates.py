@@ -1,17 +1,17 @@
 """Wave 6 Zero-Fake E2E Gates (Gate 8 & Gate 9):
 
 - Gate 8a: Single unified `_worker.py` JSON-RPC worker across `Project`, `World`, `Scene3D`,
-  and `KerfEnv` (legacy `project._Worker` / `_Workers` deleted; single shared PID).
+  and `GaugeEnv` (legacy `project._Worker` / `_Workers` deleted; single shared PID).
 - Gate 8b: All-domain OpenUSD bake (`World.export_usd`) emitting real geometry and animation
   for RigidBody (Box/Capsule/Cup), Articulation (`SkelRoot` + `Skeleton` + `SkelAnimation`),
   Fracture (`Xform` + per-shard transforms), Cloth (`points.timeSamples`), TetFEM
   (`points.timeSamples`), CosseratRod (`BasisCurves` + `points.timeSamples`), Fluid
-  (`Volume` + `.kvdb`), and MPM (`Mesh`).
+  (`Volume` + `.gvdb`), and MPM (`Mesh`).
 - Gate 9a: `World.optimize()` on `ControlAnnotation` + `SymplecticModalAdjoint` L-BFGS
   convergence (`used_acoustic_adjoint=True`, `final_loss < initial_loss * 1e-2`).
 - Gate 9b: Rayon-parallel Rust `World.export_dataset()` producing deterministic
   `meta/episodes.jsonl`, unified Flicks `meta/annotations.jsonl`, `meta/annotations_schema.json`,
-  per-episode `data/episode_*.jsonl` with `timestamp_flicks`, and `.kpb2` bundles.
+  per-episode `data/episode_*.jsonl` with `timestamp_flicks`, and `.gpb2` bundles.
 """
 
 from __future__ import annotations
@@ -23,8 +23,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import kpy
-from kpy import Collider, Geo, MpmLiquid, Scene3D, World, _worker, project
+import gpy
+from gpy import Collider, Geo, MpmLiquid, Scene3D, World, _worker, project
 
 
 _TWO_LINK_URDF = """<?xml version="1.0"?>
@@ -55,17 +55,17 @@ _TWO_LINK_URDF = """<?xml version="1.0"?>
 """
 
 
-def _locate_kerf() -> Path | None:
-    if os.environ.get("KERF_BIN"):
-        p = Path(os.environ["KERF_BIN"])
+def _locate_gauge() -> Path | None:
+    if os.environ.get("GAUGE_BIN"):
+        p = Path(os.environ["GAUGE_BIN"])
         if p.is_file():
             return p
     root = Path(__file__).resolve().parents[3]
     for rel in (
-        "target/debug/kerf",
-        "target/debug/kerf.exe",
-        "target/release/kerf",
-        "target/release/kerf.exe",
+        "target/debug/gauge",
+        "target/debug/gauge.exe",
+        "target/release/gauge",
+        "target/release/gauge.exe",
     ):
         cand = root / rel
         if cand.is_file():
@@ -73,21 +73,21 @@ def _locate_kerf() -> Path | None:
     return None
 
 
-@unittest.skipUnless(_locate_kerf() is not None, "requires compiled `kerf` CLI binary")
+@unittest.skipUnless(_locate_gauge() is not None, "requires compiled `gauge` CLI binary")
 class Wave6ZeroFakeGatesTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._kerf_bin = _locate_kerf()
-        assert self._kerf_bin is not None
+        self._gauge_bin = _locate_gauge()
+        assert self._gauge_bin is not None
         self._env_patch = mock.patch.dict(
             os.environ,
             {
-                "KERF_BIN": str(self._kerf_bin),
-                "KERF_WORKER": "1",
+                "GAUGE_BIN": str(self._gauge_bin),
+                "GAUGE_WORKER": "1",
             },
         )
         self._env_patch.start()
-        os.environ.pop("KERF_NO_WORKER", None)
-        os.environ.pop("KERF_WORKER_ENDPOINT", None)
+        os.environ.pop("GAUGE_NO_WORKER", None)
+        os.environ.pop("GAUGE_WORKER_ENDPOINT", None)
 
     def tearDown(self) -> None:
         self._env_patch.stop()
@@ -99,11 +99,11 @@ class Wave6ZeroFakeGatesTests(unittest.TestCase):
 
         _worker.close_all_workers()
         try:
-            with tempfile.TemporaryDirectory(prefix="kerf-gate8-worker-") as tmp:
+            with tempfile.TemporaryDirectory(prefix="gauge-gate8-worker-") as tmp:
                 root = Path(tmp)
 
                 # 1. Project surface (uses _call_project_worker + cli.exec)
-                proj = kpy.Project("Gate8SingleWorker", dir=root, rate=24, size=(160, 90))
+                proj = gpy.Project("Gate8SingleWorker", dir=root, rate=24, size=(160, 90))
                 seq = proj.sequence("main", rate=24, size=(160, 90))
                 seq.solid("bg", color="#112233", track="V1", at=0.0, dur="24f")
                 proj.save()
@@ -115,7 +115,7 @@ class Wave6ZeroFakeGatesTests(unittest.TestCase):
                 shared_pid = info["pid"]
                 self.assertIsInstance(shared_pid, int)
 
-                # 2. Scene3D surface (uses _kerf_ran -> cli.exec on the same worker)
+                # 2. Scene3D surface (uses _gauge_ran -> cli.exec on the same worker)
                 scene = Scene3D("crate")
                 scene.box((0.4, 0.4, 0.4))
                 glb = scene.to_glb_bytes()
@@ -123,7 +123,7 @@ class Wave6ZeroFakeGatesTests(unittest.TestCase):
                 self.assertEqual(len(_worker._registry._stdio), 1)
                 self.assertEqual(shared_client.pid, shared_pid)
 
-                # 3. World + KerfEnv surface (uses env.create_from_world on the same worker)
+                # 3. World + GaugeEnv surface (uses env.create_from_world on the same worker)
                 w = World(out_dir=root, fps=30.0, duration_s=0.5, gravity=(0.0, -9.81, 0.0), ground_y=0.0)
                 w.add_rigid("crate", pos=(0.0, 0.6, 0.0), mass=1.0, collider=Collider.box((0.1, 0.1, 0.1)))
                 with w.to_env(seed=1, geode="off", glint="off") as env:
@@ -136,14 +136,14 @@ class Wave6ZeroFakeGatesTests(unittest.TestCase):
                 self.assertEqual(
                     len(_worker._registry._stdio),
                     1,
-                    "Project, Scene3D, World, and KerfEnv must share ONE persistent worker process",
+                    "Project, Scene3D, World, and GaugeEnv must share ONE persistent worker process",
                 )
                 self.assertEqual(shared_client.pid, shared_pid)
         finally:
             _worker.close_all_workers()
 
     def test_gate8_all_domain_openusd_bake_zero_fake(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="kerf-gate8-usd-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="gauge-gate8-usd-") as tmp:
             root = Path(tmp)
             w = (
                 World(out_dir=root, fps=30.0, duration_s=1.0, gravity=(0.0, -9.81, 0.0), ground_y=0.0, substeps=2)
@@ -221,18 +221,18 @@ class Wave6ZeroFakeGatesTests(unittest.TestCase):
             self.assertIn('def Mesh "Mpm_water_drop"', usda)
             self.assertIn('def Camera "Camera_cam0"', usda)
 
-            kvdb_path = usd_path.parent / "plume_fluid.kvdb"
-            self.assertTrue(kvdb_path.is_file(), f"expected sparse fluid kvdb at {kvdb_path}")
-            self.assertGreater(kvdb_path.stat().st_size, 16)
-            per_frame_kvdbs = sorted(usd_path.parent.glob("plume_fluid_*.kvdb"))
+            gvdb_path = usd_path.parent / "plume_fluid.gvdb"
+            self.assertTrue(gvdb_path.is_file(), f"expected sparse fluid gvdb at {gvdb_path}")
+            self.assertGreater(gvdb_path.stat().st_size, 16)
+            per_frame_gvdbs = sorted(usd_path.parent.glob("plume_fluid_*.gvdb"))
             self.assertGreaterEqual(
-                len(per_frame_kvdbs),
+                len(per_frame_gvdbs),
                 1,
-                f"expected per-frame plume_fluid_*.kvdb sequence beside {usd_path}",
+                f"expected per-frame plume_fluid_*.gvdb sequence beside {usd_path}",
             )
 
     def test_gate9_control_annotation_symplectic_adjoint_optimize(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="kerf-gate9-opt-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="gauge-gate9-opt-") as tmp:
             root = Path(tmp)
             w = World(out_dir=root, fps=30.0, duration_s=1.0, gravity=(0.0, -9.81, 0.0), ground_y=0.0)
             w.annotate(
@@ -292,8 +292,8 @@ class Wave6ZeroFakeGatesTests(unittest.TestCase):
             self.assertEqual(len(applied), 1)
             self.assertGreater(applied[0]["value"]["data"][0], 1.0)
 
-    def test_gate9_rayon_batch_dataset_export_with_flicks_annotations_and_kpb2(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="kerf-gate9-ds-") as tmp:
+    def test_gate9_rayon_batch_dataset_export_with_flicks_annotations_and_gpb2(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gauge-gate9-ds-") as tmp:
             root = Path(tmp)
             w = (
                 World(out_dir=root, fps=30.0, duration_s=1.0, gravity=(0.0, -9.81, 0.0), ground_y=0.0)
@@ -322,7 +322,7 @@ class Wave6ZeroFakeGatesTests(unittest.TestCase):
                 episodes=3,
                 steps_per_episode=6,
                 seed=42,
-                write_kpb2=True,
+                write_gpb2=True,
                 write_exr=False,
                 geode="off",
                 glint="off",
@@ -365,14 +365,14 @@ class Wave6ZeroFakeGatesTests(unittest.TestCase):
             self.assertEqual(len(traj_rows), 6)
             self.assertTrue(all("timestamp_flicks" in row for row in traj_rows))
 
-            kpb2_paths = rep_a.get("kpb2_paths") or []
-            self.assertGreaterEqual(len(kpb2_paths), 3, f"expected >= 3 kpb2 files: {rep_a}")
-            for kp in kpb2_paths:
+            gpb2_paths = rep_a.get("gpb2_paths") or []
+            self.assertGreaterEqual(len(gpb2_paths), 3, f"expected >= 3 gpb2 files: {rep_a}")
+            for kp in gpb2_paths:
                 p = Path(kp)
-                self.assertTrue(p.is_file(), f"missing kpb2 file {p}")
-                raw_kpb2 = p.read_bytes()
-                self.assertGreater(len(raw_kpb2), 32)
-                self.assertEqual(raw_kpb2[:4], b"KPB2")
+                self.assertTrue(p.is_file(), f"missing gpb2 file {p}")
+                raw_gpb2 = p.read_bytes()
+                self.assertGreater(len(raw_gpb2), 32)
+                self.assertEqual(raw_gpb2[:4], b"GPB2")
 
             # Determinism check: identical seed produces bit-identical metadata & annotations
             out_b = root / "ds_b"
@@ -381,7 +381,7 @@ class Wave6ZeroFakeGatesTests(unittest.TestCase):
                 episodes=3,
                 steps_per_episode=6,
                 seed=42,
-                write_kpb2=False,
+                write_gpb2=False,
                 write_exr=False,
                 geode="off",
                 glint="off",

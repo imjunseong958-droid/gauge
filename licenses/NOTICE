@@ -1,15 +1,15 @@
-Industrial Kerf
-Required Notice: Copyright (c) 2026 LIM JUN SEONG (https://github.com/imjunseong958-droid/industrial-kerf)
+GAUGE
+Required Notice: Copyright (c) 2026 LIM JUN SEONG (https://github.com/imjunseong958-droid/gauge)
 Licensed under the PolyForm Noncommercial License 1.0.0 (LICENSE).
 
-Kerf bundles fonts. Their notices follow. README.md says where each lives.
+Gauge bundles fonts. Their notices follow. README.md says where each lives.
 
 Third-party material
 
-Inter font (crates/core/kerf-text/fonts/Inter-*.ttf) — OFL-1.1. See OFL-Inter.txt.
-Noto Serif font (crates/core/kerf-text/fonts/NotoSerif-Regular.ttf) — OFL-1.1. See OFL-NotoSerif.txt.
-JetBrains Mono font (crates/core/kerf-text/fonts/JetBrainsMono-Regular.ttf) — OFL-1.1. See OFL-JetBrainsMono.txt.
+Inter font (crates/core/gauge-text/fonts/Inter-*.ttf) — OFL-1.1. See OFL-Inter.txt.
+Noto Serif font (crates/core/gauge-text/fonts/NotoSerif-Regular.ttf) — OFL-1.1. See OFL-NotoSerif.txt.
+JetBrains Mono font (crates/core/gauge-text/fonts/JetBrainsMono-Regular.ttf) — OFL-1.1. See OFL-JetBrainsMono.txt.
 
-The editor's interface fonts (apps/kerf-editor/assets/fonts): Inter, JetBrains Mono, Pretendard
+The editor's interface fonts (apps/gauge-editor/assets/fonts): Inter, JetBrains Mono, Pretendard
 (Copyright (c) 2021 Kil Hyung-jin), Noto Serif and Nanum Myeongjo (Copyright (c) 2010 NHN
 Corporation) — OFL-1.1. Each has its license beside it there, as <Font>-LICENSE.txt.

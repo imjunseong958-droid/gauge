@@ -1,0 +1,28 @@
+[package]
+name = "gauge-decode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "libav video, audio, and embedded-image decoding for Gauge"
+
+[dependencies]
+gauge-color = { path = "../../core/gauge-color" }
+gauge-draw = { path = "../../compute/gauge-draw", default-features = false }
+# A render model's answer (`.gpb2`) is footage, read by its container's own reader.
+gauge-generate-api = { path = "../../core/gauge-generate-api" }
+gauge-model = { path = "../../core/gauge-model" }
+gauge-raster = { path = "../../compute/gauge-raster" }
+ffmpeg-next = { workspace = true, features = [
+    "codec",
+    "filter",
+    "format",
+    "software-scaling",
+] }
+log.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

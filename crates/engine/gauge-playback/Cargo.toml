@@ -1,0 +1,43 @@
+[package]
+name = "gauge-playback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Native Gauge playback controller, timeline mapper, and in-process libav decoder"
+
+[lib]
+name = "gauge_playback"
+path = "src/lib.rs"
+
+[features]
+default = ["native-audio"]
+native-audio = ["dep:cpal", "dep:windows-sys"]
+
+[dependencies]
+cpal = { version = "0.18", optional = true }
+gauge-audio = { path = "../../compute/gauge-audio" }
+gauge-compose = { path = "../gauge-compose" }
+gauge-draw = { path = "../../compute/gauge-draw" }
+gauge-model = { path = "../../core/gauge-model" }
+ffmpeg-next = { workspace = true, features = [
+    "codec",
+    "filter",
+    "format",
+    "software-resampling",
+    "software-scaling",
+] }
+log.workspace = true
+serde = { workspace = true, features = ["derive"] }
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true, features = ["Win32_System_Com"] }
+
+[dev-dependencies]
+gauge-lang = { path = "../../core/gauge-lang" }
+gauge-model = { path = "../../core/gauge-model" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

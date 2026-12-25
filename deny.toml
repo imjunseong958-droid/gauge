@@ -12,7 +12,7 @@ all-features = true
 # A crate with a known vulnerability fails the check wherever it is in the tree, and so
 # does one whose release was withdrawn.
 yanked = "deny"
-# An unmaintained crate, and one found unsound, fail it where a Kerf crate names the
+# An unmaintained crate, and one found unsound, fail it where a Gauge crate names the
 # crate itself. Deeper ones are another crate's to replace (GPUI's, keyring's), and
 # `cargo deny check` says nothing of them. These are cargo-deny 0.22's own defaults,
 # written out because an older cargo-deny takes "all" for the first.
@@ -20,7 +20,7 @@ unmaintained = "workspace"
 unsound = "workspace"
 
 [licenses]
-# Every license an external dependency is under today. Kerf's own unpublished
+# Every license an external dependency is under today. Gauge's own unpublished
 # workspace crates are under PolyForm-Noncommercial-1.0.0 (skipped below via
 # `[licenses.private]`), while dependencies stay on permissive licenses plus
 # MPL-2.0 (a changed file of the crate stays under it).
@@ -45,7 +45,7 @@ confidence-threshold = 0.9
 unused-allowed-license = "allow"
 
 [licenses.private]
-# Kerf's own `publish = false` workspace crates use PolyForm-Noncommercial-1.0.0.
+# Gauge's own `publish = false` workspace crates use PolyForm-Noncommercial-1.0.0.
 ignore = true
 
 [bans]

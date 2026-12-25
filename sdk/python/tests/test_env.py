@@ -1,4 +1,4 @@
-"""Tests for pure-runtime closed-loop Physical AI Env SDK (`kpy.env`) lowered from `kpy.World`."""
+"""Tests for pure-runtime closed-loop Physical AI Env SDK (`gpy.env`) lowered from `gpy.World`."""
 
 from __future__ import annotations
 
@@ -7,17 +7,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import kpy
+import gpy
 
 
 class TestEnvSdk(unittest.TestCase):
     def test_duplicate_scene_schema_removed_and_world_to_env_params(self) -> None:
         for removed in ("EnvProp", "EnvCamera", "EnvAcousticEmitter", "sim", "posterior"):
-            self.assertNotIn(removed, kpy.__all__)
+            self.assertNotIn(removed, gpy.__all__)
 
         w = (
-            kpy.World(fps=30.0, duration_s=1.0)
-            .add_rigid("box", pos=(0.4, 0.2, 0.0), mass=0.8, collider=kpy.Collider.box((0.1, 0.1, 0.1)))
+            gpy.World(fps=30.0, duration_s=1.0)
+            .add_rigid("box", pos=(0.4, 0.2, 0.0), mass=0.8, collider=gpy.Collider.box((0.1, 0.1, 0.1)))
             .add_articulation("arm", urdf="<robot name='arm'/>", pos=(0.0, 0.0, 0.0))
             .add_sensor("front", kind="camera", pos=(0.0, 0.8, 2.0), size=(64, 48), fov=50.0)
             .add_sensor("wrist_ft", kind="force_torque", mount="arm")
@@ -28,7 +28,7 @@ class TestEnvSdk(unittest.TestCase):
         )
 
         env = w.to_env(seed=7, render_aovs=True, action_mode="torque", geode="auto", glint="off")
-        self.assertIsInstance(env, kpy.KerfEnv)
+        self.assertIsInstance(env, gpy.GaugeEnv)
         params = env.build_create_params()
         self.assertEqual(params["seed"], 7)
         self.assertTrue(params["render_aovs"])
@@ -43,7 +43,7 @@ class TestEnvSdk(unittest.TestCase):
         self.assertIn("emitter alarm kind=acoustic_source", params["doc"])
 
         vec_env = w.to_vec_env(num_envs=8, seed=11, shm=True, action_mode="pd_target", geode="off", glint="auto")
-        self.assertIsInstance(vec_env, kpy.KerfVecEnv)
+        self.assertIsInstance(vec_env, gpy.GaugeVecEnv)
         vparams = vec_env.build_create_params()
         self.assertEqual(vparams["num_envs"], 8)
         self.assertEqual(vparams["seed"], 11)
@@ -52,7 +52,7 @@ class TestEnvSdk(unittest.TestCase):
         self.assertEqual(vparams["geode"], "off")
         self.assertEqual(vparams["glint"], "auto")
 
-        dr = kpy.DomainRandomization(
+        dr = gpy.DomainRandomization(
             mass_scale=(0.8, 1.2),
             friction_scale=(0.5, 1.5),
             light_azimuth_jitter_deg=30.0,
@@ -61,16 +61,16 @@ class TestEnvSdk(unittest.TestCase):
         self.assertEqual(dr_spec["mass_scale"], [0.8, 1.2])
         self.assertEqual(dr_spec["friction_scale"], [0.5, 1.5])
         self.assertEqual(dr_spec["light_azimuth_jitter_deg"], 30.0)
-        self.assertIn("env", kpy.__all__)
-        self.assertIn("direct_stl", kpy.solve.__all__)
+        self.assertIn("env", gpy.__all__)
+        self.assertIn("direct_stl", gpy.solve.__all__)
 
     def test_vec_env_geode_glint_params_worker_forwarding_and_meta_exposure(self) -> None:
         from unittest import mock
 
-        from kpy import _worker
+        from gpy import _worker
 
-        # 1. KerfVecEnv defaults match KerfEnv (`geode="auto"`, `glint="off"`).
-        default_vec = kpy.KerfVecEnv(world_doc="kerf 1\n", num_envs=2)
+        # 1. GaugeVecEnv defaults match GaugeEnv (`geode="auto"`, `glint="off"`).
+        default_vec = gpy.GaugeVecEnv(world_doc="gauge 1\n", num_envs=2)
         default_params = default_vec.build_create_params()
         self.assertEqual(default_params["geode"], "auto")
         self.assertEqual(default_params["glint"], "off")
@@ -88,7 +88,7 @@ class TestEnvSdk(unittest.TestCase):
                         "vec_id": "vec_42",
                         "dof": 3,
                         "geode": {"mode": "off", "backend": "zero_model"},
-                        "glint": {"mode": "custom", "path": "/tmp/custom_glint.kmdl"},
+                        "glint": {"mode": "custom", "path": "/tmp/custom_glint.gmdl"},
                     }
                 if method == "env.create_from_world":
                     return {
@@ -104,31 +104,31 @@ class TestEnvSdk(unittest.TestCase):
         wc = object.__new__(_worker.WorkerClient)
         wc.call = fake.call  # type: ignore[method-assign]
         wc.env_vec_create_from_world(
-            "kerf 1\n",
+            "gauge 1\n",
             num_envs=4,
             geode="off",
-            glint="/tmp/custom_glint.kmdl",
+            glint="/tmp/custom_glint.gmdl",
             shm=False,
         )
         self.assertEqual(recorded[-1][0], "env.vec_create_from_world")
         self.assertEqual(recorded[-1][1]["geode"], "off")
-        self.assertEqual(recorded[-1][1]["glint"], "/tmp/custom_glint.kmdl")
+        self.assertEqual(recorded[-1][1]["glint"], "/tmp/custom_glint.gmdl")
         self.assertEqual(recorded[-1][1]["num_envs"], 4)
 
-        # 3. Both KerfVecEnv and KerfEnv expose resolved geode_meta and glint_meta properties.
+        # 3. Both GaugeVecEnv and GaugeEnv expose resolved geode_meta and glint_meta properties.
         with mock.patch.object(_worker, "get_worker", return_value=fake):
-            with kpy.KerfVecEnv(
-                world_doc="kerf 1\n",
+            with gpy.GaugeVecEnv(
+                world_doc="gauge 1\n",
                 num_envs=4,
                 shm=False,
                 geode="off",
-                glint="/tmp/custom_glint.kmdl",
+                glint="/tmp/custom_glint.gmdl",
             ) as vec:
                 vec._ensure_session()
                 self.assertEqual(vec.geode_meta, {"mode": "off", "backend": "zero_model"})
-                self.assertEqual(vec.glint_meta, {"mode": "custom", "path": "/tmp/custom_glint.kmdl"})
+                self.assertEqual(vec.glint_meta, {"mode": "custom", "path": "/tmp/custom_glint.gmdl"})
 
-            with kpy.KerfEnv(world_doc="kerf 1\n", geode="auto", glint="off") as env:
+            with gpy.GaugeEnv(world_doc="gauge 1\n", geode="auto", glint="off") as env:
                 env._ensure_session()
                 self.assertEqual(env.geode_meta, {"mode": "auto", "backend": "geode_nano"})
                 self.assertEqual(env.glint_meta, {"mode": "off"})
@@ -147,7 +147,7 @@ class TestEnvSdk(unittest.TestCase):
         obs_offset = (64 + batch_size * dof * 8 + 63) & ~63
         total_bytes = obs_offset + batch_size * obs_stride * 8
 
-        with tempfile.TemporaryDirectory(prefix="kerf_shm_test_") as tmp_s:
+        with tempfile.TemporaryDirectory(prefix="gauge_shm_test_") as tmp_s:
             shm_path = Path(tmp_s) / "vec.shm"
             buf = bytearray(total_bytes)
             struct.pack_into(
@@ -170,7 +170,7 @@ class TestEnvSdk(unittest.TestCase):
             struct.pack_into(f"<{obs_stride}d", buf, obs_offset + obs_stride * 8, *row1)
             shm_path.write_bytes(buf)
 
-            with kpy.VecShmViews(shm_path) as views:
+            with gpy.VecShmViews(shm_path) as views:
                 self.assertEqual(views.batch_size, batch_size)
                 self.assertEqual(views.dof, dof)
                 self.assertEqual(views.obs_stride, obs_stride)

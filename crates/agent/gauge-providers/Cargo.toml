@@ -1,0 +1,25 @@
+[package]
+name = "gauge-providers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Native Rust agent session, LLM provider adapters, unified LLM config resolution, and external agent CLI backends (Claude Code, Codex)"
+
+[dependencies]
+base64.workspace = true
+encoding_rs = "0.8"
+gauge-paths = { path = "../../core/gauge-paths" }
+gauge-protocol = { path = "../../core/gauge-protocol" }
+gauge-sidecar = { path = "../../core/gauge-sidecar" }
+gauge-skills = { path = "../gauge-skills" }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+ureq = { workspace = true, features = ["json"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

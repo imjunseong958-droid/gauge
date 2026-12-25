@@ -1,0 +1,28 @@
+[package]
+name = "gauged"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Standalone Gauge runtime daemon (IPC, stdio, and git merge-driver)"
+
+[[bin]]
+name = "gauged"
+path = "src/main.rs"
+
+[dependencies]
+gauge-collab = { path = "../../crates/core/gauge-collab" }
+gauge-runtime = { path = "../../crates/agent/gauge-runtime" }
+gauge-sidecar = { path = "../../crates/core/gauge-sidecar" }
+serde_json.workspace = true
+
+[dev-dependencies]
+gauge-engine = { path = "../../crates/engine/gauge-engine", default-features = false }
+gauge-lang = { path = "../../crates/core/gauge-lang" }
+gauge-model = { path = "../../crates/core/gauge-model" }
+gauge-protocol = { path = "../../crates/core/gauge-protocol" }
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

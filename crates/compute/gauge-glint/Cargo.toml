@@ -1,0 +1,22 @@
+[package]
+name = "gauge-glint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "First-party GLINT 0003+ observation-nullspace optical residual oracle (.gmdl v2 + Zero-Copy WGPU/CPU) implementing gauge-gpu::optical::OpticalResidualOracle"
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+gauge-gpu = { path = "../gauge-gpu" }
+gauge-gmdl = { path = "../../core/gauge-gmdl" }
+gauge-paths = { path = "../../core/gauge-paths" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+wgpu = { workspace = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

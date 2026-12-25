@@ -1,0 +1,14 @@
+[package]
+name = "gauge-scopes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Video scopes as numbers, for grading by measuring"
+
+[dependencies]
+gauge-color = { path = "../../core/gauge-color" }
+serde = { workspace = true, features = ["derive", "rc"] }
+
+[lints]
+workspace = true

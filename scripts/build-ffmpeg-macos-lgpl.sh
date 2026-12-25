@@ -13,7 +13,7 @@ set -euo pipefail
 prefix="$1"
 commit="${FFMPEG_COMMIT:-2a571b606854520cf89804d8030c8b328e621689}"
 script_hash="$(shasum -a 256 "$0" | awk '{print $1}')"
-marker="$prefix/.kerf-ffmpeg-lgpl-stamp"
+marker="$prefix/.gauge-ffmpeg-lgpl-stamp"
 want_stamp="$commit:$script_hash:$(uname -m):$prefix"
 
 if [ -x "$prefix/bin/ffmpeg" ] && [ -f "$marker" ] && [ "$(cat "$marker")" = "$want_stamp" ]; then

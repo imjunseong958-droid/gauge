@@ -1,6 +1,6 @@
 ---
 name: model-shot
-description: Block a shot in Kerf and have a video model film it, from a guide sequence and the steps that draw and film it to the takes a making leaves.
+description: Block a shot in Gauge and have a video model film it, from a guide sequence and the steps that draw and film it to the takes a making leaves.
 ---
 
 # A shot a model films
@@ -27,7 +27,7 @@ description: Block a shot in Kerf and have a video model film it, from a guide s
   on top.
 - A thing seen from more than one side is a `gen=mesh@1`: 5 procedural mesh seeds
   `kind=box|grid|sphere|tube|line`, inline procedural `geo` DAG, or `file`
-  (`.glb`/`.gltf`/`.usda`/`.kvdb`), with `width`, `height`, `length` in frame
+  (`.glb`/`.gltf`/`.usda`/`.gvdb`), with `width`, `height`, `length` in frame
   heights and `color`. Its middle sits at `x`, `y`, `z`; several under a
   `gen=null@1` `parent=` move as one. Unlit without lights. With `file=` it is
   `height` tall, a color per part; replacing it asks for the shot again.

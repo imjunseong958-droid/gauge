@@ -1,0 +1,22 @@
+[package]
+name = "gauge-interchange"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Project and film-pipeline interchange for Gauge: OpenTimelineIO, Final Cut Pro XML, OpenUSD (.usda), and OpenEXR (.exr)"
+
+[dependencies]
+gauge-color = { path = "../gauge-color" }
+gauge-geom = { path = "../gauge-geom" }
+gauge-model = { path = "../gauge-model" }
+roxmltree = "0.21"
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+gauge-lang = { path = "../gauge-lang" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

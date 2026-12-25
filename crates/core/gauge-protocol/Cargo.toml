@@ -1,0 +1,21 @@
+[package]
+name = "gauge-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "What gauged and its clients say to each other: requests, answers, states, and the names in them"
+
+[dependencies]
+# A keyframe's interp is the model's own, so a client eases it as gauged does.
+gauge-model = { path = "../gauge-model" }
+gauge-paths = { path = "../gauge-paths" }
+serde = { workspace = true, features = ["derive"] }
+# Times and positions cross as JSON numbers, and read back as they were written.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "gauge-gpu-cl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Gauge's GPU kernels on OpenCL, for an accelerator that computes and has no graphics queue: a device for wgpu whose kernels are the same WGSL, written out as OpenCL C"
+
+[dependencies]
+hex.workspace = true
+gauge-paths = { path = "../../core/gauge-paths" }
+naga = { version = "31", default-features = false, features = ["wgsl-in"] }
+# Its default loads the system's OpenCL library when first asked, so nothing links to it and a
+# machine without one builds and runs as before.
+opencl3 = "0.12"
+sha2.workspace = true
+wgpu = { workspace = true, features = ["wgsl", "custom"] }
+
+[lints]
+workspace = true

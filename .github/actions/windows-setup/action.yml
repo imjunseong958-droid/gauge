@@ -3,7 +3,7 @@ description: What every Windows job builds against, the pinned FFmpeg and LLVM/l
 runs:
   using: composite
   steps:
-    # kerf-runtime reaches libav through kerf-engine and kerf-compose
+    # gauge-runtime reaches libav through gauge-engine and gauge-compose
     # (ffmpeg-sys-next), which needs FFmpeg's headers and import libraries
     # and libclang for bindgen. The runner has LLVM but no FFmpeg, so take
     # a pinned shared build; its DLLs go on PATH for the tests. The build the

@@ -1,0 +1,46 @@
+[package]
+name = "gauge-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Project-scoped agent tool implementations and harness (look, edit, render, make, run, presets, docs)"
+
+[dependencies]
+base64.workspace = true
+hex.workspace = true
+image = { workspace = true, features = ["jpeg"] }
+gauge-color = { path = "../../core/gauge-color" }
+gauge-compose = { path = "../../engine/gauge-compose" }
+gauge-engine = { path = "../../engine/gauge-engine", default-features = false }
+# What reaches the person's models: the providers of their generation.json.
+gauge-generate = { path = "../gauge-generate" }
+gauge-geom = { path = "../../core/gauge-geom" }
+# The timeline files `render` hands another editor.
+gauge-interchange = { path = "../../core/gauge-interchange" }
+gauge-kernel = { path = "../../compute/gauge-kernel" }
+gauge-lang = { path = "../../core/gauge-lang" }
+gauge-model = { path = "../../core/gauge-model" }
+gauge-paths = { path = "../../core/gauge-paths" }
+gauge-protocol = { path = "../../core/gauge-protocol" }
+gauge-providers = { path = "../gauge-providers" }
+gauge-qc = { path = "../gauge-qc" }
+gauge-runtime = { path = "../gauge-runtime" }
+gauge-scopes = { path = "../../compute/gauge-scopes" }
+# A shot's graph, as the editor shows and sets it.
+gauge-shots = { path = "../gauge-shots" }
+gauge-sim = { path = "../../compute/gauge-sim" }
+gauge-skills = { path = "../gauge-skills" }
+gauge-text = { path = "../../core/gauge-text" }
+gauge-track = { path = "../../compute/gauge-track" }
+log.workspace = true
+schemars.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

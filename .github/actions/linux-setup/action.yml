@@ -59,10 +59,10 @@ runs:
       with:
         path: ${{ runner.temp }}/apt-archives
         key: ${{ steps.apt.outputs.key }}
-    # Ubuntu ships FFmpeg 8; Kerf builds against 9, as on macOS and
+    # Ubuntu ships FFmpeg 8; Gauge builds against 9, as on macOS and
     # Windows, so all three test the same FFmpeg. Take a pinned FFmpeg 9.0
     # shared build with libx264; BtbN keeps its month-end builds for about
-    # two years. Tests, kerfd, and the editor load its libraries through
+    # two years. Tests, gauged, and the editor load its libraries through
     # LD_LIBRARY_PATH.
     # GitHub's release downloads have answered 504 for an hour at a time
     # (2026-11-09), so the pinned archive is kept in the Actions cache and

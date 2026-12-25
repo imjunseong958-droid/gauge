@@ -1,0 +1,20 @@
+[package]
+name = "gauge-geom"
+description = "Gauge's geometry: vectors, rectangles, affine maps of the plane and of space, perspective (homogeneous 3×3) maps with their bounds, and small dense linear solvers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true, features = ["derive", "rc"] }
+# For `glb::json`, which the glTF readers of `gauge-compose` and `gauge-solve` share: its fields
+# read leniently through a JSON value. It is already in the build of every crate that reads a
+# `.glb`, and it builds beside `serde_derive`, which this crate waits on anyway.
+serde_json.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

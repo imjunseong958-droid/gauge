@@ -1,0 +1,12 @@
+name = "gauge_proofs"
+version = "0.1.0"
+defaultTargets = ["GaugeProofs"]
+testDriver = "audit"
+
+[[lean_lib]]
+name = "GaugeProofs"
+
+[[lean_exe]]
+name = "audit"
+root = "Audit"
+supportInterpreter = true

@@ -1,0 +1,38 @@
+[package]
+name = "gauge-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Gauge render pipeline: section caching, still/pass rendering, the mixed sound, and FFmpeg encode orchestration"
+
+[dependencies]
+gauge-audio = { path = "../../compute/gauge-audio" }
+gauge-color = { path = "../../core/gauge-color" }
+gauge-compose = { path = "../gauge-compose" }
+gauge-generate-api = { path = "../../core/gauge-generate-api" }
+gauge-geom = { path = "../../core/gauge-geom" }
+gauge-interchange = { path = "../../core/gauge-interchange" }
+gauge-lang = { path = "../../core/gauge-lang" }
+gauge-media = { path = "../gauge-media" }
+gauge-model = { path = "../../core/gauge-model" }
+gauge-paths = { path = "../../core/gauge-paths" }
+gauge-protocol = { path = "../../core/gauge-protocol" }
+gauge-sidecar = { path = "../../core/gauge-sidecar" }
+gauge-text = { path = "../../core/gauge-text" }
+gauge-track = { path = "../../compute/gauge-track" }
+hex.workspace = true
+image = { workspace = true, features = ["png"] }
+log.workspace = true
+rayon.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+# A packed file a model answered is read back as footage, as a media of it is.
+gauge-decode = { path = "../gauge-decode" }
+
+[lints]
+workspace = true

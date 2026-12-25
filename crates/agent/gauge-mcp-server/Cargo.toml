@@ -1,0 +1,43 @@
+[package]
+name = "gauge-mcp-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Thin MCP stdio JSON-RPC server library and inbound MCP client bridge over gauge-tools"
+
+[lib]
+name = "gauge_mcp"
+path = "src/lib.rs"
+
+[dependencies]
+gauge-lang = { path = "../../core/gauge-lang" }
+gauge-paths = { path = "../../core/gauge-paths" }
+gauge-providers = { path = "../gauge-providers" }
+gauge-qc = { path = "../gauge-qc" }
+gauge-runtime = { path = "../gauge-runtime" }
+gauge-sidecar = { path = "../../core/gauge-sidecar" }
+gauge-skills = { path = "../gauge-skills" }
+gauge-tools = { path = "../gauge-tools" }
+libc.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+ureq = { workspace = true, features = ["json", "platform-verifier"] }
+
+[dev-dependencies]
+base64.workspace = true
+hex.workspace = true
+gauge-compose = { path = "../../engine/gauge-compose" }
+gauge-engine = { path = "../../engine/gauge-engine", default-features = false }
+gauge-generate = { path = "../gauge-generate" }
+gauge-geom = { path = "../../core/gauge-geom" }
+gauge-model = { path = "../../core/gauge-model" }
+gauge-protocol = { path = "../../core/gauge-protocol" }
+gauge-shots = { path = "../gauge-shots" }
+gauge-text = { path = "../../core/gauge-text" }
+gauge-track = { path = "../../compute/gauge-track" }
+sha2.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

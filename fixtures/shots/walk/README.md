@@ -13,16 +13,16 @@ mkdir -p footage
 ffmpeg -ss 11 -i chimera.mp4 -vf "fps=16,scale=854:480:flags=area,crop=832:480,format=yuv420p" -frames:v 81 -an -c:v libx264 -crf 14 footage/walk.mp4
 ```
 
-With four models set up in `~/.kerf/generation.json`, `matte`, `shown`, `into` and
+With four models set up in `~/.gauge/generation.json`, `matte`, `shown`, `into` and
 `plate`:
 
 ```bash
-kerf load --yes
-kerf make man --yes
-kerf make layers --yes
+gauge load --yes
+gauge make man --yes
+gauge make layers --yes
 ```
 
-How each media is made is in `project.kerf` itself, as the steps under its
+How each media is made is in `project.gauge` itself, as the steps under its
 line, each making one thing of the footage. A file is named from the
 project's folder, and a later step reads what an earlier one made by its name
 in braces:
@@ -41,11 +41,11 @@ media gone path="shots/gone.mp4" rate=16 dur=81f video=832x480
   hillside that were behind him, by the model made for that. `reach` takes
   his shadow with him, which the model takes out and his matte does not
   cover.
-- `layers`: sequence `s1` as Kerf draws it, and no model: the footage, a
+- `layers`: sequence `s1` as Gauge draws it, and no model: the footage, a
   title over it, and the footage again over that, luminance-keyed via
   `kernel.fx@1 stdlib="matte.luma"`. The title stands behind the keyed
   foreground.
-- `moved`: sequence `s2` as Kerf draws it, and no model: `gone` on the
+- `moved`: sequence `s2` as Gauge draws it, and no model: `gone` on the
   lowest track, and over it the foreground keyed via `matte.luma`, further
   along the path and half as large again, with the path whole where he was.
 

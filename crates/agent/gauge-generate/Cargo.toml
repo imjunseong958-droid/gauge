@@ -1,0 +1,25 @@
+[package]
+name = "gauge-generate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Where Gauge asks a model for a file: local command providers and embedded model settings in ~/.gauge/generation.json"
+
+[dependencies]
+gauge-generate-api = { path = "../../core/gauge-generate-api" }
+gauge-model = { path = "../../core/gauge-model" }
+gauge-paths = { path = "../../core/gauge-paths" }
+gauge-sidecar = { path = "../../core/gauge-sidecar" }
+log.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+gauge-generate-api = { path = "../../core/gauge-generate-api" }
+gauge-engine = { path = "../../engine/gauge-engine", default-features = false }
+gauge-lang = { path = "../../core/gauge-lang" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

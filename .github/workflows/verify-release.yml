@@ -3,15 +3,17 @@ name: Verify release
 # A published release as someone downloads it: its Windows zip and installer, its macOS
 # app and its Linux tar.xz and .deb, fetched from the release onto fresh runners with no
 # FFmpeg (on macOS, Homebrew moved out of reach), unpacked and run by
-# check-kerf-windows.ps1, check-kerf-macos.sh and check-kerf-linux.sh, the checks the
+# check-gauge-windows.ps1, check-gauge-macos.sh and check-gauge-linux.sh, the checks the
 # Package workflow runs on what it packs; the Linux one in a Debian container too, and the
-# .deb installed by apt in bare Ubuntu and Debian containers (check-kerf-linux-deb.sh).
+# .deb installed by apt in bare Ubuntu and Debian containers (check-gauge-linux-deb.sh).
 # Also that each package has its sha256 and its complete source beside it.
 #
 # package.yml runs it on the release it has just published. By hand (Actions >
 # Verify release > Run workflow) it checks the tag given, or the newest release; a
 # pull request that changes it checks the newest release. The checks look for
-# kerf-editor, so the tag has to be v0.1.5 or later.
+# gauge-editor, so the tag has to be v0.1.5 or later.
+# Desktop GUI release verification moved to `imjunseong958-droid/grain`;
+# keep manual/reusable triggers only so PRs do not test legacy pre-split Industrial-Kerf releases.
 on:
   workflow_dispatch:
     inputs:
@@ -24,16 +26,6 @@ on:
       tag:
         type: string
         required: true
-  pull_request:
-    paths:
-      - ".github/workflows/verify-release.yml"
-      - "scripts/check-kerf-windows.ps1"
-      - "scripts/check-kerf-windows-installer.ps1"
-      - "scripts/kerf-windows-icon.ps1"
-      - "scripts/check-kerf-macos.sh"
-      - "scripts/check-kerf-linux.sh"
-      - "scripts/check-kerf-linux-deb.sh"
-      - "scripts/kerf-linux-desktop.sh"
 
 permissions:
   contents: read
@@ -67,7 +59,7 @@ jobs:
           cat assets.txt
           missing=""
           for platform in windows-x64 macos-arm64; do
-            package="$(grep -E "^Industrial-Kerf-.*-$platform\.zip$" assets.txt || true)"
+            package="$(grep -E "^(GAUGE|Industrial-Kerf)-.*-$platform\.zip$" assets.txt || true)"
             if [ -z "$package" ]; then
               missing+="no $platform zip"$'\n'
               continue
@@ -161,13 +153,13 @@ jobs:
           }
       - name: Run the package
         shell: pwsh
-        run: scripts/check-kerf-windows.ps1 -Package $env:PACKAGE
-      # Installed for this user, a Start menu entry, kerf:// links followed, and uninstalled.
+        run: scripts/check-gauge-windows.ps1 -Package $env:PACKAGE
+      # Installed for this user, a Start menu entry, gauge:// links followed, and uninstalled.
       - name: Install, follow a link and uninstall
         shell: pwsh
         run: |
           if (-not $env:SETUP) { Write-Host "$env:TAG has no installer"; exit 0 }
-          scripts/check-kerf-windows-installer.ps1 -Installer $env:SETUP
+          scripts/check-gauge-windows-installer.ps1 -Installer $env:SETUP
       # The check fails a package that leans on this machine: without its own copy of
       # the Visual C++ runtime the Rust programs link (vcruntime140.dll), the editor
       # still starts here, on System32's.
@@ -178,7 +170,7 @@ jobs:
           Copy-Item $env:PACKAGE $broken -Recurse
           Remove-Item (Join-Path $broken 'vcruntime140.dll')
           $failed = $false
-          try { & ./scripts/check-kerf-windows.ps1 -Package $broken } catch { $failed = $true; Write-Host "Failed, as it should: $_" }
+          try { & ./scripts/check-gauge-windows.ps1 -Package $broken } catch { $failed = $true; Write-Host "Failed, as it should: $_" }
           if (-not $failed) { throw 'The check passed a package without vcruntime140.dll' }
 
   macos:
@@ -205,7 +197,7 @@ jobs:
           (cd "$folder" && shasum -a 256 -c ./*-macos-arm64.zip.sha256)
           # As Finder's Archive Utility unpacks it.
           ditto -x -k "$folder"/*-macos-arm64.zip "$RUNNER_TEMP/unpacked"
-          app="$RUNNER_TEMP/unpacked/Industrial Kerf.app"
+          app="$RUNNER_TEMP/unpacked/GAUGE.app"
           codesign --verify --deep --strict "$app"
           echo "APP=$app" >> "$GITHUB_ENV"
       - name: Move Homebrew out of reach
@@ -214,7 +206,7 @@ jobs:
           # Homebrew, and what an Intel Mac's /usr/local would hold; restored at the end.
           for dir in /opt/homebrew /usr/local/Homebrew /usr/local/Cellar /usr/local/opt /usr/local/lib /usr/local/Frameworks; do
             if [ -e "$dir" ]; then
-              sudo mv "$dir" "$dir.hidden-by-kerf"
+              sudo mv "$dir" "$dir.hidden-by-gauge"
               echo "Moved $dir away"
             fi
           done
@@ -223,15 +215,15 @@ jobs:
             exit 1
           fi
       - name: Run the app
-        run: scripts/check-kerf-macos.sh "$APP"
+        run: scripts/check-gauge-macos.sh "$APP"
       # The check fails an app that is missing a library it loads.
       - name: The check fails an app missing a library
         run: |
-          broken="$RUNNER_TEMP/broken/Industrial Kerf.app"
+          broken="$RUNNER_TEMP/broken/GAUGE.app"
           mkdir -p "$(dirname "$broken")"
           ditto "$APP" "$broken"
           rm "$broken"/Contents/Frameworks/libavutil.*.dylib
-          if scripts/check-kerf-macos.sh "$broken"; then
+          if scripts/check-gauge-macos.sh "$broken"; then
             echo "The check passed an app without libavutil" >&2
             exit 1
           fi
@@ -239,8 +231,8 @@ jobs:
       - name: Put Homebrew back
         if: always()
         run: |
-          for hidden in /opt/homebrew.hidden-by-kerf /usr/local/*.hidden-by-kerf; do
-            if [ -e "$hidden" ]; then sudo mv "$hidden" "${hidden%.hidden-by-kerf}"; fi
+          for hidden in /opt/homebrew.hidden-by-gauge /usr/local/*.hidden-by-gauge; do
+            if [ -e "$hidden" ]; then sudo mv "$hidden" "${hidden%.hidden-by-gauge}"; fi
           done
 
   linux:
@@ -302,7 +294,7 @@ jobs:
           if command -v ffmpeg; then
             echo "On this runner's PATH, and not on the check's: $(command -v ffmpeg)"
           fi
-          scripts/check-kerf-linux.sh "$PACKAGE"
+          scripts/check-gauge-linux.sh "$PACKAGE"
       # On another distribution, with only what system-libraries.txt asks of the system.
       - name: Run the package on Debian
         if: env.PACKAGE != ''
@@ -313,9 +305,9 @@ jobs:
             apt-get install -y -q --no-install-recommends xvfb xauth binutils \
               libxkbcommon0 libxkbcommon-x11-0 libxcb1 libwayland-client0 libvulkan1 mesa-vulkan-drivers \
               libfontconfig1 libfreetype6 libasound2t64 libstdc++6 libx11-6 libx11-xcb1 > /dev/null
-            /scripts/check-kerf-linux.sh /package'
+            /scripts/check-gauge-linux.sh /package'
       # The .deb as apt installs it where nothing of a desktop is yet: its Depends bring
-      # all it needs, it runs, takes a kerf:// link, and is removed with nothing left.
+      # all it needs, it runs, takes a gauge:// link, and is removed with nothing left.
       - name: Install the .deb on Ubuntu and Debian, follow a link and remove it
         if: env.PACKAGE != ''
         run: |
@@ -325,8 +317,8 @@ jobs:
           fi
           for image in ubuntu:24.04 debian:trixie; do
             echo "::group::$image"
-            docker run --rm -v "$GITHUB_WORKSPACE/scripts:/scripts:ro" -v "$DEB:/industrial-kerf.deb:ro" "$image" \
-              /scripts/check-kerf-linux-deb.sh /industrial-kerf.deb
+            docker run --rm -v "$GITHUB_WORKSPACE/scripts:/scripts:ro" -v "$DEB:/gauge.deb:ro" "$image" \
+              /scripts/check-gauge-linux-deb.sh /gauge.deb
             echo "::endgroup::"
           done
       # The .rpm as dnf installs it, likewise.
@@ -337,15 +329,15 @@ jobs:
             echo "$TAG has no .rpm"
             exit 0
           fi
-          docker run --rm -v "$GITHUB_WORKSPACE/scripts:/scripts:ro" -v "$RPM:/industrial-kerf.rpm:ro" fedora:latest \
-            /scripts/check-kerf-linux-rpm.sh /industrial-kerf.rpm
+          docker run --rm -v "$GITHUB_WORKSPACE/scripts:/scripts:ro" -v "$RPM:/gauge.rpm:ro" fedora:latest \
+            /scripts/check-gauge-linux-rpm.sh /gauge.rpm
       - name: The check fails a package missing a library
         if: env.PACKAGE != ''
         run: |
           broken="$RUNNER_TEMP/broken"
           cp -a "$PACKAGE" "$broken"
           rm "$broken"/lib/libavutil.so.*
-          if scripts/check-kerf-linux.sh "$broken"; then
+          if scripts/check-gauge-linux.sh "$broken"; then
             echo "The check passed a package without libavutil" >&2
             exit 1
           fi

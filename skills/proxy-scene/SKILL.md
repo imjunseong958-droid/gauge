@@ -14,11 +14,11 @@ One loop: measure the reference, author a 3D scene, render its passes, compare t
 - Inspect it (`observe` `frame` with `media`, `sheet`, `facts`); the `media` index has its scene cuts.
 - Camera: `solve` `trackCamera: {}` (GRIC `gen=camera@1` keys per shot; `backgroundOnly: true`). Give `fov` when the lens is known.
 - Horizon: `solve` `proxy: {"horizon": true}` (`v`, `tiltDeg`, no roll, `suggestedGroundY`) reads the program frame: measure before the scene covers the footage.
-- Subjects: a matte (white on black) from `autoBlock`'s `matteOut` or a segmentation step (`footage-parts`); motion layers from `kerf world segment`.
+- Subjects: a matte (white on black) from `autoBlock`'s `matteOut` or a segmentation step (`footage-parts`); motion layers from `gauge world segment`.
 
 ## 2. Author the scene
 
-- `gen=mesh@1` seeds (`kind=box|grid|sphere|tube|line`), inline `geo` DAG (`kpy.Geo.to_json()`), or `.glb`/`.usda`/`.kvdb` `file`, with `gen=camera@1` and `gen=light@1`.
+- `gen=mesh@1` seeds (`kind=box|grid|sphere|tube|line`), inline `geo` DAG (`gpy.Geo.to_json()`), or `.glb`/`.usda`/`.gvdb` `file`, with `gen=camera@1` and `gen=light@1`.
 - **One-shot `autoBlock`**: `solve` `proxy: {"autoBlock": {"kind": "box"|"grid"|"sphere"|"tube"|"line", "clip": "<id>", "box": [x0,y0,x1,y1], "matteOut": "guides/matte.mp4", "trustOut": "guides/trust.mp4", "addRoom": true}}` (optional `inside`/`outside`) fits that seed as a `patch`; stage `casArtifacts` via `tx` `attachments`.
 - By hand: `proxy: {"lift": {"clip": "<id>", "points": [...], "groundY": 0.55}}`.
 - Models of your own: `Scene3D`/`Material` via `script`, in a `World` with lights and the tracked camera (`WorldCamera.from_track_camera`), staged with `stage_proposal()` (`help: "python"`).
@@ -43,11 +43,11 @@ Accept each layer before the next (whole-frame overlap hides local errors):
 ## 5. Generate the pixels and pass L5 stability QC
 
 - Complementary appearance frames: `solve` (`proxy: {"refs": 4, "media": "<src>"}`) returns Frame-0-anchored `recipeArgs`.
-- Multi-pass conditioning: offline Posterior v2 `.kpb2` packets (`kerf posterior pack` / `Project.pack_kpb2()`; `produce` `op: "export_kpb2"` `kpb2: {"out": "assets/passes.kpb2", "footage": "clean"}`) and embedded in-process `GLINT` optical residual inference (`--glint auto|off|<path.kmdl>`). `footage` is what is behind the meshes (`"behind"`), that with what moves taken out (`"clean"`), or a media's id; `trust` a media of how far each pixel of it is kept (`solve` `proxy.trustOut`). Other model inputs are in `more` (`observe` `state` `include: ["models"]`).
+- Multi-pass conditioning: offline Posterior v2 `.gpb2` packets (`gauge posterior pack` / `Project.pack_gpb2()`; `produce` `op: "export_gpb2"` `gpb2: {"out": "assets/passes.gpb2", "footage": "clean"}`) and embedded in-process `GLINT` optical residual inference (`--glint auto|off|<path.gmdl>`). `footage` is what is behind the meshes (`"behind"`), that with what moves taken out (`"clean"`), or a media's id; `trust` a media of how far each pixel of it is kept (`solve` `proxy.trustOut`). Other model inputs are in `more` (`observe` `state` `include: ["models"]`).
 - Fast lookdev preview (`auto`): `produce` `op: "preview"` `preview: {"prompt": "...", "still": true, "at": "0f", "bgPreserve": true}` (a short clip with `"still": false`; more flags in `help: "steps"`) runs before a full `produce` `make`.
 - Wire steps:
-  1. `step <shot> add render <proxy-seq> {clay.mp4} size=<W>x<H> rate=<R> pass=clay`, or with `{passes.kpb2}` and no `pass=` to pack every pass in the making. A step is `render`, `generate`, or `join`: `produce`'s `kpb2` is a tool argument, not a step.
-  2. `step <shot> add generate model=<renderer> prompt="<appearance + edited action>" guide={clay.mp4} first=<src>@0f ref=<src>@<f1>f ... [bg_preserve=true] [auto_lighting=true] seconds=<S> seed=<N>` (`guide={passes.kpb2}` for step 1's packets, `guide=assets/passes.kpb2` for ones `produce` wrote).
+  1. `step <shot> add render <proxy-seq> {clay.mp4} size=<W>x<H> rate=<R> pass=clay`, or with `{passes.gpb2}` and no `pass=` to pack every pass in the making. A step is `render`, `generate`, or `join`: `produce`'s `gpb2` is a tool argument, not a step.
+  2. `step <shot> add generate model=<renderer> prompt="<appearance + edited action>" guide={clay.mp4} first=<src>@0f ref=<src>@<f1>f ... [bg_preserve=true] [auto_lighting=true] seconds=<S> seed=<N>` (`guide={passes.gpb2}` for step 1's packets, `guide=assets/passes.gpb2` for ones `produce` wrote).
 - **L5 finish & temporal stability gate**:
   - For CG/3D inserts over real footage, pair `solve(matchGrade=...)` (color/tone) with `solve(matchSensor=...)` (PSF blur + Poisson–Gaussian grain) so CG matches the camera sensor.
   - After accepting `produce` `make`, inspect the take (`media` + `sheet`, `follows`/`placed`, and `observe(op="measure", flicker=true)` over the shot range). If `verdict` flags flicker, shimmer or glitches, tighten `color_lock` or re-roll the seed before delivering.

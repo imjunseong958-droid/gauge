@@ -1,0 +1,20 @@
+[package]
+name = "gauge-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Exact-time editing kernel for Gauge: model, catalog, validation, and NLE operations"
+
+[dependencies]
+gauge-color = { path = "../gauge-color" }
+# A cage handle's turn blends as the renderer turns it: one quaternion, one Euler order.
+gauge-geom = { path = "../gauge-geom" }
+gauge-spacetime = { path = "../gauge-spacetime" }
+sha2.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

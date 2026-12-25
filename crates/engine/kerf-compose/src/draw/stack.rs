@@ -202,7 +202,7 @@ impl Drawing {
             let mut cache = env_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.sample_frame(world_at)?
+            cache.sample_frame_for_plan(plan, at, world_at)?
         };
         let cam = three_d::physics::env_cache::resolve_env_camera(
             plan,

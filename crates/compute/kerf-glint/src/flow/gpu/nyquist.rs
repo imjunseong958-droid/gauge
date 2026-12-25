@@ -88,7 +88,7 @@ pub(crate) fn build_obs_weights_gpu(
             ctx,
             (u_state, ctx.dummy, ctx.dummy),
             &l_lin,
-            (fc.hw as u32, 0, 6),
+            (fc.hw as u32, 0, 9),
             (0.0, 0.0, 0.0),
         );
         if fc.has_sub_nyquist {
@@ -880,7 +880,7 @@ pub(crate) fn dispatch_adelic_guard_and_decode(
                 ctx,
                 (x_final, ctx.dummy, ctx.dummy),
                 &l_out,
-                (fc.hw as u32, 0, 6),
+                (fc.hw as u32, 0, 10),
                 (0.0, 0.0, 0.0),
             );
             dispatch_ewa(

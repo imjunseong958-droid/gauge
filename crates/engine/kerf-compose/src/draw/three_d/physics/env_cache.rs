@@ -366,6 +366,138 @@ impl SimEnvTimelineCache {
         self.env_at_tick(tick)
     }
 
+    /// Snapshot unified geometry soup for `plan` at `world_at`, automatically hiding proxy boxes
+    /// for props already rendered as active 3D mesh clips at observer time `obs_at`.
+    pub(in crate::draw) fn sample_frame_for_plan(
+        &mut self,
+        plan: &SequencePlan,
+        obs_at: Time,
+        world_at: Time,
+    ) -> Option<SimEnvFrameSample> {
+        let active_mesh_ids: std::collections::HashSet<&str> = plan
+            .tracks
+            .iter()
+            .filter(|t| t.shows)
+            .flat_map(|t| t.shown.iter())
+            .filter(|s| {
+                s.shows(obs_at)
+                    && s.plan.three_d
+                    && matches!(s.plan.source, crate::draw::Source::Mesh)
+            })
+            .map(|s| s.plan.clip.id.as_str())
+            .collect();
+        self.sample_frame_excluding(world_at, &active_mesh_ids)
+    }
+
+    /// Snapshot unified geometry soup, fluid/MPM sparse volumes, lighting, and default metric camera
+    /// at sequence time `at`, excluding proxy primitive triangles for props already rendered as
+    /// active 3D mesh clips (`hidden_prop_names`).
+    pub(in crate::draw) fn sample_frame_excluding(
+        &mut self,
+        at: Time,
+        hidden_prop_names: &std::collections::HashSet<&str>,
+    ) -> Option<SimEnvFrameSample> {
+        let mut sample = self.sample_frame(at)?;
+        if hidden_prop_names.is_empty() {
+            return Some(sample);
+        }
+        let hidden_eids: std::collections::HashSet<u32> = self
+            .spec
+            .props
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| hidden_prop_names.contains(p.name.as_str()))
+            .map(|(pi, p)| {
+                if p.entity_id != 0 {
+                    p.entity_id
+                } else {
+                    1000 + pi as u32
+                }
+            })
+            .collect();
+        if hidden_eids.is_empty() {
+            return Some(sample);
+        }
+        let mut keep_tris = Vec::with_capacity(sample.soup.triangles.len());
+        let mut keep_normals = Vec::with_capacity(sample.soup.tri_normals.len());
+        let mut keep_colors = Vec::with_capacity(sample.soup.tri_colors.len());
+        let mut keep_eids = Vec::with_capacity(sample.soup.tri_entity_ids.len());
+        let mut keep_mats = Vec::with_capacity(sample.soup.tri_materials.len());
+        let mut keep_surf = Vec::with_capacity(sample.soup.tri_surface_materials.len());
+        for ti in 0..sample.soup.triangles.len() {
+            let eid = sample.soup.tri_entity_ids.get(ti).copied().unwrap_or(0);
+            if hidden_eids.contains(&eid) {
+                continue;
+            }
+            keep_tris.push(sample.soup.triangles[ti]);
+            if let Some(&n) = sample.soup.tri_normals.get(ti) {
+                keep_normals.push(n);
+            }
+            if let Some(&c) = sample.soup.tri_colors.get(ti) {
+                keep_colors.push(c);
+            }
+            keep_eids.push(eid);
+            if let Some(&m) = sample.soup.tri_materials.get(ti) {
+                keep_mats.push(m);
+            }
+            if let Some(&sm) = sample.soup.tri_surface_materials.get(ti) {
+                keep_surf.push(sm);
+            }
+        }
+        sample.soup.triangles = keep_tris;
+        sample.soup.tri_normals = keep_normals;
+        sample.soup.tri_colors = keep_colors;
+        sample.soup.tri_entity_ids = keep_eids;
+        sample.soup.tri_materials = keep_mats;
+        sample.soup.tri_surface_materials = keep_surf;
+        Some(sample)
+    }
+
+    /// Sample simulated rigid-body poses and twists for all props in compositor Y-Down
+    /// frame-height coordinates so 3D mesh clips mirrored via `set_collider("dynamic")` move in
+    /// lockstep with `SimEnv`.
+    pub(in crate::draw) fn sample_clip_poses_warped(
+        &mut self,
+        obs_at: Time,
+        warp: Option<&TimeWarp>,
+        metres_per_frame_height: f64,
+    ) -> std::collections::HashMap<kerf_model::Id, (Se3, kerf_geom::lie::Twist)> {
+        let world_at = warp.map_or(obs_at, |w| w.eval(obs_at).max(Time::ZERO));
+        let rate = warp.map_or(1.0, |w| w.rate_at(obs_at));
+        let Some(env) = self.env_at(world_at) else {
+            return std::collections::HashMap::new();
+        };
+        let inv_m = if metres_per_frame_height.is_finite() && metres_per_frame_height > 0.0 {
+            1.0 / metres_per_frame_height
+        } else {
+            1.0
+        };
+        let mut out = std::collections::HashMap::with_capacity(env.spec.props.len());
+        for (pi, p) in env.spec.props.iter().enumerate() {
+            let Some(body) = env.props.get(pi) else {
+                continue;
+            };
+            let pose =
+                kerf_geom::space::metric_to_legacy_world_se3(body.pose, metres_per_frame_height);
+            let twist = kerf_geom::lie::Twist {
+                v: [
+                    body.twist.v[0] * inv_m * rate,
+                    -body.twist.v[1] * inv_m * rate,
+                    -body.twist.v[2] * inv_m * rate,
+                ],
+                omega: [
+                    body.twist.omega[0] * rate,
+                    -body.twist.omega[1] * rate,
+                    -body.twist.omega[2] * rate,
+                ],
+            };
+            if let Ok(id) = kerf_model::Id::new(p.name.as_str()) {
+                out.insert(id, (pose, twist));
+            }
+        }
+        out
+    }
+
     /// Snapshot unified geometry soup, fluid/MPM sparse volumes, lighting, and default metric camera
     /// at sequence time `at`.
     pub(in crate::draw) fn sample_frame(&mut self, at: Time) -> Option<SimEnvFrameSample> {

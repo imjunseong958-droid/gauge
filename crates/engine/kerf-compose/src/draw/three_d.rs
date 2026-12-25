@@ -749,7 +749,7 @@ impl Scene {
         };
         let cam_rig = camera.and_then(rigged);
         let physics::PhysicsSample {
-            rigid: simulated,
+            rigid: mut simulated,
             surfaces: simulated_surfaces,
         } = sequence
             .physics
@@ -761,6 +761,16 @@ impl Scene {
                     .map(|mut w| w.sample_warped(at, sequence.warp.as_ref()))
             })
             .unwrap_or_default();
+        if simulated.is_empty()
+            && let Some(env_arc) = sequence.env_cache.as_ref()
+            && let Ok(mut cache) = env_arc.lock()
+        {
+            simulated = cache.sample_clip_poses_warped(
+                at,
+                sequence.warp.as_ref(),
+                sequence.metres_per_frame_height,
+            );
+        }
         let look_at = camera
             .and_then(|clip| generated(def, clip, "look_at", at))
             .and_then(|value| match value {

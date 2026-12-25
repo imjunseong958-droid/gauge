@@ -107,7 +107,7 @@ impl MultiPassCache {
         &self,
         frame: &mut GpuFrame<'_>,
     ) -> Option<kerf_gpu::depth::SurfaceAovsOnGpu> {
-        if self.binned.len() != 1 {
+        if self.binned.len() != 1 || self.motion_step.is_none_or(|s| s.flicks() >= 0) {
             return None;
         }
         let binned = self.binned.values().next()?.as_ref()?;
@@ -459,7 +459,7 @@ impl Drawing {
             bare_scene: None,
             bare_built: None,
             next_scenes: HashMap::new(),
-            motion_step: Some(self.step),
+            motion_step: Some(Time::ZERO - self.step),
             binned: HashMap::new(),
         });
         let mut cache = multi.or(local.as_mut());

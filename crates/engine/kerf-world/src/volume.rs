@@ -245,6 +245,19 @@ pub fn solve_volume_multi_scatter(
     cfg: &VolumeRenderConfig,
     gpu_solver: Option<&dyn kerf_sim::accel::VolumetricLightSolver>,
 ) -> Option<kerf_sim::accel::VolumetricRcDsaResult> {
+    solve_volume_multi_scatter_with_accel(density, temperature, clumping_fn, cfg, None, gpu_solver)
+}
+
+/// Solve optional 3D Volumetric Radiance Cascades + GEODE 0006 DSA multi-scattering fluence with
+/// an explicit [`kerf_sim::accel::PhysicsAccelerator`] override (honoring `geode="off"`).
+pub fn solve_volume_multi_scatter_with_accel(
+    density: &SparseVolume,
+    temperature: Option<&SparseVolume>,
+    clumping_fn: Option<&(dyn Fn([f32; 3]) -> f32 + Sync)>,
+    cfg: &VolumeRenderConfig,
+    accel: Option<&std::sync::Arc<dyn kerf_sim::accel::PhysicsAccelerator>>,
+    gpu_solver: Option<&dyn kerf_sim::accel::VolumetricLightSolver>,
+) -> Option<kerf_sim::accel::VolumetricRcDsaResult> {
     if !cfg.multi_scatter {
         return None;
     }
@@ -277,7 +290,7 @@ pub fn solve_volume_multi_scatter(
         clumping_fn,
         None,
         &dsa_cfg,
-        None,
+        accel,
         gpu_solver,
     ))
 }
@@ -365,13 +378,31 @@ pub fn render_sparse_volume_exr_with_clumping(
     clumping_fn: Option<&(dyn Fn([f32; 3]) -> f32 + Sync)>,
     cfg: &VolumeRenderConfig,
 ) -> (ExrImage, VolumeRenderStats) {
+    render_sparse_volume_exr_with_clumping_and_accel(density, temperature, clumping_fn, cfg, None)
+}
+
+/// Render sparse $8^3$ volumes with optional clumping and explicit [`kerf_sim::accel::PhysicsAccelerator`].
+pub fn render_sparse_volume_exr_with_clumping_and_accel(
+    density: &SparseVolume,
+    temperature: Option<&SparseVolume>,
+    clumping_fn: Option<&(dyn Fn([f32; 3]) -> f32 + Sync)>,
+    cfg: &VolumeRenderConfig,
+    accel: Option<&std::sync::Arc<dyn kerf_sim::accel::PhysicsAccelerator>>,
+) -> (ExrImage, VolumeRenderStats) {
     if clumping_fn.is_none()
+        && !(cfg.multi_scatter && accel.is_some())
         && let Some(rendered) = crate::backend::aov_render_backend()
             .and_then(|backend| backend.render_sparse_volume_exr(density, temperature, cfg))
     {
         return rendered;
     }
-    render_sparse_volume_exr_cpu_with_clumping(density, temperature, clumping_fn, cfg)
+    render_sparse_volume_exr_cpu_with_clumping_and_accel(
+        density,
+        temperature,
+        clumping_fn,
+        cfg,
+        accel,
+    )
 }
 
 /// Deterministic Rayon-parallel CPU Amanatides–Woo 3D DDA volumetric raymarcher delegating to
@@ -391,8 +422,26 @@ pub fn render_sparse_volume_exr_cpu_with_clumping(
     clumping_fn: Option<&(dyn Fn([f32; 3]) -> f32 + Sync)>,
     cfg: &VolumeRenderConfig,
 ) -> (ExrImage, VolumeRenderStats) {
+    render_sparse_volume_exr_cpu_with_clumping_and_accel(
+        density,
+        temperature,
+        clumping_fn,
+        cfg,
+        None,
+    )
+}
+
+/// CPU Amanatides–Woo 3D DDA volumetric raymarcher with optional clumping and explicit accelerator.
+pub fn render_sparse_volume_exr_cpu_with_clumping_and_accel(
+    density: &SparseVolume,
+    temperature: Option<&SparseVolume>,
+    clumping_fn: Option<&(dyn Fn([f32; 3]) -> f32 + Sync)>,
+    cfg: &VolumeRenderConfig,
+    accel: Option<&std::sync::Arc<dyn kerf_sim::accel::PhysicsAccelerator>>,
+) -> (ExrImage, VolumeRenderStats) {
     let params = build_volume_raymarch_params(density, cfg);
-    let multi_field = solve_volume_multi_scatter(density, temperature, clumping_fn, cfg, None);
+    let multi_field =
+        solve_volume_multi_scatter_with_accel(density, temperature, clumping_fn, cfg, accel, None);
     let fluence = multi_field.as_ref().map(|mf| DenseFluenceView {
         dims: [mf.dims[0] as u32, mf.dims[1] as u32, mf.dims[2] as u32],
         origin: mf.origin,
@@ -418,6 +467,7 @@ pub(crate) struct EnvFluidVolumeInput<'a> {
     pub light_col: [f32; 3],
     pub ambient: [f32; 3],
     pub multi_scatter: bool,
+    pub accel: Option<&'a std::sync::Arc<dyn kerf_sim::accel::PhysicsAccelerator>>,
 }
 
 /// Render a `SimEnv` camera's coupled fluid volume with Track 19 non-exponential clumping when active.
@@ -454,13 +504,14 @@ pub(crate) fn render_camera_fluid_volume(input: &EnvFluidVolumeInput<'_>) -> Exr
         .fluid
         .filter(|f| f.optical_clumping_field().is_some())
         .map(|f| move |wp: [f32; 3]| f.sample_clumping_beta_world(wp));
-    render_sparse_volume_exr_with_clumping(
+    render_sparse_volume_exr_with_clumping_and_accel(
         input.rho,
         Some(input.temp),
         clump_cb
             .as_ref()
             .map(|cb| cb as &(dyn Fn([f32; 3]) -> f32 + Sync)),
         &vcfg,
+        input.accel,
     )
     .0
 }
@@ -474,6 +525,7 @@ pub(crate) fn apply_fluid_rhd_step(
     light_intensity: f64,
     ambient: [f64; 3],
     dt: f64,
+    accel: Option<&std::sync::Arc<dyn kerf_sim::accel::PhysicsAccelerator>>,
 ) -> f32 {
     let dt = dt as f32;
     if dt <= 0.0 {
@@ -516,7 +568,7 @@ pub(crate) fn apply_fluid_rhd_step(
         has_clumping.then_some(&clump_cb as &(dyn Fn([f32; 3]) -> f32 + Sync)),
         None,
         &dsa_cfg,
-        None,
+        accel,
         None,
     );
     fluid.apply_radiative_heating(&rad, dt, 12.0)

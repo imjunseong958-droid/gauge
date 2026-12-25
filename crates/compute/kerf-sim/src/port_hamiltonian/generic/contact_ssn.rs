@@ -4,15 +4,106 @@
 
 use kerf_geom::dec::CsrMatrix;
 
-use super::super::atoms::{
-    gershgorin_spd_floor, project_feasible_contact, AtomPortLaw, AtomPortLawKind,
-};
+use super::super::atoms::{AtomPortLaw, AtomPortLawKind};
 use crate::accel::{
     apply_spd_guarded, assemble_active_contact_csr, solve_csr_pcg_certified,
     solve_matfree_pcg_certified, BnnDeflatedOperator, CertifiedPcgConfig, ContactPatchAugmentSpec,
     DeflationBasis, DimensionlessOperatorSpec, LanczosRitzCertificate, SimSolveError,
     SimSolveResult, SpdOperator,
 };
+
+fn gershgorin_spd_floor(k_mat: &CsrMatrix, diag_k: &[f64]) -> (Vec<f64>, bool) {
+    let n = k_mat.n_rows;
+    let mut floor = vec![0.0f64; n];
+    let mut min_margin = f64::INFINITY;
+    for r in 0..n {
+        let mut off_abs = 0.0f64;
+        for idx in k_mat.row_ptr[r]..k_mat.row_ptr[r + 1] {
+            if k_mat.col_idx[idx] != r {
+                off_abs += k_mat.vals[idx].abs();
+            }
+        }
+        let margin = diag_k[r] - off_abs;
+        floor[r] = margin;
+        min_margin = min_margin.min(margin);
+    }
+    if min_margin.is_finite() && min_margin > 1e-15 {
+        return (floor, true);
+    }
+    let min_diag = diag_k
+        .iter()
+        .copied()
+        .filter(|d| d.is_finite() && *d > 1e-15)
+        .fold(f64::INFINITY, f64::min);
+    let fallback = if min_diag.is_finite() {
+        (0.1 * min_diag).max(1e-12)
+    } else {
+        1e-12
+    };
+    (vec![fallback; n], false)
+}
+
+fn project_feasible_contact(
+    c_mat: &CsrMatrix,
+    gap: &[f64],
+    diag_k: &[f64],
+    u: &[f64],
+) -> SimSolveResult<Vec<f64>> {
+    let m = c_mat.n_rows;
+    let mut v = u.to_vec();
+    let mut cu = vec![0.0f64; m];
+    c_mat
+        .apply(&v, &mut cu)
+        .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+    if cu.iter().zip(gap).all(|(&cui, &gi)| cui >= gi) {
+        return Ok(v);
+    }
+    for _ in 0..32 {
+        let mut max_viol = 0.0f64;
+        for r in 0..m {
+            let (start, end) = (c_mat.row_ptr[r], c_mat.row_ptr[r + 1]);
+            let (mut dot, mut denom) = (0.0f64, 0.0f64);
+            for idx in start..end {
+                let (c, val) = (c_mat.col_idx[idx], c_mat.vals[idx]);
+                dot += val * v[c];
+                denom += (val * val) / diag_k[c].max(1e-18);
+            }
+            let viol = gap[r] - dot;
+            if viol > 0.0 && denom > 1e-30 {
+                max_viol = max_viol.max(viol);
+                let step = viol / denom;
+                for idx in start..end {
+                    let c = c_mat.col_idx[idx];
+                    v[c] += step * (c_mat.vals[idx] / diag_k[c].max(1e-18));
+                }
+            }
+        }
+        if max_viol <= 1e-13 {
+            break;
+        }
+    }
+    c_mat
+        .apply(&v, &mut cu)
+        .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+    let proj_pen = cu
+        .iter()
+        .zip(gap)
+        .map(|(&cui, &gi)| (gi - cui).max(0.0))
+        .fold(0.0, f64::max);
+    if proj_pen > 1e-10 && gap.iter().all(|&g| g < -1e-12) {
+        c_mat
+            .apply(u, &mut cu)
+            .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+        let mut scale = 1.0f64;
+        for i in 0..m {
+            if cu[i] < gap[i] && cu[i] < -1e-18 {
+                scale = scale.min((gap[i] / cu[i]).clamp(0.0, 1.0));
+            }
+        }
+        return Ok(u.iter().map(|&x| x * scale).collect());
+    }
+    Ok(v)
+}
 
 /// Configuration for [`MatrixFreeContactAlSsn`].
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -65,6 +65,35 @@ pub fn physics_accelerator_manifest() -> kerf_sim::accel::SolverManifest {
     kerf_sim::accel::physics_accelerator_manifest()
 }
 
+/// RAII guard restoring the prior process-wide physics accelerator override on drop.
+pub struct GeodeOverrideGuard {
+    _inner: kerf_sim::accel::PhysicsAcceleratorOverrideGuard,
+}
+
+/// Resolve a `--geode` mode string (`auto`, `off`/`0`/`none`/`false`, or `.kmdl` path) and install
+/// a scoped [`GeodeOverrideGuard`] when overriding the default accelerator.
+pub fn apply_physics_accelerator_mode(raw: &str) -> Result<Option<GeodeOverrideGuard>> {
+    let mode = OpticalMode::parse_str(raw);
+    if let OpticalMode::Path(ref path) = mode
+        && !path.is_file()
+    {
+        return Err(EngineError::msg(format!(
+            "capsule not found at {}",
+            path.display()
+        )));
+    }
+    match mode {
+        OpticalMode::Auto => Ok(None),
+        OpticalMode::Off | OpticalMode::Path(_) => {
+            let accel =
+                kerf_sim::accel::resolve_physics_accelerator_mode(raw).map_err(EngineError::msg)?;
+            Ok(Some(GeodeOverrideGuard {
+                _inner: kerf_sim::accel::push_physics_accelerator_override(accel),
+            }))
+        }
+    }
+}
+
 /// Register unified GPU simulation (`GpuMpmSession`, Graph-Colored VBD cloth, 3D MAC Fluid),
 /// AOV rendering backends, the Tier-1 physics accelerator (`kerf-geode` GEODE 0006 `.kmdl`),
 /// and the Tier-2 optical residual oracle (`kerf-glint` GLINT 0003+ `.kmdl`, with

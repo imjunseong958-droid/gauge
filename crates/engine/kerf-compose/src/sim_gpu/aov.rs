@@ -338,14 +338,13 @@ impl kerf_world::backend::AovRenderBackend for WgpuAovRenderBackend {
             && frame.depth.len() == n_px
             && frame.canonical_xyz.len() == n_px * 3
             && frame.motion_bwd.len() == n_px * 2;
-        let disocc_buf: Option<Vec<f32>> = has_vis.then(|| {
+        let disocc_buf: Option<Vec<f32>> = (!is_cut_or_seek && has_vis).then(|| {
             let cur_shown = kerf_geom::epistemic::Shown {
                 entity: frame.entity_id.as_slice().into(),
                 depth: frame.depth.as_slice().into(),
                 canonical: frame.canonical_xyz.as_slice().into(),
             };
-            let prev_shown = (!is_cut_or_seek
-                && entry.prev_entity.len() == n_px
+            let prev_shown = (entry.prev_entity.len() == n_px
                 && entry.prev_depth.len() == n_px
                 && entry.prev_canonical.len() == n_px * 3)
                 .then(|| kerf_geom::epistemic::Shown {

@@ -510,7 +510,7 @@ pub fn run_coupled_chip_dirac_schur(
         }
     }
     let unit_dt = vec![1.0; n0];
-    let (k_mech_raw, f_th_raw) = super::atoms::assemble_plane_stress_cst_2d(
+    let (k_mech_raw, f_th_raw) = super::hodge::assemble_plane_stress_cst_2d(
         (nx, ny),
         (hx, hy, hz),
         &is_copper,
@@ -815,7 +815,7 @@ pub fn run_coupled_chip_pde(
             }
         }
     }
-    let (k_mech, f_th) = super::atoms::assemble_plane_stress_cst_2d(
+    let (k_mech, f_th) = super::hodge::assemble_plane_stress_cst_2d(
         (nx, ny),
         (hx, hy, hz),
         &is_copper,
@@ -1063,7 +1063,7 @@ impl CochainFieldSolver {
                 mech_free[2 * left + 1] = false;
             }
             let zero_dt = vec![0.0; n0];
-            let (k_mech, _) = super::atoms::assemble_plane_stress_cst_2d(
+            let (k_mech, _) = super::hodge::assemble_plane_stress_cst_2d(
                 (nx, ny),
                 (h, h, hz),
                 &|_| false,

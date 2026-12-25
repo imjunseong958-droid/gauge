@@ -564,42 +564,7 @@ impl MultimodalSensorRig {
                 pcm.resize(target_len, 0.0);
             }
             let total_frames = pcm.len() / 2;
-            let mix_episode = |src_pos: [f64; 3], stereo: &[f32], out: &mut [f32]| {
-                if stereo.is_empty() {
-                    return;
-                }
-                let rel = listener_pose.inverse().apply_point(src_pos);
-                let dist = (rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2])
-                    .sqrt()
-                    .max(0.25);
-                let atten = (1.0 / (1.0 + 0.5 * dist)) as f32;
-                let pan = (rel[0] / dist).clamp(-1.0, 1.0) as f32;
-                let angle = (pan + 1.0) * 0.25 * std::f32::consts::PI;
-                let gl = angle.cos() * atten;
-                let gr = angle.sin() * atten;
-                let frames = (stereo.len() / 2).min(out.len() / 2);
-                for f in 0..frames {
-                    let mono = 0.5 * (stereo[2 * f] + stereo[2 * f + 1]);
-                    out[2 * f] += mono * gl;
-                    out[2 * f + 1] += mono * gr;
-                }
-            };
-            for ab in &mp.acoustic_bodies {
-                let src = if !ab.domain.episode_stereo.is_empty() {
-                    &ab.domain.episode_stereo
-                } else {
-                    &ab.domain.last_stereo
-                };
-                mix_episode(ab.domain.pose.trans, src, &mut pcm);
-            }
-            for ac in &mp.analog_circuits {
-                let src = if !ac.domain.episode_stereo.is_empty() {
-                    &ac.domain.episode_stereo
-                } else {
-                    &ac.domain.last_stereo
-                };
-                mix_episode(ac.domain.pose.trans, src, &mut pcm);
-            }
+            mix_unrouted_atomic_boxes(mp, listener_pose, None, &mut pcm);
             for cav in &mp.acoustic_cavities {
                 if cav.domain.buffered_samples() > 0 {
                     let cav_pcm = cav
@@ -608,6 +573,11 @@ impl MultimodalSensorRig {
                     for (dst, src) in pcm.iter_mut().zip(&cav_pcm) {
                         *dst += *src;
                     }
+                }
+            }
+            for s in &mut pcm {
+                if s.abs() > 0.95 {
+                    *s = s.signum() * (0.95 + 0.05 * ((s.abs() - 0.95) / 0.05).tanh());
                 }
             }
         }
@@ -1288,15 +1258,33 @@ pub fn primary_listener_pose(env: &SimEnv, camera_idx: usize) -> Se3 {
         .unwrap_or(Se3::IDENTITY)
 }
 
-/// Mix active Layer-P 5-Atom `AcousticBody` & `AnalogCircuit` stereo radiation into `out_interleaved`
-/// using physical inverse-distance attenuation and equal-power stereo panning from `listener_pose`.
-pub(crate) fn append_atomic_box_audio(
+fn is_circuit_routed_to_cavity(
+    mp: &kerf_sim::coupling::CoupledMultiphysicsWorld,
+    ci: usize,
+) -> bool {
+    !mp.acoustic_cavities.is_empty()
+        && mp.dirac_ports.iter().any(|p| {
+            p.kind == kerf_model::world::DiracCouplingKind::VibroAcoustic
+                && matches!(
+                    (p.domain_a, p.domain_b),
+                    (
+                        kerf_sim::coupling::DiracDomainRef::AnalogCircuit(a),
+                        kerf_sim::coupling::DiracDomainRef::AcousticCavity(_)
+                    ) | (
+                        kerf_sim::coupling::DiracDomainRef::AcousticCavity(_),
+                        kerf_sim::coupling::DiracDomainRef::AnalogCircuit(a)
+                    ) if a == ci
+                )
+        })
+}
+
+fn mix_unrouted_atomic_boxes(
     mp: &kerf_sim::coupling::CoupledMultiphysicsWorld,
     listener_pose: Se3,
-    num_samples: usize,
+    limit_frames: Option<usize>,
     out_interleaved: &mut [f32],
 ) {
-    let mix_stereo = |src_pos: [f64; 3], stereo: &[f32], out: &mut [f32]| {
+    let mix = |src_pos: [f64; 3], stereo: &[f32], out: &mut [f32]| {
         if stereo.is_empty() {
             return;
         }
@@ -1305,31 +1293,54 @@ pub(crate) fn append_atomic_box_audio(
             .sqrt()
             .max(0.25);
         let atten = (1.0 / (1.0 + 0.5 * dist)) as f32;
-        let pan = (rel[0] / dist).clamp(-1.0, 1.0) as f32;
-        let angle = (pan + 1.0) * 0.25 * std::f32::consts::PI;
-        let gl = angle.cos() * atten;
-        let gr = angle.sin() * atten;
-        let frames = num_samples.min(stereo.len() / 2).min(out.len() / 2);
+        let angle = ((rel[0] / dist).clamp(-1.0, 1.0) as f32 + 1.0) * 0.25 * std::f32::consts::PI;
+        let (gl, gr) = (angle.cos() * atten, angle.sin() * atten);
+        let max_f = limit_frames.unwrap_or(usize::MAX);
+        let frames = max_f.min(stereo.len() / 2).min(out.len() / 2);
         for f in 0..frames {
             let mono = 0.5 * (stereo[2 * f] + stereo[2 * f + 1]);
             out[2 * f] += mono * gl;
             out[2 * f + 1] += mono * gr;
         }
     };
-    for ab in &mp.acoustic_bodies {
-        mix_stereo(
-            ab.domain.pose.trans,
-            ab.domain.recent_stereo(num_samples),
-            out_interleaved,
-        );
+    fn slice_of<'a>(ep: &'a [f32], last: &'a [f32], limit_frames: Option<usize>) -> &'a [f32] {
+        let base = if !ep.is_empty() { ep } else { last };
+        match limit_frames {
+            Some(n) => &base[base.len().saturating_sub(n * 2)..],
+            None => base,
+        }
     }
-    for ac in &mp.analog_circuits {
-        mix_stereo(
-            ac.domain.pose.trans,
-            ac.domain.recent_stereo(num_samples),
-            out_interleaved,
-        );
+    if mp.acoustic_cavities.is_empty() {
+        for ab in &mp.acoustic_bodies {
+            let src = slice_of(
+                &ab.domain.episode_stereo,
+                &ab.domain.last_stereo,
+                limit_frames,
+            );
+            mix(ab.domain.pose.trans, src, out_interleaved);
+        }
     }
+    for (ci, ac) in mp.analog_circuits.iter().enumerate() {
+        if !is_circuit_routed_to_cavity(mp, ci) {
+            let src = slice_of(
+                &ac.domain.episode_stereo,
+                &ac.domain.last_stereo,
+                limit_frames,
+            );
+            mix(ac.domain.pose.trans, src, out_interleaved);
+        }
+    }
+}
+
+/// Mix active Layer-P 5-Atom `AcousticBody` & `AnalogCircuit` stereo radiation into `out_interleaved`
+/// using physical inverse-distance attenuation and equal-power stereo panning from `listener_pose`.
+pub(crate) fn append_atomic_box_audio(
+    mp: &kerf_sim::coupling::CoupledMultiphysicsWorld,
+    listener_pose: Se3,
+    num_samples: usize,
+    out_interleaved: &mut [f32],
+) {
+    mix_unrouted_atomic_boxes(mp, listener_pose, Some(num_samples), out_interleaved);
 }
 
 pub(crate) fn serialize_annotations<S: serde::Serializer>(

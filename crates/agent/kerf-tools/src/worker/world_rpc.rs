@@ -717,7 +717,15 @@ pub(super) fn handle_world_optimize(
             ] {
                 if let Some(v) = tmap.get(k) {
                     phys_obj.insert(k.to_owned(), v.clone());
-                    has_geom_target = true;
+                    if matches!(
+                        k,
+                        "anchor_stiffness"
+                            | "edge_stiffness"
+                            | "stretch_stiffness"
+                            | "bending_stiffness"
+                    ) {
+                        has_geom_target = true;
+                    }
                 }
             }
             let regime_variant = match regime.trim().to_ascii_lowercase().as_str() {
@@ -761,6 +769,12 @@ pub(super) fn handle_world_optimize(
             .cloned()
             .unwrap_or(Value::Bool(false));
         obj.insert("used_acoustic_adjoint".to_owned(), used_adj);
+        if let Some(used_coupled) = ctrl_val.get("used_coupled_multiphysics_rollout") {
+            obj.insert(
+                "used_coupled_multiphysics_rollout".to_owned(),
+                used_coupled.clone(),
+            );
+        }
         if let Some(anns) = ctrl_val.get("optimized_annotations") {
             obj.insert("optimized_annotations".to_owned(), anns.clone());
         }

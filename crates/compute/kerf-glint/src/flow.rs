@@ -599,6 +599,9 @@ impl OpticalResidualSession for GlintSession {
             gates.nothing = nothing;
         }
 
+        let active_disocc = (!frame.is_cut_or_seek)
+            .then_some(frame.disocclusion)
+            .flatten();
         let x0_chw = LogRadianceCodec::encode_slice(&l_init_chw);
         let cond_phys = pack_conditioning_tensors(&CondPhysInputs {
             base_log_chw: &x0_chw,
@@ -612,7 +615,7 @@ impl OpticalResidualSession for GlintSession {
             normals_chw: nrm_chw.as_deref(),
             depth: frame.depth,
             pbr_chw: pbr_chw.as_deref(),
-            disocclusion: frame.disocclusion,
+            disocclusion: active_disocc,
             gates: Some(&gates),
         });
 
@@ -624,7 +627,7 @@ impl OpticalResidualSession for GlintSession {
                     h,
                     w,
                     motion_chw.as_deref(),
-                    frame.disocclusion,
+                    active_disocc,
                 ))
             }
             _ => None,
@@ -634,30 +637,25 @@ impl OpticalResidualSession for GlintSession {
             .spec
             .seed
             .wrapping_add(frame.frame_index.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let (lagged_noise, lagged_eta2): (Option<Vec<f32>>, Option<Vec<f32>>) =
-            if frame.fixed_noise.is_some() {
-                (None, None)
-            } else if let Some((pw, ph, pn)) = &self.prev_noise_cpu
-                && *pw == frame.width
-                && *ph == frame.height
-                && self.weights.cfg.init_noise_sigma > 0.0
-            {
-                let mut rng = NormalRng::new(frame_seed);
-                let fresh = rng.fill_normal(3 * hw);
-                let eta2 = (!self.weights.cfg.projects_once()).then(|| rng.fill_normal(3 * hw));
-                let warped = warp_unit_noise_backward(
-                    pn,
-                    &fresh,
-                    3,
-                    h,
-                    w,
-                    motion_chw.as_deref(),
-                    frame.disocclusion,
-                );
-                (Some(warped), eta2)
-            } else {
-                (None, None)
-            };
+        let (lagged_noise, lagged_eta2): (Option<Vec<f32>>, Option<Vec<f32>>) = if frame
+            .fixed_noise
+            .is_some()
+        {
+            (None, None)
+        } else if let Some((pw, ph, pn)) = &self.prev_noise_cpu
+            && *pw == frame.width
+            && *ph == frame.height
+            && self.weights.cfg.init_noise_sigma > 0.0
+        {
+            let mut rng = NormalRng::new(frame_seed);
+            let fresh = rng.fill_normal(3 * hw);
+            let eta2 = (!self.weights.cfg.projects_once()).then(|| rng.fill_normal(3 * hw));
+            let warped =
+                warp_unit_noise_backward(pn, &fresh, 3, h, w, motion_chw.as_deref(), active_disocc);
+            (Some(warped), eta2)
+        } else {
+            (None, None)
+        };
 
         let n_steps = frame
             .nfe_override

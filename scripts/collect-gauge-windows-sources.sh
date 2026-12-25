@@ -24,7 +24,7 @@ case "$platform" in
     linux-x64) system=Linux; variant=linux64; packer=package-gauge-linux.sh; out="$root/target/package-linux-source" ;;
     *) echo "GAUGE_SOURCE_PLATFORM is windows-x64 or linux-x64, not $platform" >&2; exit 1 ;;
 esac
-name="Industrial-Gauge-$version-$platform-source"
+name="GAUGE-$version-$platform-source"
 stage="$out/$name"
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT

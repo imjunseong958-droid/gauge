@@ -28,7 +28,7 @@
     The unpacked folder, with gauge-editor.exe in it.
 
 .EXAMPLE
-    pwsh scripts/check-gauge-windows.ps1 -Package target/package/Industrial-Gauge-0.1.0-windows-x64
+    pwsh scripts/check-gauge-windows.ps1 -Package target/package/GAUGE-0.1.0-windows-x64
 #>
 [CmdletBinding()]
 param(

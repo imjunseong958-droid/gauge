@@ -19,10 +19,10 @@
     .github/workflows/verify-release.yml on a published one, on a fresh runner.
 
 .PARAMETER Installer
-    The installer, Industrial-Gauge-<version>-windows-x64-setup.exe.
+    The installer, GAUGE-<version>-windows-x64-setup.exe.
 
 .EXAMPLE
-    pwsh scripts/check-gauge-windows-installer.ps1 -Installer target/package/Industrial-Gauge-0.1.1-windows-x64-setup.exe
+    pwsh scripts/check-gauge-windows-installer.ps1 -Installer target/package/GAUGE-0.1.1-windows-x64-setup.exe
 #>
 [CmdletBinding()]
 param(

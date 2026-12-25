@@ -23,7 +23,7 @@
 # It installs and removes packages: run it as root, in a container or on a machine that can
 # take that.
 #
-#   scripts/check-gauge-linux-deb.sh path/to/Industrial-Gauge-<version>-linux-x64.deb
+#   scripts/check-gauge-linux-deb.sh path/to/GAUGE-<version>-linux-x64.deb
 set -euo pipefail
 
 [ $# -eq 1 ] || { echo "usage: $0 path/to/the.deb" >&2; exit 2; }

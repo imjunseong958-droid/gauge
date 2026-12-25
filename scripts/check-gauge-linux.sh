@@ -20,7 +20,7 @@
 # package-gauge-linux.sh runs this on the folder it makes, and
 # .github/workflows/verify-release.yml on a published release, unpacked on a fresh runner.
 #
-#   scripts/check-gauge-linux.sh path/to/Industrial-Gauge-<version>-linux-x64
+#   scripts/check-gauge-linux.sh path/to/GAUGE-<version>-linux-x64
 set -euo pipefail
 
 [ $# -eq 1 ] || { echo "usage: $0 path/to/the/unpacked/package" >&2; exit 2; }

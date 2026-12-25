@@ -23,7 +23,7 @@
 # scripts: the desktop's own triggers read the entry and the icons.
 # scripts/check-gauge-linux-deb.sh installs it.
 #
-#   scripts/package-gauge-linux-deb.sh path/to/Industrial-Gauge-<version>-linux-x64 [out.deb]
+#   scripts/package-gauge-linux-deb.sh path/to/GAUGE-<version>-linux-x64 [out.deb]
 set -euo pipefail
 
 [ $# -ge 1 ] && [ $# -le 2 ] || { echo "usage: $0 path/to/the/packed/folder [out.deb]" >&2; exit 2; }

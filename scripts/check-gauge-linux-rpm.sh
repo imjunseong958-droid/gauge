@@ -16,7 +16,7 @@
 # It installs and removes packages: run it as root, in a container or on a machine that can
 # take that.
 #
-#   scripts/check-gauge-linux-rpm.sh path/to/Industrial-Gauge-<version>-linux-x64.rpm
+#   scripts/check-gauge-linux-rpm.sh path/to/GAUGE-<version>-linux-x64.rpm
 set -euo pipefail
 
 [ $# -eq 1 ] || { echo "usage: $0 path/to/the.rpm" >&2; exit 2; }

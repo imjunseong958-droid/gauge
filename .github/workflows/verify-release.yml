@@ -67,7 +67,7 @@ jobs:
           cat assets.txt
           missing=""
           for platform in windows-x64 macos-arm64; do
-            package="$(grep -E "^Industrial-Gauge-.*-$platform\.zip$" assets.txt || true)"
+            package="$(grep -E "^(GAUGE|Industrial-Kerf)-.*-$platform\.zip$" assets.txt || true)"
             if [ -z "$package" ]; then
               missing+="no $platform zip"$'\n'
               continue

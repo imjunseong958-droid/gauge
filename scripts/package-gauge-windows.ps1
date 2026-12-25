@@ -129,7 +129,7 @@ if (& git -C $root status --porcelain --untracked-files=no) {
 $commit = & git -C $root rev-parse HEAD
 
 $version = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-$name = "Industrial-Gauge-$version-windows-x64"
+$name = "GAUGE-$version-windows-x64"
 $release = Join-Path $root 'target/release'
 
 Push-Location $root

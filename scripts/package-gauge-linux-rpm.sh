@@ -21,7 +21,7 @@
 # It has no scriptlets: the desktop's own triggers read the entry and the icons.
 # scripts/check-gauge-linux-rpm.sh installs it.
 #
-#   scripts/package-gauge-linux-rpm.sh path/to/Industrial-Gauge-<version>-linux-x64 [out.rpm]
+#   scripts/package-gauge-linux-rpm.sh path/to/GAUGE-<version>-linux-x64 [out.rpm]
 set -euo pipefail
 
 [ $# -ge 1 ] && [ $# -le 2 ] || { echo "usage: $0 path/to/the/packed/folder [out.rpm]" >&2; exit 2; }

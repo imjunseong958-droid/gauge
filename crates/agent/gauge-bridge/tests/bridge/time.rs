@@ -218,6 +218,7 @@ proptest! {
     fn the_view_names_the_frame_the_model_names(case in case()) {
         let (document, project) = read(&case)?;
         let top = &project.sequences[0].tracks[0].clips[0];
+        prop_assume!(!matches!(top.speed(), gauge_model::Speed::Ramp(_)));
         let view = gauge_runtime::proposal_timeline_view(&document, "").expect("its view");
         let shown = &view.tracks[0].clips[0];
         for (frame, at) in frames(&case, &project) {

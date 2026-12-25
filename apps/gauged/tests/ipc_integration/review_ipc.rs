@@ -326,10 +326,10 @@ fn titles_go_in_as_generators_once_the_empty_sequences_rate_is_set() {
             "title",
             ops(json!([
                 {"op": "add-track", "kind": "video", "id": "V2"},
-                {"op": "insert", "generator": {"fx": "title", "params": {"text": "Atlas"}},
+                {"op": "overwrite", "generator": {"fx": "title", "params": {"text": "Atlas"}},
                  "at": 0, "frames": 50, "tracks": ["V2"], "mode": "overwrite"},
-                {"op": "insert", "generator": {"fx": "solid", "params": {"color": "#ff0000"}},
-                 "at": 0, "frames": 25, "tracks": ["V2"]}
+                {"op": "overwrite", "generator": {"fx": "solid", "params": {"color": "#ff0000"}},
+                 "at": 0, "frames": 25, "tracks": ["V2"], "mode": "insert"}
             ])),
             spot.revision,
         )

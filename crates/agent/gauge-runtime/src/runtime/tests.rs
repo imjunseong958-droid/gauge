@@ -1702,10 +1702,7 @@ fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
         .apply_ops_request("ui", "ext-2", cleanup, 2)
         .expect("cleanup ops apply cleanly");
     assert_eq!(after.timeline["sequences"].as_array().unwrap().len(), 1);
-    assert!(after.timeline["world"]["output"]["cuts"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(after.timeline["world"]["output"].is_null());
 
     drop(runtime);
     let _ = fs::remove_dir_all(directory);
@@ -1763,10 +1760,7 @@ fn phase4_typed_ops_lower_warp_and_output_audio_and_expose_view_warp() {
         .apply_ops_request("ui", "phase4-2", cleanup, 1)
         .expect("cleanup typed ops apply cleanly");
     assert!(after.timeline["sequences"][0]["warp"].is_null());
-    assert!(after.timeline["world"]["output"]["audioOps"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(after.timeline["world"]["output"].is_null());
 
     drop(runtime);
     let _ = fs::remove_dir_all(directory);

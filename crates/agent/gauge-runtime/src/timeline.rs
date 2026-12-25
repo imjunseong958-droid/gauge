@@ -449,10 +449,10 @@ sequence main rate=24 size=320x180 audio=48000
   warp knots={0s->0s 1s->0.5s@smoothstep}
   world frame=metric_y_up seconds=2
     output
-      cut main observer=cam0 out=0s dur=2s world=0s
+      cut main observer=cam0 out=0 dur=1411200000 world=0
       optical_op filmic kind=grade.filmic mix=1
       audio_op lim kind=audio.limiter mix=1
-      overlay title1 kind=title stage=post_grade at=0s dur=1s text="Hello"
+      overlay title1 kind=title start=0 dur=705600000 text="Hello"
 "#;
         let project = gauge_lang::parse_document(src, Catalog::builtin())
             .expect("parse world/output/warp doc")

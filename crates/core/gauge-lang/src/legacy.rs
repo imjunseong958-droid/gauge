@@ -121,9 +121,13 @@ pub fn lift_world_anchor(
                     .filter(|says| {
                         says.get("schema").and_then(Json::as_str) == Some(ANCHOR_SCHEMA)
                     });
+                let empty_legacy = World {
+                    frame: gauge_model::world::SpatialFrame::LegacyFrameHeightsYDown,
+                    ..World::default()
+                };
                 sequence.world = says
                     .map(world_of_anchor)
-                    .filter(|world| *world != World::default());
+                    .filter(|world| *world != World::default() && *world != empty_legacy);
                 Lifted::Lifted {
                     clip: id.clone(),
                     file,
@@ -148,7 +152,13 @@ fn world_of_anchor(says: &Map<String, Json>) -> World {
     };
     let auto: Vec<Id> = ids("auto_lights");
     let said: Option<&Vec<Json>> = says.get("auto_lights_said").and_then(Json::as_array);
+    let frame = says
+        .get("frame")
+        .and_then(Json::as_str)
+        .and_then(gauge_model::world::SpatialFrame::from_id)
+        .unwrap_or(gauge_model::world::SpatialFrame::LegacyFrameHeightsYDown);
     World {
+        frame,
         fps: number(says.get("fps")),
         seconds: number(says.get("duration_s")),
         base_camera: says

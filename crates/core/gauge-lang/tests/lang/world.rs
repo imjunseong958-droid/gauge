@@ -420,7 +420,7 @@ fn anchor() -> serde_json::Value {
 }
 
 /// [`anchor`]'s world, as a document says it.
-const LIFTED: &str = "  world fps=30 seconds=2.5 objects=prop,hero
+const LIFTED: &str = "  world frame=legacy_y_down fps=30 seconds=2.5 objects=prop,hero
     camera t=0 x=0.1 y=0 z=0 pan=5 tilt=0 roll=0 fov=40
     light key kind=point at=0.5,-1,1 color=\"#ffffff\" intensity=1.2 shadow=0.5
     object hero retime=2,0.1 parent=\"\" mid=0.4,-0.1,2

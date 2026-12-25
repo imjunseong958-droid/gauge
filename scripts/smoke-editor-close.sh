@@ -23,13 +23,13 @@
 #
 # On an X server, with the editor and what it is given: a project to open, and where its
 # settings are kept, or the run reads the caller's own and adds the project to their
-# recent ones (CI names the file with KERF_EDITOR_PREFS instead):
+# recent ones (CI names the file with GAUGE_EDITOR_PREFS instead):
 #
 #   xvfb-run -a -s "-screen 0 1600x1000x24 +extension Composite" \
-#       scripts/smoke-editor-close.sh target/debug/kerf-editor [project] --settings-dir DIR
+#       scripts/smoke-editor-close.sh target/debug/gauge-editor [project] --settings-dir DIR
 set -euo pipefail
 
-[ $# -ge 1 ] || { echo "usage: $0 path/to/kerf-editor [its arguments]" >&2; exit 2; }
+[ $# -ge 1 ] || { echo "usage: $0 path/to/gauge-editor [its arguments]" >&2; exit 2; }
 [ -n "${DISPLAY:-}" ] || { echo "No DISPLAY: run this under xvfb-run" >&2; exit 2; }
 
 limit=30

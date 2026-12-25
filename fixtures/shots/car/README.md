@@ -2,7 +2,7 @@
 
 A scene to make guides of: a road tipped back under a sky out of depth, a car of two solids
 driving across (`s2`), and the same car parked with the camera going round it
-(`s3`). How each media is made is in `project.kerf` itself, as the steps under
+(`s3`). How each media is made is in `project.gauge` itself, as the steps under
 its line: one kind of guide drawn of the scene, and the model named `shot`
 asked for the shot. Nothing beside the document says it, so the scene and
 what is made of it are read, edited, and undone together:
@@ -21,8 +21,8 @@ media depth path="shots/depth.mp4" rate=16 dur=65f video=832x480
 With a model set up, from a copy of this folder:
 
 ```bash
-kerf load --yes
-kerf make depth --yes
+gauge load --yes
+gauge make depth --yes
 ```
 
 A take is kept in `shots/<media>.takes/`, with the guide it was made from in
@@ -31,7 +31,7 @@ makes one with `make`, and changes a word for the next with an edit:
 `step depth set 2 seed=8`.
 
 Two more read a picture back, with the
-models `depth` and `cameras` set up in `~/.kerf/generation.json`:
+models `depth` and `cameras` set up in `~/.gauge/generation.json`:
 
 - `readback`: the depth guide of the car driving across, the take `shot`
   makes of it (`out={take.mp4}`), and that take's depth as a model reads it,
@@ -44,5 +44,5 @@ models `depth` and `cameras` set up in `~/.kerf/generation.json`:
   puts the camera on each frame (`cameras.txt` in the `.work` folder) and
   the depth it agrees on across the frames, which is the media.
 
-`project.kerf` is a file Git is told to leave out; this one is added in spite of that,
+`project.gauge` is a file Git is told to leave out; this one is added in spite of that,
 so the scene the tests read is in the repository.

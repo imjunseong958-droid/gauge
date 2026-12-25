@@ -1,4 +1,4 @@
-"""Tests for Houdini-style procedural `kpy.Geo` SOP/VDB/Wrangle DAG SDK."""
+"""Tests for Houdini-style procedural `gpy.Geo` SOP/VDB/Wrangle DAG SDK."""
 
 from __future__ import annotations
 
@@ -7,12 +7,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import kpy
+import gpy
 
 
 class TestGeoDagSpec(unittest.TestCase):
     def test_diamond_dag_deduplicates_shared_nodes(self) -> None:
-        base = kpy.Geo.sphere(radius=1.0, subdivisions=2)
+        base = gpy.Geo.sphere(radius=1.0, subdivisions=2)
         left = base.transform(translate=(-0.4, 0.0, 0.0)).vdb_from_geo(0.12)
         right = base.transform(translate=(0.4, 0.0, 0.0)).vdb_from_geo(0.12)
         merged = left.vdb_union(right, blend_radius=0.15).vdb_to_geo().compute_curvature()
@@ -26,7 +26,7 @@ class TestGeoDagSpec(unittest.TestCase):
         self.assertIn('"op":"seed_sphere"', merged.to_json())
 
         # Circular 1D curve absorbed into seed_line via radius + closed.
-        ring = kpy.Geo.line(points=16, closed=True, radius=0.4)
+        ring = gpy.Geo.line(points=16, closed=True, radius=0.4)
         ring_node = ring.to_graph_spec()["nodes"][0]
         self.assertEqual(ring_node["op"], "seed_line")
         self.assertTrue(ring_node["closed"])
@@ -34,12 +34,12 @@ class TestGeoDagSpec(unittest.TestCase):
 
     def test_wrangle_and_scene3d_add_geo_wire_correctly(self) -> None:
         rock = (
-            kpy.Geo.box(size=(2.0, 1.5, 2.0), divs=(2, 2, 2))
+            gpy.Geo.box(size=(2.0, 1.5, 2.0), divs=(2, 2, 2))
             .subdivide(levels=1)
             .wrangle("P + N * (p0 * sin(P.x * 3.0))", p0=0.12)
             .voronoi_fracture(count=4, seed=9)
         )
-        scene = kpy.Scene3D("procedural_scene")
+        scene = gpy.Scene3D("procedural_scene")
         nid = scene.add_geo(rock, pos=(0.0, 1.0, 0.0), split_by="piece", name="shattered")
         self.assertEqual(nid, 0)
         self.assertEqual(scene._ops[0]["op"], "geo")
@@ -47,7 +47,7 @@ class TestGeoDagSpec(unittest.TestCase):
         self.assertEqual(scene._ops[0]["graph"]["nodes"][-1]["op"], "voronoi_fracture")
 
     def test_geo_report_parses_usd_fields(self) -> None:
-        rep = kpy.GeoReport.from_json(
+        rep = gpy.GeoReport.from_json(
             {
                 "usd_out": "/tmp/asset.usda",
                 "usd_bytes": 4096,
@@ -65,11 +65,11 @@ class TestGeoDagSpec(unittest.TestCase):
         self.assertEqual(rep.usd_bytes, 4096)
 
 
-@unittest.skipUnless(os.environ.get("KERF_BIN"), "set KERF_BIN to run live engine Geo tests")
+@unittest.skipUnless(os.environ.get("GAUGE_BIN"), "set GAUGE_BIN to run live engine Geo tests")
 class TestGeoLiveEngine(unittest.TestCase):
     def test_inspect_and_save_fractured_vdb_asset(self) -> None:
         asset = (
-            kpy.Geo.sphere(radius=1.0, subdivisions=2)
+            gpy.Geo.sphere(radius=1.0, subdivisions=2)
             .wrangle("P + N * (p0 * sin(P.x * 4.0) * cos(P.z * 4.0))", p0=0.12)
             .vdb_from_geo(0.15)
             .vdb_smooth(iterations=1, strength=0.4)
@@ -90,7 +90,7 @@ class TestGeoLiveEngine(unittest.TestCase):
             self.assertGreater(saved.bytes, 1000)
             self.assertGreater(saved.usd_bytes, 1000)
             self.assertTrue(out_usda.read_text(encoding="utf-8").startswith("#usda 1.0"))
-            doc = kpy.read_glb(out_glb)
+            doc = gpy.read_glb(out_glb)
             self.assertEqual(len(doc.meshes()), 4)
 
 

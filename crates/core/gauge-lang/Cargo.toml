@@ -1,0 +1,21 @@
+[package]
+name = "gauge-lang"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Text form of Gauge projects: the canonical .gauge document and the edit script"
+
+[dependencies]
+base64.workspace = true
+gauge-model = { path = "../gauge-model" }
+# A legacy world anchor is glTF JSON, read into the world a document says. Its numbers are
+# kept exactly, as the program that wrote them had them.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

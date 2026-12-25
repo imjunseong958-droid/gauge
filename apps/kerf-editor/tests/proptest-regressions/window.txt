@@ -1,9 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 11d249e5fd499d3e84284b35a181a725f7d0ded32fdbbe021322dd029d940264 # shrinks to before = "a", line = "", at = 0
-cc 5d72c7404a15b94a6d08ea0d8cb4cc9b757effb2e878dc95257fdc9c128243e3 # shrinks to room = 59.65315, leading = true
-cc c0d36c83efa55b08ebfd69ce0462e0844a827ed18bdf349acac3d2ec6d442ce4 # shrinks to left = 0.0, width = 664.6425, top = 200.0, kept = 0.0, aspect = 0.4, content = 742.8519, open = 0.0

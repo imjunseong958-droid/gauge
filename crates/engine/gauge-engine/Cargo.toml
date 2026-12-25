@@ -1,0 +1,50 @@
+[package]
+name = "gauge-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Gauge media engine facade: media, world, render, recipe, and 4D solvers"
+
+[features]
+default = ["cli"]
+cli = ["dep:anyhow", "dep:clap", "dep:mimalloc", "dep:serde"]
+
+[lib]
+name = "gauge_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gauge-engine"
+path = "src/bin/gauge-engine.rs"
+required-features = ["cli"]
+
+[dependencies]
+anyhow = { workspace = true, optional = true }
+clap = { workspace = true, features = ["derive"], optional = true }
+gauge-audio = { path = "../../compute/gauge-audio" }
+gauge-compose = { path = "../gauge-compose" }
+gauge-geode = { path = "../../compute/gauge-geode" }
+gauge-glint = { path = "../../compute/gauge-glint" }
+gauge-gpu = { path = "../../compute/gauge-gpu" }
+gauge-media = { path = "../gauge-media" }
+gauge-model = { path = "../../core/gauge-model" }
+gauge-recipe = { path = "../gauge-recipe" }
+gauge-render = { path = "../gauge-render" }
+gauge-sim = { path = "../../compute/gauge-sim" }
+gauge-solve = { path = "../gauge-solve" }
+gauge-world = { path = "../gauge-world" }
+mimalloc = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[dev-dependencies]
+gauge-color = { path = "../../core/gauge-color" }
+gauge-generate-api = { path = "../../core/gauge-generate-api" }
+gauge-lang = { path = "../../core/gauge-lang" }
+gauge-playback = { path = "../gauge-playback" }
+gauge-sidecar = { path = "../../core/gauge-sidecar" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

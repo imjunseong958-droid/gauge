@@ -1,0 +1,26 @@
+[package]
+name = "gauge-recipe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Multi-step render/generate/join recipe DAG planner, runner, and take cache"
+
+[dependencies]
+gauge-compose = { path = "../gauge-compose" }
+gauge-generate-api = { path = "../../core/gauge-generate-api" }
+gauge-lang = { path = "../../core/gauge-lang" }
+gauge-media = { path = "../gauge-media" }
+gauge-model = { path = "../../core/gauge-model" }
+gauge-render = { path = "../gauge-render" }
+hex.workspace = true
+log.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

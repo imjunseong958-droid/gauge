@@ -1,4 +1,4 @@
-"""`kpy.glb`: the `.glb` writer and reader, checked through their public interface.
+"""`gpy.glb`: the `.glb` writer and reader, checked through their public interface.
 
 Runs on a stdlib-only interpreter as well as one with NumPy:
 `python -m unittest discover -s python/tests -t python`.
@@ -16,8 +16,8 @@ import zlib
 from pathlib import Path
 from unittest import mock
 
-import kpy.glb as kg
-from kpy import GlbDocument, KerfError, Material, Scene3D, read_glb
+import gpy.glb as kg
+from gpy import GlbDocument, GaugeError, Material, Scene3D, read_glb
 
 
 def _f32(value: float) -> float:
@@ -45,7 +45,7 @@ def _extras(rnd: random.Random, depth: int = 0):
         )
     if roll < 0.7:
         return [_extras(rnd, depth + 1) for _ in range(rnd.randint(0, 4))]
-    keys = rnd.sample(["kerf", "z", "a", "ключ", "k k", "10", "2", "Ä"], rnd.randint(0, 5))
+    keys = rnd.sample(["gauge", "z", "a", "ключ", "k k", "10", "2", "Ä"], rnd.randint(0, 5))
     return {key: _extras(rnd, depth + 1) for key in keys}
 
 
@@ -58,7 +58,7 @@ def _rows(data) -> list:
 def _random_scene(seed: int) -> tuple[Scene3D, dict]:
     """A scene using every part of the writer, and what a reader must find in its file."""
     rnd = random.Random(seed)
-    asset_extras = {"kerf": _extras(rnd), "other": _extras(rnd)} if rnd.random() < 0.8 else None
+    asset_extras = {"gauge": _extras(rnd), "other": _extras(rnd)} if rnd.random() < 0.8 else None
     scene = Scene3D(f"scene {seed}", asset_extras=asset_extras)
     want: dict = {"asset_extras": asset_extras, "meshes": [], "node_extras": {}, "material_extras": {}, "textures": {}}
 
@@ -88,7 +88,7 @@ def _random_scene(seed: int) -> tuple[Scene3D, dict]:
     for i in range(rnd.randint(0, 3)):
         positions, indices, uvs = geometry()
         mat = material()
-        extras = {"kerf": _extras(rnd)} if rnd.random() < 0.6 else None
+        extras = {"gauge": _extras(rnd)} if rnd.random() < 0.6 else None
         node = scene.mesh(
             positions,
             indices,
@@ -110,7 +110,7 @@ def _random_scene(seed: int) -> tuple[Scene3D, dict]:
         for _ in positions:
             raw = [rnd.random() + 0.01 for _ in range(4)]
             weights.append(tuple(v / sum(raw) for v in raw))
-        joint_extras = [{"kerf": {"handle": {"index": k, "anchor_world": [rnd.random()] * 3}}} for k in range(joints_n)]
+        joint_extras = [{"gauge": {"handle": {"index": k, "anchor_world": [rnd.random()] * 3}}} for k in range(joints_n)]
         mat = material()
         node, joint_nodes = scene.skinned_mesh(
             positions,
@@ -122,7 +122,7 @@ def _random_scene(seed: int) -> tuple[Scene3D, dict]:
             mat=mat,
             name="skinned",
             joint_extras=joint_extras,
-            extras={"kerf": _extras(rnd)},
+            extras={"gauge": _extras(rnd)},
         )
         want["meshes"].append((node, positions, indices))
         want["material_extras"][scene._nodes[node]["mesh"]] = mat.extras
@@ -184,9 +184,9 @@ class GlbRoundTrip(unittest.TestCase):
 
     def test_a_scene_without_geometry_is_a_file_of_json_alone(self):
         """The world anchor's form: `asset.extras` and no node, mesh or buffer."""
-        data = Scene3D("world", asset_extras={"kerf": {"schema": "kerf.world.v2", "duration_s": 1.25}}).to_glb_bytes()
+        data = Scene3D("world", asset_extras={"gauge": {"schema": "gauge.world.v2", "duration_s": 1.25}}).to_glb_bytes()
         doc = read_glb(data)
-        self.assertEqual(doc.asset_extras, {"kerf": {"schema": "kerf.world.v2", "duration_s": 1.25}})
+        self.assertEqual(doc.asset_extras, {"gauge": {"schema": "gauge.world.v2", "duration_s": 1.25}})
         self.assertEqual(doc.bin, b"")
         for absent in ("nodes", "meshes", "buffers", "bufferViews", "accessors"):
             self.assertNotIn(absent, doc.json)
@@ -298,7 +298,7 @@ class GlbExtras(unittest.TestCase):
             def ordered(pairs: list) -> dict:
                 return dict(reversed(pairs) if flip else pairs)
 
-            scene = Scene3D("s", asset_extras=ordered([("kerf", ordered([("schema", "x"), ("kind", "y")])), ("a", 1)]))
+            scene = Scene3D("s", asset_extras=ordered([("gauge", ordered([("schema", "x"), ("kind", "y")])), ("a", 1)]))
             mat = Material(color="#336699", extras=ordered([("specularImage", ordered([("index", 0), ("gain", 0.5)])), ("b", 2)]))
             node = scene.mesh([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [0, 1, 2], mat=mat, extras=ordered([("p", 1), ("q", [1, 2])]))
             scene.set_node_extras(node, ordered([("q", [1, 2]), ("p", 1), ("r", None)]))
@@ -306,8 +306,8 @@ class GlbExtras(unittest.TestCase):
 
         self.assertEqual(build(False), build(True))
         doc = read_glb(build(True))
-        self.assertEqual(list(doc.asset_extras), ["a", "kerf"])
-        self.assertEqual(list(doc.asset_extras["kerf"]), ["kind", "schema"])
+        self.assertEqual(list(doc.asset_extras), ["a", "gauge"])
+        self.assertEqual(list(doc.asset_extras["gauge"]), ["kind", "schema"])
         self.assertEqual(doc.node_extras(0), {"p": 1, "q": [1, 2], "r": None})
         self.assertEqual(doc.material_extras(0), {"b": 2, "specularImage": {"gain": 0.5, "index": 0}})
 
@@ -530,37 +530,37 @@ class Faces(unittest.TestCase):
                         broken(change).meshes()
 
 class GlbByWorkerOrAlone(unittest.TestCase):
-    def test_a_scene_is_the_same_bytes_whether_a_worker_builds_it_or_a_kerf_started_for_it(self):
-        """`KERF_WORKER=0` starts `kerf` for every command; without it one that stays answers them."""
+    def test_a_scene_is_the_same_bytes_whether_a_worker_builds_it_or_a_gauge_started_for_it(self):
+        """`GAUGE_WORKER=0` starts `gauge` for every command; without it one that stays answers them."""
         scenes = [_random_scene(seed)[0] for seed in range(6)]
-        from kpy import _worker, project
+        from gpy import _worker, project
 
         self.assertFalse(hasattr(project, "_Worker"), "legacy project._Worker must be deleted")
         self.assertFalse(hasattr(project, "_Workers"), "legacy project._Workers must be deleted")
-        with mock.patch.dict("os.environ", {"KERF_WORKER": "1"}):
+        with mock.patch.dict("os.environ", {"GAUGE_WORKER": "1"}):
             by_worker = [scene.to_glb_bytes() for scene in scenes]
             self.assertTrue(
                 _worker._registry._stdio or _worker._registry._endpoints,
                 "no unified worker answered: every command was started alone",
             )
-        with mock.patch.dict("os.environ", {"KERF_WORKER": "0"}):
+        with mock.patch.dict("os.environ", {"GAUGE_WORKER": "0"}):
             alone = [scene.to_glb_bytes() for scene in scenes]
         self.assertEqual(by_worker, alone)
         # And once more by the worker, which the commands started alone did not disturb.
-        with mock.patch.dict("os.environ", {"KERF_WORKER": "1"}):
+        with mock.patch.dict("os.environ", {"GAUGE_WORKER": "1"}):
             self.assertEqual([scene.to_glb_bytes() for scene in scenes], alone)
 
     def test_a_refused_scene_is_refused_alike_and_the_next_is_built(self):
         def refusal() -> tuple[str, str]:
             scene = Scene3D("s")
             scene.cone(0.0, 1.0)  # no triangles
-            with self.assertRaises(KerfError) as raised:
+            with self.assertRaises(GaugeError) as raised:
                 scene.to_glb_bytes()
             return raised.exception.code, raised.exception.message
 
-        with mock.patch.dict("os.environ", {"KERF_WORKER": "1"}):
+        with mock.patch.dict("os.environ", {"GAUGE_WORKER": "1"}):
             by_worker = refusal()
-        with mock.patch.dict("os.environ", {"KERF_WORKER": "0"}):
+        with mock.patch.dict("os.environ", {"GAUGE_WORKER": "0"}):
             alone = refusal()
         self.assertEqual(by_worker, alone)
         scene = Scene3D("s")
@@ -570,8 +570,8 @@ class GlbByWorkerOrAlone(unittest.TestCase):
 
 class ProjectMeshTexturesTests(unittest.TestCase):
     def test_projects_raw_and_png_frames_with_sheaf_and_optional_fill_without_numpy(self):
-        from kpy import ProjectedTextures, project_mesh_textures
-        from kpy.glb import Material
+        from gpy import ProjectedTextures, project_mesh_textures
+        from gpy.glb import Material
 
         positions = [
             [-0.4, -0.35, 0.0],
@@ -630,7 +630,7 @@ class ProjectMeshTexturesTests(unittest.TestCase):
         # Ephemeral tempdir output keys must be stripped from returned report.
         for path_key in ("out", "filled_out", "trust_out", "residual_out", "precision_out", "anisotropy_out"):
             self.assertNotIn(path_key, projected.report)
-        self.assertNotIn("kerf_proj_", str(projected.report))
+        self.assertNotIn("gauge_proj_", str(projected.report))
 
         # Half-masked single observation drops observed ratio accordingly.
         half_mask = bytearray([255]) * (w * h)
@@ -669,7 +669,7 @@ class ProjectMeshTexturesTests(unittest.TestCase):
         self.assertEqual(len(doc.json["images"]), 1)
 
     def test_rejects_invalid_projection_inputs(self):
-        from kpy import project_mesh_textures
+        from gpy import project_mesh_textures
 
         positions = [[-0.4, -0.35, 0.0], [0.4, -0.35, 0.0], [0.4, 0.35, 0.0]]
         uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]
@@ -707,7 +707,7 @@ class ProjectMeshTexturesTests(unittest.TestCase):
                 fn()
 
     def test_vdtm_and_intrinsic_projection_sdk(self):
-        from kpy import VdtmRender, project_mesh_textures, render_vdtm_view
+        from gpy import VdtmRender, project_mesh_textures, render_vdtm_view
 
         positions = [[-0.45, -0.35, 0.25], [0.45, -0.35, 0.25], [0.45, 0.35, 0.25], [-0.45, 0.35, 0.25]]
         normals = [[0.0, 0.0, -1.0]] * 4

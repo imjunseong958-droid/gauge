@@ -3,7 +3,7 @@ description: Homebrew FFmpeg with bottle download caching for macOS jobs.
 runs:
   using: composite
   steps:
-    # Homebrew's current FFmpeg, as developers and scripts/install-kerf-local.sh
+    # Homebrew's current FFmpeg, as developers and scripts/install-gauge-local.sh
     # build against; ffmpeg-next 9 binds it. Cache downloaded bottles keyed by
     # macOS version, arch, and ffmpeg's formula metadata so parallel macOS jobs
     # do not re-download the same 12 bottles on every PR.

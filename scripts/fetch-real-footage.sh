@@ -3,7 +3,7 @@
 # the repository, and say where it went.
 #
 #   scripts/fetch-real-footage.sh [folder]     # default: target/real-footage
-#   KERF_REAL_FOOTAGE=target/real-footage cargo test --release -- --ignored --nocapture
+#   GAUGE_REAL_FOOTAGE=target/real-footage cargo test --release -- --ignored --nocapture
 #
 # The frames are from Netflix's Chimera (2014), Creative Commons Attribution 4.0
 # International (licenses/README.md): uncompressed DCI 4K TIFFs, P3 primaries and
@@ -22,7 +22,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 out="${1:-$root/target/real-footage}"
 bucket="https://s3.amazonaws.com/download.opencontent.netflix.com/Chimera/tif_DCI4k2398p"
 mkdir -p "$out"
-raw="$(mktemp -d "${TMPDIR:-/tmp}/kerf-footage.XXXXXX")"
+raw="$(mktemp -d "${TMPDIR:-/tmp}/gauge-footage.XXXXXX")"
 trap 'rm -rf "$raw"' EXIT
 
 command -v ffmpeg >/dev/null || { echo "ffmpeg is needed" >&2; exit 1; }
@@ -48,4 +48,4 @@ fetch fountain 3836 3837
 curl -fsS -o "$out/LICENSE-Chimera.txt" \
     "https://s3.amazonaws.com/download.opencontent.netflix.com/Chimera/creative-commons-attribution-4-intl-public-license.txt"
 du -sh "$out"
-echo "KERF_REAL_FOOTAGE=$out"
+echo "GAUGE_REAL_FOOTAGE=$out"

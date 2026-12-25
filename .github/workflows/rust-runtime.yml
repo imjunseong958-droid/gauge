@@ -27,12 +27,11 @@ on:
       - "crates/**"
       - "tools/**"
       - "apps/**"
-      # Built into kerf-skills, and read by the tests.
+      # Built into gauge-skills, and read by the tests.
       - "skills/**"
       - "fixtures/**"
-      # The Python SDK, tested against the kerf and kerfd binaries built in linux-python.
+      # The Python SDK, tested against the gauge and gauged binaries built in linux-python.
       - "sdk/python/**"
-      - "scripts/smoke-editor-close.sh"
       - ".github/workflows/rust-runtime.yml"
       - ".github/actions/**"
   # Not filtered by path: `gate` has to report on every pull request, and a
@@ -63,27 +62,20 @@ env:
   # linking, and cache transfers; symbol tables still give crash backtraces
   # function names.
   CARGO_PROFILE_DEV_DEBUG: "0"
-  EDITOR_PKGS: >-
-    -p kerf-editor -p editor_chat -p editor_launcher -p editor_session
-    -p editor_sidebar -p editor_stage -p editor_state -p editor_ui
-  EDITOR_EXCLUDES: >-
-    --exclude kerf-editor --exclude editor_chat --exclude editor_launcher
-    --exclude editor_session --exclude editor_sidebar --exclude editor_stage
-    --exclude editor_state --exclude editor_ui
   # Packages with macOS-specific runtime/OS infrastructure (Metal GPU crates
-  # kerf-gpu and kerf-compose run in parallel in `macos-gpu`): CoreAudio
-  # (kerf-playback), Homebrew FFmpeg / VideoToolbox (kerf-media, kerf-render),
-  # LOCAL_PEERCRED & daemon (kerf-runtime, kerfd, kerf-sidecar), login Keychain
-  # & editor pipe (kerf-bridge), and macOS paths, system fonts & updater target
-  # (kerf-paths, kerf-text, kerf-cloud).
+  # gauge-gpu and gauge-compose run in parallel in `macos-gpu`): CoreAudio
+  # (gauge-playback), Homebrew FFmpeg / VideoToolbox (gauge-media, gauge-render),
+  # LOCAL_PEERCRED & daemon (gauge-runtime, gauged, gauge-sidecar), login Keychain
+  # & editor pipe (gauge-bridge), and macOS paths, system fonts & updater target
+  # (gauge-paths, gauge-text, gauge-cloud).
   MACOS_PKGS: >-
-    -p kerf-paths -p kerf-text -p kerf-sidecar -p kerf-cloud
-    -p kerf-media -p kerf-playback -p kerf-render
-    -p kerf-runtime -p kerfd -p kerf-bridge
+    -p gauge-paths -p gauge-text -p gauge-sidecar -p gauge-cloud
+    -p gauge-media -p gauge-playback -p gauge-render
+    -p gauge-runtime -p gauged -p gauge-bridge
   # Ignored tests that require special harnesses (crash child, OS keychain, external footage),
   # distinct from `#[ignore = "slow ..."]` tests that CI runs alongside the fast suite.
   MANUAL_IGNORED_FILTER: >-
-    test(crash_on_purpose) | (package(kerf-bridge) & kind(lib) & test(real_keychain)) | test(real_footage_roto_under_a_shutter)
+    test(crash_on_purpose) | (package(gauge-bridge) & kind(lib) & test(real_keychain)) | test(real_footage_roto_under_a_shutter)
 
 jobs:
   # Whether a pull request into main touches what the jobs below check.
@@ -98,7 +90,6 @@ jobs:
       rust: ${{ steps.paths.outputs.rust }}
       workspace: ${{ steps.paths.outputs.workspace }}
       python: ${{ steps.paths.outputs.python }}
-      editor: ${{ steps.paths.outputs.editor }}
     steps:
       # The pull request's merge into main, and that merge's parents, the first
       # of which is main.
@@ -112,7 +103,6 @@ jobs:
           BASE: ${{ github.base_ref }}
         run: |
           workspace=true
-          editor=true
           python_diff=true
           if [ "$BASE" = main ]; then
             has_diff() {
@@ -127,16 +117,11 @@ jobs:
             }
             if has_diff \
               Cargo.toml Cargo.lock clippy.toml deny.toml rust-toolchain.toml rustfmt.toml \
-              .cargo/ crates/ tools/ apps/kerf/ apps/kerfd/ apps/kerf-mcp/ skills/ fixtures/ \
+              .cargo/ crates/ tools/ apps/gauge/ apps/gauged/ apps/gauge-mcp/ skills/ fixtures/ \
               .github/workflows/rust-runtime.yml .github/actions/; then
               workspace=true
             else
               workspace=false
-            fi
-            if [ "$workspace" = true ] || has_diff apps/kerf-editor/ scripts/smoke-editor-close.sh; then
-              editor=true
-            else
-              editor=false
             fi
             if has_diff sdk/python/; then
               python_diff=true
@@ -152,14 +137,13 @@ jobs:
             python=true
           fi
           rust=false
-          if [ "$workspace" = true ] || [ "$editor" = true ]; then
+          if [ "$workspace" = true ]; then
             rust=true
           fi
           {
             echo "rust=$rust"
             echo "workspace=$workspace"
             echo "python=$python"
-            echo "editor=$editor"
           } | tee -a "$GITHUB_OUTPUT"
 
   # Full non-editor workspace fast suite on Linux, split into two parallel
@@ -174,7 +158,7 @@ jobs:
     env:
       # The runner has no GPU. Limiting wgpu to Vulkan keeps it off Mesa's
       # software GL, and Vulkan's one driver here is llvmpipe, on the CPU,
-      # which Kerf takes for a GPU only where a step asks (KERF_GPU=software):
+      # which Gauge takes for a GPU only where a step asks (GAUGE_GPU=software):
       # in `Test workspace` the GPU tests skip themselves.
       WGPU_BACKEND: vulkan
     steps:
@@ -197,12 +181,12 @@ jobs:
       # here (they are built, smoked on Xvfb, and tested in `linux-editor` using
       # the same unified Cargo.lock).
       - name: Build workspace tests
-        run: cargo nextest run --workspace $EDITOR_EXCLUDES --no-run
+        run: cargo nextest run --workspace --no-run
       - name: Test workspace (shard 1/2 + docs)
         run: |
-          cargo nextest run --workspace $EDITOR_EXCLUDES --no-fail-fast --partition hash:1/2
-          cargo test --workspace $EDITOR_EXCLUDES --doc
-      # The real store API keys and the Kerf Cloud token go to, which every
+          cargo nextest run --workspace --no-fail-fast --partition hash:1/2
+          cargo test --workspace --doc
+      # The real store API keys and the Gauge Cloud token go to, which every
       # other test replaces with one in memory: here the Secret Service,
       # gnome-keyring on a session bus of its own, its login keyring unlocked
       # with a throwaway password. Locked, it refuses every write.
@@ -211,14 +195,14 @@ jobs:
       - name: Test the system keychain
         run: |
           dbus-run-session -- sh -e -c '
-            printf kerf | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            printf gauge | gnome-keyring-daemon --unlock --components=secrets >/dev/null
             tries=0
             until dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.freedesktop.secrets | grep -q "boolean true"; do
               tries=$((tries + 1))
               [ "$tries" -lt 300 ] || { echo "gnome-keyring never took org.freedesktop.secrets" >&2; exit 1; }
               sleep 0.1
             done
-            cargo nextest run -j 1 --workspace $EDITOR_EXCLUDES --run-ignored only -E "kind(lib) & test(real_keychain)"'
+            cargo nextest run -j 1 --workspace --run-ignored only -E "kind(lib) & test(real_keychain)"'
 
   linux-2:
     needs: changes
@@ -240,52 +224,52 @@ jobs:
           shared-key: linux
           save-if: false
       - name: Build workspace tests
-        run: cargo nextest run --workspace $EDITOR_EXCLUDES --no-run
+        run: cargo nextest run --workspace --no-run
       - name: Test workspace (shard 2/2)
-        run: cargo nextest run --workspace $EDITOR_EXCLUDES --no-fail-fast --partition hash:2/2
+        run: cargo nextest run --workspace --no-fail-fast --partition hash:2/2
       # Invoke the already-built `compose` test binary directly (instead of
-      # `cargo test -p kerf-compose`, whose smaller package set changes feature
+      # `cargo test -p gauge-compose`, whose smaller package set changes feature
       # unification and recompiles ~20 crates) while still running in a single
       # process so llvmpipe device and shader caches are shared across tests.
       - name: Test what the catalog sends to the CPU
         env:
-          KERF_GPU: software
+          GAUGE_GPU: software
         run: |
-          compose_bin="$(cargo test --workspace $EDITOR_EXCLUDES --no-run --message-format=json \
+          compose_bin="$(cargo test --workspace --no-run --message-format=json \
             | jq -r 'select(.reason=="compiler-artifact" and .target.name=="compose" and (.target.kind | index("test")) and .executable != null) | .executable' \
             | tail -n 1)"
           test -x "$compose_bin"
-          (cd crates/engine/kerf-compose && CARGO_MANIFEST_DIR="$PWD" "$compose_bin" catalog_cost:: --nocapture)
+          (cd crates/engine/gauge-compose && CARGO_MANIFEST_DIR="$PWD" "$compose_bin" catalog_cost:: --nocapture)
       # The compositor's frames drawn on the GPU against the CPU's, on
       # llvmpipe as well: `Test workspace` above skips them for want of a GPU.
       # The step before fails where the driver is missing, so these have not
       # skipped if it passed.
       - name: Test the compositor's drawing on the GPU
         env:
-          KERF_GPU: software
+          GAUGE_GPU: software
         run: |
-          compose_bin="$(cargo test --workspace $EDITOR_EXCLUDES --no-run --message-format=json \
+          compose_bin="$(cargo test --workspace --no-run --message-format=json \
             | jq -r 'select(.reason=="compiler-artifact" and .target.name=="compose" and (.target.kind | index("test")) and .executable != null) | .executable' \
             | tail -n 1)"
           test -x "$compose_bin"
-          (cd crates/engine/kerf-compose && CARGO_MANIFEST_DIR="$PWD" "$compose_bin" gpu::)
+          (cd crates/engine/gauge-compose && CARGO_MANIFEST_DIR="$PWD" "$compose_bin" gpu::)
       # Gate 3 (Wave 3): Unified Metric Y-Up Z-buffer occlusion & continuous depth on Lavapipe GPU.
       - name: Test worldsheet Z-buffer bridge on the GPU
         env:
-          KERF_GPU: software
+          GAUGE_GPU: software
         run: |
-          bridge_bin="$(cargo test --workspace $EDITOR_EXCLUDES --no-run --message-format=json \
+          bridge_bin="$(cargo test --workspace --no-run --message-format=json \
             | jq -r 'select(.reason=="compiler-artifact" and .target.name=="worldsheet_simenv_bridge" and (.target.kind | index("test")) and .executable != null) | .executable' \
             | tail -n 1)"
           test -x "$bridge_bin"
-          (cd crates/engine/kerf-compose && CARGO_MANIFEST_DIR="$PWD" "$bridge_bin" unified_metric_zbuffer_bidirectional_occlusion_and_continuous_depth_cpu_and_gpu)
+          (cd crates/engine/gauge-compose && CARGO_MANIFEST_DIR="$PWD" "$bridge_bin" unified_metric_zbuffer_bidirectional_occlusion_and_continuous_depth_cpu_and_gpu)
       # Gate 6 (Wave 5): GLINT full 35-AOV CPU<->GPU parity, SurfaceAovsOnGpu band unpack,
       # and Tier-2 Adelic radiometric guard on Lavapipe.
       - name: Test GLINT full-AOV GPU parity on Lavapipe
         env:
-          KERF_GPU: software
+          GAUGE_GPU: software
         run: |
-          glint_bin="$(cargo test --workspace $EDITOR_EXCLUDES --no-run --message-format=json \
+          glint_bin="$(cargo test --workspace --no-run --message-format=json \
             | jq -r 'select(.reason=="compiler-artifact" and .target.name=="pytorch_parity" and (.target.kind | index("test")) and .executable != null) | .executable' \
             | tail -n 1)"
           test -x "$glint_bin"
@@ -315,10 +299,10 @@ jobs:
           shared-key: linux
           save-if: false
       - name: Build workspace tests
-        run: cargo nextest run --workspace $EDITOR_EXCLUDES --no-run
+        run: cargo nextest run --workspace --no-run
       - name: Test workspace (slow / E2E, shard 1/2)
         run: >-
-          cargo nextest run --workspace $EDITOR_EXCLUDES --no-fail-fast --run-ignored only
+          cargo nextest run --workspace --no-fail-fast --run-ignored only
           --partition hash:1/2 -E 'not (${{ env.MANUAL_IGNORED_FILTER }})'
 
   linux-slow-2:
@@ -341,14 +325,14 @@ jobs:
           shared-key: linux
           save-if: false
       - name: Build workspace tests
-        run: cargo nextest run --workspace $EDITOR_EXCLUDES --no-run
+        run: cargo nextest run --workspace --no-run
       - name: Test workspace (slow / E2E, shard 2/2)
         run: >-
-          cargo nextest run --workspace $EDITOR_EXCLUDES --no-fail-fast --run-ignored only
+          cargo nextest run --workspace --no-fail-fast --run-ignored only
           --partition hash:2/2 -E 'not (${{ env.MANUAL_IGNORED_FILTER }})'
 
-  # The Python SDK (sdk/python/kpy, sdk/python/kerf) and the generation service,
-  # tested against fresh `kerf` and `kerfd` binaries. Runs in parallel with
+  # The Python SDK (sdk/python/gpy, sdk/python/gauge) and the generation service,
+  # tested against fresh `gauge` and `gauged` binaries. Runs in parallel with
   # `linux` and alone on Python-only pull requests, with a cached venv for
   # NumPy, Pillow, and CPU PyTorch.
   linux-python:
@@ -365,22 +349,22 @@ jobs:
         with:
           shared-key: linux
           save-if: false
-      - name: Build kerf and kerfd
-        run: cargo build --locked -p kerf-cli --bin kerf -p kerfd --bin kerfd
+      - name: Build gauge and gauged
+        run: cargo build --locked -p gauge-cli --bin gauge -p gauged --bin gauged
       - name: Identify Python environment
         id: py
         run: |
           py_ver="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
           os_ver="$(. /etc/os-release && echo "$VERSION_ID")"
-          echo "key=kerf-python-ubuntu-${os_ver}-py${py_ver}-numpy-pillow-torch-cpu-v1" >> "$GITHUB_OUTPUT"
+          echo "key=gauge-python-ubuntu-${os_ver}-py${py_ver}-numpy-pillow-torch-cpu-v1" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v6
         id: py-venv
         with:
-          path: ${{ runner.temp }}/kerf-python
+          path: ${{ runner.temp }}/gauge-python
           key: ${{ steps.py.outputs.key }}
       - name: Prepare Python test environment
         run: |
-          venv="$RUNNER_TEMP/kerf-python"
+          venv="$RUNNER_TEMP/gauge-python"
           python="$venv/bin/python"
           if ! [ -x "$python" ] || ! "$python" -c "import numpy, PIL, torch" 2>/dev/null; then
             rm -rf "$venv"
@@ -390,36 +374,36 @@ jobs:
           fi
       - name: Test the Python SDK
         env:
-          KERF_BIN: ${{ github.workspace }}/target/debug/kerf
-          KERFD_BIN: ${{ github.workspace }}/target/debug/kerfd
+          GAUGE_BIN: ${{ github.workspace }}/target/debug/gauge
+          GAUGED_BIN: ${{ github.workspace }}/target/debug/gauged
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          test -x "$KERF_BIN" && test -x "$KERFD_BIN"
-          python="$RUNNER_TEMP/kerf-python/bin/python"
+          test -x "$GAUGE_BIN" && test -x "$GAUGED_BIN"
+          python="$RUNNER_TEMP/gauge-python/bin/python"
           "$python" -m unittest discover -s sdk/python/tests -t sdk/python
-      # sdk/python/kerf/glb.py is written to run on a Python with nothing
+      # sdk/python/gauge/glb.py is written to run on a Python with nothing
       # installed beside it: here one with no packages at all. The scene is
-      # put together by the kerf built above, which is all it needs.
+      # put together by the gauge built above, which is all it needs.
       - name: Test the glb module on Python alone
         env:
-          KERF_BIN: ${{ github.workspace }}/target/debug/kerf
+          GAUGE_BIN: ${{ github.workspace }}/target/debug/gauge
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          test -x "$KERF_BIN"
-          python3 -m venv --without-pip "$RUNNER_TEMP/kerf-python-bare"
-          python="$RUNNER_TEMP/kerf-python-bare/bin/python"
+          test -x "$GAUGE_BIN"
+          python3 -m venv --without-pip "$RUNNER_TEMP/gauge-python-bare"
+          python="$RUNNER_TEMP/gauge-python-bare/bin/python"
           if "$python" -c "import numpy" 2>/dev/null; then echo "NumPy is installed here" >&2; exit 1; fi
           "$python" -m unittest discover -s sdk/python/tests -t sdk/python -p "test_glb.py"
-      # Gate 4 (Wave 4): Post-DAW zero-legacy contract checks (verifying kpy.music / kpy.sfx
+      # Gate 4 (Wave 4): Post-DAW zero-legacy contract checks (verifying gpy.music / gpy.sfx
       # are deleted and AtomicGraph / Sequence.audio_atomic work cleanly).
       - name: Test Post-DAW zero-legacy audio SDK
         env:
-          KERF_BIN: ${{ github.workspace }}/target/debug/kerf
+          GAUGE_BIN: ${{ github.workspace }}/target/debug/gauge
           PYTHONPATH: ${{ github.workspace }}/sdk/python
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          test -x "$KERF_BIN"
-          python="$RUNNER_TEMP/kerf-python/bin/python"
+          test -x "$GAUGE_BIN"
+          python="$RUNNER_TEMP/gauge-python/bin/python"
           "$python" -c "import tests.test_audio_studio as m; [fn() for name, fn in vars(m).items() if name.startswith('test_') and callable(fn)]"
 
   # The rest of the checks README.md's Verification names. Clippy checks
@@ -444,12 +428,12 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Lint workspace
-        run: cargo clippy --workspace $EDITOR_EXCLUDES --all-targets --no-deps -- -D warnings
+        run: cargo clippy --workspace --all-targets --no-deps -- -D warnings
 
-  # How the crates are built, held to tools/kerf-layers/architecture.lock: a
+  # How the crates are built, held to tools/gauge-layers/architecture.lock: a
   # new crate, a crate naming another, code reaching a part of another crate
   # the lock does not hold, a new module, a file past 1600 lines of code grown,
-  # a lint turned down. Only kerf-layers is built, so this says so in a minute
+  # a lint turned down. Only gauge-layers is built, so this says so in a minute
   # or two, long before the test shards that run the same check among theirs.
   # More in the tree than in the lock fails; less only warns, so that two
   # pull requests that each took something out do not fail once both are in.
@@ -470,7 +454,7 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
       - name: Check the layers and the architecture lock
-        run: cargo test --locked -p kerf-layers
+        run: cargo test --locked -p gauge-layers
       # Gate 10 (Waves 5-6): Verify generated GEODE/GLINT schema mirrors, HTTP residue removal,
       # and PolyForm-Noncommercial-1.0.0 license parity (plus live mirror --check when CROSS_REPO_TOKEN
       # or sibling repos are available).
@@ -480,15 +464,15 @@ jobs:
         run: |
           set -euo pipefail
           trap 'rm -rf .ci-mirrors' EXIT
-          grep -q '@generated by `python3 -m geode.export_rust_mirror`' crates/compute/kerf-geode/src/generated/schema.rs
-          grep -q 'pub const GEODE_MODEL_VERSION: &str = "0006";' crates/compute/kerf-geode/src/generated/schema.rs
-          grep -q 'pub const GEODE_NONCOMMERCIAL_LICENSE: &str = "PolyForm-Noncommercial-1.0.0";' crates/compute/kerf-geode/src/generated/schema.rs
-          grep -q '@generated by `python3 -m glint.export_rust_mirror`' crates/compute/kerf-glint/src/generated/schema.rs
-          grep -q 'pub const GLINT_MODEL_VERSION: &str = "0003";' crates/compute/kerf-glint/src/generated/schema.rs
-          grep -q 'pub const GLINT_COND_PHYS_CHANNELS: usize = 35;' crates/compute/kerf-glint/src/generated/schema.rs
+          grep -q '@generated by `python3 -m geode.export_rust_mirror`' crates/compute/gauge-geode/src/generated/schema.rs
+          grep -q 'pub const GEODE_MODEL_VERSION: &str = "0006";' crates/compute/gauge-geode/src/generated/schema.rs
+          grep -q 'pub const GEODE_NONCOMMERCIAL_LICENSE: &str = "PolyForm-Noncommercial-1.0.0";' crates/compute/gauge-geode/src/generated/schema.rs
+          grep -q '@generated by `python3 -m glint.export_rust_mirror`' crates/compute/gauge-glint/src/generated/schema.rs
+          grep -q 'pub const GLINT_MODEL_VERSION: &str = "0003";' crates/compute/gauge-glint/src/generated/schema.rs
+          grep -q 'pub const GLINT_COND_PHYS_CHANNELS: usize = 35;' crates/compute/gauge-glint/src/generated/schema.rs
           grep -q 'license = "PolyForm-Noncommercial-1.0.0"' Cargo.toml
           grep -q 'PolyForm-Noncommercial-1.0.0' sdk/python/pyproject.toml
-          if grep -Eq '"url"[[:space:]]*:[[:space:]]*"https?://' crates/core/kerf-generate-api/src/host.rs crates/engine/kerf-media/src/error.rs; then
+          if grep -Eq '"url"[[:space:]]*:[[:space:]]*"https?://' crates/core/gauge-generate-api/src/host.rs crates/engine/gauge-media/src/error.rs; then
             echo "ERROR: legacy HTTP URL residue found in local-only oracle modules" >&2
             exit 1
           fi
@@ -500,14 +484,14 @@ jobs:
           geode_repo="${GEODE_REPO_DIR:-.ci-mirrors/geode}"
           [ -f "$geode_repo/geode/export_rust_mirror.py" ] || geode_repo="../geode"
           if [ -f "$geode_repo/geode/export_rust_mirror.py" ]; then
-            KERF_REPO_DIR="$PWD" PYTHONPATH="$geode_repo" python3 -m geode.export_rust_mirror --check
+            GAUGE_REPO_DIR="$PWD" PYTHONPATH="$geode_repo" python3 -m geode.export_rust_mirror --check
           else
             echo "::notice title=Gate 10::Sibling geode repo not checked out (configure secrets.CROSS_REPO_TOKEN to enable live cross-repo mirror --check)."
           fi
           glint_repo="${GLINT_REPO_DIR:-.ci-mirrors/glint}"
           [ -f "$glint_repo/glint/export_rust_mirror.py" ] || glint_repo="../glint"
           if [ -f "$glint_repo/glint/export_rust_mirror.py" ]; then
-            KERF_REPO_DIR="$PWD" PYTHONPATH="$glint_repo" python3 -m glint.export_rust_mirror --check
+            GAUGE_REPO_DIR="$PWD" PYTHONPATH="$glint_repo" python3 -m glint.export_rust_mirror --check
           else
             echo "::notice title=Gate 10::Sibling glint repo not checked out (configure secrets.CROSS_REPO_TOKEN to enable live cross-repo mirror --check)."
           fi
@@ -517,9 +501,9 @@ jobs:
         if: ${{ success() }}
         continue-on-error: true
         run: |
-          said="$(cargo run --locked -q -p kerf-layers)"
+          said="$(cargo run --locked -q -p gauge-layers)"
           if [ "$said" != 'The tree and its lock say the same.' ]; then
-            echo '::warning title=Architecture lock::The lock holds more than the tree. Run `cargo run -p kerf-layers -- tighten` and commit it.'
+            echo '::warning title=Architecture lock::The lock holds more than the tree. Run `cargo run -p gauge-layers -- tighten` and commit it.'
             {
               echo '### Architecture lock: looser than the tree'
               echo '```'
@@ -531,8 +515,8 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         continue-on-error: true
         run: |
-          if git show HEAD^1:tools/kerf-layers/architecture.lock > "$RUNNER_TEMP/base.lock" 2>/dev/null; then
-            said="$(cargo run --locked -q -p kerf-layers -- since "$RUNNER_TEMP/base.lock" 2>&1)" || true
+          if git show HEAD^1:tools/gauge-layers/architecture.lock > "$RUNNER_TEMP/base.lock" 2>/dev/null; then
+            said="$(cargo run --locked -q -p gauge-layers -- since "$RUNNER_TEMP/base.lock" 2>&1)" || true
             {
               echo '### Architecture lock: against the base'
               echo '```'
@@ -564,85 +548,6 @@ jobs:
       - name: Check the workspace's dependencies
         run: cargo deny --log-level warn --manifest-path ./Cargo.toml --workspace check
 
-  # The editor: part of the unified workspace, smoked on a virtual X server
-  # (Xvfb + Mesa lavapipe) with kerfd beside it before running tests so the
-  # smoke binary is built without `gpui/test-support` (a dev-dependency feature
-  # that skips awaiting quit handlers).
-  linux-editor:
-    needs: changes
-    if: ${{ needs.changes.outputs.editor == 'true' }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-      # The release rust-toolchain.toml names, with clippy and rustfmt.
-      - name: Install the pinned Rust toolchain
-        run: rustup toolchain install
-      # Editor-only pull requests skip linux-lint, so check formatting here too.
-      - name: Check formatting
-        run: cargo fmt --all --check
-      - uses: ./.github/actions/linux-setup
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: linux-editor
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build the editor and the daemon
-        run: cargo build --locked -p kerfd --bin kerfd -p kerf-editor --bin kerf-editor
-      # It has to open its window and quit on its own when asked to. Xvfb
-      # needs the Composite extension, or the editor's Vulkan frames come
-      # out black.
-      - name: Start the editor on a virtual X server
-        timeout-minutes: 5
-        env:
-          KERFD_BIN: ${{ github.workspace }}/target/debug/kerfd
-        run: |
-          xvfb-run -a -s "-screen 0 1600x1000x24 +extension Composite" \
-            target/debug/kerf-editor --settings-dir "$RUNNER_TEMP/editor-settings" \
-            --screenshot "$RUNNER_TEMP/editor-start.png" --quit-after-ms 5000
-          test -s "$RUNNER_TEMP/editor-start.png"
-      # And on a project with a cut: it starts kerfd for it, which keeps the
-      # project's checkpoint, and quits cleanly.
-      - name: Open a project with a cut
-        timeout-minutes: 5
-        env:
-          KERFD_BIN: ${{ github.workspace }}/target/debug/kerfd
-          KERF_EDITOR_PREFS: ${{ runner.temp }}/editor-prefs/editor.json
-        run: |
-          project="$RUNNER_TEMP/smoke-project"
-          mkdir -p "$project/media"
-          ffmpeg -loglevel error -f lavfi -i testsrc2=size=640x360:rate=24 -t 3 \
-            -c:v libx264 -pix_fmt yuv420p "$project/media/a.mp4"
-          printf '%s\n' 'kerf 1' 'project name="Smoke"' \
-            'media a path="media/a.mp4" rate=24 dur=72f video=640x360' \
-            'sequence main rate=24 size=1280x720' '  track V1 video' \
-            '    clip one media=a src=0f at=0f dur=72f' > "$project/project.kerf"
-          xvfb-run -a -s "-screen 0 1600x1000x24 +extension Composite" \
-            target/debug/kerf-editor "$project" --quit-after-ms 8000
-          test -f "$project/.kerf-runtime.checkpoint.json"
-      # And with that project's window closed as a window manager closes it
-      # for the title bar's button, which --quit-after-ms never goes through.
-      - name: Close the editor's window
-        timeout-minutes: 5
-        env:
-          KERFD_BIN: ${{ github.workspace }}/target/debug/kerfd
-          KERF_EDITOR_PREFS: ${{ runner.temp }}/editor-prefs/editor.json
-        run: |
-          xvfb-run -a -s "-screen 0 1600x1000x24 +extension Composite" \
-            scripts/smoke-editor-close.sh target/debug/kerf-editor "$RUNNER_TEMP/smoke-project"
-      - name: Lint the editor
-        run: cargo clippy $EDITOR_PKGS --all-targets --no-deps -- -D warnings
-      # Test all editor crates alongside kerf-protocol, kerf-runtime, kerfd,
-      # kerf-bridge, and kerf-generate-api in one parallel nextest invocation so
-      # GPUI's `serde_json/preserve_order` unification is exercised against
-      # journal sealing/verification, edit fingerprinting, and wire/contract tests.
-      - name: Test the editor (and runtime/bridge/contract under preserve_order)
-        run: >-
-          cargo nextest run --locked --no-fail-fast --run-ignored all
-          $EDITOR_PKGS -p kerf-protocol -p kerf-runtime -p kerfd -p kerf-bridge -p kerf-generate-api
-          -E 'not (${{ env.MANUAL_IGNORED_FILTER }})'
 
   windows-runtime:
     needs: changes
@@ -651,7 +556,7 @@ jobs:
     timeout-minutes: 75
     env:
       # MSVC resolves backtrace function names from PDBs (not PE symbol tables),
-      # which `kerf-runtime::crash` checks. External dependencies still stay at
+      # which `gauge-runtime::crash` checks. External dependencies still stay at
       # debug=0 via `[profile.dev.package."*"]` in Cargo.toml.
       CARGO_PROFILE_DEV_DEBUG: "1"
     steps:
@@ -667,42 +572,42 @@ jobs:
         with:
           shared-key: windows-runtime
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Build kerfd and every Windows-tested package together in a single Cargo
-      # invocation so shared crates (kerf-compose, kerf-engine, etc.) are not
+      # Build gauged and every Windows-tested package together in a single Cargo
+      # invocation so shared crates (gauge-compose, gauge-engine, etc.) are not
       # compiled twice across separate feature sets. Cargo builds
-      # target/debug/kerfd.exe automatically alongside kerfd's integration tests.
+      # target/debug/gauged.exe automatically alongside gauged's integration tests.
       - name: Build daemon and Windows tests
         shell: pwsh
         run: |
-          cargo nextest run --no-run --locked -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerfd -p kerf-sidecar -p kerf-media -p kerf-bridge
+          cargo nextest run --no-run --locked -p gauge-model -p gauge-lang -p gauge-interchange -p gauge-runtime -p gauged -p gauge-sidecar -p gauge-media -p gauge-bridge
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path target\debug\kerfd.exe)) { throw "target\debug\kerfd.exe was not built" }
-      # The kernel, durable runtime (starting real kerfd daemons over the named
+          if (-not (Test-Path target\debug\gauged.exe)) { throw "target\debug\gauged.exe was not built" }
+      # The kernel, durable runtime (starting real gauged daemons over the named
       # pipe), and sidecar supervision (job objects).
       - name: Test kernel, runtime, and sidecars
         shell: pwsh
         run: >-
           cargo nextest run --no-fail-fast --run-ignored all
-          -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerfd -p kerf-sidecar -p kerf-media -p kerf-bridge
-          -E '(package(kerf-model) | package(kerf-lang) | package(kerf-interchange) | package(kerf-runtime) | package(kerfd) | package(kerf-sidecar) | (package(kerf-media) & kind(lib) & test(sidecar::))) & not (${{ env.MANUAL_IGNORED_FILTER }})'
-      # The real store API keys and the Kerf Cloud token go to, which every
+          -p gauge-model -p gauge-lang -p gauge-interchange -p gauge-runtime -p gauged -p gauge-sidecar -p gauge-media -p gauge-bridge
+          -E '(package(gauge-model) | package(gauge-lang) | package(gauge-interchange) | package(gauge-runtime) | package(gauged) | package(gauge-sidecar) | (package(gauge-media) & kind(lib) & test(sidecar::))) & not (${{ env.MANUAL_IGNORED_FILTER }})'
+      # The real store API keys and the Gauge Cloud token go to, which every
       # other test replaces with one in memory: here Credential Manager, which
       # also refuses a value over 1280 UTF-16 units.
       - name: Test the system keychain
         if: ${{ !cancelled() }}
         shell: pwsh
-        run: cargo nextest run -j 1 -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerfd -p kerf-sidecar -p kerf-media -p kerf-bridge --run-ignored only -E 'package(kerf-bridge) & kind(lib) & test(real_keychain)'
-      # The editor's bridge starts kerfd and edits through the pipe beside
+        run: cargo nextest run -j 1 -p gauge-model -p gauge-lang -p gauge-interchange -p gauge-runtime -p gauged -p gauge-sidecar -p gauge-media -p gauge-bridge --run-ignored only -E 'package(gauge-bridge) & kind(lib) & test(real_keychain)'
+      # The editor's bridge starts gauged and edits through the pipe beside
       # another client. On Windows it also fails on any access violation,
       # handled or not; it runs a few times, since a crash once came and
       # went.
-      - name: Test editor connection to kerfd
+      - name: Test editor connection to gauged
         if: ${{ !cancelled() }}
         timeout-minutes: 10
         shell: pwsh
         run: |
           for ($run = 1; $run -le 5; $run++) {
-            cargo nextest run --no-capture -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerfd -p kerf-sidecar -p kerf-media -p kerf-bridge -E 'package(kerf-bridge) & binary(connection)'
+            cargo nextest run --no-capture -p gauge-model -p gauge-lang -p gauge-interchange -p gauge-runtime -p gauged -p gauge-sidecar -p gauge-media -p gauge-bridge -E 'package(gauge-bridge) & binary(connection)'
             if ($LASTEXITCODE -ne 0) { "failed on run $run"; exit 1 }
           }
 
@@ -728,58 +633,13 @@ jobs:
       - name: Lint workspace
         shell: pwsh
         run: |
-          $excludes = $env:EDITOR_EXCLUDES -split '\s+' | Where-Object { $_ }
-          cargo clippy --workspace @excludes --all-targets --no-deps -- -D warnings
+          cargo clippy --workspace --all-targets --no-deps -- -D warnings
 
-  windows-editor:
-    needs: changes
-    if: ${{ needs.changes.outputs.editor == 'true' }}
-    runs-on: windows-latest
-    timeout-minutes: 75
-    steps:
-      - uses: actions/checkout@v7
-      # The release rust-toolchain.toml names, with clippy and rustfmt.
-      - name: Install the pinned Rust toolchain
-        run: rustup toolchain install
-      - uses: ./.github/actions/windows-setup
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: windows-editor
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Built beside windows-runtime so the editor and its GPUI cache do not
-      # block or cold-rebuild inside the runtime tests. kerfd is built with
-      # --locked in windows-runtime.
-      - name: Build the editor
-        run: cargo build --locked -p kerf-editor --bin kerf-editor
-      - name: Lint the editor on Windows
-        shell: pwsh
-        run: |
-          $pkgs = $env:EDITOR_PKGS -split '\s+' | Where-Object { $_ }
-          cargo clippy @pkgs --all-targets --no-deps -- -D warnings
 
-  macos-editor:
-    needs: changes
-    if: ${{ needs.changes.outputs.editor == 'true' }}
-    runs-on: macos-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-      # The release rust-toolchain.toml names, with clippy and rustfmt.
-      - name: Install the pinned Rust toolchain
-        run: rustup toolchain install
-      - uses: ./.github/actions/macos-setup
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: macos-editor
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Only what Linux cannot show: the editor against Homebrew's libav,
-      # drawn with GPUI's Metal renderer (macos-runtime builds kerfd).
-      - name: Build the editor
-        run: cargo build --locked -p kerf-editor --bin kerf-editor
 
   # What differs on macOS runtime/OS infrastructure (mirroring `windows-runtime`
   # while Metal GPU parity runs in parallel in `macos-gpu`): CoreAudio playback,
-  # Homebrew FFmpeg 9 & Apple VideoToolbox, LOCAL_PEERCRED unix sockets & kerfd,
+  # Homebrew FFmpeg 9 & Apple VideoToolbox, LOCAL_PEERCRED unix sockets & gauged,
   # macOS login Keychain, system fonts/paths/updater, and macOS clippy.
   macos-runtime:
     needs: changes
@@ -799,27 +659,27 @@ jobs:
         with:
           shared-key: macos-runtime
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Build all macOS runtime packages and `kerfd` in one Cargo invocation so
+      # Build all macOS runtime packages and `gauged` in one Cargo invocation so
       # shared crates are compiled once under one unified feature set.
       - name: Build macOS runtime tests
         run: |
           cargo nextest run --no-run --locked $MACOS_PKGS
-          test -x target/debug/kerfd
+          test -x target/debug/gauged
       # The runner's sound device is a virtual one that stops asking for sound
       # for up to a second at a time. With the stats on, a playback test that
       # fails says what its device and clock did. `streamed_sound` (pure CPU
       # audio decoding) is already covered in `linux-slow-*`.
       - name: Test CoreAudio, FFmpeg/VideoToolbox, IPC, and OS adapters
         env:
-          KERF_PLAYBACK_STATS: "1"
+          GAUGE_PLAYBACK_STATS: "1"
         run: >-
           cargo nextest run --locked --no-fail-fast --run-ignored all $MACOS_PKGS
-          -E '(package(kerf-paths) | package(kerf-text) | package(kerf-sidecar) | package(kerf-cloud) | package(kerf-media) | package(kerf-playback) | (package(kerf-render) & not binary(streamed_sound)) | package(kerf-runtime) | package(kerfd) | (package(kerf-bridge) & binary(connection))) & not (${{ env.MANUAL_IGNORED_FILTER }})'
-      # The real store API keys and the Kerf Cloud token go to, which every
+          -E '(package(gauge-paths) | package(gauge-text) | package(gauge-sidecar) | package(gauge-cloud) | package(gauge-media) | package(gauge-playback) | (package(gauge-render) & not binary(streamed_sound)) | package(gauge-runtime) | package(gauged) | (package(gauge-bridge) & binary(connection))) & not (${{ env.MANUAL_IGNORED_FILTER }})'
+      # The real store API keys and the Gauge Cloud token go to, which every
       # other test replaces with one in memory: here the login keychain.
       - name: Test the system keychain
         if: ${{ !cancelled() }}
-        run: cargo nextest run --locked -j 1 $MACOS_PKGS --run-ignored only -E 'package(kerf-bridge) & kind(lib) & test(real_keychain)'
+        run: cargo nextest run --locked -j 1 $MACOS_PKGS --run-ignored only -E 'package(gauge-bridge) & kind(lib) & test(real_keychain)'
       # Clippy on every non-editor crate with #[cfg(target_os = "macos")] branches
       # under the same MACOS_PKGS feature set so macOS-only warnings are caught
       # without triggering extra dependency builds.
@@ -828,7 +688,7 @@ jobs:
         run: cargo clippy --locked $MACOS_PKGS --all-targets --no-deps -- -D warnings
 
   # Apple Metal GPU compute and compositor parity tests, run in parallel with
-  # `macos-runtime` building only `kerf-gpu` and `kerf-compose` (skipping the
+  # `macos-runtime` building only `gauge-gpu` and `gauge-compose` (skipping the
   # agent/bridge/MCP stack) and reusing `macos-runtime`'s read-only cache.
   macos-gpu:
     needs: changes
@@ -848,21 +708,21 @@ jobs:
           shared-key: macos-runtime
           save-if: false
       - name: Build Metal GPU tests
-        run: cargo nextest run --no-run --locked -p kerf-gpu -p kerf-compose
+        run: cargo nextest run --no-run --locked -p gauge-gpu -p gauge-compose
       - name: Test Metal GPU kernels and compose unit tests
         run: >-
-          cargo nextest run --locked --no-fail-fast --run-ignored all -p kerf-gpu -p kerf-compose
-          -E '(package(kerf-gpu) | (package(kerf-compose) & not binary(compose))) & not (${{ env.MANUAL_IGNORED_FILTER }})'
+          cargo nextest run --locked --no-fail-fast --run-ignored all -p gauge-gpu -p gauge-compose
+          -E '(package(gauge-gpu) | (package(gauge-compose) & not binary(compose))) & not (${{ env.MANUAL_IGNORED_FILTER }})'
       # Run the already-built `compose` test binary directly (avoiding any
       # feature-unification recompile) so all 275 Metal GPU/CPU parity tests
       # share one Metal device and compiled shader pipelines.
-      - name: Test Metal compositor parity (kerf-compose)
+      - name: Test Metal compositor parity (gauge-compose)
         run: |
-          compose_bin="$(cargo test --locked -p kerf-gpu -p kerf-compose --no-run --message-format=json \
+          compose_bin="$(cargo test --locked -p gauge-gpu -p gauge-compose --no-run --message-format=json \
             | jq -r 'select(.reason=="compiler-artifact" and .target.name=="compose" and (.target.kind | index("test")) and .executable != null) | .executable' \
             | tail -n 1)"
           test -x "$compose_bin"
-          (cd crates/engine/kerf-compose && CARGO_MANIFEST_DIR="$PWD" "$compose_bin" --include-ignored)
+          (cd crates/engine/gauge-compose && CARGO_MANIFEST_DIR="$PWD" "$compose_bin" --include-ignored)
 
   # The one check main's ruleset requires, so it has to run however the others
   # end: a job skipped for want of a success counts as passed. It fails unless
@@ -880,13 +740,10 @@ jobs:
       - linux-lint
       - architecture
       - deny
-      - linux-editor
       - windows-runtime
       - windows-lint
-      - windows-editor
       - macos-runtime
       - macos-gpu
-      - macos-editor
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
@@ -910,7 +767,4 @@ jobs:
               and ."windows-lint".result == want(.changes.outputs.workspace)
               and ."macos-runtime".result == want(.changes.outputs.workspace)
               and ."macos-gpu".result == want(.changes.outputs.workspace)
-              and ."linux-editor".result == want(.changes.outputs.editor)
-              and ."windows-editor".result == want(.changes.outputs.editor)
-              and ."macos-editor".result == want(.changes.outputs.editor)
           ' <<< "$NEEDS"

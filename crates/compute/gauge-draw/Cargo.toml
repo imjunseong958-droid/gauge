@@ -1,0 +1,22 @@
+[package]
+name = "gauge-draw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Gauge's drawing: pictures in premultiplied linear light, and the blending, masks, blur, color, and text drawn on them"
+
+[features]
+default = ["text"]
+text = ["dep:gauge-text"]
+
+[dependencies]
+gauge-model = { path = "../../core/gauge-model" }
+gauge-color = { path = "../../core/gauge-color" }
+gauge-geom = { path = "../../core/gauge-geom" }
+gauge-raster = { path = "../gauge-raster" }
+gauge-text = { path = "../../core/gauge-text", optional = true }
+rayon.workspace = true
+
+[lints]
+workspace = true

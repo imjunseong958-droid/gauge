@@ -7,8 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import kpy
-from kpy import (
+import gpy
+from gpy import (
     ClockStrata,
     Collider,
     Geo,
@@ -23,9 +23,9 @@ from kpy import (
 )
 
 
-def _find_repo_bin(name: str = "kerf") -> Path | None:
-    if os.environ.get("KERF_BIN"):
-        p = Path(os.environ["KERF_BIN"])
+def _find_repo_bin(name: str = "gauge") -> Path | None:
+    if os.environ.get("GAUGE_BIN"):
+        p = Path(os.environ["GAUGE_BIN"])
         if p.is_file():
             return p
     root = Path(__file__).resolve().parents[3]
@@ -40,11 +40,11 @@ class TestUnifiedWorldPhysicsIR(unittest.TestCase):
     def test_default_metric_frame_and_alias_normalization(self) -> None:
         w = World(fps=30.0, duration_s=1.0)
         self.assertEqual(w.frame, "metric_y_up")
-        self.assertIn("frame=metric_y_up", w.to_kerf())
+        self.assertIn("frame=metric_y_up", w.to_gauge())
 
         w_legacy = World(frame="legacy_frame_heights_y_down", fps=30.0, duration_s=1.0)
         self.assertEqual(w_legacy.frame, "legacy_y_down")
-        self.assertNotIn("frame=metric_y_up", w_legacy.to_kerf())
+        self.assertNotIn("frame=metric_y_up", w_legacy.to_gauge())
 
     def test_all_10_domains_5_mpm_materials_ports_sensors_emitters_and_quat_wxyz(self) -> None:
         box_geo = Geo.box(size=(0.2, 0.2, 0.2), divs=(1, 1, 1))
@@ -106,7 +106,7 @@ class TestUnifiedWorldPhysicsIR(unittest.TestCase):
             .add_emitter("hum0", kind="acoustic", pos=(0.5, 0.5, -0.2), intensity=0.8, freq=220.0)
         )
 
-        doc = w.to_kerf()
+        doc = w.to_gauge()
         self.assertIn("frame=metric_y_up", doc)
         self.assertIn("strata=60,240,48000,192000", doc)
         self.assertIn("physics gravity=0,-9.81,0 ground=0 substeps=6", doc)
@@ -169,20 +169,20 @@ class TestUnifiedWorldPhysicsIR(unittest.TestCase):
 
 
 class TestUnifiedWorldLiveEngineE2E(unittest.TestCase):
-    kerf_bin: Path | None = None
+    gauge_bin: Path | None = None
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.kerf_bin = _find_repo_bin("kerf")
+        cls.gauge_bin = _find_repo_bin("gauge")
 
-    def _require_kerf(self) -> Path:
-        if self.kerf_bin is None:
-            self.skipTest("kerf binary not built (cargo build -p kerf-cli)")
-        return self.kerf_bin
+    def _require_gauge(self) -> Path:
+        if self.gauge_bin is None:
+            self.skipTest("gauge binary not built (cargo build -p gauge-cli)")
+        return self.gauge_bin
 
-    def test_physics_world_lossless_kerf_roundtrip_and_check(self) -> None:
-        self._require_kerf()
-        with tempfile.TemporaryDirectory(prefix="kpy_world_rt_") as tmp:
+    def test_physics_world_lossless_gauge_roundtrip_and_check(self) -> None:
+        self._require_gauge()
+        with tempfile.TemporaryDirectory(prefix="gpy_world_rt_") as tmp:
             w = (
                 World(
                     out_dir=tmp,
@@ -205,7 +205,7 @@ class TestUnifiedWorldLiveEngineE2E(unittest.TestCase):
             self.assertTrue(chk["ok"], chk)
 
             loaded = World._from_doc_text(
-                proj.to_kerf(),
+                proj.to_gauge(),
                 base_dir=Path(tmp),
                 out_dir=Path(tmp) / "reloaded",
             )
@@ -222,8 +222,8 @@ class TestUnifiedWorldLiveEngineE2E(unittest.TestCase):
     def test_v5_single_world_multi_surface_env_render_audio_optimize_and_usd_bake(self) -> None:
         """V5 E2E: One metric_y_up World drives SimEnv, VecSimEnv+SHM, 48 kHz spatial audio,
         Project.frame/render(glint='auto'), inverse-design optimize(), and animated USD bake."""
-        self._require_kerf()
-        with tempfile.TemporaryDirectory(prefix="kpy_v5_e2e_") as tmp:
+        self._require_gauge()
+        with tempfile.TemporaryDirectory(prefix="gpy_v5_e2e_") as tmp:
             root = Path(tmp)
             w = (
                 World(
@@ -301,18 +301,18 @@ class TestUnifiedWorldLiveEngineE2E(unittest.TestCase):
             self.assertIn("xformOp:transform.timeSamples", usd_out.read_text(encoding="utf-8"))
 
             # 6. Surface F: Headless dataset export from same World
-            ds_rep = w.export_dataset(root / "dataset", episodes=2, steps_per_episode=3, write_kpb2=False)
+            ds_rep = w.export_dataset(root / "dataset", episodes=2, steps_per_episode=3, write_gpb2=False)
             self.assertTrue(Path(ds_rep["episodes_jsonl"]).is_file())
             lines = Path(ds_rep["episodes_jsonl"]).read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 2)
 
     def test_pr4_world_add_domain_multiphase_and_cavity_roundtrip(self) -> None:
         """PR 4: Unified `World.add_domain` across all 12 domain kinds, `FluidMultiphase`,
-        and `AcousticCavity(absorption, material)` lossless `.kerf` round-trip."""
-        self._require_kerf()
-        with tempfile.TemporaryDirectory(prefix="kpy_pr4_domains_") as tmp:
+        and `AcousticCavity(absorption, material)` lossless `.gauge` round-trip."""
+        self._require_gauge()
+        with tempfile.TemporaryDirectory(prefix="gpy_pr4_domains_") as tmp:
             root = Path(tmp)
-            cello_graph = kpy.AtomicGraph(oversample=1, output_gain=0.9)
+            cello_graph = gpy.AtomicGraph(oversample=1, output_gain=0.9)
             n0 = cello_graph.node()
             cello_graph.add_capacitor(n0, 0.01)
             cello_graph.add_conductance(n0, 0.2)
@@ -331,7 +331,7 @@ class TestUnifiedWorldLiveEngineE2E(unittest.TestCase):
                     "tank",
                     dims=(8, 8, 8),
                     voxel=0.1,
-                    multiphase=kpy.FluidMultiphase.water_air(interface_y=0.3),
+                    multiphase=gpy.FluidMultiphase.water_air(interface_y=0.3),
                 )
                 .add_domain("articulation", "arm", pos=(0.0, 0.0, 0.0), initial_q=(0.1,))
                 .add_domain("rod", "cable", [(0.0, 1.0, 0.0), (0.2, 0.9, 0.0), (0.4, 1.0, 0.0)], pins=(0,))
@@ -354,12 +354,12 @@ class TestUnifiedWorldLiveEngineE2E(unittest.TestCase):
             chk = proj.check()
             self.assertTrue(chk["ok"], chk)
 
-            kerf_text = proj.to_kerf()
-            self.assertIn('multiphase="1000,1.2,0.072,0.3"', kerf_text)
-            self.assertIn("absorption=0.99", kerf_text)
-            self.assertIn("material=anechoic", kerf_text)
+            gauge_text = proj.to_gauge()
+            self.assertIn('multiphase="1000,1.2,0.072,0.3"', gauge_text)
+            self.assertIn("absorption=0.99", gauge_text)
+            self.assertIn("material=anechoic", gauge_text)
 
-            loaded = World._from_doc_text(kerf_text, base_dir=root, out_dir=root / "reloaded")
+            loaded = World._from_doc_text(gauge_text, base_dir=root, out_dir=root / "reloaded")
             by_id = {d["id"]: d for d in loaded.physics_domains}
             self.assertEqual(len(by_id), 12)
             self.assertEqual(by_id["tank"].get("multiphase"), "1000,1.2,0.072,0.3")

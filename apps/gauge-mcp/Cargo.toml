@@ -1,0 +1,26 @@
+[package]
+name = "gauge-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Gauge MCP stdio JSON-RPC server binary"
+
+[[bin]]
+name = "gauge-mcp"
+path = "src/main.rs"
+
+[dependencies]
+gauge-mcp = { package = "gauge-mcp-server", path = "../../crates/agent/gauge-mcp-server" }
+gauge-paths = { path = "../../crates/core/gauge-paths" }
+gauge-runtime = { path = "../../crates/agent/gauge-runtime" }
+gauge-sidecar = { path = "../../crates/core/gauge-sidecar" }
+gauge-tools = { path = "../../crates/agent/gauge-tools" }
+mimalloc.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

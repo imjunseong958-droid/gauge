@@ -1,4 +1,4 @@
 # Compared byte for byte with what the exporter writes, on every platform.
-crates/core/kerf-interchange/tests/golden/*.otio -text
-crates/core/kerf-interchange/tests/golden/*.fcpxml -text
-sdk/python/kerf/_kernel_catalog.py -text
+crates/core/gauge-interchange/tests/golden/*.otio -text
+crates/core/gauge-interchange/tests/golden/*.fcpxml -text
+sdk/python/gauge/_kernel_catalog.py -text

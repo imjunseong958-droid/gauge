@@ -1,0 +1,37 @@
+[package]
+name = "gauge-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Native terminal agent and project workflow CLI for Gauge"
+
+[[bin]]
+name = "gauge"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap = { workspace = true, features = ["derive"] }
+gauge-providers = { path = "../../crates/agent/gauge-providers" }
+gauge-collab = { path = "../../crates/core/gauge-collab" }
+gauge-engine = { path = "../../crates/engine/gauge-engine", default-features = false }
+gauge-generate = { path = "../../crates/agent/gauge-generate" }
+gauge-interchange = { path = "../../crates/core/gauge-interchange" }
+gauge-lang = { path = "../../crates/core/gauge-lang" }
+gauge-tools = { path = "../../crates/agent/gauge-tools" }
+gauge-mcp = { package = "gauge-mcp-server", path = "../../crates/agent/gauge-mcp-server" }
+gauge-model = { path = "../../crates/core/gauge-model" }
+gauge-paths = { path = "../../crates/core/gauge-paths" }
+gauge-protocol = { path = "../../crates/core/gauge-protocol" }
+gauge-runtime = { path = "../../crates/agent/gauge-runtime" }
+gauge-skills = { path = "../../crates/agent/gauge-skills" }
+mimalloc.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+png = "0.18"
+tempfile.workspace = true
+
+[lints]
+workspace = true

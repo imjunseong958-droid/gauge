@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast local Cargo wrapper for day-to-day Rust iteration on Kerf.
+# Fast local Cargo wrapper for day-to-day Rust iteration on Gauge.
 #
 # Automatically selects the fastest installed linker on Linux (wild > mold > lld)
 # without forcing `.cargo/config.toml` flags on machines that lack them, and
@@ -7,9 +7,9 @@
 # omission (`--no-debug`) for faster local compile/link loops.
 #
 # Examples:
-#   scripts/dev-fast.sh run -p kerf-editor
-#   scripts/dev-fast.sh --no-debug test -p kerf-lang
-#   scripts/dev-fast.sh --cranelift build -p kerf-editor
+#   scripts/dev-fast.sh run -p gauge-editor
+#   scripts/dev-fast.sh --no-debug test -p gauge-lang
+#   scripts/dev-fast.sh --cranelift build -p gauge-editor
 set -euo pipefail
 
 use_cranelift=false

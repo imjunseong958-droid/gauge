@@ -1,0 +1,22 @@
+[package]
+name = "gauge-collab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Git-based collaboration for Gauge projects: structural merges of project.gauge, sync, and project scaffolding"
+
+[dependencies]
+gauge-lang = { path = "../gauge-lang" }
+gauge-model = { path = "../gauge-model" }
+gauge-paths = { path = "../gauge-paths" }
+log.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

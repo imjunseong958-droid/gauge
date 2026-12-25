@@ -1,0 +1,29 @@
+[package]
+name = "gauge-world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Picture crops/masks, procedural glTF scene builder, and multi-frame camera projection onto authored meshes"
+
+[dependencies]
+gauge-color = { path = "../../core/gauge-color" }
+gauge-generate-api = { path = "../../core/gauge-generate-api" }
+gauge-geom = { path = "../../core/gauge-geom" }
+gauge-interchange = { path = "../../core/gauge-interchange" }
+gauge-kernel = { path = "../../compute/gauge-kernel" }
+gauge-media = { path = "../gauge-media" }
+gauge-model = { path = "../../core/gauge-model" }
+gauge-raster = { path = "../../compute/gauge-raster" }
+gauge-sim = { path = "../../compute/gauge-sim" }
+png = "0.18"
+rayon.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[dev-dependencies]
+gauge-audio = { path = "../../compute/gauge-audio" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

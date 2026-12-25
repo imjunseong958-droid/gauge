@@ -1,0 +1,13 @@
+[package]
+name = "gauge-color"
+description = "Gauge's color science: transfer functions, log curves, gamuts, input transforms, and LUTs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true, features = ["derive", "rc"] }

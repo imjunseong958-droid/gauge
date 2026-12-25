@@ -1,0 +1,25 @@
+[package]
+name = "gauge-generate-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "What Gauge asks a model for a file, and the offline Posterior v2 (.gpb2) container and tensor schema"
+
+[dependencies]
+# The names a `generate` line hands a model by are read with the line, in gauge-model.
+gauge-model = { path = "../gauge-model" }
+gauge-protocol = { path = "../gauge-protocol" }
+gauge-sidecar = { path = "../gauge-sidecar" }
+serde = { workspace = true, features = ["derive"] }
+# A `.gpb2` tensor and a slab are named by the SHA-256 of their bytes.
+hex.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

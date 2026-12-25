@@ -1,24 +1,24 @@
-# The `kpy` package as Python's tools know it.
-# A Kerf binary carries `kpy` itself and puts it on a script's PYTHONPATH, so
-# nothing need be installed to use `import kpy`; this is for editor completion and
+# The `gpy` package as Python's tools know it.
+# A Gauge binary carries `gpy` itself and puts it on a script's PYTHONPATH, so
+# nothing need be installed to use `import gpy`; this is for editor completion and
 # `pip install -e sdk/python` in a checkout.
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "kpy"
-description = "Kerf Python SDK (kpy): author, solve, and edit Kerf projects, 3D scenes, and 4D worlds."
+name = "gpy"
+description = "Gauge Python SDK (gpy): author, solve, and edit Gauge projects, 3D scenes, and 4D worlds."
 license = { text = "PolyForm-Noncommercial-1.0.0" }
 requires-python = ">=3.10"
 dynamic = ["version"]
 
 [project.optional-dependencies]
-# Motion layers of a video (`segment_video`), pictures (`kpy.vision`), and reading meshes as arrays.
+# Motion layers of a video (`segment_video`), pictures (`gpy.vision`), and reading meshes as arrays.
 world = ["numpy", "pillow"]
 
 [tool.setuptools]
-packages = ["kpy"]
+packages = ["gpy"]
 
 [tool.setuptools.dynamic]
-version = { attr = "kpy.contract.__version__" }
+version = { attr = "gpy.contract.__version__" }

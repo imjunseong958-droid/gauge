@@ -1,8 +1,8 @@
-"""`kpy.world`: a saved 4D World is `project.kerf` plus content-addressed `.glb` files.
+"""`gpy.world`: a saved 4D World is `project.gauge` plus content-addressed `.glb` files.
 
 Run with `python -m unittest discover -s python/tests -t python`. Tests that render, check or
-stage need the `kerf` binary (`KERF_BIN`, or the one the SDK finds) and for proposals `kerfd`
-(`KERFD_BIN`, or the one beside `kerf`), and those that read motion layers need NumPy; each is
+stage need the `gauge` binary (`GAUGE_BIN`, or the one the SDK finds) and for proposals `gauged`
+(`GAUGED_BIN`, or the one beside `gauge`), and those that read motion layers need NumPy; each is
 skipped with a message saying what is missing.
 """
 
@@ -27,10 +27,10 @@ import warnings
 from pathlib import Path
 from unittest import mock
 
-import kpy
-import kpy.world as kw
-from kpy import SE3, CameraKey, Scene3D, World, WorldCamera, WorldObject
-from kpy.project import _find_kerf_bin
+import gpy
+import gpy.world as kw
+from gpy import SE3, CameraKey, Scene3D, World, WorldCamera, WorldObject
+from gpy.project import _find_gauge_bin
 
 try:
     import numpy as np
@@ -143,7 +143,7 @@ def flat_model(corners, triangles) -> RawGltf:
 
 
 # Models made by another program than the world's, in a folder of their own outside every world's.
-_ELSEWHERE = tempfile.TemporaryDirectory(prefix="kerf_world_test_models_")
+_ELSEWHERE = tempfile.TemporaryDirectory(prefix="gauge_world_test_models_")
 
 
 def tearDownModule() -> None:
@@ -173,7 +173,7 @@ def skinned(joints: int = 3) -> Scene3D:
         weights=[(1.0, 0.0, 0.0, 0.0)] * len(positions),
         joint_anchors=anchors,
         joint_names=[f"handle_{k}_x" for k in range(joints)],
-        mat=kpy.Material(color="#d04030"),
+        mat=gpy.Material(color="#d04030"),
     )
     return scene
 
@@ -181,8 +181,8 @@ def skinned(joints: int = 3) -> Scene3D:
 def moving_base(mid: tuple[float, float, float]) -> list:
     return [
         (0.0, SE3.from_translation(*mid)),
-        (0.5, SE3.from_kerf_euler_deg(3, 4, 5, (mid[0] + 0.1, mid[1], mid[2]))),
-        (1.0, SE3.from_kerf_euler_deg(-2, 8, 1, (mid[0] + 0.15, mid[1] + 0.02, mid[2]))),
+        (0.5, SE3.from_gauge_euler_deg(3, 4, 5, (mid[0] + 0.1, mid[1], mid[2]))),
+        (1.0, SE3.from_gauge_euler_deg(-2, 8, 1, (mid[0] + 0.15, mid[1] + 0.02, mid[2]))),
     ]
 
 
@@ -221,7 +221,7 @@ def full_world(out_dir: str | Path) -> World:
 
 def random_world(seed: int, out_dir: str | Path) -> World:
     """A seeded random world and random edits to it. Every key sits on a whole frame, which is
-    where a `.kerf` document holds keys."""
+    where a `.gauge` document holds keys."""
     rnd = random.Random(seed)
     fps = rnd.choice([24.0, 25.0, 30.0, 30.0, 60.0, 29.97, 23.976])
     frames = rnd.randint(6, 40)
@@ -279,7 +279,7 @@ def random_world(seed: int, out_dir: str | Path) -> World:
                 o.base_track = [
                     (
                         f / fps,
-                        SE3.from_kerf_euler_deg(
+                        SE3.from_gauge_euler_deg(
                             rnd.choice([rnd.uniform(-40, 40), gimbal, 0.0]),
                             rnd.uniform(-170, 170),
                             rnd.uniform(-40, 40),
@@ -364,7 +364,7 @@ def random_world(seed: int, out_dir: str | Path) -> World:
 
 # -- comparing -------------------------------------------------------------------------------------
 
-# A `.kerf` number is printed with five decimals, and a pose is several of them composed.
+# A `.gauge` number is printed with five decimals, and a pose is several of them composed.
 TOL = 5e-5
 
 
@@ -452,10 +452,10 @@ def assert_worlds_equal(a: World, b: World) -> None:
 
 def stamp(root: str | Path, *, runtime: bool = False) -> dict[str, tuple[str, int]]:
     """Every file under `root` with its SHA-256 and its modification time: equal stamps mean no
-    file was added, removed, changed or written again. `kerfd`'s own journal files are left out."""
+    file was added, removed, changed or written again. `gauged`'s own journal files are left out."""
     out = {}
     for p in sorted(Path(root).rglob("*")):
-        if p.is_file() and (runtime or not p.name.startswith(".kerf-runtime")):
+        if p.is_file() and (runtime or not p.name.startswith(".gauge-runtime")):
             out[str(p.relative_to(root))] = (hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns)
     return out
 
@@ -507,20 +507,20 @@ def keyed_handles(seed: int) -> str:
 
 class WorldCase(unittest.TestCase):
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory(prefix="kerf_world_test_")
+        tmp = tempfile.TemporaryDirectory(prefix="gauge_world_test_")
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()
 
-    def need_kerf(self) -> str:
+    def need_gauge(self) -> str:
         try:
-            return _find_kerf_bin()
+            return _find_gauge_bin()
         except FileNotFoundError:
-            self.skipTest("no `kerf` binary found: set KERF_BIN or build one with `cargo build -p kerf-cli`")
+            self.skipTest("no `gauge` binary found: set GAUGE_BIN or build one with `cargo build -p gauge-cli`")
 
-    def ask_kerfd(self, kerfd_bin: str, operation: str, **fields) -> dict:
-        """What the `kerfd` of this test's folder answers to `operation`, which it must take."""
+    def ask_gauged(self, gauged_bin: str, operation: str, **fields) -> dict:
+        """What the `gauged` of this test's folder answers to `operation`, which it must take."""
         endpoint = subprocess.run(
-            [kerfd_bin, "--dir", str(self.tmp), "--endpoint"], capture_output=True, text=True, check=True
+            [gauged_bin, "--dir", str(self.tmp), "--endpoint"], capture_output=True, text=True, check=True
         ).stdout.strip()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as link:
             link.settimeout(60)
@@ -534,28 +534,28 @@ class WorldCase(unittest.TestCase):
                     break
                 reply += chunk
         answer = json.loads(reply)
-        self.assertTrue(answer.get("ok"), f"kerfd refused `{operation}`: {answer}")
+        self.assertTrue(answer.get("ok"), f"gauged refused `{operation}`: {answer}")
         return answer
 
-    def need_kerfd(self) -> tuple[str, str]:
-        kerf_bin = self.need_kerf()
+    def need_gauged(self) -> tuple[str, str]:
+        gauge_bin = self.need_gauge()
         if not hasattr(socket, "AF_UNIX"):
-            self.skipTest("this test talks to `kerfd` over a Unix socket, which this platform lacks")
-        named = os.environ.get("KERFD_BIN")
-        beside = Path(kerf_bin).with_name("kerfd" + Path(kerf_bin).suffix)
-        kerfd_bin = named if named and Path(named).is_file() else str(beside) if beside.is_file() else None
-        if kerfd_bin is None:
-            self.skipTest("no `kerfd` binary found: set KERFD_BIN or build one with `cargo build -p kerfd`")
+            self.skipTest("this test talks to `gauged` over a Unix socket, which this platform lacks")
+        named = os.environ.get("GAUGED_BIN")
+        beside = Path(gauge_bin).with_name("gauged" + Path(gauge_bin).suffix)
+        gauged_bin = named if named and Path(named).is_file() else str(beside) if beside.is_file() else None
+        if gauged_bin is None:
+            self.skipTest("no `gauged` binary found: set GAUGED_BIN or build one with `cargo build -p gauged`")
         # A daemon started for a test leaves when its folder is removed; this bounds it anyway.
-        patch = mock.patch.dict(os.environ, {"KERFD_IDLE_TIMEOUT": "120"})
+        patch = mock.patch.dict(os.environ, {"GAUGED_IDLE_TIMEOUT": "120"})
         patch.start()
         self.addCleanup(patch.stop)
-        return kerf_bin, kerfd_bin
+        return gauge_bin, gauged_bin
 
-    def kerf(self, *args: str, input_text: str | None = None) -> str:
-        proc = subprocess.run([self.need_kerf(), *args], input=input_text, capture_output=True, text=True)
+    def gauge(self, *args: str, input_text: str | None = None) -> str:
+        proc = subprocess.run([self.need_gauge(), *args], input=input_text, capture_output=True, text=True)
         if proc.returncode != 0:
-            self.fail(f"`kerf {' '.join(args)}` failed ({proc.returncode}):\n{proc.stderr}\n{proc.stdout}")
+            self.fail(f"`gauge {' '.join(args)}` failed ({proc.returncode}):\n{proc.stderr}\n{proc.stdout}")
         return proc.stdout
 
 
@@ -563,11 +563,11 @@ class WorldCase(unittest.TestCase):
 
 
 class SavedForm(WorldCase):
-    def test_save_writes_project_kerf_and_glbs_named_by_the_sha256_of_their_bytes_and_nothing_else(self):
+    def test_save_writes_project_gauge_and_glbs_named_by_the_sha256_of_their_bytes_and_nothing_else(self):
         w = full_world(self.tmp)
-        self.assertEqual(w.save(), self.tmp / "project.kerf")
+        self.assertEqual(w.save(), self.tmp / "project.gauge")
         files = sorted(stamp(self.tmp))
-        self.assertEqual(files[-1], "project.kerf")
+        self.assertEqual(files[-1], "project.gauge")
         self.assertFalse([f for f in files if f.endswith(LEGACY_SUFFIXES)], "a legacy sidecar was written")
         owners = []
         for rel in files[:-1]:
@@ -578,7 +578,7 @@ class SavedForm(WorldCase):
         # One file per mesh object (the title has none). What no clip can say is the sequence's
         # world block, in the document itself.
         self.assertEqual(sorted(owners), ["actor", "ghost", "lost", "prop", "stage"])
-        doc = (self.tmp / "project.kerf").read_text(encoding="utf-8")
+        doc = (self.tmp / "project.gauge").read_text(encoding="utf-8")
         for obj in w.objects:
             if obj.kind != "title_3d":
                 self.assertEqual(obj.glb_path.name, f"{obj.id}_{obj.content_hash()}.glb")
@@ -595,7 +595,7 @@ class SavedForm(WorldCase):
         model for an object is written under a new name beside the old file."""
         w = full_world(self.tmp)
         w.save()
-        before = {k: v for k, v in stamp(self.tmp).items() if not k.startswith("assets/world_") and k != "project.kerf"}
+        before = {k: v for k, v in stamp(self.tmp).items() if not k.startswith("assets/world_") and k != "project.gauge"}
         actor, stage = w.obj("actor"), w.obj("stage")
         actor.offset_se3(dx=0.2, ry=30.0).set_material_mode("relightable_pbr", roughness=0.3).set_scale(1.5)
         actor.set_collider("dynamic", mass=2.0)
@@ -604,7 +604,7 @@ class SavedForm(WorldCase):
         stage.retime(2.0, 0.1).set_material_mode("relightable_pbr")
         w.camera.compose_delta(orbit_yaw=5.0)
         w.save()
-        after = {k: v for k, v in stamp(self.tmp).items() if not k.startswith("assets/world_") and k != "project.kerf"}
+        after = {k: v for k, v in stamp(self.tmp).items() if not k.startswith("assets/world_") and k != "project.gauge"}
         self.assertEqual(after, before)
 
         old_name = stage.glb_path.name
@@ -674,7 +674,7 @@ class Invariants(WorldCase):
                 a = build(root)
                 a.save()
                 self.assertEqual(asset_names(root), set())
-                doc = (root / "project.kerf").read_text(encoding="utf-8")
+                doc = (root / "project.gauge").read_text(encoding="utf-8")
                 self.assertEqual(bool(re.search(r"^  world\b", doc, re.M)), anchored, doc)
                 b = World.load(root)
                 assert_worlds_equal(a, b)
@@ -684,7 +684,7 @@ class Invariants(WorldCase):
         hidden = World.load(self.tmp / "titles_only").obj("t_hidden")
         self.assertFalse(hidden.visible)
         self.assertEqual(hidden.title_text, "Hidden")
-        self.assertIn("enabled=false", clip_line((self.tmp / "titles_only" / "project.kerf").read_text(), "t_hidden"))
+        self.assertIn("enabled=false", clip_line((self.tmp / "titles_only" / "project.gauge").read_text(), "t_hidden"))
 
     def test_i2_a_hidden_object_keeps_its_clip_switched_off_and_all_of_its_content(self):
         """I2: `visible=False` is the clip's `enabled=false`: the object, its `.glb` and its edits
@@ -695,7 +695,7 @@ class Invariants(WorldCase):
         ghost.offset_se3(dx=0.1, ry=25.0).hide()
         a.add_scene3d("prop", triangle(), pos=(0.1, 0.0, 0.2), parent=ghost).hide()
         a.save()
-        doc = (self.tmp / "project.kerf").read_text(encoding="utf-8")
+        doc = (self.tmp / "project.gauge").read_text(encoding="utf-8")
         self.assertIn("enabled=false", clip_line(doc, "ghost"))
         self.assertIn("enabled=false", clip_line(doc, "prop"))
         self.assertTrue(ghost.glb_path.is_file())
@@ -708,7 +708,7 @@ class Invariants(WorldCase):
         b.obj("ghost").show()
         b.save()
         self.assertEqual({k: v for k, v in stamp(self.tmp).items() if re.match(r"assets/(ghost|prop)_", k)}, object_files)
-        self.assertNotIn("enabled=false", clip_line((self.tmp / "project.kerf").read_text(encoding="utf-8"), "ghost"))
+        self.assertNotIn("enabled=false", clip_line((self.tmp / "project.gauge").read_text(encoding="utf-8"), "ghost"))
         a.obj("ghost").show()
         assert_worlds_equal(a, World.load(self.tmp))
 
@@ -726,7 +726,7 @@ class Invariants(WorldCase):
         a.add_scene3d("plain", triangle(), pos=(0.0, 0.1, 0.3)).set_material_mode("unlit_footage")
         a.save()
         names = asset_names(self.tmp)
-        doc = (self.tmp / "project.kerf").read_text(encoding="utf-8")
+        doc = (self.tmp / "project.gauge").read_text(encoding="utf-8")
         # An unlit clip does not say them: only the sequence's world can.
         self.assertNotIn("roughness", "\n".join(line for line in doc.splitlines() if line.lstrip().startswith("set ")))
         self.assertIn("has emissive=1.25 metallic=0.81 roughness=0.37", doc)
@@ -741,7 +741,7 @@ class Invariants(WorldCase):
             obj.set_material_mode("relightable_pbr")
         b.save()
         self.assertEqual({n for n in asset_names(self.tmp) if not n.startswith("world_")}, {n for n in names if not n.startswith("world_")})
-        doc = (self.tmp / "project.kerf").read_text(encoding="utf-8")
+        doc = (self.tmp / "project.gauge").read_text(encoding="utf-8")
         self.assertRegex(doc, r"clip was_pbr [^\n]*\n\s*set [^\n]*unlit=false[^\n]*roughness=0\.37 metallic=0\.81 emissive=1\.25")
         c = World.load(self.tmp)
         for oid, scalars in want.items():
@@ -765,7 +765,7 @@ class Invariants(WorldCase):
                 w.add_light("l", kind="point", pos=(0.0, -0.5, -0.5))
                 first_duration = w.duration_s
                 w.save()
-                doc = (root / "project.kerf").read_text(encoding="utf-8")
+                doc = (root / "project.gauge").read_text(encoding="utf-8")
                 first_durs = re.findall(r" dur=(\S+)", doc)
                 self.assertEqual(len(first_durs), len(re.findall(r"^\s*clip ", doc, re.M)))
                 self.assertGreaterEqual(len(first_durs), 4)
@@ -775,7 +775,7 @@ class Invariants(WorldCase):
                     w = World.load(root)
                     self.assertEqual((w.duration_s, w.fps), (first_duration, fps), f"round trip {trip}")
                     w.save()
-                    durs = re.findall(r" dur=(\S+)", (root / "project.kerf").read_text(encoding="utf-8"))
+                    durs = re.findall(r" dur=(\S+)", (root / "project.gauge").read_text(encoding="utf-8"))
                     self.assertEqual(durs, first_durs, f"round trip {trip}")
 
     def test_i5_resets_after_a_load_restore_what_they_restored_before_the_save(self):
@@ -819,7 +819,7 @@ class Invariants(WorldCase):
     def test_i6_a_dry_run_writes_no_file(self):
         """I6: `stage_proposal(dry_run=True)` writes nothing anywhere under the world directory,
         whether or not the world was saved before, and names the files a real run would write."""
-        self.need_kerf()
+        self.need_gauge()
         fresh = full_world(self.tmp / "fresh")
         # `add_scene3d` has put the `.glb`s of its `Scene3D`s there already; nothing else is, and
         # nothing else comes.
@@ -851,12 +851,12 @@ class Invariants(WorldCase):
 
     def test_i6_stage_then_reject_leaves_the_directory_as_it_was(self):
         """I6: after `stage_proposal` -> `discard_proposal`, the directory holds exactly the
-        files it held before, `project.kerf` byte for byte, and loads as the pre-proposal world."""
-        kerf_bin, kerfd_bin = self.need_kerfd()
+        files it held before, `project.gauge` byte for byte, and loads as the pre-proposal world."""
+        gauge_bin, gauged_bin = self.need_gauged()
         w = full_world(self.tmp)
         w.save()
-        # `kerfd` writes the document in its own spelling when it first takes the folder.
-        self.kerf("--dir", str(self.tmp), "--kerfd", kerfd_bin, "proposals")
+        # `gauged` writes the document in its own spelling when it first takes the folder.
+        self.gauge("--dir", str(self.tmp), "--gauged", gauged_bin, "proposals")
         before_world = World.load(self.tmp)
         before = stamp(self.tmp)
 
@@ -865,75 +865,75 @@ class Invariants(WorldCase):
         edited.obj("ttl").offset_se3(dx=0.1)  # a new world block, and no file
         edited.obj("actor").offset_se3(dx=0.2)
         edited.camera.compose_delta(orbit_yaw=4.0)
-        staged = edited.stage_proposal(kerfd=kerfd_bin)
+        staged = edited.stage_proposal(gauged=gauged_bin)
         self.assertEqual((staged["ok"], staged["mode"], staged["status"]), (True, "proposal", "awaiting_review"))
         self.assertEqual(sorted(n.split("_")[0] for n in staged["new_assets"]), ["assets/stage"])
         during = stamp(self.tmp)
-        self.assertEqual(during["project.kerf"], before["project.kerf"])
+        self.assertEqual(during["project.gauge"], before["project.gauge"])
         self.assertEqual(sorted(set(during) - set(before)), sorted(staged["new_assets"]))
         assert_worlds_equal(before_world, World.load(self.tmp))
 
-        gone = edited.discard_proposal(staged["proposalId"], kerfd=kerfd_bin)
+        gone = edited.discard_proposal(staged["proposalId"], gauged=gauged_bin)
         self.assertEqual(gone, {"rejected": staged["proposalId"], "removed": staged["new_assets"], "kept": []})
         self.assertEqual(stamp(self.tmp), before)
         assert_worlds_equal(before_world, World.load(self.tmp))
-        self.assertNotIn("proposal-", self.kerf("--dir", str(self.tmp), "--kerfd", kerfd_bin, "proposals"))
+        self.assertNotIn("proposal-", self.gauge("--dir", str(self.tmp), "--gauged", gauged_bin, "proposals"))
 
     def test_i6_a_file_another_waiting_proposal_names_is_never_removed(self):
         """I6: rejecting a proposal removes only files nothing else names: one that a proposal
         still waiting also names stays."""
-        kerf_bin, kerfd_bin = self.need_kerfd()
+        gauge_bin, gauged_bin = self.need_gauged()
         w = full_world(self.tmp)
         w.save()
         first = World.load(self.tmp)
         first.add_scene3d("stage", made_elsewhere(4), pos=(0.0, 0.0, 0.6), height=0.6)
-        one = first.stage_proposal(kerfd=kerfd_bin, author="one")
+        one = first.stage_proposal(gauged=gauged_bin, author="one")
         second = World.load(self.tmp)
         second.add_scene3d("stage", made_elsewhere(4), pos=(0.0, 0.0, 0.6), height=0.6)
         second.obj("actor").offset_se3(dx=0.1)
-        two = second.stage_proposal(kerfd=kerfd_bin, author="two")
+        two = second.stage_proposal(gauged=gauged_bin, author="two")
         shared = [n for n in one["new_assets"] if n.startswith("assets/stage_")]
         self.assertEqual(len(shared), 1)
         self.assertEqual(two["new_assets"], [])  # the first proposal already wrote the file both name
 
-        gone = first.discard_proposal(one["proposalId"], kerfd=kerfd_bin)
+        gone = first.discard_proposal(one["proposalId"], gauged=gauged_bin)
         self.assertEqual((gone["removed"], gone["kept"]), ([], shared))
         self.assertTrue((self.tmp / shared[0]).is_file())
-        self.kerf("--dir", str(self.tmp), "--kerfd", kerfd_bin, "accept", two["proposalId"], "--yes")
+        self.gauge("--dir", str(self.tmp), "--gauged", gauged_bin, "accept", two["proposalId"], "--yes")
         assert_worlds_equal(second, World.load(self.tmp))
 
     def test_i6_accept_then_undo_and_redo_find_every_glb_they_need(self):
         """I6: an accepted proposal's files are never removed, so after an undo the world loads
         as the pre-proposal world from the old `.glb`s, and after a redo as the edited one. The
         engine takes each document, and draws the edit only while it is accepted."""
-        kerf_bin, kerfd_bin = self.need_kerfd()
-        ask = functools.partial(self.ask_kerfd, kerfd_bin)
+        gauge_bin, gauged_bin = self.need_gauged()
+        ask = functools.partial(self.ask_gauged, gauged_bin)
 
         w = full_world(self.tmp)
         w.save()
-        self.kerf("--dir", str(self.tmp), "--kerfd", kerfd_bin, "proposals")
+        self.gauge("--dir", str(self.tmp), "--gauged", gauged_bin, "proposals")
         before_world = World.load(self.tmp)
         before = stamp(self.tmp)
 
         def drawn(name: str) -> bytes:
-            self.assertTrue(json.loads(self.kerf("check", str(self.tmp)))["ok"])
+            self.assertTrue(json.loads(self.gauge("check", str(self.tmp)))["ok"])
             picture = self.tmp.with_name(f"{self.tmp.name}_{name}.png")
             self.addCleanup(picture.unlink, missing_ok=True)
-            self.kerf("frame", str(self.tmp / "project.kerf"), "--at", "15f", "--out", str(picture))
+            self.gauge("frame", str(self.tmp / "project.gauge"), "--at", "15f", "--out", str(picture))
             return picture.read_bytes()
 
         as_it_was = drawn("before")
         edited = World.load(self.tmp)
         edited.add_scene3d("stage", made_elsewhere(4), pos=(0.0, 0.0, 0.6), height=0.6)
         edited.obj("actor").offset_se3(dx=0.2)
-        staged = edited.stage_proposal(kerfd=kerfd_bin)
-        self.kerf("--dir", str(self.tmp), "--kerfd", kerfd_bin, "accept", staged["proposalId"], "--yes")
+        staged = edited.stage_proposal(gauged=gauged_bin)
+        self.gauge("--dir", str(self.tmp), "--gauged", gauged_bin, "accept", staged["proposalId"], "--yes")
         assert_worlds_equal(edited, World.load(self.tmp))
         as_edited = drawn("accepted")
         self.assertNotEqual(as_edited, as_it_was, "the accepted edit does not show in the frame")
 
         with self.assertRaises(RuntimeError):
-            edited.discard_proposal(staged["proposalId"], kerfd=kerfd_bin)
+            edited.discard_proposal(staged["proposalId"], gauged=gauged_bin)
         self.assertTrue(all((self.tmp / n).is_file() for n in staged["new_assets"]))
 
         revision = ask("get_state")["state"]["revision"]
@@ -941,7 +941,7 @@ class Invariants(WorldCase):
         assert_worlds_equal(before_world, World.load(self.tmp))
         self.assertEqual(drawn("undone"), as_it_was)
         now = stamp(self.tmp)
-        self.assertEqual({k: v for k, v in now.items() if k in before and k != "project.kerf"}, {k: v for k, v in before.items() if k != "project.kerf"})
+        self.assertEqual({k: v for k, v in now.items() if k in before and k != "project.gauge"}, {k: v for k, v in before.items() if k != "project.gauge"})
         self.assertTrue(all(n in now for n in staged["new_assets"]))
 
         ask("redo", actor="ui", idempotencyKey="redo-1", baseRevision=undone["state"]["revision"])
@@ -952,7 +952,7 @@ class Invariants(WorldCase):
         """A script that builds its world afresh on every run and saves it into a document that
         holds more than the world: the lights the SDK brings for a relightable object are the
         same clips each time, not more of them."""
-        self.need_kerf()
+        self.need_gauge()
 
         def build() -> World:
             w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
@@ -976,24 +976,24 @@ class Invariants(WorldCase):
         never gives a deleted id out again: staging the same edit once more still works, the
         accepted world loads as the edited one with no light of its own, and the engine's sheet
         is the SDK's."""
-        kerf_bin, kerfd_bin = self.need_kerfd()
-        ask = functools.partial(self.ask_kerfd, kerfd_bin)
+        gauge_bin, gauged_bin = self.need_gauged()
+        ask = functools.partial(self.ask_gauged, gauged_bin)
 
         w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
         w.add_scene3d("m", triangle(), pos=(0.3, -0.1, 0.2)).set_material_mode("unlit_footage")
         w.save()
-        self.kerf("--dir", str(self.tmp), "--kerfd", kerfd_bin, "proposals")
+        self.gauge("--dir", str(self.tmp), "--gauged", gauged_bin, "proposals")
         unlit = World.load(self.tmp)
 
         def stage_and_accept() -> World:
             edited = World.load(self.tmp)
             edited.obj("m").set_material_mode("relightable_pbr", roughness=0.4, metallic=0.2)
-            staged = edited.stage_proposal(kerfd=kerfd_bin)
-            self.kerf("--dir", str(self.tmp), "--kerfd", kerfd_bin, "accept", staged["proposalId"], "--yes")
+            staged = edited.stage_proposal(gauged=gauged_bin)
+            self.gauge("--dir", str(self.tmp), "--gauged", gauged_bin, "accept", staged["proposalId"], "--yes")
             return edited
 
         edited = stage_and_accept()
-        self.assertGreater((self.tmp / "project.kerf").read_text(encoding="utf-8").count("gen=light"), 0)
+        self.assertGreater((self.tmp / "project.gauge").read_text(encoding="utf-8").count("gen=light"), 0)
         ask("undo", actor="ui", idempotencyKey="undo-1", baseRevision=ask("get_state")["state"]["revision"])
         assert_worlds_equal(unlit, World.load(self.tmp))
 
@@ -1002,7 +1002,7 @@ class Invariants(WorldCase):
         loaded = World.load(self.tmp)
         assert_worlds_equal(edited, loaded)
         self.assertEqual(loaded.lights, [])
-        sheet = _normal_zeros(json.loads(self.kerf("world", "sheet", str(self.tmp))))
+        sheet = _normal_zeros(json.loads(self.gauge("world", "sheet", str(self.tmp))))
         self.assertEqual(sheet, _normal_zeros(loaded.matrix_sheet()))
         self.assertEqual(sheet["lights"], [])
         first = stamp(self.tmp)
@@ -1011,25 +1011,25 @@ class Invariants(WorldCase):
         # A light the SDK wrote is the world's own once the document changes it, however
         # little: both sheets then list it.
         changed = self.tmp.with_name(self.tmp.name + "_changed")
-        shutil.copytree(self.tmp, changed, ignore=shutil.ignore_patterns(".kerf*"))
+        shutil.copytree(self.tmp, changed, ignore=shutil.ignore_patterns(".gauge*"))
         self.addCleanup(shutil.rmtree, changed, True)
-        lines = (changed / "project.kerf").read_text(encoding="utf-8").split("\n")
+        lines = (changed / "project.gauge").read_text(encoding="utf-8").split("\n")
         # The light's clip, not what the world says the SDK wrote it as.
         said = [i for i, line in enumerate(lines) if line.lstrip().startswith("set ") and "intensity=1.1 " in line]
         self.assertEqual(len(said), 1)
         lines[said[0]] = lines[said[0]].replace("intensity=1.1 ", "intensity=1.1004 ")
-        (changed / "project.kerf").write_text("\n".join(lines), encoding="utf-8")
+        (changed / "project.gauge").write_text("\n".join(lines), encoding="utf-8")
         lit = World.load(changed)
         self.assertEqual(len(lit.lights), 2)
         self.assertEqual(
-            _normal_zeros(json.loads(self.kerf("world", "sheet", str(changed)))), _normal_zeros(lit.matrix_sheet())
+            _normal_zeros(json.loads(self.gauge("world", "sheet", str(changed)))), _normal_zeros(lit.matrix_sheet())
         )
         # Drawn unlit again the world needs no light: the SDK switches its own off, and a light
         # that is switched off is on neither sheet.
         loaded.obj("m").set_material_mode("unlit_footage")
         loaded.save()
-        self.assertIn("gen=light", (self.tmp / "project.kerf").read_text(encoding="utf-8"))
-        sheet = _normal_zeros(json.loads(self.kerf("world", "sheet", str(self.tmp))))
+        self.assertIn("gen=light", (self.tmp / "project.gauge").read_text(encoding="utf-8"))
+        sheet = _normal_zeros(json.loads(self.gauge("world", "sheet", str(self.tmp))))
         self.assertEqual(sheet, _normal_zeros(World.load(self.tmp).matrix_sheet()))
         self.assertEqual(sheet["lights"], [])
 
@@ -1039,11 +1039,11 @@ class Invariants(WorldCase):
 
 class WorldJsonOfBefore(WorldCase):
     def test_a_folder_with_no_world_says_what_it_looked_for(self):
-        """With no `project.kerf`, `load` raises `FileNotFoundError` naming it."""
+        """With no `project.gauge`, `load` raises `FileNotFoundError` naming it."""
         for missing in (self.tmp, self.tmp / "nowhere"):
             with self.assertRaises(FileNotFoundError) as caught:
                 World.load(missing)
-            self.assertIn("project.kerf", str(caught.exception))
+            self.assertIn("project.gauge", str(caught.exception))
             self.assertNotIn("world.json", str(caught.exception))
 
     def test_a_world_json_is_not_read_and_the_refusal_says_what_to_do_with_it(self):
@@ -1051,7 +1051,7 @@ class WorldJsonOfBefore(WorldCase):
         It is not read, by its folder or by its own name, and nothing of it is touched; a
         document beside it is the world, whatever the manifest says."""
         manifest = self.tmp / "world.json"
-        manifest.write_text('{"schema":"kerf.world.v1","size":[320,180],"camera":{},"objects":[]}', encoding="utf-8")
+        manifest.write_text('{"schema":"gauge.world.v1","size":[320,180],"camera":{},"objects":[]}', encoding="utf-8")
         for asked in (self.tmp, manifest):
             with self.assertRaisesRegex(FileNotFoundError, r"world\.json.*no longer read"):
                 World.load(asked)
@@ -1061,7 +1061,7 @@ class WorldJsonOfBefore(WorldCase):
         self.assertNotIn("world.json", str(caught.exception))
         self.assertEqual(sorted(f.name for f in self.tmp.iterdir()), ["world.json"])
 
-        self.need_kerf()
+        self.need_gauge()
         saved = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
         saved.add_title("ttl", "Hi")
         saved.save()
@@ -1073,21 +1073,21 @@ class WorldJsonOfBefore(WorldCase):
             World.from_project(self.tmp, world_dir=manifest)
         self.assertEqual(World.from_project(self.tmp, world_dir=self.tmp / "new").out_dir, self.tmp / "new")
 
-    def test_an_object_an_earlier_kerf_made_from_footage_is_refused_not_read_as_authored(self):
-        """A world an earlier Kerf saved with an object made from footage (its `.glb` names
-        itself `kerf.world.object.v1`) is refused with what to do, not loaded as if it were
+    def test_an_object_an_earlier_gauge_made_from_footage_is_refused_not_read_as_authored(self):
+        """A world an earlier Gauge saved with an object made from footage (its `.glb` names
+        itself `gauge.world.object.v1`) is refused with what to do, not loaded as if it were
         authored, which would quietly drop the track it was solved on."""
-        self.need_kerf()
+        self.need_gauge()
         world = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
         world.add_scene3d("layer", triangle(), pos=(0.0, 0.0, 1.0), height=0.3)
         world.save()
         World.load(self.tmp)
-        # The same file as an earlier Kerf wrote an object it made from footage.
+        # The same file as an earlier Gauge wrote an object it made from footage.
         (glb,) = [p for p in (self.tmp / "assets").glob("layer_*.glb")]
-        made = Scene3D("layer", asset_extras={"kerf": {"schema": "kerf.world.object.v1", "kind": "video_layer"}})
+        made = Scene3D("layer", asset_extras={"gauge": {"schema": "gauge.world.object.v1", "kind": "video_layer"}})
         made.box(size=(0.3, 0.3, 0.3))
         made.save(glb)
-        with self.assertRaisesRegex(ValueError, r"`layer` is an object an earlier Kerf made from footage"):
+        with self.assertRaisesRegex(ValueError, r"`layer` is an object an earlier Gauge made from footage"):
             World.load(self.tmp)
 
 
@@ -1110,8 +1110,8 @@ def carried_world(out_dir: Path) -> tuple[World, WorldObject]:
     for t, x, turn in ((0.0, -0.2, 0.0), (1.0, 0.1, 40.0), (2.0, 0.3, 90.0)):
         parent.set_pose(x, 0.0, 0.2, rx=turn / 2, ry=turn, rz=turn, at=t)
     for t in (0.0, 0.5, 2.0):
-        there = parent.effective_pose_at(t) @ SE3.from_kerf_euler_deg(10.0 + 20.0 * t, 20.0, 30.0, (0.1, 0.0, 0.0))
-        rx, ry, rz = there.to_kerf_euler_deg()
+        there = parent.effective_pose_at(t) @ SE3.from_gauge_euler_deg(10.0 + 20.0 * t, 20.0, 30.0, (0.1, 0.0, 0.0))
+        rx, ry, rz = there.to_gauge_euler_deg()
         child.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
     child._pose_easing = {0: {"x": "ease-in"}, 5: {"x": "ease-out"}}
     return world, child
@@ -1125,7 +1125,7 @@ class RoundTrips(WorldCase):
         writes the same document, and the world keeps its own keys and easing."""
         world, child = carried_world(self.tmp / "w")
         world.save()
-        doc = world.out_dir / "project.kerf"
+        doc = world.out_dir / "project.gauge"
         first = doc.read_text(encoding="utf-8")
         self.assertGreater(first.count("f:"), 3 * 21, "the carried mesh is keyed between its keys")
         loaded = World.load(world.out_dir)
@@ -1143,14 +1143,14 @@ class RoundTrips(WorldCase):
         """An edit script that sets only `x` of a carried mesh, on a frame the SDK keyed only
         because its parent carries it, is an edit: the next save writes the script's `x` there
         and every other key as it was. A script that sets `x` as it was changes nothing."""
-        self.need_kerf()
+        self.need_gauge()
         world, _ = carried_world(self.tmp / "w")
         doc = world.save()
         first = doc.read_text(encoding="utf-8")
         said_x = re.search(r" x=(\{[^}]*\})", set_line(first, "c")).group(1)
         keys = re.findall(r"(\d+)f:([-0-9.]+)", said_x)
         self.assertGreater(len(keys), 3)
-        script = self.tmp / "edit.kerf"
+        script = self.tmp / "edit.gauge"
         script.write_text(f"use main\nset c x={said_x}\n", encoding="utf-8")
         world.sync_from_project(script)
         world.save()
@@ -1170,7 +1170,7 @@ class RoundTrips(WorldCase):
         """Where a carried object's line in the world block says its frames or easing in words
         the SDK cannot read, it loads all the same, as if the line did not say them, and the
         next save writes each of its keys where its document had it."""
-        self.need_kerf()
+        self.need_gauge()
         world, _ = carried_world(self.tmp / "w")
         doc = world.save()
         first = doc.read_text(encoding="utf-8")
@@ -1210,7 +1210,7 @@ class RoundTrips(WorldCase):
         and so does doing that again. So does a document whose world block has no line for the
         mesh at the end of the chain (one added in an editor): its clip is written back as the
         document has it."""
-        self.need_kerf()
+        self.need_gauge()
         root = self.tmp / "w"
         w = World(frame="legacy_y_down", size=(384, 216), fps=10, duration_s=2.0, out_dir=root)
         box = Scene3D("box")
@@ -1221,10 +1221,10 @@ class RoundTrips(WorldCase):
         for i in range(3):
             t = float(i)
             a.set_pose(-0.3 + 0.2 * i, 0.1 - 0.05 * i, 0.1 * i, rx=10 * i, ry=-20 * i, rz=50 * i, at=t)
-            there = a.effective_pose_at(t) @ SE3.from_kerf_euler_deg(30 * i, 15, -20 * i, (0.05, 0.1, 0.06))
-            b.set_pose(*there.t, rx=there.to_kerf_euler_deg()[0], ry=there.to_kerf_euler_deg()[1], rz=there.to_kerf_euler_deg()[2], at=t)
-            there = there @ SE3.from_kerf_euler_deg(-20 * i, 25 * i, 10, (0.12, -0.04, 0.03))
-            c.set_pose(*there.t, rx=there.to_kerf_euler_deg()[0], ry=there.to_kerf_euler_deg()[1], rz=there.to_kerf_euler_deg()[2], at=t)
+            there = a.effective_pose_at(t) @ SE3.from_gauge_euler_deg(30 * i, 15, -20 * i, (0.05, 0.1, 0.06))
+            b.set_pose(*there.t, rx=there.to_gauge_euler_deg()[0], ry=there.to_gauge_euler_deg()[1], rz=there.to_gauge_euler_deg()[2], at=t)
+            there = there @ SE3.from_gauge_euler_deg(-20 * i, 25 * i, 10, (0.12, -0.04, 0.03))
+            c.set_pose(*there.t, rx=there.to_gauge_euler_deg()[0], ry=there.to_gauge_euler_deg()[1], rz=there.to_gauge_euler_deg()[2], at=t)
         doc = w.save()
         first = doc.read_text(encoding="utf-8")
         for cycle in (1, 2):
@@ -1242,7 +1242,7 @@ class RoundTrips(WorldCase):
                 a = random_world(seed, root)
                 a.save()
                 # The clips say every parameter they have a word for: the world repeats none.
-                doc = (root / "project.kerf").read_text(encoding="utf-8")
+                doc = (root / "project.gauge").read_text(encoding="utf-8")
                 for line in doc.splitlines():
                     if line.lstrip().startswith("has "):
                         self.assertFalse(set(re.findall(r"(\w+)=", line)) & set(WORLD_FIELDS), line)
@@ -1271,9 +1271,9 @@ class RoundTrips(WorldCase):
                     a.camera.compose_delta(dx=0.05)
                 straight = a.add_scene3d("straight", triangle(), pos=(0.3, -0.1, 0.2))
                 straight.base_track = [
-                    (0.0, SE3.from_kerf_euler_deg(sign, 30.0, 45.0, straight.mid_world)),
-                    (0.5, SE3.from_kerf_euler_deg(sign, 70.0, 10.0, straight.mid_world)),
-                    (1.0, SE3.from_kerf_euler_deg(sign, -40.0, -80.0, straight.mid_world)),
+                    (0.0, SE3.from_gauge_euler_deg(sign, 30.0, 45.0, straight.mid_world)),
+                    (0.5, SE3.from_gauge_euler_deg(sign, 70.0, 10.0, straight.mid_world)),
+                    (1.0, SE3.from_gauge_euler_deg(sign, -40.0, -80.0, straight.mid_world)),
                 ]
                 straight.offset_se3(dx=0.1, rz=15.0)
                 a.add_scene3d("posed", triangle(), pos=(0.1, 0.2, 0.3), rot=(sign, 60.0, -30.0)).set_pose(0.0, 0.1, 0.4, rx=sign, ry=-120.0, rz=75.0, at=1.0)
@@ -1287,7 +1287,7 @@ class RoundTrips(WorldCase):
                 self.assertAlmostEqual(abs(b.camera.keys[0].tilt), 90.0, places=4)
 
     def test_edits_made_in_the_document_are_what_loads(self):
-        """The document is the truth: what an editor changes in `project.kerf` is what loads. For
+        """The document is the truth: what an editor changes in `project.gauge` is what loads. For
         an object whose placement the anchor holds, the change is an edit `reset_edits()` takes
         off."""
         a = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
@@ -1399,7 +1399,7 @@ class RoundTrips(WorldCase):
                 self.assertIn("opacity=0.5", set_line(written, "other"))
                 self.assertEqual(set_line(written, "b"), posed)
 
-                script = self.tmp / f"k{seed}.kerf"
+                script = self.tmp / f"k{seed}.gauge"
                 script.write_text(f"use main\nset other {keyed}\n", encoding="utf-8")
                 b.sync_from_project(script)
                 b.save()
@@ -1418,7 +1418,7 @@ class RoundTrips(WorldCase):
 
     def test_a_title_keeps_every_character_of_its_text(self):
         """A title's text loads as it was said, whatever characters it holds: those a document
-        escapes, and those Python calls line breaks but a `.kerf` document does not."""
+        escapes, and those Python calls line breaks but a `.gauge` document does not."""
         w, said = world_of_titles(self.tmp, carriage_return=True)
         w.save()
         self.assertEqual({o.id: o.title_text for o in World.load(self.tmp).objects}, said)
@@ -1488,11 +1488,11 @@ class MotionLayers(WorldCase):
             self.skipTest("no `ffmpeg` and `ffprobe` on the path: a video can be neither written nor read")
 
     def test_segment_video_finds_a_box_that_crosses_a_wall_the_camera_pans_over(self):
-        """The label maps `kerf world segment` writes come back as one array, a frame each, with
+        """The label maps `gauge world segment` writes come back as one array, a frame each, with
         the layers they index: the wall is the background though it moves, and the box, which has
         no detail to follow, is what no layer accounts for."""
         self.need_ffmpeg()
-        self.need_kerf()
+        self.need_gauge()
         video, boxes = _crossing_video(self.tmp, pan=3.0)
         found = kw.segment_video(video, out_dir=self.tmp / "layers")
         self.assertEqual(found.labels.shape, (12, 108, 192))
@@ -1545,7 +1545,7 @@ def _normal_zeros(value):
 
 
 def _lit(png: Path) -> set[tuple[int, int]]:
-    """The pixels of a matte `kerf frame --matte` wrote that are more than half on, as
+    """The pixels of a matte `gauge frame --matte` wrote that are more than half on, as
     `(x, y)`: an 8-bit grey, grey-and-alpha, RGB or RGBA PNG, read with the standard library."""
     import struct
     import zlib
@@ -1584,13 +1584,13 @@ def _lit(png: Path) -> set[tuple[int, int]]:
     return {(x, y) for y, row in enumerate(rows) for x in range(width) if row[x * channels] > 127}
 
 
-class WithKerf(WorldCase):
+class WithGauge(WorldCase):
     def test_a_videos_cuts_flashes_and_beats_are_the_engines_reading(self):
-        """`analyze_video_beats_and_cuts` computes nothing itself: it gives what `kerf index`
+        """`analyze_video_beats_and_cuts` computes nothing itself: it gives what `gauge index`
         reads of the file. A clip that cuts to white for three frames at two seconds, under a
         click every half second, has its cuts on either side of the white, the three white
         frames as its flashes, and an onset at each click."""
-        self.need_kerf()
+        self.need_gauge()
         if shutil.which("ffmpeg") is None:
             self.skipTest("no `ffmpeg` on the path: a video cannot be written")
         clip = self.tmp / "clip.mp4"
@@ -1605,9 +1605,9 @@ class WithKerf(WorldCase):
             check=True,
         )
         # What the engine keeps of the clip, it keeps in this test's folder.
-        with mock.patch.dict(os.environ, {"KERF_PROJECT_DIR": str(self.tmp)}):
-            read = kpy.analyze_video_beats_and_cuts(clip, flash_luma=228.0)
-            said = json.loads(self.kerf("index", str(clip), "--flash-luma", "228"))
+        with mock.patch.dict(os.environ, {"GAUGE_PROJECT_DIR": str(self.tmp)}):
+            read = gpy.analyze_video_beats_and_cuts(clip, flash_luma=228.0)
+            said = json.loads(self.gauge("index", str(clip), "--flash-luma", "228"))
         for ours, theirs in (("cuts_s", "cuts"), ("flashes_s", "flashes"), ("onsets_s", "onsets"), ("beats_s", "beats")):
             self.assertEqual(read[ours], [round(t, 3) for t in said[theirs]], ours)
         self.assertEqual(read["cuts_s"], [2.0, 2.1])
@@ -1622,13 +1622,13 @@ class WithKerf(WorldCase):
         """A red marker in a `Scene3D`, above, right of and toward the viewer from a white box
         (glTF's axes), placed in a world with the box: `WorldObject.to_world` says where the
         marker is in world units. The same marker as an object of its own, put at that place
-        through `World`, is drawn by the engine where the first was, `kerf world sheet` says
+        through `World`, is drawn by the engine where the first was, `gauge world sheet` says
         it is there, and the camera, set by its eye in world units, sees it there. In a frame
         wider than tall, taller than wide, and square, at two scales."""
-        self.need_kerf()
+        self.need_gauge()
         if Image is None:
             self.skipTest("Pillow is not installed: a frame cannot be read")
-        from kpy import Material
+        from gpy import Material
 
         g = (0.9, 0.7, 0.3)
         red = Material(color="#ff0000", unlit=True)
@@ -1672,7 +1672,7 @@ class WithKerf(WorldCase):
                     alone.set_material_mode("unlit_footage")
                     through_world.save()
 
-                    sheets = [json.loads(self.kerf("world", "sheet", str(w.out_dir))) for w in (through_scene, through_world)]
+                    sheets = [json.loads(self.gauge("world", "sheet", str(w.out_dir))) for w in (through_scene, through_world)]
                     self.assertEqual(sheets[0]["objects"][0]["origin"], [round(v, 3) for v in origin])
                     self.assertEqual(sheets[1]["objects"][0]["origin"], [round(v, 3) for v in place])
                     # The box's middle stands where the clip's numbers, written to five decimals, put it.
@@ -1685,7 +1685,7 @@ class WithKerf(WorldCase):
 
     def red_middle(self, folder: Path, at: int = 0) -> tuple[float, float]:
         """The middle, in pixels, of what is drawn red in frame `at` of the project in `folder`."""
-        picture = Image.open(self.kerf_frame(folder, at)).convert("RGB")
+        picture = Image.open(self.gauge_frame(folder, at)).convert("RGB")
         pixels = picture.load()
         xs, ys = [], []
         for y in range(picture.height):
@@ -1707,10 +1707,10 @@ class WithKerf(WorldCase):
         of the model is drawn where the same marker, alone and turned as the model is turned
         there, is drawn when put at that place, in a frame wider than tall and one taller than
         wide."""
-        self.need_kerf()
+        self.need_gauge()
         if Image is None:
             self.skipTest("Pillow is not installed: a frame cannot be read")
-        from kpy import Material, read_glb
+        from gpy import Material, read_glb
 
         g = (0.9, 0.7, 0.3)
         red = Material(color="#ff0000", unlit=True)
@@ -1729,8 +1729,8 @@ class WithKerf(WorldCase):
             marked = moving.add_scene3d("marked", scene, pos=(-0.2, 0.1, 0.4), rot=(10.0, 25.0, 0.0), height=0.35)
             marked.set_material_mode("unlit_footage")
             marked.base_track = [
-                (0.0, SE3.from_kerf_euler_deg(10.0, 25.0, 0.0, (-0.2, 0.1, 0.4))),
-                (2.0, SE3.from_kerf_euler_deg(-20.0, -35.0, 25.0, (0.25, -0.1, 0.9))),
+                (0.0, SE3.from_gauge_euler_deg(10.0, 25.0, 0.0, (-0.2, 0.1, 0.4))),
+                (2.0, SE3.from_gauge_euler_deg(-20.0, -35.0, 25.0, (0.25, -0.1, 0.9))),
             ]
             marked.offset_se3(0.05, 0.15, -0.15, rx=30.0, ry=20.0, at=1.0)
             rig = World(frame="legacy_y_down", size=size, fps=24, duration_s=2.0, out_dir=self.tmp / f"rig_{size[0]}")
@@ -1749,8 +1749,8 @@ class WithKerf(WorldCase):
                 (2.0, (0.2, -0.05, 0.8, 35.0, -25.0, 70.0)),
             ):
                 holder.set_pose(x, y, z, rx=rx, ry=ry, rz=rz, at=at)
-                there = holder.effective_pose_at(at) @ SE3.from_kerf_euler_deg(25.0 + 30.0 * at, -10.0, 5.0 * at, (0.1, 0.05 * at, -0.05))
-                rx, ry, rz = there.to_kerf_euler_deg()
+                there = holder.effective_pose_at(at) @ SE3.from_gauge_euler_deg(25.0 + 30.0 * at, -10.0, 5.0 * at, (0.1, 0.05 * at, -0.05))
+                rx, ry, rz = there.to_gauge_euler_deg()
                 carried.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=at)
             # A model its physics moves is where the engine works out as it draws: no place.
             fall = World(frame="legacy_y_down", size=size, fps=24, duration_s=2.0, out_dir=self.tmp / f"fall_{size[0]}")
@@ -1777,23 +1777,23 @@ class WithKerf(WorldCase):
                     alone = World(frame="legacy_y_down", size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"alone_{model.id}_{size[0]}_{frame}")
                     alone.camera = WorldCamera([camera], aspect=aspect)
                     tall = 0.25 * 0.35 * model.scale / (most[1] - least[1])
-                    put = alone.add_scene3d("marker", marker, pos=place, rot=turn.to_kerf_euler_deg(), height=tall)
+                    put = alone.add_scene3d("marker", marker, pos=place, rot=turn.to_gauge_euler_deg(), height=tall)
                     put.set_material_mode("unlit_footage")
                     alone.save()
                     with self.subTest(size=size, model=model.id, frame=frame):
                         drawn = self.red_middle(world.out_dir, frame)
                         self.assertLess(math.dist(drawn, self.red_middle(alone.out_dir)), 1.0)
 
-    def kerf_frame(self, folder: Path, at: int = 0) -> Path:
-        """Frame `at` of the project in `folder`, as `kerf frame` draws it."""
+    def gauge_frame(self, folder: Path, at: int = 0) -> Path:
+        """Frame `at` of the project in `folder`, as `gauge frame` draws it."""
         out = folder / f"frame_{at}.png"
-        self.kerf("frame", str(folder), "--at", f"{at}f", "--out", str(out))
+        self.gauge("frame", str(folder), "--at", f"{at}f", "--out", str(out))
         return out
 
     def drawn_box(self, folder: Path) -> tuple[tuple[int, int, int, int], int]:
         """`((left, top, right, bottom), pixels)` of what is drawn on the black of the first
         frame of the project in `folder`."""
-        picture = Image.open(self.kerf_frame(folder)).convert("L")
+        picture = Image.open(self.gauge_frame(folder)).convert("L")
         pixels = picture.load()
         lit = [(x, y) for y in range(picture.height) for x in range(picture.width) if pixels[x, y] > 60]
         self.assertGreater(len(lit), 100, f"nothing drawn in {folder}")
@@ -1810,10 +1810,10 @@ class WithKerf(WorldCase):
         bones that turn differently. Each case's corners are worked out by hand, and the engine
         draws the file just as it draws those corners written as plain triangles, in a frame
         wider than tall and one taller than wide."""
-        self.need_kerf()
+        self.need_gauge()
         if Image is None:
             self.skipTest("Pillow is not installed: a frame cannot be read")
-        from kpy import Material, read_glb
+        from gpy import Material, read_glb
 
         def strips_and_fans(path: Path) -> Path:
             m = RawGltf()
@@ -1935,7 +1935,7 @@ class WithKerf(WorldCase):
         """A file whose nodes are no tree is refused, as the engine refuses it: a node under
         itself, two each under the other, one under two, and one named twice beside a ring
         nothing leads to (as many names as nodes, and not each node once)."""
-        from kpy import read_glb
+        from gpy import read_glb
 
         def box(nodes: list[dict]):
             model = flat_model([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(0, 1, 2)])
@@ -1958,7 +1958,7 @@ class WithKerf(WorldCase):
         world poses in a world of its own, on its keys and between them, on wide, tall and
         square frames, whether its parent moves, turning every way, or holds still, and when
         that parent, tilted and panned, has a parent of its own that rolls."""
-        self.need_kerf()
+        self.need_gauge()
 
         def model(kind: str) -> Scene3D:
             # Lopsided, so that a turn the world and the engine disagree on shows in its matte.
@@ -1973,8 +1973,8 @@ class WithKerf(WorldCase):
             (2.0, (0.3, 0.1, -0.1), (-15.0, 60.0, 90.0)),
         ]
         still = [(0.0, (0.1, -0.05, 0.1), (25.0, 30.0, 50.0))]
-        local = SE3.from_kerf_euler_deg(20.0, -35.0, 15.0, (0.22, 0.08, 0.05))
-        between = SE3.from_kerf_euler_deg(60.0, 25.0, -10.0, (-0.1, 0.12, 0.08))
+        local = SE3.from_gauge_euler_deg(20.0, -35.0, 15.0, (0.22, 0.08, 0.05))
+        between = SE3.from_gauge_euler_deg(60.0, 25.0, -10.0, (-0.1, 0.12, 0.08))
         for size in ((320, 180), (180, 320), (240, 240)):
             for name, parent_keys in (("moving", moving), ("still", still), ("nested", moving)):
                 with self.subTest(size=size, parent=name):
@@ -1991,10 +1991,10 @@ class WithKerf(WorldCase):
                     for t, pos, rot in parent_keys:
                         outer.set_pose(*pos, rx=rot[0], ry=rot[1], rz=rot[2], at=t)
                         arm = outer.effective_pose_at(t) @ between
-                        arm_turn = arm.to_kerf_euler_deg()
+                        arm_turn = arm.to_gauge_euler_deg()
                         inner.set_pose(*arm.t, rx=arm_turn[0], ry=arm_turn[1], rz=arm_turn[2], at=t)
                         there = parent.effective_pose_at(t) @ local
-                        rx, ry, rz = there.to_kerf_euler_deg()
+                        rx, ry, rz = there.to_gauge_euler_deg()
                         for obj in (child, alone):
                             obj.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
                     held.save()
@@ -2002,8 +2002,8 @@ class WithKerf(WorldCase):
                     for frame in (0, 5, 10, 15, 20):
                         mattes = []
                         for world in ("held", "free"):
-                            doc, out = folder / world / "project.kerf", folder / f"{world}_{frame}.png"
-                            self.kerf("frame", str(doc), "--at", f"{frame}f", "--matte", "thing", "--out", str(out))
+                            doc, out = folder / world / "project.gauge", folder / f"{world}_{frame}.png"
+                            self.gauge("frame", str(doc), "--at", f"{frame}f", "--matte", "thing", "--out", str(out))
                             mattes.append(_lit(out))
                         drawn, put = mattes
                         self.assertGreater(len(put), 30, f"frame {frame}")
@@ -2022,7 +2022,7 @@ class WithKerf(WorldCase):
         scale of its own or a title. Each moves in what carries it as well, and is drawn where
         its copy is on its keys and between them, a title keyed between its parent's keys too,
         on wide, tall and square frames, whether the parent moves or holds still."""
-        self.need_kerf()
+        self.need_gauge()
 
         def model(kind: str) -> Scene3D:
             scene = Scene3D(kind)
@@ -2037,10 +2037,10 @@ class WithKerf(WorldCase):
         ]
         still = [(0.0, (0.1, -0.05, 0.1), (25.0, 30.0, 50.0))]
         places = {
-            "thing": SE3.from_kerf_euler_deg(20.0, -35.0, 15.0, (0.22, 0.08, 0.05)),
-            "sign": SE3.from_kerf_euler_deg(-25.0, 40.0, 10.0, (-0.1, -0.15, 0.08)),
+            "thing": SE3.from_gauge_euler_deg(20.0, -35.0, 15.0, (0.22, 0.08, 0.05)),
+            "sign": SE3.from_gauge_euler_deg(-25.0, 40.0, 10.0, (-0.1, -0.15, 0.08)),
         }
-        between = SE3.from_kerf_euler_deg(60.0, 25.0, -10.0, (-0.1, 0.12, 0.08))
+        between = SE3.from_gauge_euler_deg(60.0, 25.0, -10.0, (-0.1, 0.12, 0.08))
         for size in ((320, 180), (180, 320), (240, 240)):
             for name, parent_keys in (("moving", moving), ("still", still)):
                 for target in ("thing", "sign", "deep", "under_sign"):
@@ -2069,19 +2069,19 @@ class WithKerf(WorldCase):
                             there = parent.effective_pose_at(t)
                             if middle is not None:
                                 there = there @ between
-                                rx, ry, rz = there.to_kerf_euler_deg()
+                                rx, ry, rz = there.to_gauge_euler_deg()
                                 middle.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
                             # Moving in what carries it, too.
-                            own = SE3.from_kerf_euler_deg(15.0 * t, -10.0 * t, 20.0 * t, (0.01 * t, -0.01 * t, 0.0))
+                            own = SE3.from_gauge_euler_deg(15.0 * t, -10.0 * t, 20.0 * t, (0.01 * t, -0.01 * t, 0.0))
                             there = there @ places["sign" if target == "sign" else "thing"] @ own
-                            rx, ry, rz = there.to_kerf_euler_deg()
+                            rx, ry, rz = there.to_gauge_euler_deg()
                             for obj in (child, alone):
                                 obj.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
                         if target == "sign" and name == "moving":
                             # A title keyed between its parent's keys, where the parent is on its
                             # cubic path through all three.
                             there = parent.effective_pose_at(0.5) @ places["sign"]
-                            rx, ry, rz = there.to_kerf_euler_deg()
+                            rx, ry, rz = there.to_gauge_euler_deg()
                             for obj in (child, alone):
                                 obj.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=0.5)
                         held.save()
@@ -2090,8 +2090,8 @@ class WithKerf(WorldCase):
                         for frame in frames if name == "moving" else (0,):
                             mattes = []
                             for world in ("held", "free"):
-                                doc, out = folder / world / "project.kerf", folder / f"{world}_{frame}.png"
-                                self.kerf("frame", str(doc), "--at", f"{frame}f", "--matte", target, "--out", str(out))
+                                doc, out = folder / world / "project.gauge", folder / f"{world}_{frame}.png"
+                                self.gauge("frame", str(doc), "--at", f"{frame}f", "--matte", target, "--out", str(out))
                                 mattes.append(_lit(out))
                             drawn, put = mattes
                             self.assertGreater(len(put), 30, f"frame {frame}")
@@ -2105,12 +2105,12 @@ class WithKerf(WorldCase):
         """`World.relight` and `Sequence.light_rig` place one rig: in a frame of any shape the
         engine reads each light of either at the same place in the world (a light clip's `x`
         counts widths of the frame, a world's heights)."""
-        self.need_kerf()
+        self.need_gauge()
         for size in ((1280, 720), (720, 720)):
             for preset in ("studio", "dramatic", "sunset", "neon", "daylight"):
                 with self.subTest(size=size, preset=preset):
                     rig_dir = self.tmp / f"rig_{size[0]}_{preset}"
-                    proj = kpy.Project("rig", dir=rig_dir, size=size)
+                    proj = gpy.Project("rig", dir=rig_dir, size=size)
                     seq = proj.sequence("main")
                     seq.camera("cam")
                     seq.light_rig(preset, prefix="relight", shadow=0.4)
@@ -2120,22 +2120,22 @@ class WithKerf(WorldCase):
 
                     def places(folder: Path) -> dict:
                         # Each light whole: where it is, and its kind, color and strength.
-                        sheet = json.loads(self.kerf("world", "sheet", str(folder)))
+                        sheet = json.loads(self.gauge("world", "sheet", str(folder)))
                         return {light["id"]: light for light in sheet["lights"]}
 
                     self.assertEqual(places(relit_dir), places(rig_dir))
 
     def test_a_world_kept_in_an_anchor_clip_loads_as_it_did_and_is_saved_as_a_document_says_it_now(self):
-        """A world a Kerf of before saved kept what its clips could not say in the `.glb` of a
+        """A world a Gauge of before saved kept what its clips could not say in the `.glb` of a
         disabled `world_meta` clip, and named an environment shell `bg_shell...`. It loads as it
         did; a save writes it in the sequence's `world` block, with the shell's role, and takes
         the clip away; and it loads as the same world again."""
-        self.need_kerf()
+        self.need_gauge()
         anchor = Scene3D(
             name="world",
             asset_extras={
-                "kerf": {
-                    "schema": "kerf.world.v2",
+                "gauge": {
+                    "schema": "gauge.world.v2",
                     "duration_s": 1.3,
                     "camera_base_keys": [{"t": 0.0, "x": 0.0, "y": 0.0, "z": -0.5, "pan": 5.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0}],
                     "objects": {"hero": {"retime": [2.0, 0.1]}},
@@ -2146,8 +2146,8 @@ class WithKerf(WorldCase):
         (self.tmp / "assets/world_old.glb").write_bytes(anchor.to_glb_bytes())
         (self.tmp / "assets/sky.glb").write_bytes(triangle(5).to_glb_bytes())
         (self.tmp / "assets/hero.glb").write_bytes(triangle(2).to_glb_bytes())
-        (self.tmp / "project.kerf").write_text(
-            "kerf 1\n"
+        (self.tmp / "project.gauge").write_text(
+            "gauge 1\n"
             'project name="old"\n'
             "sequence main rate=24 size=320x180 audio=48000\n"
             "  track CAM video\n"
@@ -2170,31 +2170,31 @@ class WithKerf(WorldCase):
         self.assertTrue(old.camera.delta_applied)
         self.assertEqual(old.camera._base_keys[0].pan, 5.0)
         self.assertEqual((old.obj("bg_shell_sky").role, old.obj("hero").role), ("shell", "foreground"))
-        sheet = json.loads(self.kerf("world", "sheet", str(self.tmp)))
+        sheet = json.loads(self.gauge("world", "sheet", str(self.tmp)))
 
         old.save()
-        doc = (self.tmp / "project.kerf").read_text(encoding="utf-8")
+        doc = (self.tmp / "project.gauge").read_text(encoding="utf-8")
         self.assertNotIn("world_meta", doc)
         self.assertIn("\n  world seconds=1.3\n", doc)
         self.assertIn("\n    object hero retime=2,0.1\n", doc)
         self.assertIn("role=shell", clip_line(doc, "bg_shell_sky"))
         self.assertNotIn("role=", clip_line(doc, "hero"))
         assert_worlds_equal(old, World.load(self.tmp))
-        self.assertEqual(json.loads(self.kerf("world", "sheet", str(self.tmp))), sheet)
+        self.assertEqual(json.loads(self.gauge("world", "sheet", str(self.tmp))), sheet)
 
     def test_an_environment_shell_is_a_mesh_whose_role_says_so(self):
         """A mesh's role is the world's word for what it is, kept by its clip whatever its id:
         a shell or a plate is written `role=`, comes back after a load, and an edit to it
         writes the role, not an id. A mesh given no role and named as a shell was before roles
         (`bg_shell...`) is one still, as it was for a script of before."""
-        self.need_kerf()
+        self.need_gauge()
         w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
         w.add_scene3d("sky", triangle(5), pos=(0.0, 0.0, 3.0), height=3.0).role = "shell"
         w.add_scene3d("far", triangle(3), pos=(0.0, 0.0, 2.0), height=1.0).role = "plate"
         w.add_scene3d("bg_shell_room", triangle(4), pos=(0.0, 0.0, 2.5), height=2.0)
         w.add_scene3d("bg_shell_actor", triangle(2), pos=(0.0, 0.0, 0.5), height=0.5).role = "foreground"
         w.save()
-        doc = (self.tmp / "project.kerf").read_text(encoding="utf-8")
+        doc = (self.tmp / "project.gauge").read_text(encoding="utf-8")
         self.assertIn("role=shell", clip_line(doc, "sky"))
         self.assertIn("role=plate", clip_line(doc, "far"))
         self.assertIn("role=shell", clip_line(doc, "bg_shell_room"))
@@ -2204,19 +2204,19 @@ class WithKerf(WorldCase):
         ids = ("sky", "far", "bg_shell_room", "bg_shell_actor")
         self.assertEqual([b.obj(i).role for i in ids], ["shell", "plate", "shell", "foreground"])
         b.obj("far").role = "foreground"
-        script = b.to_edit_script(self.tmp / "project.kerf")
+        script = b.to_edit_script(self.tmp / "project.gauge")
         self.assertIn("set far role=foreground", script)
         with self.assertRaisesRegex(ValueError, "role"):
             WorldObject(id="x", kind="python_3d", role="backdrop")
 
     def test_a_project_reads_back_with_the_same_roles_written_whole_or_as_an_edit(self):
         """A `Project`'s clips have one role whichever way it is written: as a whole document
-        (`to_kerf`) or as an edit of one already there (`to_edit_script`). A mesh given no role
+        (`to_gauge`) or as an edit of one already there (`to_edit_script`). A mesh given no role
         and named `bg_shell...` is a shell either way, as before roles."""
-        self.need_kerf()
+        self.need_gauge()
 
-        def build(folder: Path) -> kpy.Project:
-            proj = kpy.Project("roles", dir=folder, size=(320, 180))
+        def build(folder: Path) -> gpy.Project:
+            proj = gpy.Project("roles", dir=folder, size=(320, 180))
             seq = proj.sequence("main")
             seq.mesh("bg_shell_room", kind="box", height=4.0, z=2.0, track="V1")
             seq.mesh("prop", kind="box", height=0.5, z=1.0, track="V2")
@@ -2225,7 +2225,7 @@ class WithKerf(WorldCase):
             return proj
 
         def roles(doc: Path) -> dict[str, str]:
-            view = kpy.read_project(doc)
+            view = gpy.read_project(doc)
             return {
                 clip["id"]: clip.get("role", "foreground")
                 for seq in view["sequences"]
@@ -2237,30 +2237,30 @@ class WithKerf(WorldCase):
         build(whole).save()
         edited = self.tmp / "edited"
         edited.mkdir()
-        (edited / "project.kerf").write_text('kerf 1\nproject name="roles"\n', encoding="utf-8")
-        script = build(edited).to_edit_script(edited / "project.kerf")
-        self.kerf("edit", str(edited / "project.kerf"), "--script", "-", input_text=script)
+        (edited / "project.gauge").write_text('gauge 1\nproject name="roles"\n', encoding="utf-8")
+        script = build(edited).to_edit_script(edited / "project.gauge")
+        self.gauge("edit", str(edited / "project.gauge"), "--script", "-", input_text=script)
         want = {"bg_shell_room": "shell", "prop": "foreground", "far": "plate", "bg_shell_actor": "foreground"}
-        self.assertEqual(roles(whole / "project.kerf"), want)
-        self.assertEqual(roles(edited / "project.kerf"), want)
+        self.assertEqual(roles(whole / "project.gauge"), want)
+        self.assertEqual(roles(edited / "project.gauge"), want)
 
     def test_the_engine_reads_a_title_of_any_characters(self):
         """The document of such titles is one the engine takes, which ends a line at a newline
         alone, a carriage return among them: the SDK writes that as `\\r`, an escape the engine
         reads."""
-        self.need_kerf()
+        self.need_gauge()
         w, said = world_of_titles(self.tmp, carriage_return=True)
         w.save()
-        self.assertTrue(json.loads(self.kerf("check", str(self.tmp)))["ok"])
-        sheet = json.loads(self.kerf("world", "sheet", str(self.tmp)))
+        self.assertTrue(json.loads(self.gauge("check", str(self.tmp)))["ok"])
+        sheet = json.loads(self.gauge("world", "sheet", str(self.tmp)))
         self.assertEqual([o["id"] for o in sheet["objects"]], list(said))
 
     def test_a_document_in_the_engines_writing_syncs_as_the_same_one_in_plain_frames(self):
         """A document is read as the engine reads it. One that writes its times as the engine
         may (a rate as a fraction, a timecode from the sequence's origin, flicks) moves a
         world's camera as the same document in plain frames does."""
-        self.need_kerf()
-        head = 'kerf 1\nproject name="p"\n\n'
+        self.need_gauge()
+        head = 'gauge 1\nproject name="p"\n\n'
         plain = head + (
             "sequence main rate=29.97 size=320x180\n"
             "  track CAM video\n"
@@ -2277,7 +2277,7 @@ class WithKerf(WorldCase):
         for name, text in (("plain", plain), ("engine", engine)):
             root = self.tmp / name
             root.mkdir()
-            (root / "project.kerf").write_text(text, encoding="utf-8")
+            (root / "project.gauge").write_text(text, encoding="utf-8")
             w = World(frame="legacy_y_down", size=(320, 180), fps=29.97, duration_s=4.0, out_dir=root)
             w.sync_from_project(root)
             moves.append([k.to_dict() for k in w.camera.keys])
@@ -2291,9 +2291,9 @@ class WithKerf(WorldCase):
     def test_a_document_the_engine_does_not_take_still_syncs_and_says_what_the_engine_said(self):
         """A document the engine refuses can still be read from, as it could before the engine
         read documents, and the engine's own words for the line are passed on."""
-        self.need_kerf()
-        (self.tmp / "project.kerf").write_text(
-            'kerf 1\nproject name="p"\n\nsequence main rate=24 size=320x180\n  track CAM video\n'
+        self.need_gauge()
+        (self.tmp / "project.gauge").write_text(
+            'gauge 1\nproject name="p"\n\nsequence main rate=24 size=320x180\n  track CAM video\n'
             "    clip cam gen=camera@1 at=0f dur=24f\n      set x={0f:0 12f:2} color=#FFF\n",
             encoding="utf-8",
         )
@@ -2306,17 +2306,17 @@ class WithKerf(WorldCase):
         """An edit script is the engine's to read: what its macros and times come to is what the
         engine makes of them, on this world as it is now, saved or not. Only what the script
         sets is taken, and a script the engine refuses changes nothing and says why."""
-        self.need_kerf()
+        self.need_gauge()
         w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp / "w")
         w.camera = WorldCamera([CameraKey(t=0.0, x=0.0, y=0.25, z=-2.0)], aspect=w.aspect)
-        script = self.tmp / "edit.kerf"
+        script = self.tmp / "edit.gauge"
         script.write_text("use main\nlet far = 3\nset cam x={0f:0 0.5s:${far}:ease}\n", encoding="utf-8")
         w.sync_from_project(script)
         self.assertEqual([(k.t, k.x, k.y, k.z) for k in w.camera.keys], [(0.0, 0.0, 0.25, -2.0), (0.5, 3.0, 0.25, -2.0)])
-        self.assertFalse((self.tmp / "w" / "project.kerf").exists())
+        self.assertFalse((self.tmp / "w" / "project.gauge").exists())
 
         script.write_text("use main\nset cam x=9\nset nobody x=1\n", encoding="utf-8")
-        with self.assertRaisesRegex(kpy.KerfError, "nobody"):
+        with self.assertRaisesRegex(gpy.GaugeError, "nobody"):
             w.sync_from_project(script)
         self.assertEqual([k.x for k in w.camera.keys], [0.0, 3.0])
 
@@ -2324,10 +2324,10 @@ class WithKerf(WorldCase):
         """A camera keyed on x at frames 0 and 24 and on y at 0, 12 and 24 has a key at frame
         12, and its x there is what the curve from the first key comes to: eased in, a
         quarter of the way, where a straight line would be half way."""
-        self.need_kerf()
+        self.need_gauge()
         w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp / "w")
         w.camera = WorldCamera([CameraKey(t=0.0, x=0.0, y=0.0, z=-2.0)], aspect=w.aspect)
-        script = self.tmp / "edit.kerf"
+        script = self.tmp / "edit.gauge"
         script.write_text("use main\nset cam x={0f:0:ease-in 24f:4} y={0f:0 12f:0.5 24f:0}\n", encoding="utf-8")
         w.sync_from_project(script)
         self.assertEqual([(k.t, k.x, k.y) for k in w.camera.keys], [(0.0, 0.0, 0.0), (0.5, 1.0, 0.5), (1.0, 4.0, 0.0)])
@@ -2336,9 +2336,9 @@ class WithKerf(WorldCase):
         """A world that counts 30 frames to the second reads a document written at 24: the
         camera's key half a second in is on the world's frame 15, and its x there is what the
         document's eased curve comes to, a quarter of the way, as it is for a world at 24."""
-        self.need_kerf()
-        (self.tmp / "project.kerf").write_text(
-            'kerf 1\nproject name="p"\n\nsequence main rate=24 size=320x180\n  track CAM video\n'
+        self.need_gauge()
+        (self.tmp / "project.gauge").write_text(
+            'gauge 1\nproject name="p"\n\nsequence main rate=24 size=320x180\n  track CAM video\n'
             "    clip cam gen=camera@1 at=0f dur=48f\n"
             "      set x={0f:0:ease-in 24f:4} y={0f:0 12f:0.5 24f:0} z=-3\n",
             encoding="utf-8",
@@ -2355,11 +2355,11 @@ class WithKerf(WorldCase):
         with its easing, the camera on no one path it was not on, a key the title's clip ends
         before told on its last frame as the curve has it there, and the text the same when
         what was saved is loaded and saved again."""
-        self.need_kerf()
+        self.need_gauge()
         src = self.tmp / "src"
         src.mkdir()
-        (src / "project.kerf").write_text(
-            'kerf 1\nproject name="p"\n\nsequence main rate=24 size=320x180\n  track CAM video\n'
+        (src / "project.gauge").write_text(
+            'gauge 1\nproject name="p"\n\nsequence main rate=24 size=320x180\n  track CAM video\n'
             "    clip cam gen=camera@1 at=0f dur=48f\n"
             "      set x={0f:0:ease-in 24f:4:hold 47f:0} y=0 z=-3 pan=0 tilt=0 roll=0 fov=40\n"
             "  track T video\n    clip t1 gen=title@1 at=0f dur=48f\n"
@@ -2368,7 +2368,7 @@ class WithKerf(WorldCase):
         )
         out = self.tmp / "out"
         World.load(src).save(out)
-        saved = (out / "project.kerf").read_text(encoding="utf-8")
+        saved = (out / "project.gauge").read_text(encoding="utf-8")
         self.assertIn("x={0f:0:ease-in 24f:4:hold 47f:0} ", saved)
         self.assertNotIn("geodesic=true", saved)
         self.assertNotIn("cubic=true", saved)
@@ -2377,43 +2377,43 @@ class WithKerf(WorldCase):
         self.assertIn("x={0f:0:ease 24f:0.2:hold 47f:0.2:hold} ", saved)
         self.assertRegex(saved, r" y=\{0f:0:[0-9.,]+ 24f:0\.25:[0-9.,]+ 47f:0\.95877[:}]")
         World.load(out).save(out)
-        self.assertEqual((out / "project.kerf").read_text(encoding="utf-8"), saved)
+        self.assertEqual((out / "project.gauge").read_text(encoding="utf-8"), saved)
         # A key on a frame the camera had none on cuts the curves it does not say: those are
         # then straight, as the world draws them, and not eased over a part of what they were.
         w = World.load(out)
-        script = self.tmp / "edit.kerf"
+        script = self.tmp / "edit.gauge"
         script.write_text("use main\nset cam y={0f:0 10f:1}\n", encoding="utf-8")
         w.sync_from_project(script)
         w.save(out)
-        self.assertRegex((out / "project.kerf").read_text(encoding="utf-8"), r" x=\{0f:0 10f:[0-9.]+ 24f:4 47f:0\} ")
+        self.assertRegex((out / "project.gauge").read_text(encoding="utf-8"), r" x=\{0f:0 10f:[0-9.]+ 24f:4 47f:0\} ")
 
     def test_an_edit_script_unsays_what_it_resets_and_is_run_in_the_worlds_own_sequence(self):
         """What a script puts back to unsaid (`reset=`, an empty `parent=`) is unsaid in the
         world, what it says twice is as it was last said, and a world whose document names its
         sequence otherwise is synced from a script that uses that name."""
-        self.need_kerf()
+        self.need_gauge()
         root = self.tmp / "w"
         w = full_world(root)
         w.save()
-        self.assertIn('handles="1:0.02,-0.01,0 handle_2_x:0,0.03,0,0,0,10"', set_line((root / "project.kerf").read_text(encoding="utf-8"), "stage"))
+        self.assertIn('handles="1:0.02,-0.01,0 handle_2_x:0,0.03,0,0,0,10"', set_line((root / "project.gauge").read_text(encoding="utf-8"), "stage"))
         self.assertEqual(w.obj("prop").parent_id, "actor")
-        script = self.tmp / "edit.kerf"
+        script = self.tmp / "edit.gauge"
         script.write_text('use main\nset stage reset=handles\nset prop parent=""\n', encoding="utf-8")
         w.sync_from_project(script)
         self.assertIsNone(w.obj("prop").parent_id)
         w.save()
-        self.assertNotIn("handles=", set_line((root / "project.kerf").read_text(encoding="utf-8"), "stage"))
+        self.assertNotIn("handles=", set_line((root / "project.gauge").read_text(encoding="utf-8"), "stage"))
 
         script.write_text(
             'use main\nset stage handles={0f:0:0.1,0,0 12f:0:0.2,0,0}\nset stage handles="0:0.05,0,0"\n', encoding="utf-8"
         )
         w.sync_from_project(script)
         w.save()
-        self.assertIn('handles="0:0.05,0,0"', set_line((root / "project.kerf").read_text(encoding="utf-8"), "stage"))
+        self.assertIn('handles="0:0.05,0,0"', set_line((root / "project.gauge").read_text(encoding="utf-8"), "stage"))
 
         elsewhere = self.tmp / "shot"
         shutil.copytree(root, elsewhere)
-        doc = elsewhere / "project.kerf"
+        doc = elsewhere / "project.gauge"
         doc.write_text(doc.read_text(encoding="utf-8").replace("sequence main", "sequence shot"), encoding="utf-8")
         there = World.load(elsewhere)
         script.write_text("use shot\nset cam pan=33\n", encoding="utf-8")
@@ -2423,7 +2423,7 @@ class WithKerf(WorldCase):
     def test_a_world_at_a_rate_near_an_ntsc_one_keeps_its_frames_through_a_save(self):
         """A world's rate is the one its document writes: at 23.98, which the engine counts as
         24000/1001, a key thousands of frames in loads on the frame it was saved on."""
-        self.need_kerf()
+        self.need_gauge()
         w = World(frame="legacy_y_down", size=(320, 180), fps=23.98, duration_s=200.0, out_dir=self.tmp)
         w.camera = WorldCamera(
             [CameraKey(t=frame / 23.98, x=x, z=-2.0) for frame, x in ((0, 0.0), (4000, 1.0), (4700, 2.0))],
@@ -2434,14 +2434,14 @@ class WithKerf(WorldCase):
         self.assertEqual(loaded.fps, 23.98)
         self.assertEqual([round(k.t * 23.98) for k in loaded.camera.keys], [0, 4000, 4700])
 
-    def test_kerf_world_sheet_of_a_saved_world_is_its_matrix_sheet(self):
-        """`kerf world sheet <dir>`, computed by the engine from `project.kerf` and the `.glb`
+    def test_gauge_world_sheet_of_a_saved_world_is_its_matrix_sheet(self):
+        """`gauge world sheet <dir>`, computed by the engine from `project.gauge` and the `.glb`
         extras, is `World.matrix_sheet()`, before the save and after a load."""
-        self.need_kerf()
+        self.need_gauge()
         w = full_world(self.tmp)
         w.save()
-        rust = _normal_zeros(json.loads(self.kerf("world", "sheet", str(self.tmp))))
-        self.assertEqual(rust["schema"], "kerf.world.sheet.v1")
+        rust = _normal_zeros(json.loads(self.gauge("world", "sheet", str(self.tmp))))
+        self.assertEqual(rust["schema"], "gauge.world.sheet.v1")
         self.assertEqual([o["id"] for o in rust["objects"]], ["stage", "actor", "ghost", "prop", "lost", "ttl"])
         self.assertEqual(rust, _normal_zeros(w.matrix_sheet()))
         self.assertEqual(rust, _normal_zeros(World.load(self.tmp).matrix_sheet()))
@@ -2451,7 +2451,7 @@ class WithKerf(WorldCase):
         camera rests, and beside them its `eye` in the units an object's `origin` is in: with a
         camera and an object at one point of the world the two are the same numbers, in a wide
         frame and a tall one, and the engine's camera is the SDK's."""
-        self.need_kerf()
+        self.need_gauge()
         for size in ((1280, 720), (720, 1280)):
             for n, point in enumerate(((0.4, -0.25, 0.7), (-0.615, 0.1, -1.2), (0.0, 0.0, 0.0))):
                 with self.subTest(size=size, point=point):
@@ -2460,7 +2460,7 @@ class WithKerf(WorldCase):
                     w.camera = WorldCamera([CameraKey.from_eye(point, w.aspect, pan=7.0, fov=35.0)], aspect=w.aspect)
                     w.add_scene3d("thing", triangle(), pos=point, height=0.2)
                     w.save()
-                    sheet = _normal_zeros(json.loads(self.kerf("world", "sheet", str(folder))))
+                    sheet = _normal_zeros(json.loads(self.gauge("world", "sheet", str(folder))))
                     self.assertEqual(sheet["camera"]["t0"]["eye"], sheet["objects"][0]["origin"])
                     self.assertEqual(sheet["camera"]["t0"]["eye"], [round(v, 3) for v in point])
                     self.assertEqual(sheet["camera"], _normal_zeros(w.matrix_sheet()["camera"]))
@@ -2472,10 +2472,10 @@ class WithKerf(WorldCase):
         near an NTSC one past the first minute, on a sequence that starts at an hour, for a
         second that ends on half a frame and for a drop-frame timecode. A clip already there
         is not moved."""
-        self.need_kerf()
+        self.need_gauge()
 
         def placed(text):
-            said = json.loads(self.kerf("check", "-", "--view", input_text=text).split("\n", 1)[0])
+            said = json.loads(self.gauge("check", "-", "--view", input_text=text).split("\n", 1)[0])
             return {
                 clip["id"]: (track["id"], clip["startFrame"], clip["durationFrames"])
                 for seq in said["view"]["sequences"]
@@ -2484,7 +2484,7 @@ class WithKerf(WorldCase):
             }
 
         def project(rate, times):
-            made = kpy.Project("p", rate=rate, size=(320, 180))
+            made = gpy.Project("p", rate=rate, size=(320, 180))
             seq = made.sequence("main")
             seq.track("V1")
             for n, (at, dur) in enumerate(times):
@@ -2498,43 +2498,43 @@ class WithKerf(WorldCase):
             (30, [(0.15, 0.75), (2.0, 0.35)], [(0.15, 0.35), (2.0, 0.75)]),
         ]
         for rate, before, after in cases:
-            live = project(rate, before).to_kerf()
+            live = project(rate, before).to_gauge()
             asked = project(rate, after)
             folder = self.tmp / f"at{rate}"
             folder.mkdir()
             for spelled in ("the package's", "the engine's"):
                 with self.subTest(rate=rate, document=spelled):
-                    doc = folder / "project.kerf"
+                    doc = folder / "project.gauge"
                     doc.write_text(live, encoding="utf-8")
                     if spelled == "the engine's":
                         # Written back by the engine, in timecodes; one starting at an hour too.
-                        self.kerf("edit", str(doc), "--script", "-", input_text='set c0 text="c0"\n')
+                        self.gauge("edit", str(doc), "--script", "-", input_text='set c0 text="c0"\n')
                     script = asked.to_edit_script(existing_doc=doc)
                     if before == after:
                         self.assertNotRegex(script, r"(?m)^(move|trim) ")
-                    self.kerf("edit", str(doc), "--script", "-", input_text=script)
-                    self.assertEqual(placed(doc.read_text(encoding="utf-8")), placed(asked.to_kerf()))
+                    self.gauge("edit", str(doc), "--script", "-", input_text=script)
+                    self.assertEqual(placed(doc.read_text(encoding="utf-8")), placed(asked.to_gauge()))
 
     def test_saving_into_a_document_that_holds_more_edits_it_in_place(self):
-        """A `project.kerf` with other content is never rewritten whole: the world's clips are
-        added or changed through `kerf edit` and everything else stays as it is."""
-        self.need_kerf()
+        """A `project.gauge` with other content is never rewritten whole: the world's clips are
+        added or changed through `gauge edit` and everything else stays as it is."""
+        self.need_gauge()
         user = (
-            'kerf 1\nproject name="UserEdit"\nsequence main rate=30 size=640x360\n  track V1 video\n'
+            'gauge 1\nproject name="UserEdit"\nsequence main rate=30 size=640x360\n  track V1 video\n'
             "    clip user_bg gen=solid@1 at=0f dur=48f\n      set color=#112233\n      fx kernel.fx@1 p0=0.25\n"
             '  track V_title video\n    clip user_title gen=title@1 at=0f dur=24f\n      set text="Keep Me"\n'
         )
-        (self.tmp / "project.kerf").write_text(user, encoding="utf-8")
+        (self.tmp / "project.gauge").write_text(user, encoding="utf-8")
         w = full_world(self.tmp)
-        script = w.to_edit_script(self.tmp / "project.kerf")
-        self.assertEqual((self.tmp / "project.kerf").read_text(encoding="utf-8"), user)
+        script = w.to_edit_script(self.tmp / "project.gauge")
+        self.assertEqual((self.tmp / "project.gauge").read_text(encoding="utf-8"), user)
         self.assertIn("as=actor", script)
 
         w.save()
-        doc = (self.tmp / "project.kerf").read_text(encoding="utf-8")
+        doc = (self.tmp / "project.gauge").read_text(encoding="utf-8")
         for kept in ('project name="UserEdit"', "clip user_bg", "p0=0.25", "clip user_title", 'text="Keep Me"'):
             self.assertIn(kept, doc)
-        self.assertTrue(json.loads(self.kerf("check", str(self.tmp)))["ok"])
+        self.assertTrue(json.loads(self.gauge("check", str(self.tmp)))["ok"])
         loaded = World.load(self.tmp)
         assert_worlds_equal(w, loaded)
         first = stamp(self.tmp)
@@ -2545,7 +2545,7 @@ class WithKerf(WorldCase):
         loaded.clear_lights()
         loaded.add_light("rim", kind="directional", pos=(0.4, 0.5, -0.6), intensity=0.8)
         loaded.save()
-        doc = (self.tmp / "project.kerf").read_text(encoding="utf-8")
+        doc = (self.tmp / "project.gauge").read_text(encoding="utf-8")
         self.assertIn("enabled=false", clip_line(doc, "key"))
         self.assertIn("clip user_bg", doc)
         again = World.load(self.tmp)
@@ -2554,28 +2554,28 @@ class WithKerf(WorldCase):
         again.save()
         self.assertEqual([lt.id for lt in World.load(self.tmp).lights], ["rim", "key"])
         assert_worlds_equal(again, World.load(self.tmp))
-        self.assertTrue(json.loads(self.kerf("check", str(self.tmp)))["ok"])
+        self.assertTrue(json.loads(self.gauge("check", str(self.tmp)))["ok"])
 
     def test_the_engine_takes_the_keyed_handles_a_save_writes_back(self):
-        """Handles keyed through `kerf edit` bend the mesh from key to key, and a save keeps them:
-        one that writes the document anew and one that edits it in place through `kerf edit`
+        """Handles keyed through `gauge edit` bend the mesh from key to key, and a save keeps them:
+        one that writes the document anew and one that edits it in place through `gauge edit`
         both leave a document the engine checks, with the same handles and the same frames."""
-        self.need_kerf()
+        self.need_gauge()
         root = self.tmp / "w"
-        doc_path = root / "project.kerf"
+        doc_path = root / "project.gauge"
         w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=root)
         w.add_scene3d("b", skinned(), pos=(0.0, 0.0, 0.0), height=0.5)
         w.add_title("ttl", "one").hide()
         w.save()
         keyed = "handles={0f:0:0,0,0 12f:0:0.1,0,0,0,0,10;handle_1_x:0,0.2,0:ease 24f:handle_1_x:0,0.1,0,45,0,0:0.3,0,0.7,1}"
-        self.kerf("edit", str(doc_path), "--script", "-", input_text=f"use main\nset b {keyed}\n")
+        self.gauge("edit", str(doc_path), "--script", "-", input_text=f"use main\nset b {keyed}\n")
         self.assertIn(keyed, set_line(doc_path.read_text(encoding="utf-8"), "b"))
 
         def frames() -> list[bytes]:
-            self.assertTrue(json.loads(self.kerf("check", str(root)))["ok"])
+            self.assertTrue(json.loads(self.gauge("check", str(root)))["ok"])
             shown = []
             for at in ("0f", "12f", "24f"):
-                self.kerf("frame", str(doc_path), "--at", at, "--out", str(self.tmp / f"{at}.png"))
+                self.gauge("frame", str(doc_path), "--at", at, "--out", str(self.tmp / f"{at}.png"))
                 shown.append((self.tmp / f"{at}.png").read_bytes())
             return shown
 
@@ -2606,54 +2606,54 @@ class WithKerf(WorldCase):
         self.assertEqual(frames(), bent)
 
     def test_footage_is_packed_beside_the_engines_picture(self) -> None:
-        kerf_bin = self.need_kerf()
+        gauge_bin = self.need_gauge()
         root = self.tmp / "footage"
         root.mkdir(parents=True, exist_ok=True)
-        proj = kpy.Project("Footage", dir=root, rate=24, size=(160, 90))
+        proj = gpy.Project("Footage", dir=root, rate=24, size=(160, 90))
         seq = proj.sequence("main", rate=24, size=(160, 90))
         seq.shape("bg1", track="V1", at=0.0, dur="12f", width=1.0, height=1.0, fill="#223344")
         seq.mesh("b1", kind="box", track="V2", at=0.0, dur="12f", z=2.0)
-        plain = proj.export_kpb2(root / "plain.kpb2", frames="0..1", cpu=True, kerf_bin=kerf_bin)
+        plain = proj.export_gpb2(root / "plain.gpb2", frames="0..1", cpu=True, gauge_bin=gauge_bin)
         self.assertNotIn("footage_rgb", plain["tensors"])
-        behind = proj.export_kpb2(
-            root / "behind.kpb2", frames="0..1", footage="behind", cpu=True, kerf_bin=kerf_bin
+        behind = proj.export_gpb2(
+            root / "behind.gpb2", frames="0..1", footage="behind", cpu=True, gauge_bin=gauge_bin
         )
         for tensor in ("footage_rgb", "footage_alpha", "precision"):
             self.assertIn(tensor, behind["tensors"])
 
 
 class EngineContract(WorldCase):
-    def test_the_kerf_found_speaks_what_this_package_was_written_against(self) -> None:
-        said = kpy.engine_contract(self.need_kerf())
-        self.assertEqual(said["kerf"], kpy.__version__)
-        self.assertEqual(said["cli"], kpy.CLI_CONTRACT)
-        for schema in kpy.contract.SCHEMAS:
+    def test_the_gauge_found_speaks_what_this_package_was_written_against(self) -> None:
+        said = gpy.engine_contract(self.need_gauge())
+        self.assertEqual(said["gauge"], gpy.__version__)
+        self.assertEqual(said["cli"], gpy.CLI_CONTRACT)
+        for schema in gpy.contract.SCHEMAS:
             self.assertIn(schema, said["schemas"])
-        for feature in kpy.contract.REQUIRES:
+        for feature in gpy.contract.REQUIRES:
             self.assertIn(feature, said["features"])
 
-    @unittest.skipIf(os.name == "nt", "the stand-in `kerf` is a script with a `#!` line")
-    def test_a_kerf_of_another_contract_is_refused_before_it_is_run(self) -> None:
-        """A `kerf` that speaks another version of the commands, one that lacks a schema this
-        package writes and one too early to have what it relies on are refused by name; one from before `kerf contract` is no engine
+    @unittest.skipIf(os.name == "nt", "the stand-in `gauge` is a script with a `#!` line")
+    def test_a_gauge_of_another_contract_is_refused_before_it_is_run(self) -> None:
+        """A `gauge` that speaks another version of the commands, one that lacks a schema this
+        package writes and one too early to have what it relies on are refused by name; one from before `gauge contract` is no engine
         to ask, as one that is missing. No command of any is run."""
         ran = self.tmp / "ran"
-        (self.tmp / "project.kerf").write_text('kerf 1\nproject name="p"\n')
+        (self.tmp / "project.gauge").write_text('gauge 1\nproject name="p"\n')
         theirs = {
-            "kerf": "9.9.9",
-            "cli": kpy.CLI_CONTRACT,
+            "gauge": "9.9.9",
+            "cli": gpy.CLI_CONTRACT,
             "ipc": 1,
             "mcp": "x",
-            "schemas": list(kpy.contract.SCHEMAS),
-            "features": list(kpy.contract.REQUIRES),
+            "schemas": list(gpy.contract.SCHEMAS),
+            "features": list(gpy.contract.REQUIRES),
         }
         for name, said, expected, refusal in (
-            ("newer", {**theirs, "cli": kpy.CLI_CONTRACT + 1}, "command contract", kpy.ContractMismatch),
-            ("lacking", {**theirs, "schemas": ["kerf.world.v2"]}, "kerf.world.sheet.v1", kpy.ContractMismatch),
-            ("early", {**theirs, "features": ["errors-json"]}, "proposals-json", kpy.ContractMismatch),
-            ("older", None, "older than this SDK", kpy.EngineUnavailable),
+            ("newer", {**theirs, "cli": gpy.CLI_CONTRACT + 1}, "command contract", gpy.ContractMismatch),
+            ("lacking", {**theirs, "schemas": ["gauge.world.v2"]}, "gauge.world.sheet.v1", gpy.ContractMismatch),
+            ("early", {**theirs, "features": ["errors-json"]}, "proposals-json", gpy.ContractMismatch),
+            ("older", None, "older than this SDK", gpy.EngineUnavailable),
         ):
-            stand_in = self.tmp / f"kerf_{name}"
+            stand_in = self.tmp / f"gauge_{name}"
             answer = "sys.exit(2)" if said is None else f"print({json.dumps(json.dumps(said))})"
             stand_in.write_text(
                 f"#!{sys.executable}\nimport sys\n"
@@ -2661,68 +2661,68 @@ class EngineContract(WorldCase):
                 f"else:\n    open({str(ran)!r}, 'w').close()\n"
             )
             stand_in.chmod(0o755)
-            with mock.patch.dict(os.environ, {"KERF_BIN": str(stand_in)}):
+            with mock.patch.dict(os.environ, {"GAUGE_BIN": str(stand_in)}):
                 with self.assertRaises(refusal) as refused:
-                    kpy.read_project(self.tmp)
+                    gpy.read_project(self.tmp)
             self.assertIn(expected, str(refused.exception), name)
             self.assertIn(str(stand_in), str(refused.exception), name)
         self.assertFalse(ran.exists())
 
     def test_a_document_is_not_read_with_no_engine_to_read_it(self):
-        """The engine is the one reader of a document: with a `kerf` that gives no answer a
+        """The engine is the one reader of a document: with a `gauge` that gives no answer a
         world is not synced from one by some other reading of its lines, and says so."""
-        (self.tmp / "project.kerf").write_text(
-            'kerf 1\nproject name="p"\n\nsequence main rate=24 size=320x180\n  track CAM video\n'
+        (self.tmp / "project.gauge").write_text(
+            'gauge 1\nproject name="p"\n\nsequence main rate=24 size=320x180\n  track CAM video\n'
             "    clip cam gen=camera@1 at=0f dur=24f\n      set x={0f:0 12f:2}\n",
             encoding="utf-8",
         )
-        stand_in = self.tmp / "kerf_silent"
+        stand_in = self.tmp / "gauge_silent"
         stand_in.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(2)\n")
         stand_in.chmod(0o755)
         w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
         before = [(k.t, k.x) for k in w.camera.keys]
-        with mock.patch.dict(os.environ, {"KERF_BIN": str(stand_in)}):
-            with self.assertRaises(kpy.EngineUnavailable):
+        with mock.patch.dict(os.environ, {"GAUGE_BIN": str(stand_in)}):
+            with self.assertRaises(gpy.EngineUnavailable):
                 w.sync_from_project(self.tmp)
         self.assertEqual([(k.t, k.x) for k in w.camera.keys], before)
 
 
 class CodedFailures(WorldCase):
-    def test_a_failed_command_says_which_failure_it_is_and_only_an_unreachable_kerfd_is_gone_around(self) -> None:
-        """A `kerf` command that fails raises with the engine's own code. `fallback_direct`
-        goes by it: with no kerfd to start, the edit is applied to the document itself, and
+    def test_a_failed_command_says_which_failure_it_is_and_only_an_unreachable_gauged_is_gone_around(self) -> None:
+        """A `gauge` command that fails raises with the engine's own code. `fallback_direct`
+        goes by it: with no gauged to start, the edit is applied to the document itself, and
         without the fallback that same failure is raised, said to be the engine out of reach."""
-        self.need_kerf()
-        project = kpy.Project("coded", dir=self.tmp)
+        self.need_gauge()
+        project = gpy.Project("coded", dir=self.tmp)
         sequence = project.sequence("s1", rate=24, size=(320, 180))
         sequence.shape("mark", dur="12f", width=0.2, height=0.2, fill="#30d060")
-        no_kerfd = str(self.tmp / "no-kerfd")
+        no_gauged = str(self.tmp / "no-gauged")
 
-        with self.assertRaises(kpy.KerfError) as refused:
-            project.stage_proposal(kerfd=no_kerfd)
+        with self.assertRaises(gpy.GaugeError) as refused:
+            project.stage_proposal(gauged=no_gauged)
         self.assertEqual(refused.exception.code, "RUNTIME_UNAVAILABLE")
         self.assertTrue(refused.exception.engine_unreachable)
-        self.assertIn("no-kerfd", refused.exception.message)
+        self.assertIn("no-gauged", refused.exception.message)
 
-        applied = project.stage_proposal(kerfd=no_kerfd, fallback_direct=True)
+        applied = project.stage_proposal(gauged=no_gauged, fallback_direct=True)
         self.assertTrue(applied["ok"], applied)
-        self.assertIn("clip mark", (self.tmp / "project.kerf").read_text(encoding="utf-8"))
+        self.assertIn("clip mark", (self.tmp / "project.gauge").read_text(encoding="utf-8"))
 
         # A failure that is the document's own, not the engine being away: its code says so.
-        with self.assertRaises(kpy.KerfError) as failed:
-            project._run_kerf(["inspect", str(self.tmp / "none.kerf"), "--at", "0"])
+        with self.assertRaises(gpy.GaugeError) as failed:
+            project._run_gauge(["inspect", str(self.tmp / "none.gauge"), "--at", "0"])
         self.assertEqual(failed.exception.code, "FAILED")
         self.assertFalse(failed.exception.engine_unreachable)
-        self.assertIn("none.kerf", failed.exception.message)
+        self.assertIn("none.gauge", failed.exception.message)
 
 
 class ReadProject(WorldCase):
     def test_a_script_reads_back_the_clips_it_wrote_as_the_engine_counts_them(self):
         """A script computes on the project it is run in: what a `Project` writes,
         `read_project` gives back as data, in the engine's whole frames."""
-        self.need_kerf()
+        self.need_gauge()
         rnd = random.Random(7)
-        project = kpy.Project("read", dir=self.tmp)
+        project = gpy.Project("read", dir=self.tmp)
         seq = project.sequence("main", rate=24, size=(320, 180))
         wrote = {}
         at = 0
@@ -2732,24 +2732,24 @@ class ReadProject(WorldCase):
             seq.title(f"line {index}", f"t{index}", track="V1", at=f"{at}f", dur=f"{dur}f")
             at += dur
         project.save()
-        for source in (self.tmp, self.tmp / "project.kerf"):
-            (main,) = kpy.read_project(source)["sequences"]
+        for source in (self.tmp, self.tmp / "project.gauge"):
+            (main,) = gpy.read_project(source)["sequences"]
             self.assertEqual((main["width"], main["height"], main["fps"]), (320, 180, 24.0))
             read = {clip["id"]: (clip["startFrame"], clip["durationFrames"]) for track in main["tracks"] for clip in track["clips"]}
             self.assertEqual(read, wrote)
-        (self.tmp / "project.kerf").write_text("kerf 1\nnot a document\n", encoding="utf-8")
-        with self.assertRaises(kpy.DocumentError):
-            kpy.read_project(self.tmp)
+        (self.tmp / "project.gauge").write_text("gauge 1\nnot a document\n", encoding="utf-8")
+        with self.assertRaises(gpy.DocumentError):
+            gpy.read_project(self.tmp)
         with self.assertRaises(FileNotFoundError):
-            kpy.read_project(self.tmp / "nowhere")
+            gpy.read_project(self.tmp / "nowhere")
 
 class SavedAsWritten(WorldCase):
     def test_saving_says_what_the_engine_would_refuse(self):
         """`Project.save` writes whatever it was given, and a property a clip does not have is
         only found when the document is drawn. Saving says so then and there, and says nothing
         of a document the engine takes."""
-        self.need_kerf()
-        project = kpy.Project("said", dir=self.tmp)
+        self.need_gauge()
+        project = gpy.Project("said", dir=self.tmp)
         sequence = project.sequence("s1", rate=24, size=(320, 180))
         sequence.shape("mark", dur="12f", width=0.2, height=0.2, fill="#30d060")
         with warnings.catch_warnings():
@@ -2765,9 +2765,9 @@ class SavedAsWritten(WorldCase):
 class KnownLens(WorldCase):
     def test_a_slide_past_a_wall_is_a_move_once_the_lens_is_known(self):
         """A wall sliding across the picture is a camera turning or a camera moving: with the
-        lens given (`kerf world track --fov`), the engine's tracker tells them apart, and
+        lens given (`gauge world track --fov`), the engine's tracker tells them apart, and
         `WorldCamera.from_track_camera` takes the camera it solved."""
-        self.need_kerf()
+        self.need_gauge()
         if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
             self.skipTest("no `ffmpeg` and `ffprobe` on the path: a video can be neither written nor read")
         rng = np.random.default_rng(3)
@@ -2782,11 +2782,11 @@ class KnownLens(WorldCase):
         )
         ends = {}
         for name, lens in (("known", ["--fov", "40"]), ("unknown", [])):
-            track = json.loads(self.kerf("world", "track", str(video), "--max-frames", "8", *lens))
+            track = json.loads(self.gauge("world", "track", str(video), "--max-frames", "8", *lens))
             ends[name] = WorldCamera.from_track_camera(track, aspect=320 / 180).keys[-1]
         for no_lens in ("0", "-10", "200", "nan"):
             refused = subprocess.run(
-                [self.need_kerf(), "world", "track", str(video), f"--fov={no_lens}"], capture_output=True, text=True
+                [self.need_gauge(), "world", "track", str(video), f"--fov={no_lens}"], capture_output=True, text=True
             )
             self.assertNotEqual(refused.returncode, 0, no_lens)
             self.assertIn("--fov must be between 1 and 170 degrees", refused.stderr, no_lens)
@@ -2838,13 +2838,13 @@ class PoseNumbers(unittest.TestCase):
         rng = random.Random(13)
         for case in range(400):
             tilt = rng.choice((-1.0, 1.0)) * (90.0 - 10.0 ** rng.uniform(-5.0, 0.0))
-            pose = SE3.from_kerf_euler_deg(tilt, rng.uniform(-180, 180), rng.uniform(-180, 180), (0, 0, 0))
-            back = SE3.from_kerf_euler_deg(*pose.to_kerf_euler_deg(), (0, 0, 0))
+            pose = SE3.from_gauge_euler_deg(tilt, rng.uniform(-180, 180), rng.uniform(-180, 180), (0, 0, 0))
+            back = SE3.from_gauge_euler_deg(*pose.to_gauge_euler_deg(), (0, 0, 0))
             with self.subTest(case=case, tilt=tilt):
                 self.assertTrue(_pose_close(pose, back, self.TIGHT))
 
     def test_kernel_code_prop_is_always_quoted(self):
-        from kpy.project import _fmt_value
+        from gpy.project import _fmt_value
 
         self.assertEqual(_fmt_value("(color * 2.0)", key="code"), '"(color * 2.0)"')
         self.assertEqual(_fmt_value("optics.depth_fog", key="stdlib"), "optics.depth_fog")
@@ -2877,7 +2877,7 @@ class WorldUnits(unittest.TestCase):
                 )
                 with self.subTest(size=size, case=case):
                     eye = key.eye(aspect)
-                    self.assertEqual(eye, (key.x * aspect, key.y, key.z - kw.KERF_REST_DIST))
+                    self.assertEqual(eye, (key.x * aspect, key.y, key.z - kw.GAUGE_REST_DIST))
                     self.assertEqual(key.to_se3(aspect).t, eye)
                     self.assertEqual(key.basis(aspect)[0], eye)
                     back = CameraKey.from_eye(eye, aspect, t=key.t, pan=key.pan, tilt=key.tilt, roll=key.roll, fov=key.fov)
@@ -2891,8 +2891,8 @@ class WorldUnits(unittest.TestCase):
                     self.assertTrue(all(abs(a - b) < 1e-9 for a, b in zip(key.unproject(u, v, ahead, aspect), p)))
 
     def test_gltf_axes_turn_into_the_worlds_by_half_a_turn_that_is_its_own_inverse(self):
-        from kpy import gltf_to_world, world_to_gltf
-        from kpy.glb import gltf_quat_to_world, world_quat_to_gltf
+        from gpy import gltf_to_world, world_to_gltf
+        from gpy.glb import gltf_quat_to_world, world_quat_to_gltf
 
         x, y, z = (gltf_to_world(axis) for axis in ((1, 0, 0), (0, 1, 0), (0, 0, 1)))
         # glTF's up is the world's up (`-Y`), its toward-the-viewer the world's toward (`-Z`), and
@@ -2931,7 +2931,7 @@ class WorldUnits(unittest.TestCase):
 
 class KernelAuthoringTests(unittest.TestCase):
     def test_stdlib_catalog_constants_cover_all_35_unique_ids(self):
-        from kpy import STDLIB_ALL, STDLIB_EFFECTS, STDLIB_FX, STDLIB_OPTICS, STDLIB_TRANSITIONS
+        from gpy import STDLIB_ALL, STDLIB_EFFECTS, STDLIB_FX, STDLIB_OPTICS, STDLIB_TRANSITIONS
 
         self.assertEqual(len(STDLIB_ALL), 35)
         self.assertEqual(len(set(STDLIB_ALL)), 35)
@@ -2939,7 +2939,7 @@ class KernelAuthoringTests(unittest.TestCase):
         self.assertEqual(STDLIB_ALL, STDLIB_FX + STDLIB_TRANSITIONS)
 
     def test_kernel_and_transition_builders_validate_inputs_and_emit_project(self):
-        from kpy import Kernel, Project, Transition
+        from gpy import Kernel, Project, Transition
 
         with self.assertRaises(ValueError):
             Kernel.stdlib("transition.dissolve")
@@ -2977,7 +2977,7 @@ class KernelAuthoringTests(unittest.TestCase):
             fx=Transition.dsl("mix(a, b, smoothstep(0.0, 1.0, u))"),
             dur="12f",
         )
-        doc = proj.to_kerf()
+        doc = proj.to_gauge()
         self.assertIn("fx kernel.fx@1 code=", doc)
         self.assertIn("transition tr_1 from=c1 to=c2 fx=kernel.transition@1", doc)
 
@@ -2993,13 +2993,13 @@ class KernelAuthoringTests(unittest.TestCase):
         self.assertIn("transition set tr_1 dur=12f align=center reset=code,", script)
 
     def test_compile_check_verifies_python_generated_kernels_against_real_rust_compiler(self):
-        from kpy import DocumentError, Kernel, Transition, compile_check
-        from kpy.project import _locate_kerf_bin
+        from gpy import DocumentError, Kernel, Transition, compile_check
+        from gpy.project import _locate_gauge_bin
 
         try:
-            kerf_bin = _locate_kerf_bin()
+            gauge_bin = _locate_gauge_bin()
         except FileNotFoundError:
-            self.skipTest("kerf binary not built")
+            self.skipTest("gauge binary not built")
 
         for spec in (
             Kernel.color_matrix([[1.05, 0.02, 0.0], [0.0, 1.0, 0.0], [0.0, -0.02, 0.95]]),
@@ -3014,24 +3014,24 @@ class KernelAuthoringTests(unittest.TestCase):
             Transition.track_wipe("V4", softness=0.08, edge_glow=2.0, glow_color="#ff7a1a"),
             Transition.dsl("mix(sample(a, uv), sample(b, uv), step(u, sample(aux, uv).x))", aux="V4"),
         ):
-            res = compile_check(spec, kerf_bin=kerf_bin)
+            res = compile_check(spec, gauge_bin=gauge_bin)
             self.assertTrue(res["ok"], f"expected valid kernel, got {res}")
 
         with self.assertRaises(DocumentError) as fx_err:
-            compile_check("vec4(does_not_exist, 1.0)", kind="fx", kerf_bin=kerf_bin)
+            compile_check("vec4(does_not_exist, 1.0)", kind="fx", gauge_bin=gauge_bin)
         self.assertIn("does_not_exist", str(fx_err.exception))
 
         with self.assertRaises(DocumentError) as tr_err:
-            compile_check("mix(a, b, unknown_var)", kind="transition", kerf_bin=kerf_bin)
+            compile_check("mix(a, b, unknown_var)", kind="transition", gauge_bin=gauge_bin)
         self.assertIn("unknown_var", str(tr_err.exception))
 
     def test_the_kernel_surface_is_the_engines_catalog(self):
-        """`kpy.kernel` names every operator and standard-library kernel the engine's catalog
+        """`gpy.kernel` names every operator and standard-library kernel the engine's catalog
         has, and no other: `KERNEL_OPS` is its operators, and the kernels of each kind are its
-        kernels of that kind. Where a `kerf` is found, its own `kerf contract kernel` says the
+        kernels of that kind. Where a `gauge` is found, its own `gauge contract kernel` says the
         same as the module the SDK carries."""
-        from kpy import KERNEL_OPS, STDLIB_EFFECTS, STDLIB_OPTICS, STDLIB_SURFACE, STDLIB_TRANSITIONS
-        from kpy import _kernel_catalog as catalog
+        from gpy import KERNEL_OPS, STDLIB_EFFECTS, STDLIB_OPTICS, STDLIB_SURFACE, STDLIB_TRANSITIONS
+        from gpy import _kernel_catalog as catalog
 
         self.assertEqual(KERNEL_OPS, catalog.OPS)
         by_kind = {"optics": STDLIB_OPTICS, "effect": STDLIB_EFFECTS, "transition": STDLIB_TRANSITIONS, "surface": STDLIB_SURFACE}
@@ -3041,10 +3041,10 @@ class KernelAuthoringTests(unittest.TestCase):
         self.assertIn("surface", KERNEL_OPS)
 
         try:
-            kerf_bin = _find_kerf_bin()
+            gauge_bin = _find_gauge_bin()
         except FileNotFoundError:
-            self.skipTest("no `kerf` binary found: set KERF_BIN or build one with `cargo build -p kerf-cli`")
-        said = json.loads(subprocess.run([kerf_bin, "contract", "kernel"], capture_output=True, text=True, check=True).stdout)
+            self.skipTest("no `gauge` binary found: set GAUGE_BIN or build one with `cargo build -p gauge-cli`")
+        said = json.loads(subprocess.run([gauge_bin, "contract", "kernel"], capture_output=True, text=True, check=True).stdout)
         self.assertEqual(tuple(said["ops"]), catalog.OPS)
         self.assertEqual(
             [(e["id"], e["kind"], e["fx"], e["op"]) for e in said["stdlib"]],
@@ -3055,10 +3055,10 @@ class KernelAuthoringTests(unittest.TestCase):
 
     def test_every_operator_and_kernel_of_the_catalog_is_written_as_the_engine_takes_it(self):
         """Each operator of the catalog, and each of its standard-library kernels, made through
-        `kpy.kernel` (`Kernel.op`, `Kernel.stdlib`, `Transition.stdlib`) is a document the
+        `gpy.kernel` (`Kernel.op`, `Kernel.stdlib`, `Transition.stdlib`) is a document the
         engine takes; a surface shader is written with `op=surface`, on a mesh."""
-        from kpy import Kernel, Transition, compile_check
-        from kpy import _kernel_catalog as catalog
+        from gpy import Kernel, Transition, compile_check
+        from gpy import _kernel_catalog as catalog
 
         made = [(f"op {op}", Kernel.op(op)) for op in catalog.OPS]
         for kernel_id, kind, _fx, op, _summary, _defaults in catalog.STDLIB:
@@ -3067,18 +3067,18 @@ class KernelAuthoringTests(unittest.TestCase):
                 self.assertEqual(spec.params, {"op": "surface", "stdlib": kernel_id})
             made.append((kernel_id, spec))
         try:
-            kerf_bin = _find_kerf_bin()
+            gauge_bin = _find_gauge_bin()
         except FileNotFoundError:
-            self.skipTest("no `kerf` binary found: set KERF_BIN or build one with `cargo build -p kerf-cli`")
+            self.skipTest("no `gauge` binary found: set GAUGE_BIN or build one with `cargo build -p gauge-cli`")
         for name, spec in made:
             with self.subTest(name):
-                self.assertTrue(compile_check(spec, kerf_bin=kerf_bin)["ok"])
+                self.assertTrue(compile_check(spec, gauge_bin=gauge_bin)["ok"])
 
     def test_a_surface_shader_written_in_python_draws_on_a_mesh(self):
         """A surface shader made in Python (inline DSL, or a `surface.*` kernel) is taken by
-        `kerf check` and changes what `kerf frame` draws of a mesh: the inline one paints the
+        `gauge check` and changes what `gauge frame` draws of a mesh: the inline one paints the
         ball red, and a red Fresnel rim reddens its edge and leaves its middle."""
-        from kpy import DocumentError, Kernel, Project, compile_check
+        from gpy import DocumentError, Kernel, Project, compile_check
 
         with self.assertRaises(ValueError):
             Kernel.surface()
@@ -3087,13 +3087,13 @@ class KernelAuthoringTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Kernel.surface(stdlib="grade.filmic")
         try:
-            kerf_bin = _find_kerf_bin()
+            gauge_bin = _find_gauge_bin()
         except FileNotFoundError:
-            self.skipTest("no `kerf` binary found: set KERF_BIN or build one with `cargo build -p kerf-cli`")
+            self.skipTest("no `gauge` binary found: set GAUGE_BIN or build one with `cargo build -p gauge-cli`")
         if Image is None:
             self.skipTest("Pillow is not installed: a frame cannot be read")
         with self.assertRaises(DocumentError) as refused:
-            compile_check("vec4(no_such_input, 1.0)", kind="surface", kerf_bin=kerf_bin)
+            compile_check("vec4(no_such_input, 1.0)", kind="surface", gauge_bin=gauge_bin)
         self.assertIn("no_such_input", str(refused.exception))
 
         with tempfile.TemporaryDirectory() as td:
@@ -3124,8 +3124,8 @@ class KernelAuthoringTests(unittest.TestCase):
 
     def test_look_bridge_feeds_rust_solver_results_into_python_kernel(self):
         import socket
-        from kpy import Kernel, Project, look
-        from kpy.project import _locate_kerf_bin
+        from gpy import Kernel, Project, look
+        from gpy.project import _locate_gauge_bin
 
         with self.assertRaises(TypeError):
             look(["not-a-dict"])  # type: ignore[arg-type]
@@ -3135,22 +3135,22 @@ class KernelAuthoringTests(unittest.TestCase):
             look({"pass": "depth"}, pass_="normals")
 
         if not hasattr(socket, "AF_UNIX"):
-            self.skipTest("kerfd IPC requires Unix domain sockets")
+            self.skipTest("gauged IPC requires Unix domain sockets")
         try:
-            kerf_bin = _locate_kerf_bin()
+            gauge_bin = _locate_gauge_bin()
         except FileNotFoundError:
-            self.skipTest("kerf binary not built")
-        kerfd_env = os.environ.get("KERFD_BIN")
-        kerfd_cand = (
-            Path(kerfd_env)
-            if kerfd_env and Path(kerfd_env).is_file()
-            else Path(kerf_bin).with_name("kerfd" + Path(kerf_bin).suffix)
+            self.skipTest("gauge binary not built")
+        gauged_env = os.environ.get("GAUGED_BIN")
+        gauged_cand = (
+            Path(gauged_env)
+            if gauged_env and Path(gauged_env).is_file()
+            else Path(gauge_bin).with_name("gauged" + Path(gauge_bin).suffix)
         )
-        if not kerfd_cand.is_file():
-            self.skipTest(f"kerfd not built beside {kerf_bin}")
+        if not gauged_cand.is_file():
+            self.skipTest(f"gauged not built beside {gauge_bin}")
 
-        prev_idle = os.environ.get("KERFD_IDLE_TIMEOUT")
-        os.environ["KERFD_IDLE_TIMEOUT"] = "2"
+        prev_idle = os.environ.get("GAUGED_IDLE_TIMEOUT")
+        os.environ["GAUGED_IDLE_TIMEOUT"] = "2"
         try:
             with tempfile.TemporaryDirectory() as td:
                 proj = Project("look_bridge", dir=td)
@@ -3159,18 +3159,18 @@ class KernelAuthoringTests(unittest.TestCase):
                 seq.solid("c2", track="V1", at="24f", dur="24f", color="#4488cc")
                 proj.save()
 
-                scopes = proj.look(at=["4f"], scopes=True, kerfd=kerfd_cand, kerf_bin=kerf_bin)
+                scopes = proj.look(at=["4f"], scopes=True, gauged=gauged_cand, gauge_bin=gauge_bin)
                 self.assertEqual(len(scopes["readings"]), 1)
 
                 # Dict form + `from_` keyword form both work cleanly.
-                by_dict = look({"effect": "optics.depth_fog"}, dir=td, kerfd=kerfd_cand, kerf_bin=kerf_bin)
+                by_dict = look({"effect": "optics.depth_fog"}, dir=td, gauged=gauged_cand, gauge_bin=gauge_bin)
                 self.assertEqual(by_dict["stdlib"], "optics.depth_fog")
 
                 grade = look(
                     matchGrade={"clip": "c1", "targetAt": "28f"},
                     dir=td,
-                    kerfd=kerfd_cand,
-                    kerf_bin=kerf_bin,
+                    gauged=gauged_cand,
+                    gauge_bin=gauge_bin,
                 )
                 cdl = grade["cdl"]
                 blended_slope = [0.5 * float(s) + 0.5 for s in cdl["slope"]]
@@ -3185,12 +3185,12 @@ class KernelAuthoringTests(unittest.TestCase):
                 self.assertTrue(proj.check()["ok"])
         finally:
             if prev_idle is None:
-                os.environ.pop("KERFD_IDLE_TIMEOUT", None)
+                os.environ.pop("GAUGED_IDLE_TIMEOUT", None)
             else:
-                os.environ["KERFD_IDLE_TIMEOUT"] = prev_idle
+                os.environ["GAUGED_IDLE_TIMEOUT"] = prev_idle
 
     def test_cloth_physics_sdk_emits_enum_and_round_trips_world(self):
-        from kpy import Project, Scene3D, World
+        from gpy import Project, Scene3D, World
 
         with tempfile.TemporaryDirectory() as td:
             proj = Project("cloth_sdk", dir=td)
@@ -3209,7 +3209,7 @@ class KernelAuthoringTests(unittest.TestCase):
                 bending=0.002,
                 wind_z=1.5,
             )
-            doc_text = proj.to_kerf()
+            doc_text = proj.to_gauge()
             self.assertIn("kind=grid", doc_text)
             self.assertIn("physics=cloth", doc_text)
             self.assertIn("cloth_pin=corners", doc_text)
@@ -3241,147 +3241,147 @@ class KernelAuthoringTests(unittest.TestCase):
 
 
 class OneTransaction(WorldCase):
-    """`Project.submit()` commits a script's work as one `TransactionEnvelope` through `kerf tx`,
-    and `Project.observe()` reads the project through `kerf observe`: where an agent's script
-    runs (`KERF_ACTING_AS`), each is that agent's own tool's call, with its gates."""
+    """`Project.submit()` commits a script's work as one `TransactionEnvelope` through `gauge tx`,
+    and `Project.observe()` reads the project through `gauge observe`: where an agent's script
+    runs (`GAUGE_ACTING_AS`), each is that agent's own tool's call, with its gates."""
 
     AGENT = {"kind": "mcp", "name": "Script Agent", "role": "MCP", "session": "session-of-the-agent"}
 
     def started(self) -> tuple[str, str]:
-        kerf_bin, kerfd_bin = self.need_kerfd()
-        (self.tmp / "project.kerf").write_text(
-            "kerf 1\nproject name=\"tx\"\nsequence s1 rate=24 size=160x90 audio=48000\n"
+        gauge_bin, gauged_bin = self.need_gauged()
+        (self.tmp / "project.gauge").write_text(
+            "gauge 1\nproject name=\"tx\"\nsequence s1 rate=24 size=160x90 audio=48000\n"
             "  track V1 video\n    clip bg gen=solid@1 at=0f dur=24f\n      set color=#223344\n",
             encoding="utf-8",
         )
-        self.kerf("--dir", str(self.tmp), "--kerfd", kerfd_bin, "proposals")
-        return kerf_bin, kerfd_bin
+        self.gauge("--dir", str(self.tmp), "--gauged", gauged_bin, "proposals")
+        return gauge_bin, gauged_bin
 
     def as_agent(self, mode: str = "ask") -> None:
         patch = mock.patch.dict(
             os.environ,
             {
-                "KERF_ACTING_AS": json.dumps(self.AGENT),
-                "KERF_ACTING_IN": str(self.tmp),
-                "KERF_AGENT_PERMISSIONS": mode,
-                "KERF_AGENT": str(self.tmp / "no-agent.json"),
-                "KERF_WORKER": "0",
+                "GAUGE_ACTING_AS": json.dumps(self.AGENT),
+                "GAUGE_ACTING_IN": str(self.tmp),
+                "GAUGE_AGENT_PERMISSIONS": mode,
+                "GAUGE_AGENT": str(self.tmp / "no-agent.json"),
+                "GAUGE_WORKER": "0",
             },
         )
         patch.start()
         self.addCleanup(patch.stop)
 
-    def test_a_scripts_work_is_one_proposal_of_its_agent_and_the_project_is_read_as_kerfd_holds_it(self):
-        _, kerfd_bin = self.started()
+    def test_a_scripts_work_is_one_proposal_of_its_agent_and_the_project_is_read_as_gauged_holds_it(self):
+        _, gauged_bin = self.started()
         self.as_agent("ask")
-        proj = kpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
-        before = proj.observe(kerfd=kerfd_bin)
-        self.assertEqual(before["schema"], "kerf.state.v1")
+        proj = gpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        before = proj.observe(gauged=gauged_bin)
+        self.assertEqual(before["schema"], "gauge.state.v1")
         self.assertEqual(before["proposals"], [])
         seq = proj.sequence("s1", rate=24, size=(160, 90))
         seq.mesh("crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0)
         receipt = proj.submit(
             [{"op": "script", "script": "set bg opacity=0.5"}],
-            kerfd=kerfd_bin,
+            gauged=gauged_bin,
         )
         proposal = receipt["proposal"]
-        after = proj.observe(kerfd=kerfd_bin)
+        after = proj.observe(gauged=gauged_bin)
         # Staged, not accepted: the person keeps an agent's edits for review in `ask`.
         self.assertEqual(after["revision"], before["revision"])
         [waiting] = after["proposals"]
         self.assertEqual((waiting["id"], waiting["author"]), (proposal, "Script Agent"))
         # One proposal of both: the compiled project and the op given.
-        staged = proj.observe(include=["document"], proposal=proposal, kerfd=kerfd_bin)["document"]
+        staged = proj.observe(include=["document"], proposal=proposal, gauged=gauged_bin)["document"]
         self.assertIn("clip crate gen=mesh@1", staged)
         self.assertIn("opacity=0.5", staged)
 
         # Decided only as the agent's own `tx` would: not accepted in `ask`.
-        with self.assertRaises(kpy.KerfError) as refused:
-            proj.submit(mode="accept", proposal=proposal, compile_project=False, kerfd=kerfd_bin)
+        with self.assertRaises(gpy.GaugeError) as refused:
+            proj.submit(mode="accept", proposal=proposal, compile_project=False, gauged=gauged_bin)
         self.assertEqual(refused.exception.code, "PERMISSIONS", refused.exception.message)
         # Written on a revision the project has left: refused, nothing staged.
-        with self.assertRaises(kpy.KerfError) as stale:
+        with self.assertRaises(gpy.GaugeError) as stale:
             proj.submit([{"op": "script", "script": "set bg opacity=0.7"}], base_revision=after["revision"] + 7,
-                        compile_project=False, kerfd=kerfd_bin)
+                        compile_project=False, gauged=gauged_bin)
         self.assertEqual(stale.exception.code, "REVISION_CONFLICT", stale.exception.message)
-        self.assertEqual(len(proj.observe(kerfd=kerfd_bin)["proposals"]), 1)
+        self.assertEqual(len(proj.observe(gauged=gauged_bin)["proposals"]), 1)
 
     def test_an_agent_scripts_transaction_neither_revises_nor_decides_the_persons_proposal(self):
-        _, kerfd_bin = self.started()
-        person = kpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        _, gauged_bin = self.started()
+        person = gpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
         mine = person.submit([{"op": "script", "script": "set bg opacity=0.25"}], compile_project=False,
-                             kerfd=kerfd_bin)["proposal"]
+                             gauged=gauged_bin)["proposal"]
         self.as_agent("auto")
-        agent = kpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        agent = gpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
         for mode in ("revise", "extend", "reject", "accept"):
             ops = [{"op": "script", "script": "set bg opacity=0.75"}] if mode in ("revise", "extend") else []
-            with self.assertRaises(kpy.KerfError) as refused:
-                agent.submit(ops, mode=mode, proposal=mine, compile_project=False, kerfd=kerfd_bin)
+            with self.assertRaises(gpy.GaugeError) as refused:
+                agent.submit(ops, mode=mode, proposal=mine, compile_project=False, gauged=gauged_bin)
             self.assertEqual(refused.exception.code, "PERMISSIONS", f"{mode}: {refused.exception.message}")
-        [waiting] = agent.observe(kerfd=kerfd_bin)["proposals"]
+        [waiting] = agent.observe(gauged=gauged_bin)["proposals"]
         self.assertEqual(waiting["id"], mine)
 
-    def staged_document(self, proj: "kpy.Project", proposal: str, kerfd_bin: str) -> str:
-        return proj.observe(include=["document"], proposal=proposal, kerfd=kerfd_bin)["document"]
+    def staged_document(self, proj: "gpy.Project", proposal: str, gauged_bin: str) -> str:
+        return proj.observe(include=["document"], proposal=proposal, gauged=gauged_bin)["document"]
 
     def test_extending_a_proposal_adds_only_what_the_script_added_since(self):
-        _, kerfd_bin = self.started()
+        _, gauged_bin = self.started()
         self.as_agent("ask")
-        proj = kpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        proj = gpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
         seq = proj.sequence("s1", rate=24, size=(160, 90))
         seq.mesh("crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0)
-        first = proj.submit(kerfd=kerfd_bin)["proposal"]
+        first = proj.submit(gauged=gauged_bin)["proposal"]
         seq.mesh("lamp", kind="sphere", track="V3", at=0.0, dur="24f", z=3.0)
-        extended = proj.submit(mode="extend", proposal=first, kerfd=kerfd_bin)["proposal"]
-        staged = self.staged_document(proj, extended, kerfd_bin)
+        extended = proj.submit(mode="extend", proposal=first, gauged=gauged_bin)["proposal"]
+        staged = self.staged_document(proj, extended, gauged_bin)
         # Each clip and track once: what the proposal held is not added again.
         self.assertEqual(staged.count("clip crate "), 1, staged)
         self.assertEqual(staged.count("clip lamp "), 1, staged)
         self.assertEqual(staged.count("track V2 "), 1, staged)
         # `revise` replaces the proposal with what is sent, written on the project.
-        again = kpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        again = gpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
         again.sequence("s1", rate=24, size=(160, 90)).mesh(
             "crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0
         )
-        revised = again.submit(mode="revise", proposal=extended, kerfd=kerfd_bin)["proposal"]
-        staged = self.staged_document(again, revised, kerfd_bin)
+        revised = again.submit(mode="revise", proposal=extended, gauged=gauged_bin)["proposal"]
+        staged = self.staged_document(again, revised, gauged_bin)
         self.assertEqual(staged.count("clip crate "), 1, staged)
         self.assertNotIn("clip lamp ", staged)
 
     def test_a_decision_sends_no_operations_of_the_project(self):
-        _, kerfd_bin = self.started()
+        _, gauged_bin = self.started()
         self.as_agent("auto")
-        proj = kpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        proj = gpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
         proj.sequence("s1", rate=24, size=(160, 90)).mesh(
             "crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0
         )
         # Staged by name: in `auto` a submit that names no mode is accepted at once.
-        dropped = proj.submit(mode="stage", kerfd=kerfd_bin)["proposal"]
-        proj.submit(mode="reject", proposal=dropped, kerfd=kerfd_bin)
-        kept = proj.submit(mode="stage", kerfd=kerfd_bin)["proposal"]
-        before = proj.observe(kerfd=kerfd_bin)["revision"]
-        proj.submit(mode="accept", proposal=kept, kerfd=kerfd_bin)
-        after = proj.observe(include=["document"], kerfd=kerfd_bin)
+        dropped = proj.submit(mode="stage", gauged=gauged_bin)["proposal"]
+        proj.submit(mode="reject", proposal=dropped, gauged=gauged_bin)
+        kept = proj.submit(mode="stage", gauged=gauged_bin)["proposal"]
+        before = proj.observe(gauged=gauged_bin)["revision"]
+        proj.submit(mode="accept", proposal=kept, gauged=gauged_bin)
+        after = proj.observe(include=["document"], gauged=gauged_bin)
         self.assertGreater(after["revision"], before)
         self.assertEqual(after["proposals"], [])
         self.assertEqual(after["document"].count("clip crate "), 1, after["document"])
         # Operations given to a decision are still sent, and refused.
-        with self.assertRaises(kpy.KerfError) as refused:
-            proj.submit([{"op": "script", "script": "set bg opacity=0.5"}], mode="undo", kerfd=kerfd_bin)
+        with self.assertRaises(gpy.GaugeError) as refused:
+            proj.submit([{"op": "script", "script": "set bg opacity=0.5"}], mode="undo", gauged=gauged_bin)
         self.assertEqual(refused.exception.code, "INVALID_ARGUMENTS", refused.exception.message)
-        proj.submit(mode="undo", kerfd=kerfd_bin)
-        self.assertNotIn("clip crate ", proj.observe(include=["document"], kerfd=kerfd_bin)["document"])
+        proj.submit(mode="undo", gauged=gauged_bin)
+        self.assertNotIn("clip crate ", proj.observe(include=["document"], gauged=gauged_bin)["document"])
 
 class DocumentsReadByWorkerOrAlone(unittest.TestCase):
-    def test_a_document_is_read_alike_by_a_worker_and_no_kerf_is_started_for_it(self):
+    def test_a_document_is_read_alike_by_a_worker_and_no_gauge_is_started_for_it(self):
         """A document the SDK holds goes to the worker as the command's input: what the
-        engine says of it is what a `kerf` started for it says, one it refuses too."""
+        engine says of it is what a `gauge` started for it says, one it refuses too."""
         import subprocess
 
-        from kpy import project
+        from gpy import project
 
         taken = (
-            'kerf 1\nproject name="t"\nsequence s rate=30000/1001 size=64x36 audio=48000\n'
+            'gauge 1\nproject name="t"\nsequence s rate=30000/1001 size=64x36 audio=48000\n'
             "  track V1 video\n    clip c1 gen=solid@1 at=00:00:01;00 dur=2.5s\n"
         )
         refused = taken + "    clip c1 gen=solid@1 at=10s dur=1s\n"
@@ -3394,13 +3394,13 @@ class DocumentsReadByWorkerOrAlone(unittest.TestCase):
             except project.DocumentError as error:
                 return str(error)
 
-        with mock.patch.dict("os.environ", {"KERF_WORKER": "0"}):
+        with mock.patch.dict("os.environ", {"GAUGE_WORKER": "0"}):
             alone = [read(text) for text in (taken, refused, unwritten)]
         self.assertIsNone(alone[0][1])
         self.assertIsNotNone(alone[1][1])
         self.assertIsInstance(alone[2], str)
-        with mock.patch.dict("os.environ", {"KERF_WORKER": "1"}), mock.patch.object(
-            subprocess, "run", side_effect=AssertionError("a kerf was started")
+        with mock.patch.dict("os.environ", {"GAUGE_WORKER": "1"}), mock.patch.object(
+            subprocess, "run", side_effect=AssertionError("a gauge was started")
         ):
             by_worker = [read(text) for text in (taken, refused, unwritten)]
             clock = [("rate", "30000/1001"), ("size", "64x36"), ("audio", "48000")]
@@ -3411,21 +3411,21 @@ class DocumentsReadByWorkerOrAlone(unittest.TestCase):
 
 
 class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
-    def test_default_metric_y_up_and_full_physics_kerf_parse_print_roundtrip(self) -> None:
+    def test_default_metric_y_up_and_full_physics_gauge_parse_print_roundtrip(self) -> None:
         w = (
             World(
                 size=(320, 180),
                 fps=60.0,
                 duration_s=1.0,
-                clock_strata=kpy.ClockStrata(60, 240, 48_000),
+                clock_strata=gpy.ClockStrata(60, 240, 48_000),
                 gravity=(0.0, -9.81, 0.0),
                 ground_y=0.0,
                 substeps=4,
             )
-            .add_rigid("crate", pos=(0.2, 0.9, -0.1), q_wxyz=(1.0, 0.0, 0.0, 0.0), mass=2.0, collider=kpy.Collider.box((0.15, 0.15, 0.15)))
-            .add_rigid("floor_pad", pos=(0.0, 0.05, 0.0), mass=0.0, collider=kpy.Collider.box((1.0, 0.05, 1.0)), is_static=True)
-            .add_mpm("metal_bar", kpy.Geo.box((0.2, 0.1, 0.1)), material=kpy.MpmMetal(), dims=(8, 8, 8), voxel=0.05)
-            .add_cloth("flag", kpy.Geo.grid(0.4, 0.4, 3, 3), pins=(0, 3))
+            .add_rigid("crate", pos=(0.2, 0.9, -0.1), q_wxyz=(1.0, 0.0, 0.0, 0.0), mass=2.0, collider=gpy.Collider.box((0.15, 0.15, 0.15)))
+            .add_rigid("floor_pad", pos=(0.0, 0.05, 0.0), mass=0.0, collider=gpy.Collider.box((1.0, 0.05, 1.0)), is_static=True)
+            .add_mpm("metal_bar", gpy.Geo.box((0.2, 0.1, 0.1)), material=gpy.MpmMetal(), dims=(8, 8, 8), voxel=0.05)
+            .add_cloth("flag", gpy.Geo.grid(0.4, 0.4, 3, 3), pins=(0, 3))
             .add_rod("cable", points=[(0.0, 0.8, 0.0), (0.4, 0.8, 0.0)], radius=0.01)
             .add_acoustic_cavity("room", dims=(6, 6, 6), voxel=0.25, origin=(-0.75, 0.0, -0.75))
             .add_port("p0", "crate", "room", kind="acoustic_radiation", z0=413.0, substeps=200)
@@ -3434,7 +3434,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
             .add_emitter("hum", kind="acoustic", pos=(0.3, 0.5, -0.2), intensity=0.9, freq=220.0)
         )
         self.assertEqual(w.frame, "metric_y_up")
-        doc = w.to_kerf()
+        doc = w.to_gauge()
         self.assertIn("frame=metric_y_up", doc)
         self.assertIn("strata=60,240,48000", doc)
         self.assertIn("physics gravity=0,-9.81,0 ground=0 substeps=4", doc)
@@ -3445,25 +3445,25 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
         self.assertIn("kind=acoustic_source", doc)
 
         try:
-            _find_kerf_bin()
+            _find_gauge_bin()
         except FileNotFoundError:
             return
-        with tempfile.TemporaryDirectory(prefix="kerf_metric_rt_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="gauge_metric_rt_") as tmp:
             reloaded = World._from_doc_text(doc, base_dir=Path(tmp), out_dir=Path(tmp) / "out")
             self.assertEqual(reloaded.frame, "metric_y_up")
-            self.assertEqual(reloaded.clock_strata, kpy.ClockStrata(60, 240, 48_000))
+            self.assertEqual(reloaded.clock_strata, gpy.ClockStrata(60, 240, 48_000))
             self.assertEqual(len(reloaded.physics_domains), 6)
             self.assertEqual(len(reloaded.physics_ports), 1)
             self.assertEqual(len(reloaded.physics_sensors), 2)
             self.assertEqual(len(reloaded.physics_emitters), 1)
-            self.assertEqual(reloaded.to_kerf(), doc)
+            self.assertEqual(reloaded.to_gauge(), doc)
 
-    def test_wave1_advanced_domain_options_kerf_format_and_default_omission(self) -> None:
-        from kpy.project import _physics_lines
-        from kpy.world import _extract_world_extras_from_lines, _unquote_kerf
+    def test_wave1_advanced_domain_options_gauge_format_and_default_omission(self) -> None:
+        from gpy.project import _physics_lines
+        from gpy.world import _extract_world_extras_from_lines, _unquote_gauge
 
-        box_geo = kpy.Geo.box(size=(0.2, 0.2, 0.2), divs=(1, 1, 1))
-        grid_geo = kpy.Geo.grid(0.4, 0.4, 3, 3)
+        box_geo = gpy.Geo.box(size=(0.2, 0.2, 0.2), divs=(1, 1, 1))
+        grid_geo = gpy.Geo.grid(0.4, 0.4, 3, 3)
 
         # 1. Defaults (and explicit default values) must omit all new optional attributes.
         w_default = (
@@ -3472,7 +3472,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                 "fl_def",
                 dims=(8, 8, 8),
                 voxel_size=0.1,
-                advection=kpy.FluidAdvection.maccormack(),
+                advection=gpy.FluidAdvection.maccormack(),
                 turbulence="legacy_vorticity",
                 open_top=True,
                 use_mgpcg=True,
@@ -3480,11 +3480,11 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
             .add_mpm(
                 "mpm_def",
                 box_geo,
-                material=kpy.MpmLiquid(),
+                material=gpy.MpmLiquid(),
                 dims=(8, 8, 8),
                 voxel_size=0.05,
                 initial_velocity=(0.0, 0.0, 0.0),
-                integrator=kpy.MpmIntegrator.explicit_apic(),
+                integrator=gpy.MpmIntegrator.explicit_apic(),
                 flip_ratio=0.0,
             )
             .add_articulation("art_def", urdf="<robot name='a'/>")
@@ -3492,7 +3492,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
             .add_tet_fem("tet_def", box_geo)
             .add_rod("rod_def", points=[(0.0, 0.5, 0.0), (0.3, 0.5, 0.0)])
         )
-        doc_def = w_default.to_kerf()
+        doc_def = w_default.to_gauge()
         for omitted in (
             "advection=",
             "turbulence=",
@@ -3518,7 +3518,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
         self.assertNotIn("damping=", tet_def_line)
         self.assertNotIn("pins=", tet_def_line)
 
-        # 2. All Wave 1 non-default options serialize in exact `kerf-lang/src/world/physics.rs` order.
+        # 2. All Wave 1 non-default options serialize in exact `gauge-lang/src/world/physics.rs` order.
         w_adv = (
             World(fps=60.0, duration_s=1.0)
             .add_fluid(
@@ -3528,8 +3528,8 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                 origin=(-0.5, 0.0, -0.5),
                 buoyancy=2.0,
                 vorticity=0.35,
-                advection=kpy.FluidAdvection.covector_flow_map(6),
-                turbulence=kpy.FluidTurbulence.wave_packet_sgs(0.22, 1e-4, 0.05),
+                advection=gpy.FluidAdvection.covector_flow_map(6),
+                turbulence=gpy.FluidTurbulence.wave_packet_sgs(0.22, 1e-4, 0.05),
                 open_top=False,
                 use_mgpcg=False,
                 density_dissipation=0.02,
@@ -3544,18 +3544,18 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                 density_dissipation=0.0,
                 temperature_cooling=0.0,
             )
-            .add_fluid("fl_noturb", dims=(6, 6, 6), turbulence=kpy.FluidTurbulence.none())
+            .add_fluid("fl_noturb", dims=(6, 6, 6), turbulence=gpy.FluidTurbulence.none())
             .add_mpm(
                 "mpm_imp",
                 box_geo,
-                material=kpy.MpmSnow(),
+                material=gpy.MpmSnow(),
                 dims=(10, 10, 10),
                 voxel_size=0.05,
                 origin=(-0.25, 0.0, -0.25),
                 density=400.0,
                 particle_spacing=0.025,
                 initial_velocity=(1.5, -0.25, 0.5),
-                integrator=kpy.MpmIntegrator.implicit_cg(48, 1e-5),
+                integrator=gpy.MpmIntegrator.implicit_cg(48, 1e-5),
                 flip_ratio=0.95,
                 boundary_friction=0.0,
                 cfl=0.4,
@@ -3610,7 +3610,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                 pinned_nodes=(0, 2),
             )
         )
-        doc_adv = w_adv.to_kerf()
+        doc_adv = w_adv.to_gauge()
 
         self.assertIn(
             'fluid fl_wp dims=12,16,12 voxel=0.08 origin=-0.5,0,-0.5 buoyancy=2 vorticity=0.35'
@@ -3688,9 +3688,9 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
             for tok in tokens:
                 if "=" in tok and not tok.startswith('"'):
                     k, v = tok.split("=", 1)
-                    out.append((k, _unquote_kerf(v)))
+                    out.append((k, _unquote_gauge(v)))
                 else:
-                    out.append((None, _unquote_kerf(tok)))
+                    out.append((None, _unquote_gauge(tok)))
             return out
 
         synthetic_view = {"lines": [_lex_line(line) for line in doc_adv.splitlines() if line.strip()]}
@@ -3715,7 +3715,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                 vel=(1.2, -0.5, 0.3),
                 ang_vel=(0.0, 3.5, -1.0),
                 mass=2.0,
-                collider=kpy.Collider.capsule(0.08, 0.4),
+                collider=gpy.Collider.capsule(0.08, 0.4),
             )
             .add_rigid(
                 "mug",
@@ -3723,17 +3723,17 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                 linear_vel=(-0.4, 0.0, 0.2),
                 angular_vel=(0.1, 0.2, 0.3),
                 mass=0.6,
-                collider=kpy.Collider.cup(0.09, 0.075, 0.16, 0.015),
+                collider=gpy.Collider.cup(0.09, 0.075, 0.16, 0.015),
             )
             .add_rigid(
                 "ramp",
                 pos=(0.0, 0.0, 0.0),
                 mass=0.0,
-                collider=kpy.Collider.plane((0.0, 0.866025, 0.5), 0.25),
+                collider=gpy.Collider.plane((0.0, 0.866025, 0.5), 0.25),
                 is_static=True,
             )
         )
-        doc = w.to_kerf()
+        doc = w.to_gauge()
         cap_entry = w.physics_domains[0]
         self.assertEqual(cap_entry["pos"], [0.5, 1.25, -0.75])
         self.assertAlmostEqual(cap_entry["q_wxyz"][0], math.cos(math.pi / 4.0), places=6)
@@ -3750,16 +3750,16 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
         self.assertIn("static=true", doc)
 
     def test_wave1_multi_instance_domains_preserved_without_overwriting(self) -> None:
-        box_geo = kpy.Geo.box(size=(0.2, 0.2, 0.2), divs=(1, 1, 1))
-        grid_geo = kpy.Geo.grid(0.4, 0.4, 3, 3)
+        box_geo = gpy.Geo.box(size=(0.2, 0.2, 0.2), divs=(1, 1, 1))
+        grid_geo = gpy.Geo.grid(0.4, 0.4, 3, 3)
         w = (
             World(fps=60.0, duration_s=1.0)
-            .add_rigid("body_1", pos=(0.0, 1.0, 0.0), collider=kpy.Collider.sphere(0.1))
-            .add_rigid("body_2", pos=(0.5, 1.0, 0.0), collider=kpy.Collider.capsule(0.05, 0.3))
+            .add_rigid("body_1", pos=(0.0, 1.0, 0.0), collider=gpy.Collider.sphere(0.1))
+            .add_rigid("body_2", pos=(0.5, 1.0, 0.0), collider=gpy.Collider.capsule(0.05, 0.3))
             .add_fluid("fluid_1", dims=(8, 8, 8), advection="covector_flow_map:4", open_top=False)
             .add_fluid("fluid_2", dims=(10, 12, 10), turbulence="wave_packet_sgs", use_mgpcg=False)
-            .add_mpm("mpm_1", box_geo, material=kpy.MpmLiquid(), integrator="explicit_apic")
-            .add_mpm("mpm_2", box_geo, material=kpy.MpmSand(), integrator="implicit_cg:24,1e-4", flip_ratio=0.5)
+            .add_mpm("mpm_1", box_geo, material=gpy.MpmLiquid(), integrator="explicit_apic")
+            .add_mpm("mpm_2", box_geo, material=gpy.MpmSand(), integrator="implicit_cg:24,1e-4", flip_ratio=0.5)
             .add_cloth("cloth_1", grid_geo, use_ipc=True, area_density=0.2, self_collision=True)
             .add_cloth("cloth_2", grid_geo, use_ipc=False, contact_margin=0.01)
             .add_fracture("frac_1", box_geo, glue_strength=40.0)
@@ -3782,7 +3782,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
             "arm_1", "arm_2",
         ]
         self.assertEqual([d["id"] for d in w.physics_domains], expected_ids)
-        doc = w.to_kerf()
+        doc = w.to_gauge()
         for did in expected_ids:
             self.assertIn(f" {did} ", doc)
 
@@ -3796,28 +3796,28 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
         self.assertEqual(fl2["dims"], [10, 12, 10])
 
     def test_wave1_validation_rejects_out_of_range_and_malformed_specs(self) -> None:
-        box_geo = kpy.Geo.box(size=(0.2, 0.2, 0.2), divs=(1, 1, 1))
-        grid_geo = kpy.Geo.grid(0.4, 0.4, 3, 3)
+        box_geo = gpy.Geo.box(size=(0.2, 0.2, 0.2), divs=(1, 1, 1))
+        grid_geo = gpy.Geo.grid(0.4, 0.4, 3, 3)
         w = World(fps=60.0, duration_s=1.0)
 
         with self.assertRaises(ValueError):
-            kpy.FluidAdvection.covector_flow_map(0)
+            gpy.FluidAdvection.covector_flow_map(0)
         with self.assertRaises(ValueError):
-            kpy.FluidAdvection.coerce("covector_flow_map:0")
+            gpy.FluidAdvection.coerce("covector_flow_map:0")
         with self.assertRaises(ValueError):
-            kpy.FluidAdvection.coerce("bogus")
+            gpy.FluidAdvection.coerce("bogus")
         with self.assertRaises(ValueError):
-            kpy.FluidTurbulence.coerce("wave_packet_sgs:0.1,0.2")
+            gpy.FluidTurbulence.coerce("wave_packet_sgs:0.1,0.2")
         with self.assertRaises(ValueError):
-            kpy.FluidTurbulence.coerce("symplectic_reservoir_sgs:0.1,0.2,0.3,0.4,maybe,0")
+            gpy.FluidTurbulence.coerce("symplectic_reservoir_sgs:0.1,0.2,0.3,0.4,maybe,0")
         with self.assertRaises(ValueError):
-            kpy.FluidTurbulence.symplectic_reservoir_sgs(seed=-1)
+            gpy.FluidTurbulence.symplectic_reservoir_sgs(seed=-1)
         with self.assertRaises(ValueError):
-            kpy.MpmIntegrator.implicit_cg(0, 1e-4)
+            gpy.MpmIntegrator.implicit_cg(0, 1e-4)
         with self.assertRaises(ValueError):
-            kpy.MpmIntegrator.implicit_cg(16, 0.0)
+            gpy.MpmIntegrator.implicit_cg(16, 0.0)
         with self.assertRaises(ValueError):
-            kpy.MpmIntegrator.coerce("implicit_cg:bad")
+            gpy.MpmIntegrator.coerce("implicit_cg:bad")
 
         with self.assertRaises(ValueError):
             w.add_fluid("f_bad_d", density_dissipation=-0.1)
@@ -3871,7 +3871,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
         return flat_model(corners, tris).save(path)
 
     def test_wave3_world_object_to_world_from_world_and_add_scene3d_frame_aware(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="kerf_w3_frame_") as td:
+        with tempfile.TemporaryDirectory(prefix="gauge_w3_frame_") as td:
             glb = self._write_box_glb(Path(td) / "crate.glb", size=(0.6, 0.4, 0.2), center=(0.1, 0.2, 0.3))
 
             # 1. Canonical metric_y_up: identity basis with glTF (no Y/Z flip), native metric scale when height=None.
@@ -3918,7 +3918,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                 self.assertAlmostEqual(got, want, places=6)
 
     def test_wave3_set_collider_and_set_cloth_unified_with_physics_domains(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="kerf_w3_col_") as td:
+        with tempfile.TemporaryDirectory(prefix="gauge_w3_col_") as td:
             glb = self._write_box_glb(Path(td) / "crate.glb", size=(0.6, 0.2, 0.4))
             w = World(size=(320, 180), fps=60.0, duration_s=1.0, out_dir=Path(td) / "w")
             obj = w.add_scene3d("crate", glb, pos=(0.2, 1.0, -0.3))
@@ -3946,7 +3946,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
             obj.set_collider("static", restitution=0.1, friction=0.9)
             self.assertEqual(len(w.physics_domains), 1)
             self.assertTrue(w.physics_domains[0]["is_static"])
-            obj.set_collider("dynamic", collider=kpy.Collider.sphere(0.25), mass=3.0)
+            obj.set_collider("dynamic", collider=gpy.Collider.sphere(0.25), mass=3.0)
             self.assertEqual(len(w.physics_domains), 1)
             self.assertEqual(w.physics_domains[0]["shape"], "sphere:0.25")
             self.assertFalse(w.physics_domains[0]["is_static"])
@@ -3967,7 +3967,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                 pos=(0.5, 1.5, -0.1),
                 vel=(1.5, 0.0, -0.25),
                 mass=3.0,
-                collider=kpy.Collider.capsule(0.1, 0.4),
+                collider=gpy.Collider.capsule(0.1, 0.4),
             )
             obj.set_collider("dynamic", mass=4.0)
             self.assertEqual(len(w.physics_domains), 1)
@@ -4003,7 +4003,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
             # Verify serialized PhysicsSystem carries all 3 mirrored domains with zero duplicates.
             ids = [d["id"] for d in w.physics_domains]
             self.assertEqual(ids, ["crate", "curtain", "pad"])
-            from kpy.project import _physics_lines
+            from gpy.project import _physics_lines
 
             phys_text = "\n".join(_physics_lines(w.physics, 2))
             self.assertIn("body crate ", phys_text)
@@ -4011,8 +4011,8 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
             self.assertIn("body pad ", phys_text)
             self.assertIn("static=true", phys_text)
             try:
-                _find_kerf_bin()
-            except (FileNotFoundError, kpy.EngineUnavailable):
+                _find_gauge_bin()
+            except (FileNotFoundError, gpy.EngineUnavailable):
                 pass
             else:
                 env_params = w.to_env().build_create_params()
@@ -4032,12 +4032,12 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
         alphabetical `GeoGraphSpec` keys + `null` optional fields, `f32`-widened colors, and
         `ground_y=None`) across `World.load()`, `sync_from_project()`, and strictly idempotent
         `to_edit_script(existing_doc=...) == ""`."""
-        from kpy import project as kproj
+        from gpy import project as kproj
 
-        box_geo = kpy.Geo.box(size=(0.2, 0.2, 0.2), divs=(1, 1, 1))
-        grid_geo = kpy.Geo.grid(0.4, 0.4, 3, 3)
+        box_geo = gpy.Geo.box(size=(0.2, 0.2, 0.2), divs=(1, 1, 1))
+        grid_geo = gpy.Geo.grid(0.4, 0.4, 3, 3)
 
-        with tempfile.TemporaryDirectory(prefix="kerf_w3_idem_") as td:
+        with tempfile.TemporaryDirectory(prefix="gauge_w3_idem_") as td:
             root = Path(td) / "world"
             glb = self._write_box_glb(Path(td) / "prop.glb", size=(0.4, 0.4, 0.4))
             w = (
@@ -4046,7 +4046,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                     fps=60.0,
                     duration_s=1.0,
                     out_dir=root,
-                    clock_strata=kpy.ClockStrata(60, 240, 48_000, 96_000),
+                    clock_strata=gpy.ClockStrata(60, 240, 48_000, 96_000),
                     gravity=(0.0, -3.72, 0.0),
                     ground_y=None,
                     substeps=8,
@@ -4057,7 +4057,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                     vel=(0.5, 0.0, -0.2),
                     omega=(0.0, 1.0, 0.0),
                     mass=2.0,
-                    collider=kpy.Collider.capsule(0.08, 0.4),
+                    collider=gpy.Collider.capsule(0.08, 0.4),
                     color=(0.75, 0.35, 0.22),
                 )
                 .add_fluid(
@@ -4065,8 +4065,8 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                     dims=(10, 12, 10),
                     voxel_size=0.08,
                     origin=(-0.4, 0.0, -0.4),
-                    advection=kpy.FluidAdvection.covector_flow_map(6),
-                    turbulence=kpy.FluidTurbulence.wave_packet_sgs(0.22, 1e-4, 0.05),
+                    advection=gpy.FluidAdvection.covector_flow_map(6),
+                    turbulence=gpy.FluidTurbulence.wave_packet_sgs(0.22, 1e-4, 0.05),
                     open_top=False,
                     use_mgpcg=False,
                     density_dissipation=0.02,
@@ -4076,12 +4076,12 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                 .add_mpm(
                     "snow",
                     box_geo,
-                    material=kpy.MpmSnow(),
+                    material=gpy.MpmSnow(),
                     dims=(8, 8, 8),
                     voxel_size=0.05,
                     particle_spacing=0.025,
                     initial_velocity=(1.0, 0.0, 0.0),
-                    integrator=kpy.MpmIntegrator.implicit_cg(48, 1e-5),
+                    integrator=gpy.MpmIntegrator.implicit_cg(48, 1e-5),
                     flip_ratio=0.95,
                     boundary_friction=0.1,
                     cfl=0.4,
@@ -4103,7 +4103,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
             w.add_title("ttl", "Wave 3", pos=(0.0, 1.2, -1.0), size=0.08, color="#ffcc00")
             w.add_light("key", kind="point", pos=(1.0, 2.0, 1.0), intensity=1.5)
 
-            # Build a synthetic `kerf check --view` matching `crates/core/kerf-lang/src/legacy.rs::world_json()`
+            # Build a synthetic `gauge check --view` matching `crates/core/gauge-lang/src/legacy.rs::world_json()`
             # with NO `lines` fallback, Rust-sorted GeoGraphSpec keys + null optional fields, and f32-widened color.
             rust_world_json = {
                 "frame": "metric_y_up",
@@ -4245,7 +4245,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                 mock.patch.object(kproj, "_read_document_lenient", return_value=(synthetic_view, None)),
                 mock.patch.object(kproj, "_frames_on_clock", return_value=[(0, 61)]),
             ):
-                self.assertEqual(proj_check.to_edit_script(existing_doc="kerf 1\n"), "")
+                self.assertEqual(proj_check.to_edit_script(existing_doc="gauge 1\n"), "")
 
             # Verify `_sync_parsed(..., fresh=False, sync_world=True)` upgrades a legacy world cleanly.
             legacy_target = World(frame="legacy_y_down", size=(320, 180), fps=60.0, duration_s=1.0, out_dir=Path(td) / "sync_tgt")
@@ -4256,7 +4256,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                 sync_world=True,
             )
             self.assertEqual(legacy_target.frame, "metric_y_up")
-            self.assertEqual(legacy_target.clock_strata, kpy.ClockStrata(60, 240, 48_000, 96_000))
+            self.assertEqual(legacy_target.clock_strata, gpy.ClockStrata(60, 240, 48_000, 96_000))
             self.assertEqual(legacy_target.gravity, (0.0, -3.72, 0.0))
             self.assertIsNone(legacy_target.ground_y)
             self.assertEqual(legacy_target.substeps, 8)
@@ -4273,13 +4273,13 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                 sync_world=True,
             )
             self.assertEqual(legacy_target.frame, "metric_y_up")
-            self.assertEqual(legacy_target.clock_strata, kpy.ClockStrata(60, 240, 48_000, 96_000))
+            self.assertEqual(legacy_target.clock_strata, gpy.ClockStrata(60, 240, 48_000, 96_000))
             self.assertEqual(len(legacy_target.physics_domains), 4)
 
-            # End-to-end check with real `kerf` binary when available.
+            # End-to-end check with real `gauge` binary when available.
             try:
-                _find_kerf_bin()
-            except (FileNotFoundError, kpy.EngineUnavailable):
+                _find_gauge_bin()
+            except (FileNotFoundError, gpy.EngineUnavailable):
                 return
 
             doc_path = w.save()
@@ -4292,19 +4292,19 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
             # 2. World.load() preserves frame, clock_strata (4-stratum), ground_y=None, and all physics.
             reloaded = World.load(root)
             self.assertEqual(reloaded.frame, "metric_y_up")
-            self.assertEqual(reloaded.clock_strata, kpy.ClockStrata(60, 240, 48_000, 96_000))
+            self.assertEqual(reloaded.clock_strata, gpy.ClockStrata(60, 240, 48_000, 96_000))
             self.assertEqual(reloaded.gravity, (0.0, -3.72, 0.0))
             self.assertIsNone(reloaded.ground_y)
             self.assertEqual(reloaded.substeps, 8)
             self.assertEqual([d["id"] for d in reloaded.physics_domains], ["crate", "plume", "snow", "silk"])
-            self.assertEqual(reloaded.to_kerf(), saved)
+            self.assertEqual(reloaded.to_gauge(), saved)
             self.assertEqual(reloaded.to_edit_script(existing_doc=saved), "")
 
             # 3. sync_from_project() on full document preserves/updates frame, clock_strata, and physics.
             synced = World(frame="legacy_y_down", size=(320, 180), fps=60.0, duration_s=1.0, out_dir=Path(td) / "synced")
             synced.sync_from_project(doc_path)
             self.assertEqual(synced.frame, "metric_y_up")
-            self.assertEqual(synced.clock_strata, kpy.ClockStrata(60, 240, 48_000, 96_000))
+            self.assertEqual(synced.clock_strata, gpy.ClockStrata(60, 240, 48_000, 96_000))
             self.assertIsNone(synced.ground_y)
             self.assertEqual([d["id"] for d in synced.physics_domains], ["crate", "plume", "snow", "silk"])
 
@@ -4318,15 +4318,15 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
     def test_wave4_post_daw_acoustic_body_circuit_and_unified_annotations(self) -> None:
         """Wave 4C Post-DAW: `World.add_acoustic_body`, `World.add_circuit`, and `World.annotate`
         unify robot, cello, analog circuit, chip, fluid, and camera trajectories in exact Flicks
-        with byte-identical `.kerf` serialization, `world_json` sync/load, and `to_edit_script == ""`."""
+        with byte-identical `.gauge` serialization, `world_json` sync/load, and `to_edit_script == ""`."""
         import copy
 
-        from kpy import project as kproj
+        from gpy import project as kproj
 
-        self.assertEqual(kpy.FLICKS_PER_SECOND, 705_600_000)
+        self.assertEqual(gpy.FLICKS_PER_SECOND, 705_600_000)
 
         # Build a real 5-Atom AtomicGraph for the acoustic body (no deprecation warning).
-        cello_graph = kpy.AtomicGraph(oversample=1, output_gain=0.9)
+        cello_graph = gpy.AtomicGraph(oversample=1, output_gain=0.9)
         n0 = cello_graph.node()
         cello_graph.add_capacitor(n0, 0.01)
         cello_graph.add_conductance(n0, 0.2)
@@ -4334,7 +4334,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
 
         preamp_graph = {"num_nodes": 2, "oversample": 4, "outputs": [{"kind": "node", "node": 1}]}
 
-        with tempfile.TemporaryDirectory(prefix="kerf_w4_postdaw_") as td:
+        with tempfile.TemporaryDirectory(prefix="gauge_w4_postdaw_") as td:
             root = Path(td) / "stage"
             p_cam0 = SE3.from_translation(0.0, 1.0, 2.5)
             p_cam1 = SE3.from_translation(1.0, 1.2, 2.0)
@@ -4345,7 +4345,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                     fps=60.0,
                     duration_s=1.0,
                     out_dir=root,
-                    clock_strata=kpy.ClockStrata(60, 240, 48_000, 960_000),
+                    clock_strata=gpy.ClockStrata(60, 240, 48_000, 960_000),
                 )
                 .add_acoustic_body("cello", cello_graph, pos=(0.5, 0.8, -1.2), material="spruce")
                 .add_circuit("preamp", json.dumps(preamp_graph), pose=SE3.from_translation(-0.4, 0.9, -0.8))
@@ -4371,7 +4371,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                     "cello",
                     "bow_contact",
                     t_flicks=0,
-                    duration_flicks=kpy.FLICKS_PER_SECOND,
+                    duration_flicks=gpy.FLICKS_PER_SECOND,
                     value={"bow_vel": 0.35, "bow_force": 0.75},
                     tags={"phrase": "arco"},
                     id="a_cello",
@@ -4380,7 +4380,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                 .annotate(
                     "preamp",
                     "v_in",
-                    curve=[(0, [0.4, 0.8]), (kpy.FLICKS_PER_SECOND, [0.2, 0.5])],
+                    curve=[(0, [0.4, 0.8]), (gpy.FLICKS_PER_SECOND, [0.2, 0.5])],
                     id="a_circuit",
                 )
                 # 4. Chip vdd_pulse scalar (step_zoh)
@@ -4426,7 +4426,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
             self.assertEqual(w.physics_annotations[5]["interpolation"], "se3_lie_spline")
             self.assertEqual(w.physics_annotations[5]["value"]["kind"], "se3_spline")
 
-            # Verify exact `.kerf` attribute order & canonical compact JSON matching `kerf-lang/src/world/physics.rs`.
+            # Verify exact `.gauge` attribute order & canonical compact JSON matching `gauge-lang/src/world/physics.rs`.
             phys_lines = kproj._physics_lines(w.physics, 2)
             phys_text = "\n".join(phys_lines)
             self.assertIn("    acoustic_body cello pos=0.5,0.8,-1.2 q=1,0,0,0 material=spruce graph=", phys_text)
@@ -4496,7 +4496,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                 "sequences": [{"id": "main", "fps": 60.0, "width": 320, "height": 180, "world": rust_world_json, "tracks": []}],
             }
             with mock.patch.object(kproj, "_read_document_lenient", return_value=(synthetic_view, None)):
-                self.assertEqual(proj_check.to_edit_script(existing_doc="kerf 1\n"), "")
+                self.assertEqual(proj_check.to_edit_script(existing_doc="gauge 1\n"), "")
 
             # Syncing a fresh World from `rust_world_json` preserves acoustic_body, circuit, and all 7 annotations.
             synced = World(frame="legacy_y_down", size=(320, 180), fps=60.0, duration_s=1.0, out_dir=Path(td) / "sync")
@@ -4556,7 +4556,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
 
     def test_wave4_post_daw_validation_and_upsert(self) -> None:
         """Validation & upsert semantics for `add_acoustic_body`, `add_circuit`, and `annotate`."""
-        with tempfile.TemporaryDirectory(prefix="kerf_w4_val_") as td:
+        with tempfile.TemporaryDirectory(prefix="gauge_w4_val_") as td:
             w = World(out_dir=Path(td))
             # Auto-generated sequential IDs do not collide; explicit ID upserts in place.
             w.annotate("arm", "joint_torque", t_sec=0.0, value=1.0)
@@ -4601,12 +4601,12 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                 w.annotate("arm", "port", value=1.0, origin="bogus")
 
     def test_wave5_world_to_vec_env_geode_glint_and_license(self) -> None:
-        """Wave 5C: `World.to_vec_env(geode=, glint=)` forwards oracle overrides to `KerfVecEnv`."""
+        """Wave 5C: `World.to_vec_env(geode=, glint=)` forwards oracle overrides to `GaugeVecEnv`."""
         import tomllib
 
-        with tempfile.TemporaryDirectory(prefix="kerf_w5_vec_") as td:
+        with tempfile.TemporaryDirectory(prefix="gauge_w5_vec_") as td:
             w = World(size=(320, 180), fps=30.0, duration_s=1.0, out_dir=Path(td))
-            with mock.patch.object(World, "to_kerf", return_value="kerf 1\n"):
+            with mock.patch.object(World, "to_gauge", return_value="gauge 1\n"):
                 vec_default = w.to_vec_env(num_envs=2)
                 self.assertEqual(vec_default.geode, "auto")
                 self.assertEqual(vec_default.glint, "off")
@@ -4618,13 +4618,13 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                     num_envs=4,
                     seed=9,
                     shm=False,
-                    geode="/tmp/geode_0006.kmdl",
+                    geode="/tmp/geode_0006.gmdl",
                     glint="auto",
                 )
-                self.assertEqual(vec_custom.geode, "/tmp/geode_0006.kmdl")
+                self.assertEqual(vec_custom.geode, "/tmp/geode_0006.gmdl")
                 self.assertEqual(vec_custom.glint, "auto")
                 p_custom = vec_custom.build_create_params()
-                self.assertEqual(p_custom["geode"], "/tmp/geode_0006.kmdl")
+                self.assertEqual(p_custom["geode"], "/tmp/geode_0006.gmdl")
                 self.assertEqual(p_custom["glint"], "auto")
                 self.assertEqual(p_custom["num_envs"], 4)
                 self.assertFalse(p_custom["shm"])
@@ -4633,13 +4633,13 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
         data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
         self.assertEqual(data["project"]["license"], {"text": "PolyForm-Noncommercial-1.0.0"})
 
-    def test_p0_annotate_dict_curve_legacy_collider_and_real2sim_kerf_bin(self) -> None:
+    def test_p0_annotate_dict_curve_legacy_collider_and_real2sim_gauge_bin(self) -> None:
         """P0 audit fixes: PDF p.6 `curve={...}` map syntax, non-double-lifted `legacy_y_down`
-        collider poses, and `_run_scene_json(..., kerf_bin=...)` forwarding."""
+        collider poses, and `_run_scene_json(..., gauge_bin=...)` forwarding."""
         import inspect
-        from kpy.glb import _run_scene_json
+        from gpy.glb import _run_scene_json
 
-        with tempfile.TemporaryDirectory(prefix="kerf_p0_sdk_") as td:
+        with tempfile.TemporaryDirectory(prefix="gauge_p0_sdk_") as td:
             w = World(size=(320, 180), fps=30.0, duration_s=1.0, out_dir=Path(td) / "metric")
             w.annotate("cello", "bow_contact", t_sec=0.1, duration_sec=0.5, curve={"v_bow": 0.4, "f_n": 0.6, "x": 0.12})
             w.annotate("moog", "cv", t_sec=0.0, duration_sec=0.4, curve={"v_pitch": 1.0, "v_cutoff": 2.4})
@@ -4665,7 +4665,7 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
             self.assertEqual(w_leg.physics_domains[0]["pos"], [0.25, -0.5, 0.75])
 
         sig = inspect.signature(_run_scene_json)
-        self.assertIn("kerf_bin", sig.parameters)
+        self.assertIn("gauge_bin", sig.parameters)
 
 
 if __name__ == "__main__":

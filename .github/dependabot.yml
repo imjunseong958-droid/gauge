@@ -10,7 +10,7 @@ updates:
   #
   # GitHub's docs say Dependabot reads every version as major.minor.patch, which
   # makes going from 0.13 to 0.14 "minor", where Cargo counts it as breaking, as
-  # it counts 1.x to 2.0. Most crates Kerf names are 0.x, so only patch releases,
+  # it counts 1.x to 2.0. Most crates Gauge names are 0.x, so only patch releases,
   # which Cargo counts as compatible either way, are grouped. Every other release
   # comes alone, to be taken or closed on its own. The font crates are the
   # exception: each of their releases, patch or not, comes in a group of their own.
@@ -20,7 +20,7 @@ updates:
       interval: weekly
     open-pull-requests-limit: 3
     groups:
-      # kerf-text parses a font with skrifa and shapes it with harfrust, and both
+      # gauge-text parses a font with skrifa and shapes it with harfrust, and both
       # read it through read-fonts. So the three move together, or the build
       # carries two copies of read-fonts. A group takes a crate only when no
       # group before it has, so this one comes first, and a patch of theirs

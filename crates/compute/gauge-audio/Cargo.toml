@@ -1,0 +1,22 @@
+[package]
+name = "gauge-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "A program's sound mixed in Rust: sample-accurate envelopes, the audio effects, speed, and the bus graph"
+
+[dependencies]
+gauge-geom = { path = "../../core/gauge-geom" }
+gauge-kernel = { path = "../gauge-kernel" }
+gauge-model = { path = "../../core/gauge-model" }
+gauge-sim = { path = "../gauge-sim" }
+rayon.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+gauge-lang = { path = "../../core/gauge-lang" }
+
+[lints]
+workspace = true

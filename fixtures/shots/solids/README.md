@@ -1,9 +1,9 @@
 # Scenes of solids
 
-Nine scenes blocked from Kerf's own solids for a model to film, a film of six
+Nine scenes blocked from Gauge's own solids for a model to film, a film of six
 shots cut together from four more, and a media for each other thing a step
 does. How each media is made is in
-`project.kerf` itself, as the steps under its line.
+`project.gauge` itself, as the steps under its line.
 
 | Sequence | What is in it | What it tries |
 |---|---|---|
@@ -19,13 +19,13 @@ does. How each media is made is in
 | `gaze`, `ready`, `voyage`, `landed` | The same robot and rocket | The film's shots that the scenes above do not block |
 | `film` | Six shots, three titles, two sounds | The cut: `f1` to `f6` on one track, three dissolves, a fade |
 
-With seven models set up in `~/.kerf/generation.json`, `shot`, `still`, `depth`,
+With seven models set up in `~/.gauge/generation.json`, `shot`, `still`, `depth`,
 `cameras`, `matte`, `directed` and `led`, from a copy of this folder:
 
 ```bash
-kerf load --yes
-kerf make snowman_shot --yes
-kerf shots
+gauge load --yes
+gauge make snowman_shot --yes
+gauge shots
 ```
 
 - `<scene>_shot`: the scene's depth pass, and `shot` asked for the shot.
@@ -33,7 +33,7 @@ kerf shots
   the guide, and `donut_shot` asks `still` first and hands the picture on as
   `ref=`.
 - `f1` to `f6`: the film's shots, each naming who is in it and how it looks
-  from `cast.kerfcast` (`cast=Bolt cast=rocket style=pulp`).
+  from `cast.gaugecast` (`cast=Bolt cast=rocket style=pulp`).
 - `pass_picture`, `pass_depth`, `pass_relative`, `pass_ids`, `pass_normals`,
   `pass_matte`: the saucer's scene as each thing a `render` step draws, with
   no model asked. Each is drawn in about four seconds on four cores.

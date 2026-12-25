@@ -1,12 +1,12 @@
 name: Package
 
-# Kerf for Windows, macOS and Linux, each as something that runs on its own, and the
+# Gauge for Windows, macOS and Linux, each as something that runs on its own, and the
 # complete source of each, kept as this run's artifacts: the Windows zip and installer
-# (scripts/package-kerf-windows.ps1) and their source (collect-kerf-windows-sources.sh),
-# the macOS app (package-kerf-macos.sh) and its source (collect-kerf-macos-sources.sh),
-# and the Linux tar.xz, .deb and .rpm (package-kerf-linux.sh, package-kerf-linux-deb.sh,
-# package-kerf-linux-rpm.sh) and
-# their source (collect-kerf-linux-sources.sh). All carry a dynamically linked LGPL version 3
+# (scripts/package-gauge-windows.ps1) and their source (collect-gauge-windows-sources.sh),
+# the macOS app (package-gauge-macos.sh) and its source (collect-gauge-macos-sources.sh),
+# and the Linux tar.xz, .deb and .rpm (package-gauge-linux.sh, package-gauge-linux-deb.sh,
+# package-gauge-linux-rpm.sh) and
+# their source (collect-gauge-linux-sources.sh). All carry a dynamically linked LGPL version 3
 # build of FFmpeg: publish each with FFmpeg's corresponding source. By hand
 # (Actions > Package > Run workflow), and when what makes them changes, it publishes nothing.
 # A v<version> tag publishes all four as a GitHub release, with the notes GitHub generates
@@ -21,58 +21,58 @@ on:
         default: false
   pull_request:
     paths:
-      - "scripts/package-kerf-windows.ps1"
-      - "scripts/package-kerf-macos.sh"
+      - "scripts/package-gauge-windows.ps1"
+      - "scripts/package-gauge-macos.sh"
       - "scripts/build-ffmpeg-macos-lgpl.sh"
-      - "scripts/collect-kerf-macos-sources.sh"
-      - "scripts/collect-kerf-windows-sources.sh"
-      - "scripts/check-kerf-windows.ps1"
-      - "scripts/check-kerf-windows-installer.ps1"
-      - "scripts/kerf-windows-icon.ps1"
-      - "scripts/check-kerf-macos.sh"
-      - "scripts/package-kerf-linux.sh"
-      - "scripts/check-kerf-linux.sh"
-      - "scripts/package-kerf-linux-deb.sh"
-      - "scripts/check-kerf-linux-deb.sh"
-      - "scripts/package-kerf-linux-rpm.sh"
-      - "scripts/check-kerf-linux-rpm.sh"
-      - "scripts/kerf-linux-desktop.sh"
-      - "scripts/collect-kerf-linux-sources.sh"
-      - "scripts/bundle-kerf-macos.sh"
-      - "apps/kerf-editor/packaging/**"
-      - "apps/kerf-editor/assets/icon/**"
-      - "apps/kerf-editor/Cargo.toml"
-      - "apps/kerf-editor/crates/*/Cargo.toml"
-      - "apps/kerf-editor/build.rs"
+      - "scripts/collect-gauge-macos-sources.sh"
+      - "scripts/collect-gauge-windows-sources.sh"
+      - "scripts/check-gauge-windows.ps1"
+      - "scripts/check-gauge-windows-installer.ps1"
+      - "scripts/gauge-windows-icon.ps1"
+      - "scripts/check-gauge-macos.sh"
+      - "scripts/package-gauge-linux.sh"
+      - "scripts/check-gauge-linux.sh"
+      - "scripts/package-gauge-linux-deb.sh"
+      - "scripts/check-gauge-linux-deb.sh"
+      - "scripts/package-gauge-linux-rpm.sh"
+      - "scripts/check-gauge-linux-rpm.sh"
+      - "scripts/gauge-linux-desktop.sh"
+      - "scripts/collect-gauge-linux-sources.sh"
+      - "scripts/bundle-gauge-macos.sh"
+      - "apps/gauge-editor/packaging/**"
+      - "apps/gauge-editor/assets/icon/**"
+      - "apps/gauge-editor/Cargo.toml"
+      - "apps/gauge-editor/crates/*/Cargo.toml"
+      - "apps/gauge-editor/build.rs"
       - "rust-toolchain.toml"
       - ".github/workflows/package.yml"
   push:
     tags: ["v*"]
     branches: [main]
     paths:
-      - "scripts/package-kerf-windows.ps1"
-      - "scripts/package-kerf-macos.sh"
+      - "scripts/package-gauge-windows.ps1"
+      - "scripts/package-gauge-macos.sh"
       - "scripts/build-ffmpeg-macos-lgpl.sh"
-      - "scripts/collect-kerf-macos-sources.sh"
-      - "scripts/collect-kerf-windows-sources.sh"
-      - "scripts/check-kerf-windows.ps1"
-      - "scripts/check-kerf-windows-installer.ps1"
-      - "scripts/kerf-windows-icon.ps1"
-      - "scripts/check-kerf-macos.sh"
-      - "scripts/package-kerf-linux.sh"
-      - "scripts/check-kerf-linux.sh"
-      - "scripts/package-kerf-linux-deb.sh"
-      - "scripts/check-kerf-linux-deb.sh"
-      - "scripts/package-kerf-linux-rpm.sh"
-      - "scripts/check-kerf-linux-rpm.sh"
-      - "scripts/kerf-linux-desktop.sh"
-      - "scripts/collect-kerf-linux-sources.sh"
-      - "scripts/bundle-kerf-macos.sh"
-      - "apps/kerf-editor/packaging/**"
-      - "apps/kerf-editor/assets/icon/**"
-      - "apps/kerf-editor/Cargo.toml"
-      - "apps/kerf-editor/crates/*/Cargo.toml"
-      - "apps/kerf-editor/build.rs"
+      - "scripts/collect-gauge-macos-sources.sh"
+      - "scripts/collect-gauge-windows-sources.sh"
+      - "scripts/check-gauge-windows.ps1"
+      - "scripts/check-gauge-windows-installer.ps1"
+      - "scripts/gauge-windows-icon.ps1"
+      - "scripts/check-gauge-macos.sh"
+      - "scripts/package-gauge-linux.sh"
+      - "scripts/check-gauge-linux.sh"
+      - "scripts/package-gauge-linux-deb.sh"
+      - "scripts/check-gauge-linux-deb.sh"
+      - "scripts/package-gauge-linux-rpm.sh"
+      - "scripts/check-gauge-linux-rpm.sh"
+      - "scripts/gauge-linux-desktop.sh"
+      - "scripts/collect-gauge-linux-sources.sh"
+      - "scripts/bundle-gauge-macos.sh"
+      - "apps/gauge-editor/packaging/**"
+      - "apps/gauge-editor/assets/icon/**"
+      - "apps/gauge-editor/Cargo.toml"
+      - "apps/gauge-editor/crates/*/Cargo.toml"
+      - "apps/gauge-editor/build.rs"
       - "rust-toolchain.toml"
       - ".github/workflows/package.yml"
 
@@ -145,32 +145,32 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build, pack and run the package, and install and uninstall the installer
         shell: pwsh
-        run: scripts/package-kerf-windows.ps1
+        run: scripts/package-gauge-windows.ps1
       # The installer check is not satisfied by any installer: one that registers no
-      # kerf:// links fails it.
+      # gauge:// links fails it.
       - name: The installer check fails an installer without links
         shell: pwsh
         run: |
           # This version's folder: the build cache can bring back an older one beside it, as it
           # brought 0.1.0's, with its folders and none of its files, on #214.
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          $stage = (Resolve-Path "target/package/Industrial-Kerf-$version-windows-x64").Path
+          $stage = (Resolve-Path "target/package/Industrial-Gauge-$version-windows-x64").Path
           $out = Join-Path $env:RUNNER_TEMP 'without-links'
           # Compiled as the real one is, but for the links.
-          $compiled = & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DSource=$stage" /DVersion=0.0.0 "/DOutputDir=$out" /DOutputName=without-links /DWithoutLinks apps/kerf-editor/packaging/windows/kerf.iss
+          $compiled = & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DSource=$stage" /DVersion=0.0.0 "/DOutputDir=$out" /DOutputName=without-links /DWithoutLinks apps/gauge-editor/packaging/windows/gauge.iss
           if ($LASTEXITCODE -ne 0) { $compiled | Write-Host; throw "ISCC failed with exit code $LASTEXITCODE" }
           $files = @($compiled | Where-Object { $_ -match 'Compressing' }).Count
           if ($files -eq 0) { $compiled | Write-Host; throw "ISCC put no files from $stage in the installer" }
           Write-Host "ISCC compressed $files files from $stage"
           # It has to fail where the links are checked, not before.
           $failure = $null
-          try { & ./scripts/check-kerf-windows-installer.ps1 -Installer (Join-Path $out 'without-links.exe') } catch { $failure = "$_" }
-          if (-not $failure) { throw 'The installer check passed an installer that registers no kerf:// links' }
-          if ($failure -notmatch 'kerf:// opens with') { throw "The installer check failed before it reached the links: $failure" }
+          try { & ./scripts/check-gauge-windows-installer.ps1 -Installer (Join-Path $out 'without-links.exe') } catch { $failure = "$_" }
+          if (-not $failure) { throw 'The installer check passed an installer that registers no gauge:// links' }
+          if ($failure -notmatch 'gauge:// opens with') { throw "The installer check failed before it reached the links: $failure" }
           Write-Host "Failed, as it should: $failure"
       - uses: actions/upload-artifact@v7
         with:
-          name: industrial-kerf-windows-x64
+          name: gauge-windows-x64
           path: |
             target/package/*.zip
             target/package/*.zip.sha256
@@ -189,10 +189,10 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
       - name: Collect the source of the package
-        run: scripts/collect-kerf-windows-sources.sh
+        run: scripts/collect-gauge-windows-sources.sh
       - uses: actions/upload-artifact@v7
         with:
-          name: industrial-kerf-windows-x64-source
+          name: gauge-windows-x64-source
           path: |
             target/package-source/*.tar
             target/package-source/*.tar.sha256
@@ -234,16 +234,16 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build, bundle and run the app
-        run: scripts/package-kerf-macos.sh
+        run: scripts/package-gauge-macos.sh
       # The check holds the app to the macOS its Info.plist names: a copy that says macOS
       # 11, older than its Homebrew libraries need, has to fail it, and for that.
       - name: The check fails an app that needs a newer macOS than it says
         run: |
-          older="$RUNNER_TEMP/older/Industrial Kerf.app"
+          older="$RUNNER_TEMP/older/GAUGE.app"
           mkdir -p "$(dirname "$older")"
-          cp -R "target/package-macos/Industrial Kerf.app" "$older"
+          cp -R "target/package-macos/GAUGE.app" "$older"
           plutil -replace LSMinimumSystemVersion -string 11.0 "$older/Contents/Info.plist"
-          if scripts/check-kerf-macos.sh "$older" 2> "$RUNNER_TEMP/older.log"; then
+          if scripts/check-gauge-macos.sh "$older" 2> "$RUNNER_TEMP/older.log"; then
             echo "The check passed an app that says macOS 11 with libraries that need more" >&2
             exit 1
           fi
@@ -253,21 +253,21 @@ jobs:
       # Resources has to hold it.
       - name: The check fails an app without its icon
         run: |
-          bare="$RUNNER_TEMP/bare/Industrial Kerf.app"
+          bare="$RUNNER_TEMP/bare/GAUGE.app"
           mkdir -p "$(dirname "$bare")"
-          cp -R "target/package-macos/Industrial Kerf.app" "$bare"
-          rm "$bare/Contents/Resources/industrial-kerf.icns"
-          if scripts/check-kerf-macos.sh "$bare" 2> "$RUNNER_TEMP/bare.log"; then
+          cp -R "target/package-macos/GAUGE.app" "$bare"
+          rm "$bare/Contents/Resources/gauge.icns"
+          if scripts/check-gauge-macos.sh "$bare" 2> "$RUNNER_TEMP/bare.log"; then
             echo "The check passed an app with no icon in its Resources" >&2
             exit 1
           fi
           grep -q 'Contents/Resources has none' "$RUNNER_TEMP/bare.log" || { cat "$RUNNER_TEMP/bare.log" >&2; exit 1; }
           echo "Failed, as it should"
       - name: Collect the source of the app
-        run: scripts/collect-kerf-macos-sources.sh
+        run: scripts/collect-gauge-macos-sources.sh
       - uses: actions/upload-artifact@v7
         with:
-          name: industrial-kerf-macos
+          name: gauge-macos
           path: |
             target/package-macos/*.zip
             target/package-macos/*.zip.sha256
@@ -276,7 +276,7 @@ jobs:
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
-          name: industrial-kerf-macos-source
+          name: gauge-macos-source
           path: |
             target/package-macos-source/*.tar
             target/package-macos-source/*.tar.sha256
@@ -309,7 +309,7 @@ jobs:
           echo "FFMPEG_DIR=$RUNNER_TEMP/$LINUX_FFMPEG_NAME" >> "$GITHUB_ENV"
       # The build's tools and what GPUI, which draws the editor, builds against; Xvfb and
       # Mesa's Vulkan drivers (lavapipe) to run it with no display or GPU; GLib's gio and
-      # desktop-file-validate, to check its desktop entry and follow a kerf:// link; and
+      # desktop-file-validate, to check its desktop entry and follow a gauge:// link; and
       # apt's source lines, for the source of what it carries.
       - name: Install the build tools and GPUI's libraries
         run: |
@@ -325,17 +325,17 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build, pack and run the package, and make the .deb and the .rpm
-        run: scripts/package-kerf-linux.sh
+        run: scripts/package-gauge-linux.sh
       # The .deb where nothing of a desktop is installed yet, on each distribution it is
       # for: apt has to bring all it needs from its Depends alone, and then it runs,
-      # takes a kerf:// link, and is removed with nothing left.
+      # takes a gauge:// link, and is removed with nothing left.
       - name: Install the .deb on Ubuntu and Debian, follow a link and remove it
         run: |
           deb="$(readlink -f target/package-linux/*.deb)"
           for image in ubuntu:24.04 debian:trixie; do
             echo "::group::$image"
-            docker run --rm -v "$PWD/scripts:/scripts:ro" -v "$deb:/industrial-kerf.deb:ro" "$image" \
-              /scripts/check-kerf-linux-deb.sh /industrial-kerf.deb
+            docker run --rm -v "$PWD/scripts:/scripts:ro" -v "$deb:/gauge.deb:ro" "$image" \
+              /scripts/check-gauge-linux-deb.sh /gauge.deb
             echo "::endgroup::"
           done
       # Nor is that check satisfied by any .deb: one whose Depends leave out a library
@@ -352,8 +352,8 @@ jobs:
           fi
           # Packed fast: it is installed once and thrown away.
           dpkg-deb --root-owner-group -Zxz -z1 --build "$short" "$RUNNER_TEMP/short.deb" > /dev/null
-          if docker run --rm -v "$PWD/scripts:/scripts:ro" -v "$RUNNER_TEMP/short.deb:/industrial-kerf.deb:ro" debian:trixie \
-            /scripts/check-kerf-linux-deb.sh /industrial-kerf.deb 2> "$RUNNER_TEMP/short.log"; then
+          if docker run --rm -v "$PWD/scripts:/scripts:ro" -v "$RUNNER_TEMP/short.deb:/gauge.deb:ro" debian:trixie \
+            /scripts/check-gauge-linux-deb.sh /gauge.deb 2> "$RUNNER_TEMP/short.log"; then
             echo "The check passed a .deb that does not depend on libxkbcommon-x11-0" >&2
             exit 1
           fi
@@ -364,16 +364,16 @@ jobs:
       - name: Install the .rpm on Fedora, follow a link and remove it
         run: |
           rpm="$(readlink -f target/package-linux/*.rpm)"
-          docker run --rm -v "$PWD/scripts:/scripts:ro" -v "$rpm:/industrial-kerf.rpm:ro" fedora:latest \
-            /scripts/check-kerf-linux-rpm.sh /industrial-kerf.rpm
+          docker run --rm -v "$PWD/scripts:/scripts:ro" -v "$rpm:/gauge.rpm:ro" fedora:latest \
+            /scripts/check-gauge-linux-rpm.sh /gauge.rpm
       # The source takes several GB; the build's own are no longer needed.
       - name: Free the build's space
         run: rm -rf target/release
       - name: Collect the source of the package
-        run: scripts/collect-kerf-linux-sources.sh
+        run: scripts/collect-gauge-linux-sources.sh
       - uses: actions/upload-artifact@v7
         with:
-          name: industrial-kerf-linux-x64
+          name: gauge-linux-x64
           path: |
             target/package-linux/*.tar.xz
             target/package-linux/*.tar.xz.sha256
@@ -386,7 +386,7 @@ jobs:
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
-          name: industrial-kerf-linux-x64-source
+          name: gauge-linux-x64-source
           path: |
             target/package-linux-source/*.tar
             target/package-linux-source/*.tar.sha256
@@ -457,7 +457,7 @@ jobs:
           # 0.x is a pre-release: GitHub does not offer it as the latest stable one.
           prerelease=""
           case "$VERSION" in 0.*) prerelease="--prerelease" ;; esac
-          gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "Industrial Kerf $VERSION" --generate-notes --notes-file notes.md $prerelease
+          gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "GAUGE $VERSION" --generate-notes --notes-file notes.md $prerelease
 
   # The release as someone gets it: downloaded onto fresh runners, with no FFmpeg
   # there, unpacked and run.

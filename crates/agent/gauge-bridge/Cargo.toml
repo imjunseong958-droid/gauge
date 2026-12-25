@@ -1,0 +1,47 @@
+[package]
+name = "gauge-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Nonblocking editor bridge: commands in, events out, over gauged and Rust workers"
+
+[dependencies]
+# API keys in the OS's own store, the one gauge and gauge-mcp read too.
+gauge-secrets = { path = "../../core/gauge-secrets" }
+gauge-compose = { path = "../../engine/gauge-compose" }
+gauge-lang = { path = "../../core/gauge-lang" }
+gauge-model = { path = "../../core/gauge-model" }
+gauge-paths = { path = "../../core/gauge-paths" }
+gauge-protocol = { path = "../../core/gauge-protocol" }
+gauge-runtime = { path = "../gauge-runtime" }
+gauge-playback = { path = "../../engine/gauge-playback" }
+gauge-providers = { path = "../gauge-providers" }
+gauge-cloud = { path = "../gauge-cloud" }
+gauge-collab = { path = "../../core/gauge-collab" }
+gauge-tools = { path = "../gauge-tools" }
+gauge-mcp = { package = "gauge-mcp-server", path = "../gauge-mcp-server" }
+gauge-engine = { path = "../../engine/gauge-engine", default-features = false }
+# What reaches the person's models: the providers of their generation.json.
+gauge-generate = { path = "../gauge-generate" }
+# The editor waits on the bridge for events and frames (`Wake`) rather than
+# asking on a timer.
+async-channel.workspace = true
+base64.workspace = true
+log.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+# Why a command was refused, kept as its kind until an `error` says it (error.rs).
+thiserror.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+proptest.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel"] }
+
+[lints]
+workspace = true

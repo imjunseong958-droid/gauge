@@ -6,10 +6,9 @@ use kerf_geom::dec::CsrMatrix;
 
 use super::super::atoms::{AtomPortLaw, AtomPortLawKind};
 use crate::accel::{
-    apply_spd_guarded, assemble_active_contact_csr, solve_csr_pcg_certified,
-    solve_matfree_pcg_certified, BnnDeflatedOperator, CertifiedPcgConfig, ContactPatchAugmentSpec,
-    DeflationBasis, DimensionlessOperatorSpec, LanczosRitzCertificate, SimSolveError,
-    SimSolveResult, SpdOperator,
+    apply_spd_guarded, assemble_active_contact_csr, solve_matfree_pcg_certified,
+    BnnDeflatedOperator, CertifiedPcgConfig, ContactPatchAugmentSpec, DeflationBasis,
+    DimensionlessOperatorSpec, LanczosRitzCertificate, SimSolveError, SimSolveResult, SpdOperator,
 };
 
 fn gershgorin_spd_floor(k_mat: &CsrMatrix, diag_k: &[f64]) -> (Vec<f64>, bool) {
@@ -585,14 +584,14 @@ impl MatrixFreeContactAlSsn {
         let mut rho = cfg.initial_rho.max(1e-3) * mean_k;
 
         let mut u = vec![0.0; n];
-        let (free_iters, _, free_cert) = solve_csr_pcg_certified(
+        let (free_iters, _, free_cert) = crate::accel::solve_csr_pcg_certified_adelic_guarded(
             k_mat,
             f_rhs,
             &mut u,
             precond,
             None,
-            cfg.pcg_tol,
-            cfg.pcg_max_iters,
+            None,
+            (cfg.pcg_tol, cfg.pcg_max_iters),
         )?;
         let free_energy_scale = f_rhs
             .iter()
@@ -634,38 +633,84 @@ impl MatrixFreeContactAlSsn {
                 let mut du = vec![0.0; n];
                 let mut cp = vec![0.0; m];
                 let mut ctcp = vec![0.0; n];
-                let pcg_res = solve_matfree_pcg_certified(
-                    |p_in, ap_out| {
-                        k_mat
-                            .apply(p_in, ap_out)
+                let mut apply_active = |p_in: &[f64], ap_out: &mut [f64]| -> SimSolveResult<()> {
+                    k_mat
+                        .apply(p_in, ap_out)
+                        .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+                    if any_active {
+                        c_mat
+                            .apply(p_in, &mut cp)
                             .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-                        if any_active {
-                            c_mat
-                                .apply(p_in, &mut cp)
-                                .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-                            for (cpi, &is_act) in cp.iter_mut().zip(&active) {
-                                *cpi = if is_act { rho * *cpi } else { 0.0 };
-                            }
-                            c_mat
-                                .apply_transpose(&cp, &mut ctcp)
-                                .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-                            for (api, &v) in ap_out.iter_mut().zip(&ctcp) {
-                                *api += v;
-                            }
+                        for (cpi, &is_act) in cp.iter_mut().zip(&active) {
+                            *cpi = if is_act { rho * *cpi } else { 0.0 };
                         }
-                        Ok(())
-                    },
+                        c_mat
+                            .apply_transpose(&cp, &mut ctcp)
+                            .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+                        for (api, &v) in ap_out.iter_mut().zip(&ctcp) {
+                            *api += v;
+                        }
+                    }
+                    Ok(())
+                };
+                let pcg_cfg = CertifiedPcgConfig {
+                    tol: cfg.pcg_tol,
+                    max_iters: cfg.pcg_max_iters,
+                    record_ritz_vector: false,
+                };
+                let primary = solve_matfree_pcg_certified(
+                    &mut apply_active,
                     &diag_active,
                     &res,
                     &mut du,
                     inner_precond,
                     None,
-                    CertifiedPcgConfig {
-                        tol: cfg.pcg_tol,
-                        max_iters: cfg.pcg_max_iters,
-                        record_ritz_vector: false,
-                    },
-                )?;
+                    pcg_cfg,
+                );
+                let tripped = match &primary {
+                    Ok(out) if inner_precond.is_some() => {
+                        let all_fin = du.iter().all(|v| v.is_finite());
+                        let mut a_du = vec![0.0; n];
+                        let true_rel = if all_fin && apply_active(&du, &mut a_du).is_ok() {
+                            let r_sq: f64 = res
+                                .iter()
+                                .zip(&a_du)
+                                .map(|(&ri, &ai)| (ri - ai) * (ri - ai))
+                                .sum();
+                            if res_norm <= 1e-18 {
+                                r_sq.sqrt()
+                            } else {
+                                r_sq.sqrt() / (res_norm + 1e-30)
+                            }
+                        } else {
+                            f64::INFINITY
+                        };
+                        crate::accel::check_adelic_pcg_guard(
+                            true_rel,
+                            out.rel_res,
+                            &out.certificate,
+                            cfg.pcg_tol,
+                            all_fin,
+                        )
+                        .is_err()
+                    }
+                    Ok(_) => false,
+                    Err(_) => inner_precond.is_some(),
+                };
+                let pcg_res = if tripped {
+                    du.fill(0.0);
+                    solve_matfree_pcg_certified(
+                        &mut apply_active,
+                        &diag_active,
+                        &res,
+                        &mut du,
+                        None,
+                        None,
+                        pcg_cfg,
+                    )?
+                } else {
+                    primary?
+                };
                 total_pcg_iters += pcg_res.iters;
                 if pcg_res.certificate.iters > 0 {
                     last_ritz_cert = Some(pcg_res.certificate);
@@ -889,7 +934,7 @@ impl MatrixFreeContactAlSsn {
                             let bnn_active =
                                 BnnDeflatedOperator::new(op_active, active_basis, local_ref, true);
                             if record_ritz {
-                                let out = solve_matfree_pcg_certified(
+                                let primary = solve_matfree_pcg_certified(
                                     |p_in, ap_out| {
                                         k_active
                                             .apply(p_in, ap_out)
@@ -905,8 +950,54 @@ impl MatrixFreeContactAlSsn {
                                         max_iters: cfg.pcg_max_iters,
                                         record_ritz_vector: true,
                                     },
-                                )?;
-                                (out.iters, out.certificate, out.min_ritz_vector)
+                                );
+                                let tripped = match &primary {
+                                    Ok(out) => {
+                                        let all_fin = du.iter().all(|v| v.is_finite());
+                                        let mut a_du = vec![0.0; n];
+                                        let true_rel =
+                                            if all_fin && k_active.apply(&du, &mut a_du).is_ok() {
+                                                let r_sq: f64 = res
+                                                    .iter()
+                                                    .zip(&a_du)
+                                                    .map(|(&ri, &ai)| (ri - ai) * (ri - ai))
+                                                    .sum();
+                                                if res_norm <= 1e-18 {
+                                                    r_sq.sqrt()
+                                                } else {
+                                                    r_sq.sqrt() / (res_norm + 1e-30)
+                                                }
+                                            } else {
+                                                f64::INFINITY
+                                            };
+                                        crate::accel::check_adelic_pcg_guard(
+                                            true_rel,
+                                            out.rel_res,
+                                            &out.certificate,
+                                            cfg.pcg_tol,
+                                            all_fin,
+                                        )
+                                        .is_err()
+                                    }
+                                    Err(_) => true,
+                                };
+                                if tripped {
+                                    du.fill(0.0);
+                                    let (it, _, c) =
+                                        crate::accel::solve_csr_pcg_certified_adelic_guarded(
+                                            k_active,
+                                            &res,
+                                            &mut du,
+                                            local_ref,
+                                            None,
+                                            None,
+                                            (cfg.pcg_tol, cfg.pcg_max_iters),
+                                        )?;
+                                    (it, c, None)
+                                } else {
+                                    let out = primary?;
+                                    (out.iters, out.certificate, out.min_ritz_vector)
+                                }
                             } else {
                                 let (it, _, c) =
                                     crate::accel::solve_csr_pcg_certified_adelic_guarded(
@@ -914,7 +1005,7 @@ impl MatrixFreeContactAlSsn {
                                         &res,
                                         &mut du,
                                         Some(&bnn_active),
-                                        cong_local.as_ref().map(|c| c as &dyn SpdOperator),
+                                        local_ref,
                                         None,
                                         (cfg.pcg_tol, cfg.pcg_max_iters),
                                     )?;
@@ -992,6 +1083,7 @@ impl MatrixFreeContactAlSsn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accel::solve_csr_pcg_certified;
     use crate::accel::AxiomMask;
     use kerf_geom::dec::{CellComplex, HodgeStar};
 

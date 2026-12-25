@@ -378,11 +378,12 @@ impl FractureWorld {
             .count()
     }
 
-    /// Wake the connected island containing `seed_indices`.
-    fn wake_islands_containing(&mut self, seeds: &[usize]) {
+    /// Wake the connected island containing `seeds` and mark structural equilibrium dirty.
+    pub fn wake_islands_containing(&mut self, seeds: &[usize]) {
         if seeds.is_empty() {
             return;
         }
+        self.sync_internal_buffers();
         let n = self.pieces.len();
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
         for b in &self.bonds {
@@ -399,7 +400,9 @@ impl FractureWorld {
                 stack.push(s);
             }
         }
+        let mut woke_any = false;
         while let Some(u) = stack.pop() {
+            woke_any = true;
             self.sleeping[u] = false;
             self.sleep_counters[u] = 0;
             self.static_cluster_locked[u] = false;
@@ -409,6 +412,9 @@ impl FractureWorld {
                     stack.push(v);
                 }
             }
+        }
+        if woke_any {
+            self.equilibrium_dirty = true;
         }
     }
 

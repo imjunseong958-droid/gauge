@@ -134,9 +134,11 @@ impl DimensionlessOperatorSpec {
         let (raw_diag, mut d_diag, mut d_inv_sqrt) =
             (k.diagonal(), vec![1.0f64; n], vec![1.0f64; n]);
         for i in 0..n {
-            if free[i] && raw_diag[i].is_finite() && raw_diag[i] > 1e-18 {
+            if raw_diag[i].is_finite() && raw_diag[i] > 1e-18 {
                 d_diag[i] = raw_diag[i];
-                d_inv_sqrt[i] = 1.0 / raw_diag[i].sqrt();
+                if free[i] {
+                    d_inv_sqrt[i] = 1.0 / raw_diag[i].sqrt();
+                }
             }
         }
         let (mut row_ptr, mut col_idx, mut vals) = (
@@ -923,6 +925,7 @@ pub struct AmortizedDeflationCache {
     basis: Option<DeflationBasis>,
     topology_hash: u64,
     material_hash: u64,
+    accel_key: Option<(bool, Option<[u8; 32]>, u64)>,
     cumulative_drift: f64,
     custom_drift_tol: bool,
     basis_from_learned: bool,
@@ -935,12 +938,22 @@ pub struct AmortizedDeflationCache {
     pub reprojections: usize,
 }
 
+#[inline]
+fn accel_cache_key(accel: &dyn PhysicsAccelerator) -> (bool, Option<[u8; 32]>, u64) {
+    let mut id_h = FNV1A_OFFSET;
+    for &b in accel.descriptor().id.as_bytes() {
+        id_h = fnv1a_mix(id_h, u64::from(b));
+    }
+    (accel.is_active(), accel.digest(), id_h)
+}
+
 impl Default for AmortizedDeflationCache {
     fn default() -> Self {
         Self {
             basis: None,
             topology_hash: 0,
             material_hash: 0,
+            accel_key: None,
             cumulative_drift: 0.0,
             custom_drift_tol: false,
             basis_from_learned: false,
@@ -966,6 +979,7 @@ impl AmortizedDeflationCache {
 
     pub fn invalidate(&mut self) {
         self.basis = None;
+        self.accel_key = None;
         self.cumulative_drift = 0.0;
         self.basis_from_learned = false;
         self.last_galerkin_shift = 0.0;
@@ -1033,10 +1047,10 @@ impl AmortizedDeflationCache {
             .filter(|b| b.rank > 0)
     }
 
-    /// Return the cached [`DeflationBasis`] if `op` has matching topology and relative subspace
-    /// drift below tolerance — re-projecting $\tilde{K}_t V_s$, $E_t$, and its Cholesky factor
-    /// whenever `material_hash` changes within tolerance — otherwise query
-    /// `accel.build_deflation_basis(op)` with Tier-1 Adelic Galerkin/FP16 validation,
+    /// Return the cached [`DeflationBasis`] if `op` has matching topology, matching accelerator
+    /// identity/digest, and relative subspace drift below tolerance — re-projecting $\tilde{K}_t V_s$,
+    /// $E_t$, and its Cholesky factor whenever `material_hash` changes within tolerance — otherwise
+    /// query `accel.build_deflation_basis(op)` with Tier-1 Adelic Galerkin/FP16 validation,
     /// falling back to a deterministic FP64 `ZeroModel` `v_null` basis on any violation.
     pub fn get_or_build(
         &mut self,
@@ -1044,6 +1058,7 @@ impl AmortizedDeflationCache {
         accel: &dyn PhysicsAccelerator,
         v_null: &[Vec<f64>],
     ) -> Option<&DeflationBasis> {
+        let req_key = accel_cache_key(accel);
         let eff_tol = if self.custom_drift_tol {
             self.drift_tol
         } else {
@@ -1052,7 +1067,8 @@ impl AmortizedDeflationCache {
                 .filter(|t| t.is_finite() && *t > 0.0)
                 .unwrap_or(self.drift_tol)
         };
-        if self.topology_hash == op.topology_hash
+        if self.accel_key == Some(req_key)
+            && self.topology_hash == op.topology_hash
             && let Some(ref mut b) = self.basis
         {
             if self.material_hash == op.material_hash {
@@ -1138,7 +1154,10 @@ impl AmortizedDeflationCache {
         self.last_galerkin_shift = galerkin_shift;
         if self.basis.is_some() {
             (self.topology_hash, self.material_hash) = (op.topology_hash, op.material_hash);
+            self.accel_key = Some(req_key);
             self.builds += 1;
+        } else {
+            self.accel_key = None;
         }
         self.basis.as_ref()
     }
@@ -1148,6 +1167,7 @@ impl AmortizedDeflationCache {
     pub fn store(&mut self, op: &DimensionlessOperatorSpec, basis: DeflationBasis) {
         self.topology_hash = op.topology_hash;
         self.material_hash = op.material_hash;
+        self.accel_key = Some(accel_cache_key(&super::ZeroModelAccelerator));
         self.cumulative_drift = 0.0;
         self.basis_from_learned = false;
         self.last_galerkin_shift = 0.0;
@@ -1219,13 +1239,73 @@ fn true_free_rel_residual(
     }
 }
 
+/// Optional Rayleigh-optimal warm start $u_0 = \alpha^* D^{-1/2}\tilde{u}_0$ guaranteeing strict
+/// energy and residual reduction before residual-shift PCG (`K du = eff_rhs - K u0`).
+fn build_rayleigh_warm_start(
+    k_mat: &CsrMatrix,
+    eff_rhs: &[f64],
+    spec: &DimensionlessOperatorSpec,
+    accel: &dyn PhysicsAccelerator,
+    b_norm: f64,
+) -> Option<(Vec<f64>, Vec<f64>, f64)> {
+    if b_norm <= 1e-18 || !accel.is_active() {
+        return None;
+    }
+    let u_tilde = accel.predict_warm_start(spec)?.ok()?;
+    if u_tilde.len() != spec.n {
+        return None;
+    }
+    if u_tilde
+        .iter()
+        .zip(&spec.free_mask)
+        .any(|(&v, &f)| f && !v.is_finite())
+    {
+        return None;
+    }
+    let mut u0 = spec.unwhiten_sol(&u_tilde);
+    let mut ku0 = vec![0.0f64; spec.n];
+    k_mat.apply(&u0, &mut ku0).ok()?;
+    let (mut num, mut den) = (0.0f64, 0.0f64);
+    for i in 0..spec.n {
+        if spec.free_mask[i] {
+            num += eff_rhs[i] * u0[i];
+            den += u0[i] * ku0[i];
+        }
+    }
+    if !(den.is_finite() && den > 1e-30 && num.is_finite()) {
+        return None;
+    }
+    let alpha = num / den;
+    if !alpha.is_finite() || alpha == 0.0 {
+        return None;
+    }
+    let mut r0 = vec![0.0f64; spec.n];
+    let mut r0_sq = 0.0f64;
+    for i in 0..spec.n {
+        if spec.free_mask[i] {
+            u0[i] *= alpha;
+            let ri = eff_rhs[i] - alpha * ku0[i];
+            if !ri.is_finite() {
+                return None;
+            }
+            r0[i] = ri;
+            r0_sq += ri * ri;
+        } else {
+            u0[i] = 0.0;
+        }
+    }
+    let r0_norm = r0_sq.sqrt();
+    (r0_norm.is_finite() && r0_norm < 0.999 * b_norm).then_some((u0, r0, r0_norm))
+}
+
 /// Run certified PCG (`solve_csr_pcg_certified`, zero extra matvecs during iteration) with the
-/// amortized `GEODE 0006` deflation basis and Tier-1 Adelic dual-error guard (Open Problem #904).
+/// amortized `GEODE 0006` deflation basis, optional Rayleigh-optimal warm start, and Tier-1 Adelic
+/// dual-error guard (Open Problem #904).
 ///
 /// On ANY FP16 residual drift, Galerkin instability, Ritz certification failure, or non-convergence
-/// under a learned basis, automatically invalidates the learned basis, logs a [`SlotTelemetry`]
-/// fallback + [`AdelicGuardTelemetry`], and cleanly re-solves on pure FP64 `ZeroModel`
-/// (`v_null` + `local_precond`).
+/// under a learned basis or warm start, automatically invalidates the learned basis, logs a
+/// [`SlotTelemetry`] fallback + [`AdelicGuardTelemetry`], and cleanly re-solves on pure FP64
+/// `ZeroModel` (`v_null` + `local_precond`).
 pub fn solve_csr_pcg_adelic_guarded(
     k_mat: &CsrMatrix,
     eff_rhs: &[f64],
@@ -1247,11 +1327,49 @@ pub fn solve_csr_pcg_adelic_guarded(
     let prev_fallbacks = cache.telemetry().fallbacks;
     let basis_opt = cache.get_or_build(spec, accel, v_null).cloned();
     let build_rejected = cache.telemetry().fallbacks > prev_fallbacks;
-    let used_learned = cache.basis_from_learned();
+    let warm = build_rayleigh_warm_start(k_mat, eff_rhs, spec, accel, b_norm);
+    let used_learned = cache.basis_from_learned() || warm.is_some();
     let galerkin_shift = cache.last_galerkin_shift();
     let quantized_fp16 = accel.is_quantized();
 
-    let primary = if let Some(ref basis) = basis_opt {
+    let primary = if let Some((u0, r0, r0_norm)) = warm {
+        let rel0 = r0_norm / (b_norm + 1e-30);
+        if rel0 <= tol {
+            u_out.copy_from_slice(&u0);
+            Ok((0usize, rel0, LanczosRitzCertificate::default()))
+        } else {
+            let eff_tol = (tol * (b_norm / r0_norm.max(1e-30))).clamp(tol, 0.5);
+            let mut du = vec![0.0f64; spec.n];
+            let res = if let Some(ref basis) = basis_opt {
+                let bnn = BnnDeflatedOperator::new(spec, basis, local_precond, true);
+                solve_csr_pcg_certified(
+                    k_mat,
+                    &r0,
+                    &mut du,
+                    Some(&bnn),
+                    Some(free_mask),
+                    eff_tol,
+                    max_iters,
+                )
+            } else {
+                solve_csr_pcg_certified(
+                    k_mat,
+                    &r0,
+                    &mut du,
+                    local_precond,
+                    Some(free_mask),
+                    eff_tol,
+                    max_iters,
+                )
+            };
+            res.map(|(it, rr, cert)| {
+                for i in 0..spec.n {
+                    u_out[i] = u0[i] + du[i];
+                }
+                (it, rr * rel0, cert)
+            })
+        }
+    } else if let Some(ref basis) = basis_opt {
         let bnn = BnnDeflatedOperator::new(spec, basis, local_precond, true);
         solve_csr_pcg_certified(
             k_mat,
@@ -1953,5 +2071,162 @@ mod tests {
             .sqrt()
             / b_norm;
         assert!(r_true <= tol, "independent FP64 residual check: {r_true}");
+    }
+
+    #[test]
+    fn pinned_dof_scaling_invariance_cache_accel_keying_and_rayleigh_warm_start() {
+        use crate::accel::{SolverBackendKind, SolverDescriptor, ZeroModelAccelerator};
+
+        let c = CellComplex::from_grid_2d(5, 5, 1.0, 1.0).expect("grid");
+        let n = c.n0;
+        let hs = HodgeStar::unit(&c);
+        let mut free = vec![true; n];
+        let mut pin = vec![0.0; n];
+        free[0] = false;
+        pin[0] = 1.0;
+        let k = c.assemble_laplacian_0(&hs.star1, Some(&pin)).expect("K");
+        let mut k_scaled = k.clone();
+        for v in &mut k_scaled.vals {
+            *v *= 1.0e5;
+        }
+        let pos: Vec<[f32; 3]> = c
+            .node_pos
+            .iter()
+            .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+            .collect();
+        let spec0 = DimensionlessOperatorSpec::from_csr(
+            &k,
+            pos.clone(),
+            free.clone(),
+            0,
+            AxiomMask::POISSON,
+        )
+        .unwrap();
+        let spec_s = DimensionlessOperatorSpec::from_csr(
+            &k_scaled,
+            pos,
+            free.clone(),
+            0,
+            AxiomMask::POISSON,
+        )
+        .unwrap();
+        let (f0, fs) = (
+            spec0.extract_node_features_12(),
+            spec_s.extract_node_features_12(),
+        );
+        // Every DOF including pinned node 0 is strictly invariant under K -> alpha * K.
+        for i in 0..n {
+            for ch in 0..12 {
+                assert!(
+                    (f0[i * 12 + ch] - fs[i * 12 + ch]).abs() < 1e-5,
+                    "pinned/free feature drift at node {i} ch {ch}: {} vs {}",
+                    f0[i * 12 + ch],
+                    fs[i * 12 + ch]
+                );
+            }
+        }
+
+        // Exact warm-start accelerator converges in 0 PCG iterations; digest swap invalidates cache.
+        let rhs: Vec<f64> = (0..n).map(|i| if free[i] { 1.0 } else { 0.0 }).collect();
+        let mut u_exact = vec![0.0; n];
+        let (_, _) = solve_csr_pcg(&k, &rhs, &mut u_exact, None, Some(&free), 1e-13, 400).unwrap();
+        let u_tilde_exact: Vec<f64> = u_exact
+            .iter()
+            .zip(&spec0.d_diag)
+            .zip(&free)
+            .map(|((&u, &d), &f)| if f { u * d.sqrt() } else { 0.0 })
+            .collect();
+
+        struct WarmAccel {
+            digest: [u8; 32],
+            u_tilde: Vec<f64>,
+        }
+        impl PhysicsAccelerator for WarmAccel {
+            fn descriptor(&self) -> SolverDescriptor {
+                SolverDescriptor {
+                    id: "test.warm.accel".to_owned(),
+                    name: "Warm Accel".to_owned(),
+                    kind: SolverBackendKind::EmbeddedAccelerator,
+                    deterministic: true,
+                    version: "0006".to_owned(),
+                }
+            }
+            fn digest(&self) -> Option<[u8; 32]> {
+                Some(self.digest)
+            }
+            fn build_deflation_basis(
+                &self,
+                op: &DimensionlessOperatorSpec,
+                v_null: &[Vec<f64>],
+            ) -> Option<SimSolveResult<DeflationBasis>> {
+                Some(DeflationBasis::from_raw_columns(
+                    op,
+                    &[],
+                    v_null,
+                    1,
+                    2.0 / 3.0,
+                ))
+            }
+            fn predict_warm_start(
+                &self,
+                _op: &DimensionlessOperatorSpec,
+            ) -> Option<SimSolveResult<Vec<f64>>> {
+                Some(Ok(self.u_tilde.clone()))
+            }
+        }
+
+        let v_null = vec![vec![1.0; n]];
+        let a1 = WarmAccel {
+            digest: [1u8; 32],
+            u_tilde: u_tilde_exact,
+        };
+        let a2 = WarmAccel {
+            digest: [2u8; 32],
+            u_tilde: vec![f64::NAN; n],
+        };
+        let mut cache = AmortizedDeflationCache::default();
+        let mut u = vec![0.0; n];
+        let (iters, rel) = solve_csr_pcg_adelic_guarded(
+            &k,
+            &rhs,
+            &mut u,
+            &spec0,
+            &a1,
+            &mut cache,
+            (&v_null, None, 1e-10, 400),
+        )
+        .unwrap();
+        assert_eq!(
+            iters, 0,
+            "exact Rayleigh warm start must converge in 0 PCG iters"
+        );
+        assert!(rel < 1e-10);
+        assert_eq!(cache.builds, 1);
+
+        // Switching to a new digest invalidates the cache (builds increments), and NaN warm start is safely skipped.
+        let mut u2 = vec![0.0; n];
+        let (_, rel2) = solve_csr_pcg_adelic_guarded(
+            &k,
+            &rhs,
+            &mut u2,
+            &spec0,
+            &a2,
+            &mut cache,
+            (&v_null, None, 1e-10, 400),
+        )
+        .unwrap();
+        assert!(rel2 < 1e-10 && u2.iter().all(|v| v.is_finite()));
+        assert_eq!(
+            cache.builds, 2,
+            "digest swap must invalidate deflation cache"
+        );
+
+        // Switching back to ZeroModel also invalidates the learned basis.
+        let _ = cache.get_or_build(&spec0, &ZeroModelAccelerator, &v_null);
+        assert_eq!(
+            cache.builds, 3,
+            "ZeroModel switch must invalidate learned cache"
+        );
+        assert!(!cache.basis_from_learned());
     }
 }

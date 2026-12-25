@@ -325,6 +325,42 @@ fn solve_csr_block_pcg(
         }
         p_cols = block_qr_deflate(p_next, 1e-12);
     }
+    if precond.is_some() {
+        let mut kx_cols: Vec<Vec<f64>> = Vec::with_capacity(p);
+        csr_spmm_masked(k, free, &sols, &mut kx_cols);
+        let mut failed_idx: Vec<usize> = Vec::new();
+        for j in 0..p {
+            if b_norms[j] <= 1e-18 {
+                continue;
+            }
+            let all_fin = sols[j].iter().all(|v| v.is_finite());
+            let true_r = if all_fin {
+                (0..n)
+                    .filter(|&i| free[i])
+                    .map(|i| {
+                        let d = rhs_cols[j][i] - kx_cols[j][i];
+                        d * d
+                    })
+                    .sum::<f64>()
+                    .sqrt()
+            } else {
+                f64::INFINITY
+            };
+            let drift_tol = (10.0 * tol).max(1e-7) * b_norms[j];
+            if !true_r.is_finite() || true_r > tols[j].max(drift_tol) {
+                failed_idx.push(j);
+            }
+        }
+        if !failed_idx.is_empty() {
+            let sub_rhs: Vec<Vec<f64>> = failed_idx.iter().map(|&j| rhs_cols[j].clone()).collect();
+            let (fb_sols, fb_sweeps) =
+                solve_csr_block_pcg(k, free, &sub_rhs, None, tol, max_iters)?;
+            for (k_i, &orig_j) in failed_idx.iter().enumerate() {
+                sols[orig_j] = fb_sols[k_i].clone();
+            }
+            sweeps += fb_sweeps;
+        }
+    }
     Ok((sols, sweeps))
 }
 

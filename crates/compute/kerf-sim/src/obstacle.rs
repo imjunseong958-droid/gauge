@@ -1025,21 +1025,3 @@ pub(crate) fn accumulate_reactions(
     }
     norm_sum
 }
-
-pub(crate) fn solid_char_radius(geom: &crate::coupling::SolidGeometry) -> f64 {
-    match *geom {
-        crate::coupling::SolidGeometry::Sphere { radius } => radius.max(0.02),
-        crate::coupling::SolidGeometry::Box { half_extents } => {
-            ((half_extents[0] + half_extents[1] + half_extents[2]) / 3.0).max(0.02)
-        }
-        crate::coupling::SolidGeometry::Capsule { radius, length } => {
-            (radius + 0.5 * length).max(0.02)
-        }
-        crate::coupling::SolidGeometry::Cup {
-            outer_radius,
-            height,
-            ..
-        } => outer_radius.max(0.5 * height).max(0.02),
-        crate::coupling::SolidGeometry::SparseSdf(_) => 0.1,
-    }
-}

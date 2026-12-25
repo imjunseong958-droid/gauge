@@ -105,6 +105,23 @@ impl SolidGeometry {
             ),
         }
     }
+
+    /// Characteristic linear radius used for Robin added-inertia stabilization.
+    pub fn characteristic_radius(&self) -> f64 {
+        match *self {
+            Self::Sphere { radius } => radius.max(0.02),
+            Self::Box { half_extents } => {
+                ((half_extents[0] + half_extents[1] + half_extents[2]) / 3.0).max(0.02)
+            }
+            Self::Capsule { radius, length } => (radius + 0.5 * length).max(0.02),
+            Self::Cup {
+                outer_radius,
+                height,
+                ..
+            } => outer_radius.max(0.5 * height).max(0.02),
+            Self::SparseSdf(_) => 0.1,
+        }
+    }
 }
 
 /// Sampled signed-distance + rigid surface velocity query at a world point.
@@ -758,12 +775,73 @@ impl CoupledMultiphysicsWorld {
         let mut total_reactions = vec![SolidReaction::default(); solids.len()];
         let mut report = CouplingStepReport::default();
 
+        // Pre-step ETG spectral-diversity island partition (Open Problem #903) computed ONCE and
+        // shared by Cloth Dirac-Schur, diagnostics, and Wave-2 port scheduling.
+        let (etg_plan, etg_ranks, etg_ref_map) = self.etg_plan_indexed();
+        let etg_rank_lookup = |target: DiracDomainRef| -> Option<usize> {
+            let idx = *etg_ref_map.get(&target)?;
+            etg_plan
+                .islands
+                .iter()
+                .enumerate()
+                .find_map(|(ii, isl)| isl.domain_indices.contains(&idx).then(|| etg_ranks[ii]))
+        };
+        let cloth_etg_ranks: Vec<usize> = if !self.phs_ports.is_empty() && !self.cloths.is_empty() {
+            (0..self.cloths.len())
+                .map(|ci| {
+                    etg_rank_lookup(DiracDomainRef::Cloth(ci))
+                        .unwrap_or(8)
+                        .clamp(4, 32)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !etg_plan.islands.is_empty() {
+            report.etg_plan = Some(etg_plan);
+            report.etg_deflation_ranks = etg_ranks;
+        }
+
         // 1. MPM <-> DynamicSolids two-way coupling (ZeroModel explicit APIC, or Geode for ImplicitCg)
         for mpm_named in &mut self.mpms {
             let (mpm_reactions, residual, used_geode) = mpm_named
                 .domain
                 .step_coupled_with_accelerator(dt, &solids, Some(accel.as_ref()))
                 .map_err(|e| format!("coupled MPM `{}` step failed: {e}", mpm_named.id))?;
+            // Enforce static plane colliders (ramps, secondary floors, custom friction planes) on MPM particles.
+            if !self.static_colliders.is_empty() {
+                let margin = (mpm_named.domain.config().voxel_size * 0.25).max(1e-4);
+                for (ci, col) in self.static_colliders.iter().enumerate() {
+                    if let Collider::Plane { normal, offset } = *col {
+                        let n = normalize_or(normal, [0.0, 1.0, 0.0]);
+                        let (fric, rest) = self
+                            .static_collider_materials
+                            .get(ci)
+                            .copied()
+                            .unwrap_or((0.5, 0.0));
+                        let mu = fric.max(0.0);
+                        let e_r = rest.clamp(0.0, 1.0);
+                        for pt in mpm_named.domain.particles_mut() {
+                            let dist = dot3(pt.pos, n) - offset;
+                            if dist < margin {
+                                pt.pos = add3(pt.pos, mul3(n, margin - dist));
+                                let vn = dot3(pt.vel, n);
+                                if vn < 0.0 {
+                                    let vt = sub3(pt.vel, mul3(n, vn));
+                                    let vt_len = len3(vt);
+                                    let vt_new = if vt_len > 1e-12 {
+                                        let drop = (mu * (-vn)).min(vt_len);
+                                        mul3(vt, (vt_len - drop) / vt_len)
+                                    } else {
+                                        vt
+                                    };
+                                    pt.vel = add3(vt_new, mul3(n, -e_r * vn));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             report.mpm_momentum_residual = report.mpm_momentum_residual.max(residual);
             report.mpm_used_geode |= used_geode;
             report.mpm_to_solid_impulse_norm +=
@@ -799,23 +877,13 @@ impl CoupledMultiphysicsWorld {
                 _ => None,
             })
             .collect();
-        let cloth_etg_ranks: Vec<usize> = if !self.phs_ports.is_empty() && !self.cloths.is_empty() {
-            (0..self.cloths.len())
-                .map(|ci| {
-                    self.etg_rank_for(DiracDomainRef::Cloth(ci))
-                        .unwrap_or(8)
-                        .clamp(4, 32)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
         for (ci, cloth_named) in self.cloths.iter_mut().enumerate() {
             let cloth = &mut cloth_named.domain;
             let mut cloth_spec = cloth.spec.clone();
             cloth_spec.gravity = self.gravity;
             cloth_spec.step_flicks = step_flicks;
             let mut this_cloth_phs = false;
+            let prev_cloth_pos = cloth.state.positions.clone();
             let n_verts = cloth.state.positions.len();
             let n_bodies = self.rigid_bodies.len();
             let ep_valid = |ep: crate::port_hamiltonian::PortEndpoint| match ep {
@@ -872,7 +940,7 @@ impl CoupledMultiphysicsWorld {
                     }
                 }
             }
-            if !this_cloth_phs || !ipc_planes.is_empty() {
+            if !this_cloth_phs {
                 let opt_cfg = crate::accel::OptimizeConfig {
                     max_iters: 24,
                     grad_tol: 1e-4,
@@ -922,7 +990,6 @@ impl CoupledMultiphysicsWorld {
                         }
                     }
                 } else {
-                    let prev_pos = cloth.state.positions.clone();
                     let opt = crate::accel::default_physics_optimizer(Some(accel));
                     if let Ok(outcome) = crate::surface::step_surface_variational(
                         &cloth_spec,
@@ -949,13 +1016,35 @@ impl CoupledMultiphysicsWorld {
                             .collect();
                         crate::obstacle::project_obstacles(
                             &cloth_spec,
-                            &prev_pos,
+                            &prev_cloth_pos,
                             &mut cloth.state,
                             &static_obs,
                             &static_obs,
                         );
                     }
                 }
+            } else if !self.static_colliders.is_empty() {
+                // PHS already integrated cloth by `dt`: project static obstacles/planes only
+                // (never double-integrate a second `dt`!).
+                let static_obs: Vec<crate::obstacle::SurfaceObstacle> = self
+                    .static_colliders
+                    .iter()
+                    .map(|col| crate::obstacle::SurfaceObstacle {
+                        collider: col.clone(),
+                        rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                        trans: [0.0; 3],
+                        friction: 0.4,
+                        margin: cloth.contact_margin.max(1e-4),
+                        active: true,
+                    })
+                    .collect();
+                crate::obstacle::project_obstacles(
+                    &cloth_spec,
+                    &prev_cloth_pos,
+                    &mut cloth.state,
+                    &static_obs,
+                    &static_obs,
+                );
             }
             let cloth_reactions = couple_cloth_with_solids(
                 &cloth.spec,
@@ -1028,8 +1117,9 @@ impl CoupledMultiphysicsWorld {
             fw.step_with_accelerator(accel.as_ref());
             // Two-way elastic + frictional contact resolution between active fracture shards and
             // dynamic solids (rigid bodies & articulation links).
+            let mut woken_pieces: Vec<usize> = Vec::new();
             for (si, solid) in solids.iter().enumerate() {
-                for piece in &mut fw.pieces {
+                for (pi, piece) in fw.pieces.iter_mut().enumerate() {
                     if piece.inv_mass <= 0.0 {
                         continue;
                     }
@@ -1045,6 +1135,7 @@ impl CoupledMultiphysicsWorld {
                             let imp_n = mul3(sample.normal, jn);
                             piece.vel = add3(piece.vel, mul3(imp_n, piece.inv_mass));
                             piece.pose.trans = add3(piece.pose.trans, mul3(sample.normal, pen));
+                            woken_pieces.push(pi);
                             let react = mul3(imp_n, -1.0);
                             total_reactions[si].add_impulse_with_mass(
                                 piece.pose.trans,
@@ -1055,6 +1146,9 @@ impl CoupledMultiphysicsWorld {
                         }
                     }
                 }
+            }
+            if !woken_pieces.is_empty() {
+                fw.wake_islands_containing(&woken_pieces);
             }
             let new_breaks = &fw.break_events[prev_breaks..];
             report.fracture_breaks_this_step += new_breaks.len();
@@ -1105,7 +1199,7 @@ impl CoupledMultiphysicsWorld {
                 });
             }
             let (r_char, m_added) = (
-                solid_char_radius(&solid.geometry),
+                solid.geometry.characteristic_radius(),
                 reaction.added_mass.max(0.0),
             );
             let i_added = 0.4 * m_added * r_char * r_char;
@@ -1184,9 +1278,12 @@ impl CoupledMultiphysicsWorld {
             let mut arena = crate::arena::WorldArena::default();
             arena.sync_from_coupled_with_report(self, &report, dt, 0, 0.0);
             let mut cache = crate::accel::AmortizedDeflationCache::default();
-            if let Ok(Some(al)) =
-                arena.step_active_contacts_al_ssn(accel.as_ref(), &mut cache, Default::default())
-            {
+            if let Ok(Some(al)) = arena.step_active_contacts_al_ssn_with_writeback(
+                accel.as_ref(),
+                &mut cache,
+                Default::default(),
+                &mut self.rigid_bodies,
+            ) {
                 report.contact_ssn_used = true;
                 report.contact_ssn_patch_augmentations = al.patch_augmentations;
                 report.contact_ssn_ritz_injections = al.ritz_injections;
@@ -1196,7 +1293,7 @@ impl CoupledMultiphysicsWorld {
     }
 }
 
-use crate::obstacle::{accumulate_reactions, solid_char_radius};
+use crate::obstacle::accumulate_reactions;
 pub use crate::obstacle::{step_rigid_bodies_xpbd, step_rigid_bodies_xpbd_with_materials};
 
 #[inline]

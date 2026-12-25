@@ -878,3 +878,52 @@ pub(super) fn apply_reset_annotations(env: &mut super::SimEnv) {
     env.prev_prop_poses = env.props.iter().map(|b| b.pose).collect();
     env.prev_cam_poses = env.resolved_camera_poses();
 }
+
+pub(super) fn apply_policy_actions(env: &mut super::SimEnv, action: &crate::env::EnvAction) -> f64 {
+    let mut action_l2 = 0.0;
+    let mode = env.spec.action_mode;
+    let stiff = env.stiffness_scale;
+    let apply_one = |act: &mut kerf_sim::JointActuator, cmd: f64| match mode {
+        crate::env::ActionMode::PdTarget { kp, kd, max_effort } => {
+            act.kp = kp * stiff;
+            act.kd = kd * stiff.sqrt();
+            act.target_q = cmd;
+            act.target_qd = 0.0;
+            act.feedforward_tau = 0.0;
+            act.max_effort = max_effort;
+        }
+        crate::env::ActionMode::Torque { max_effort } => {
+            act.kp = 0.0;
+            act.kd = 0.0;
+            act.target_q = 0.0;
+            act.target_qd = 0.0;
+            act.feedforward_tau = cmd;
+            act.max_effort = max_effort;
+        }
+    };
+    let mut offset = 0usize;
+    for act in &mut env.articulation.actuators {
+        let cmd = action.values.get(offset).copied().unwrap_or(0.0);
+        let cmd = if cmd.is_finite() { cmd } else { 0.0 };
+        action_l2 += cmd * cmd;
+        apply_one(act, cmd);
+        offset += 1;
+    }
+    for extra in &mut env.extra_articulations {
+        if action.values.len() > offset {
+            for act in &mut extra.domain.actuators {
+                let cmd = action.values.get(offset).copied().unwrap_or(0.0);
+                let cmd = if cmd.is_finite() { cmd } else { 0.0 };
+                action_l2 += cmd * cmd;
+                apply_one(act, cmd);
+                offset += 1;
+            }
+        } else {
+            for act in &mut extra.domain.actuators {
+                act.feedforward_tau = 0.0;
+            }
+            offset += extra.domain.actuators.len();
+        }
+    }
+    action_l2.sqrt()
+}

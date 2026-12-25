@@ -168,6 +168,26 @@ impl MgpcgWorkspace {
             update(&mut self.d, &self.z, |d, z| z + beta * d);
             rz = rz_new;
         }
+        if external_precond.is_some() {
+            if !p_sol.iter().all(|v| v.is_finite()) {
+                return f64::INFINITY;
+            }
+            apply_poisson_3d(dims, open_top, p_sol, &mut self.ad);
+            let true_sq: f64 = rhs
+                .iter()
+                .zip(&self.ad)
+                .map(|(&b, &ap)| {
+                    let d = f64::from(b) - f64::from(ap);
+                    d * d
+                })
+                .sum();
+            let true_left = true_sq.sqrt();
+            return if true_left.is_finite() {
+                true_left.max(left) / rhs_norm
+            } else {
+                f64::INFINITY
+            };
+        }
         left / rhs_norm
     }
 }

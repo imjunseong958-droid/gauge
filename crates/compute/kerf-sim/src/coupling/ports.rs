@@ -244,7 +244,7 @@ impl CoupledMultiphysicsWorld {
         Ok(idx)
     }
 
-    fn etg_plan_indexed(
+    pub(super) fn etg_plan_indexed(
         &self,
     ) -> (
         crate::accel::EtgPartitionPlan,
@@ -724,30 +724,22 @@ impl CoupledMultiphysicsWorld {
             evaluate_annotation_at_flicks, EvaluatedAnnotation, ExergeticPortBox, PortExcitation,
         };
 
-        // Pre-step ETG spectral-diversity island partition (Open Problem #903) so domain solvers
-        // and diagnostics share the exact same island plan and per-island deflation rank budgets.
-        let (etg_plan, etg_ranks) = self.etg_plan();
-        if !etg_plan.islands.is_empty() {
-            report.etg_plan = Some(etg_plan);
-            report.etg_deflation_ranks = etg_ranks;
+        if report.etg_plan.is_none() {
+            let (etg_plan, etg_ranks) = self.etg_plan();
+            if !etg_plan.islands.is_empty() {
+                report.etg_plan = Some(etg_plan);
+                report.etg_deflation_ranks = etg_ranks;
+            }
         }
 
         let step_start_flicks = self.current_flicks;
         let step_f = step_flicks.max(1);
         let target_flicks = step_start_flicks.saturating_add(step_f);
-        let micro_ticks = if self.clock_strata.micro_hz.unwrap_or(0) <= 2_000_000 {
-            let mut m_cnt = 0u64;
-            self.scheduler
-                .for_each_event_until_flicks(target_flicks, |ev| {
-                    if ev.stratum == crate::acoustics::ClockStratum::Micro {
-                        m_cnt += 1;
-                    }
-                });
-            m_cnt.clamp(1, 32) as usize
-        } else {
-            let counts = self.scheduler.advance_to_flicks_summary(target_flicks);
-            counts.micro.clamp(1, 32) as usize
-        };
+        let micro_ticks = self
+            .scheduler
+            .advance_to_flicks_summary(target_flicks)
+            .micro
+            .clamp(1, 32) as usize;
         self.current_flicks = target_flicks;
         report.current_flicks = self.current_flicks;
 
@@ -886,11 +878,20 @@ impl CoupledMultiphysicsWorld {
                         }
                     }
                 }
-            } else if let Some(ci) = self.find_cloth(dom)
-                && matches!(
-                    port.as_str(),
-                    "wind" | "force" | "impulse" | "boundary_force"
-                )
+            } else if let Some((target_ref, allow_wind)) = self
+                .find_cloth(dom)
+                .map(|i| (DiracDomainRef::Cloth(i), true))
+                .or_else(|| {
+                    self.find_tet(dom)
+                        .map(|i| (DiracDomainRef::TetFem(i), false))
+                })
+                .or_else(|| self.find_rod(dom).map(|i| (DiracDomainRef::Rod(i), false)))
+                .or_else(|| {
+                    self.find_fracture(dom)
+                        .map(|i| (DiracDomainRef::Fracture(i), false))
+                })
+                && (matches!(port.as_str(), "force" | "impulse" | "boundary_force")
+                    || (allow_wind && port == "wind"))
             {
                 let vs = ev.to_vec();
                 let imp = [
@@ -898,17 +899,7 @@ impl CoupledMultiphysicsWorld {
                     vs.get(1).copied().unwrap_or(0.0) * dt,
                     vs.get(2).copied().unwrap_or(0.0) * dt,
                 ];
-                self.apply_domain_impulse(DiracDomainRef::Cloth(ci), imp, dt);
-            } else if let Some(ti) = self.find_tet(dom)
-                && matches!(port.as_str(), "force" | "impulse" | "boundary_force")
-            {
-                let vs = ev.to_vec();
-                let imp = [
-                    vs.first().copied().unwrap_or(0.0) * dt,
-                    vs.get(1).copied().unwrap_or(0.0) * dt,
-                    vs.get(2).copied().unwrap_or(0.0) * dt,
-                ];
-                self.apply_domain_impulse(DiracDomainRef::TetFem(ti), imp, dt);
+                self.apply_domain_impulse(target_ref, imp, dt);
             } else if let Some(mi) = self.find_mpm(dom)
                 && matches!(
                     port.as_str(),
@@ -916,47 +907,22 @@ impl CoupledMultiphysicsWorld {
                 )
             {
                 let vs = ev.to_vec();
+                let vec3 = [
+                    vs.first().copied().unwrap_or(0.0),
+                    vs.get(1).copied().unwrap_or(0.0),
+                    vs.get(2).copied().unwrap_or(0.0),
+                ];
                 if port == "velocity" {
-                    let v_cmd = [
-                        vs.first().copied().unwrap_or(0.0),
-                        vs.get(1).copied().unwrap_or(0.0),
-                        vs.get(2).copied().unwrap_or(0.0),
-                    ];
-                    if v_cmd.iter().all(|v| v.is_finite())
+                    if vec3.iter().all(|v| v.is_finite())
                         && let Some(mpm) = self.mpms.get_mut(mi)
                     {
                         for pt in mpm.domain.particles_mut() {
-                            pt.vel = add3(pt.vel, mul3(v_cmd, dt));
+                            pt.vel = add3(pt.vel, mul3(vec3, dt));
                         }
                     }
                 } else {
-                    let imp = [
-                        vs.first().copied().unwrap_or(0.0) * dt,
-                        vs.get(1).copied().unwrap_or(0.0) * dt,
-                        vs.get(2).copied().unwrap_or(0.0) * dt,
-                    ];
-                    self.apply_domain_impulse(DiracDomainRef::Mpm(mi), imp, dt);
+                    self.apply_domain_impulse(DiracDomainRef::Mpm(mi), mul3(vec3, dt), dt);
                 }
-            } else if let Some(ri) = self.find_rod(dom)
-                && matches!(port.as_str(), "force" | "impulse" | "boundary_force")
-            {
-                let vs = ev.to_vec();
-                let imp = [
-                    vs.first().copied().unwrap_or(0.0) * dt,
-                    vs.get(1).copied().unwrap_or(0.0) * dt,
-                    vs.get(2).copied().unwrap_or(0.0) * dt,
-                ];
-                self.apply_domain_impulse(DiracDomainRef::Rod(ri), imp, dt);
-            } else if let Some(fi) = self.find_fracture(dom)
-                && matches!(port.as_str(), "force" | "impulse" | "boundary_force")
-            {
-                let vs = ev.to_vec();
-                let imp = [
-                    vs.first().copied().unwrap_or(0.0) * dt,
-                    vs.get(1).copied().unwrap_or(0.0) * dt,
-                    vs.get(2).copied().unwrap_or(0.0) * dt,
-                ];
-                self.apply_domain_impulse(DiracDomainRef::Fracture(fi), imp, dt);
             } else if let Some(ci) = self.find_acoustic_cavity(dom)
                 && matches!(port.as_str(), "excite" | "impulse" | "pressure")
                 && let Some(cav) = self.acoustic_cavities.get(ci)
@@ -1009,19 +975,15 @@ impl CoupledMultiphysicsWorld {
                 }
             }
             let sub = micro_ticks.max(1);
-            let sub_dt = dt / sub as f64;
             for (ci, ch) in self.chip_fields.iter_mut().enumerate() {
                 if let Some(hf) = chip_heat_flux[ci].as_deref() {
                     ch.domain.apply_external_heat_flux(hf);
                 }
-                let mut m = ch.domain.last_metrics;
                 let ext_i = chip_currents[ci].as_deref();
-                for _ in 0..sub {
-                    m = ch
-                        .domain
-                        .step_with_accelerator(sub_dt, ext_i, None, accel.as_ref())
-                        .map_err(|e| format!("chip field `{}` step failed: {e}", ch.id))?;
-                }
+                let m = ch
+                    .domain
+                    .step_multirate_with_accelerator(dt, sub, ext_i, None, accel.as_ref())
+                    .map_err(|e| format!("chip field `{}` step failed: {e}", ch.id))?;
                 report.chip_metrics.push(m);
             }
         }
@@ -1046,10 +1008,7 @@ impl CoupledMultiphysicsWorld {
                 });
         }
 
-        // B2. Post-DAW Layer-P 5-Atom AcousticBody & AnalogCircuit ExergeticPortBoxes:
-        //     exchange bilateral scattering waves (including AcousticCavity back-pressure and
-        //     ChipField electrostatic potential feedback), step each box with Flicks-indexed
-        //     ControlAnnotations, and collect radiation for simultaneous per-cavity superposition.
+        // B2. Post-DAW Layer-P 5-Atom AcousticBody & AnalogCircuit ExergeticPortBoxes.
         let prev_body_waves: Vec<Vec<f64>> = self
             .acoustic_bodies
             .iter()
@@ -1073,6 +1032,8 @@ impl CoupledMultiphysicsWorld {
                 ch.domain.phi_0.field.values.iter().sum::<f64>() / n as f64
             })
             .collect();
+        let prev_rigid_speeds: Vec<f64> =
+            self.rigid_bodies.iter().map(|b| len3(b.twist.v)).collect();
         let peer_wave = |r: DiracDomainRef, z0: f64| -> f64 {
             let z = z0.max(1e-3);
             match r {
@@ -1092,10 +1053,15 @@ impl CoupledMultiphysicsWorld {
                 DiracDomainRef::ChipField(i) => {
                     prev_chip_potentials.get(i).copied().unwrap_or(0.0) / z
                 }
+                DiracDomainRef::RigidBody(i) => {
+                    prev_rigid_speeds.get(i).copied().unwrap_or(0.0) * z.sqrt() * 0.05
+                }
                 _ => 0.0,
             }
         };
         let mut body_radiations: Vec<(usize, [f64; 3], Vec<f32>)> = Vec::new();
+        let mut body_audits: Vec<(f64, f64, f64, f64)> =
+            Vec::with_capacity(self.acoustic_bodies.len());
         for (bi, ab) in self.acoustic_bodies.iter_mut().enumerate() {
             let exs: Vec<PortExcitation<'_>> = evaluated_anns
                 .iter()
@@ -1108,19 +1074,24 @@ impl CoupledMultiphysicsWorld {
                 .collect();
             let mut incoming = Vec::new();
             for p in &self.dirac_ports {
-                if p.domain_a == DiracDomainRef::AcousticBody(bi) {
-                    let w = peer_wave(p.domain_b, p.z0_impedance);
-                    if w.abs() > 0.0 {
-                        incoming.push(w);
-                    }
+                let peer = if p.domain_a == DiracDomainRef::AcousticBody(bi) {
+                    Some(p.domain_b)
                 } else if p.domain_b == DiracDomainRef::AcousticBody(bi) {
-                    let w = peer_wave(p.domain_a, p.z0_impedance);
+                    Some(p.domain_a)
+                } else {
+                    None
+                };
+                if let Some(other) = peer {
+                    let w = peer_wave(other, p.z0_impedance);
                     if w.abs() > 0.0 {
                         incoming.push(w);
                     }
                 }
             }
+            let e_before = ab.domain.energy();
             let out = ab.domain.step_ports(step_f, &incoming, &exs);
+            let e_after = ab.domain.energy();
+            body_audits.push((e_before, e_after, out.external_work, out.entropy_produced));
             if !out.stereo_audio.is_empty() {
                 let mono: Vec<f32> = out
                     .stereo_audio
@@ -1133,6 +1104,8 @@ impl CoupledMultiphysicsWorld {
             }
         }
         let mut circuit_radiations: Vec<(usize, [f64; 3], Vec<f32>)> = Vec::new();
+        let mut circuit_audits: Vec<(f64, f64, f64, f64)> =
+            Vec::with_capacity(self.analog_circuits.len());
         for (ci, ac) in self.analog_circuits.iter_mut().enumerate() {
             let exs: Vec<PortExcitation<'_>> = evaluated_anns
                 .iter()
@@ -1145,19 +1118,24 @@ impl CoupledMultiphysicsWorld {
                 .collect();
             let mut incoming = Vec::new();
             for p in &self.dirac_ports {
-                if p.domain_a == DiracDomainRef::AnalogCircuit(ci) {
-                    let w = peer_wave(p.domain_b, p.z0_impedance);
-                    if w.abs() > 0.0 {
-                        incoming.push(w);
-                    }
+                let peer = if p.domain_a == DiracDomainRef::AnalogCircuit(ci) {
+                    Some(p.domain_b)
                 } else if p.domain_b == DiracDomainRef::AnalogCircuit(ci) {
-                    let w = peer_wave(p.domain_a, p.z0_impedance);
+                    Some(p.domain_a)
+                } else {
+                    None
+                };
+                if let Some(other) = peer {
+                    let w = peer_wave(other, p.z0_impedance);
                     if w.abs() > 0.0 {
                         incoming.push(w);
                     }
                 }
             }
+            let e_before = ac.domain.energy();
             let out = ac.domain.step_ports(step_f, &incoming, &exs);
+            let e_after = ac.domain.energy();
+            circuit_audits.push((e_before, e_after, out.external_work, out.entropy_produced));
             if !out.stereo_audio.is_empty() {
                 let mono: Vec<f32> = out
                     .stereo_audio
@@ -1283,10 +1261,10 @@ impl CoupledMultiphysicsWorld {
                     self.dirac_ports[pi].stored_energy_j = 0.5 * k_port * dot3(x_next, x_next);
                 }
                 kerf_model::world::DiracCouplingKind::FluidStructure => {
-                    // Redheffer star-product composition of fluid-side and solid-side boundary
-                    // scattering slabs -> Cayley-Dirac Robin admittance Y = (I - S)(I + S)^{-1}.
-                    let r_half = ((z0 - 1.0) / (z0 + 1.0)).abs().clamp(0.0, 0.92) * 0.5;
-                    let t_half = (1.0 - r_half).max(0.05);
+                    // Finite-loss Redheffer-Cayley 2-port slab strictly inside the Siegel disk
+                    // (smooth & non-singular across all z0 > 0, including z0 == 1.0).
+                    let dtau = (0.2 + 0.8 * ((z0 - 1.0) / (z0 + 1.0)).abs()).clamp(0.2, 1.0);
+                    let (r_half, t_half) = crate::accel::redheffer_slab_2port(dtau, 0.85);
                     let (rl, rr, tt) = crate::accel::redheffer_star_merge_2port(
                         (r_half, r_half, t_half),
                         (r_half, r_half, t_half),
@@ -1360,10 +1338,8 @@ impl CoupledMultiphysicsWorld {
                 }
                 kerf_model::world::DiracCouplingKind::ElectroThermoElastic => match (da, db) {
                     (DiracDomainRef::ChipField(ia), DiracDomainRef::ChipField(ib)) if ia != ib => {
-                        // Exact Redheffer-Cayley 2-slab thermal/radiative admittance across dies
-                        // with strict 2nd-law equilibrium bound (Delta S >= 0).
-                        let r_th = ((z0 - 1.0) / (z0 + 1.0)).abs().clamp(0.0, 0.95) * 0.5;
-                        let t_th = (1.0 - r_th).max(0.02);
+                        let dtau = (0.2 + 0.8 * ((z0 - 1.0) / (z0 + 1.0)).abs()).clamp(0.2, 1.0);
+                        let (r_th, t_th) = crate::accel::redheffer_slab_2port(dtau, 0.85);
                         let (rl, rr, tt) = crate::accel::redheffer_star_merge_2port(
                             (r_th, r_th, t_th),
                             (r_th, r_th, t_th),
@@ -1400,17 +1376,53 @@ impl CoupledMultiphysicsWorld {
                             .domain
                             .apply_external_heat_flux(&vec![q_ab / nb as f64; nb]);
                     }
-                    (DiracDomainRef::ChipField(_), DiracDomainRef::AnalogCircuit(_))
-                    | (DiracDomainRef::AnalogCircuit(_), DiracDomainRef::ChipField(_)) => {
-                        // Bidirectional electrical current/voltage wave coupling executed in steps A & B2.
+                    (DiracDomainRef::ChipField(ci), DiracDomainRef::Fluid(fi))
+                    | (DiracDomainRef::Fluid(fi), DiracDomainRef::ChipField(ci)) => {
+                        let (chip_center, t_chip, c_chip, n0, area) = {
+                            let ch = &self.chip_fields[ci].domain;
+                            let n0 = ch.node_count().max(1);
+                            let [nx, ny, nz] = ch.config.dims;
+                            let h = ch.config.voxel_size;
+                            let orig = ch.config.origin;
+                            let ctr = [
+                                orig[0] + 0.5 * (nx.saturating_sub(1) as f64) * h,
+                                orig[1] + 0.5 * (ny.saturating_sub(1) as f64) * h,
+                                orig[2] + 0.5 * (nz.saturating_sub(1) as f64) * h,
+                            ];
+                            let tm = ch.temperature_field().iter().sum::<f64>() / n0 as f64;
+                            let a = ((nx.max(2) - 1) * (ny.max(2) - 1)) as f64 * h * h;
+                            (ctr, tm, ch.total_heat_capacity(), n0, a.max(1e-6))
+                        };
+                        if let Some(fl) = self.fluids.get_mut(fi) {
+                            let t_fl = {
+                                let ts = fl.domain.grid.temperature_slice();
+                                if ts.is_empty() {
+                                    f64::from(fl.domain.grid.cfg.ambient_temp)
+                                } else {
+                                    ts.iter().map(|&t| f64::from(t)).sum::<f64>() / ts.len() as f64
+                                }
+                            };
+                            let (_, m_fl) = fl.domain.grid.mean_velocity_and_mass();
+                            let c_fl = (m_fl * 1005.0).max(1e-6);
+                            let c_eff = (c_chip * c_fl) / (c_chip + c_fl).max(1e-12);
+                            let g_conv = (z0.max(1e-3) * area * 100.0).max(1e-4);
+                            let q_max = 0.5 * c_eff * (t_chip - t_fl).abs() / dt.max(1e-9);
+                            let q_cf = (g_conv * (t_chip - t_fl)).clamp(-q_max, q_max);
+                            let r_shell = f64::from(fl.domain.grid.cfg.voxel_size) * 3.0;
+                            fl.domain
+                                .grid
+                                .add_localized_heat(chip_center, r_shell, q_cf * dt);
+                            self.chip_fields[ci]
+                                .domain
+                                .apply_external_heat_flux(&vec![-q_cf / n0 as f64; n0]);
+                        }
                     }
+                    (DiracDomainRef::ChipField(_), DiracDomainRef::AnalogCircuit(_))
+                    | (DiracDomainRef::AnalogCircuit(_), DiracDomainRef::ChipField(_)) => {}
                     (DiracDomainRef::ChipField(ci), other)
                     | (other, DiracDomainRef::ChipField(ci)) => {
-                        // True 3D coupling axis from chip die center to mechanical body, warpage-
-                        // projected thermo-elastic push, passive Contact-GENERIC viscous heating,
-                        // and spatially localized boundary-node heat injection.
                         let (pos_o, vo, mo) = self.domain_kinematics(other);
-                        let (chip_center, axis, warp_proj, weights, t_mean, t_amb, c_th, alpha_th) = {
+                        let (axis, warp_proj, weights, t_mean, t_amb, c_th, alpha_th) = {
                             let ch = &self.chip_fields[ci].domain;
                             let n0 = ch.node_count().max(1);
                             let [nx, ny, nz] = ch.config.dims;
@@ -1429,21 +1441,21 @@ impl CoupledMultiphysicsWorld {
                                 [0.0, 1.0, 0.0]
                             };
                             let is_3d = nz > 1;
-                            let mut w_sum = 0.0f64;
+                            let (mut w_sum, mut warp_sum) = (0.0f64, 0.0f64);
                             let mut weights = vec![0.0f64; n0];
-                            let mut warp_sum = 0.0f64;
                             let h2 = (h * h).max(1e-8);
                             for idx in 0..n0 {
-                                let ix = idx % nx.max(1);
-                                let iy = (idx / nx.max(1)) % ny.max(1);
-                                let iz = idx / (nx.max(1) * ny.max(1));
+                                let (ix, iy, iz) = (
+                                    idx % nx.max(1),
+                                    (idx / nx.max(1)) % ny.max(1),
+                                    idx / (nx.max(1) * ny.max(1)),
+                                );
                                 let p_node = [
                                     orig[0] + ix as f64 * h,
                                     orig[1] + iy as f64 * h,
                                     orig[2] + iz as f64 * h,
                                 ];
-                                let dist2 = dot3(sub3(p_node, pos_o), sub3(p_node, pos_o));
-                                let w = 1.0 / (dist2 + h2);
+                                let w = 1.0 / (dot3(sub3(p_node, pos_o), sub3(p_node, pos_o)) + h2);
                                 weights[idx] = w;
                                 w_sum += w;
                                 let u_vec = if is_3d && 3 * idx + 2 < ch.warpage_u.len() {
@@ -1469,7 +1481,6 @@ impl CoupledMultiphysicsWorld {
                             }
                             let tm = ch.temperature_field().iter().sum::<f64>() / n0 as f64;
                             (
-                                center,
                                 ax,
                                 warp_sum * inv_w,
                                 weights,
@@ -1479,7 +1490,6 @@ impl CoupledMultiphysicsWorld {
                                 ch.config.thermal_expansion_per_k,
                             )
                         };
-                        let _ = chip_center;
                         let gamma = (0.05 / z0.max(1e-3)).min(0.25 * mo / dt.max(1e-9));
                         let beta = (gamma * dt) / (mo + gamma * dt).max(1e-9);
                         let damp_imp = mul3(vo, -beta * mo);
@@ -1487,15 +1497,22 @@ impl CoupledMultiphysicsWorld {
                         let delta_k = (0.5 * mo * (dot3(vo, vo) - dot3(v_after, v_after))).max(0.0);
                         self.apply_domain_impulse(other, damp_imp, dt);
 
-                        // Carnot-bounded warpage + thermal expansion work projected along true axis.
+                        // Carnot-bounded signed warpage + thermal expansion with exact 1st-Law KE.
                         let dtemp = (t_mean - t_amb).max(0.0);
                         let e_avail = (c_th * dtemp * (dtemp / t_mean.max(1.0))).max(0.0);
-                        let warp_drive = warp_proj.abs() * z0 * 1e2 + dtemp * alpha_th * z0 * 1e4;
-                        let dv_des = (warp_drive * dt / mo.max(1e-3)).min(1.0);
-                        let dv_cap = (2.0 * e_avail / mo.max(1e-3)).sqrt();
-                        let dv_ax = dv_des.min(dv_cap);
-                        let ke_exp = 0.5 * mo * dv_ax * dv_ax;
-                        if dv_ax > 1e-12 {
+                        let warp_drive = warp_proj * z0 * 1e2 + dtemp * alpha_th * z0 * 1e4;
+                        let m_eff = mo.max(1e-3);
+                        let dv_des = (warp_drive * dt / m_eff).clamp(-1.0, 1.0);
+                        let v_a = dot3(v_after, axis);
+                        let dv_ax = if dv_des >= 0.0 {
+                            let cap = (-v_a + (v_a * v_a + 2.0 * e_avail / m_eff).sqrt()).max(0.0);
+                            dv_des.min(cap)
+                        } else {
+                            let cap = (v_a + (v_a * v_a + 2.0 * e_avail / m_eff).sqrt()).max(0.0);
+                            -(-dv_des).min(cap)
+                        };
+                        let ke_exp = mo * dv_ax * v_a + 0.5 * mo * dv_ax * dv_ax;
+                        if dv_ax.abs() > 1e-12 {
                             self.apply_domain_impulse(other, mul3(axis, dv_ax * mo), dt);
                         }
                         let net_q_w = (delta_k - ke_exp) / dt.max(1e-9);
@@ -1516,33 +1533,33 @@ impl CoupledMultiphysicsWorld {
                         mech_ref,
                         DiracDomainRef::AcousticBody(_) | DiracDomainRef::AnalogCircuit(_)
                     ) {
-                        // Bidirectional radiation & cavity back-pressure occurred in step B2;
-                        // record an explicit passivity audit so telemetry covers every port.
-                        let box_e = match mech_ref {
-                            DiracDomainRef::AcousticBody(bi) => self
-                                .acoustic_bodies
-                                .get(bi)
-                                .map_or(0.0, |b| b.domain.energy()),
-                            DiracDomainRef::AnalogCircuit(ci) => self
-                                .analog_circuits
+                        let (e_before, e_after, ext_work, ds) = match mech_ref {
+                            DiracDomainRef::AcousticBody(bi) => {
+                                body_audits.get(bi).copied().unwrap_or((0.0, 0.0, 0.0, 0.0))
+                            }
+                            DiracDomainRef::AnalogCircuit(ci) => circuit_audits
                                 .get(ci)
-                                .map_or(0.0, |c| c.domain.energy()),
-                            _ => 0.0,
+                                .copied()
+                                .unwrap_or((0.0, 0.0, 0.0, 0.0)),
+                            _ => (0.0, 0.0, 0.0, 0.0),
                         };
+                        let diss = ds * 298.15;
+                        let bal = ((e_after - e_before) + diss - ext_work).abs();
+                        let scale = e_before.abs().max(e_after.abs()).max(1.0);
                         report
                             .multirate_audits
                             .push(crate::acoustics::MultirateEnergyAudit {
-                                h_before: box_e,
-                                h_after: box_e,
+                                h_before: e_before,
+                                h_after: e_after,
                                 d_e_mech: 0.0,
-                                d_e_acoust: 0.0,
+                                d_e_acoust: e_after - e_before,
                                 d_e_port: 0.0,
-                                dissipated: 0.0,
-                                external_work: 0.0,
-                                balance_residual: 0.0,
+                                dissipated: diss,
+                                external_work: ext_work,
+                                balance_residual: bal,
                                 z0_power_residual: 0.0,
-                                energy_rel_drift: 0.0,
-                                min_entropy_production: 0.0,
+                                energy_rel_drift: bal / scale,
+                                min_entropy_production: ds,
                                 macro_pos: 0.0,
                                 macro_vel: 0.0,
                                 recoil_impulse: 0.0,
@@ -1571,14 +1588,30 @@ impl CoupledMultiphysicsWorld {
                         [0.0, 1.0, 0.0]
                     };
                     let v_proj = dot3(vel, axis);
+                    let custom_sub = self.dirac_ports[pi].multirate_substeps.filter(|&n| n > 0);
                     if let Some(ref mut mr_port) = self.dirac_ports[pi].multirate_port {
                         let pos_prev = mr_port.macro_pos;
                         mr_port.set_macro_state(pos_prev, v_proj);
-                        let dt_micro_f = mr_port.clock.dt_micro.flicks().max(1);
-                        let n_sub =
-                            ((step_f as f64) / (dt_micro_f as f64)).round().max(1.0) as usize;
-                        let mut audio_buf = vec![0.0f32; n_sub];
-                        let audit = mr_port.step_macro_for_flicks(step_f, 0.0, &mut audio_buf);
+                        let (audit, mut audio_buf) = if let Some(n_custom) = custom_sub {
+                            let n_sub = n_custom as usize;
+                            let dt_micro_f = (step_f / i64::from(n_custom)).max(1);
+                            mr_port.clock.dt_micro = kerf_model::Time::from_flicks(dt_micro_f);
+                            mr_port.clock.dt_macro = kerf_model::Time::from_flicks(step_f);
+                            mr_port.clock.n_sub = n_sub;
+                            mr_port.substeps_per_macro = n_sub;
+                            let mut buf = vec![0.0f32; n_sub];
+                            let aud = mr_port.step_macro(0.0, &mut buf);
+                            (aud, buf)
+                        } else {
+                            let dt_micro_f = mr_port.clock.dt_micro.flicks().max(1);
+                            let n_sub =
+                                ((step_f as f64) / (dt_micro_f as f64)).round().max(1.0) as usize;
+                            let mut buf = vec![0.0f32; n_sub];
+                            let aud = mr_port.step_macro_for_flicks(step_f, 0.0, &mut buf);
+                            (aud, buf)
+                        };
+                        let dt_micro_sec = (mr_port.clock.dt_micro.flicks().max(1) as f64)
+                            / (kerf_model::time::FLICKS_PER_SECOND as f64);
                         let v_after = mr_port.macro_vel;
                         let port_mass = mr_port.macro_mass;
                         let mut out_waves: Vec<f64> =
@@ -1586,7 +1619,7 @@ impl CoupledMultiphysicsWorld {
                         let clamp = crate::acoustics::clamp_spurious_port_waves(
                             &audit,
                             &mut out_waves,
-                            dt,
+                            dt_micro_sec,
                             1e-10,
                         );
                         let mut recoil_scale = 1.0f64;

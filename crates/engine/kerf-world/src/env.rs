@@ -1142,37 +1142,7 @@ impl SimEnv {
             (end_s - prev).max(1)
         };
 
-        // Configure actuators from policy action.
-        let mut action_l2 = 0.0;
-        for (i, act) in self.articulation.actuators.iter_mut().enumerate() {
-            let cmd = action.values.get(i).copied().unwrap_or(0.0);
-            let cmd = if cmd.is_finite() { cmd } else { 0.0 };
-            action_l2 += cmd * cmd;
-            match self.spec.action_mode {
-                ActionMode::PdTarget { kp, kd, max_effort } => {
-                    act.kp = kp * self.stiffness_scale;
-                    act.kd = kd * self.stiffness_scale.sqrt();
-                    act.target_q = cmd;
-                    act.target_qd = 0.0;
-                    act.feedforward_tau = 0.0;
-                    act.max_effort = max_effort;
-                }
-                ActionMode::Torque { max_effort } => {
-                    act.kp = 0.0;
-                    act.kd = 0.0;
-                    act.target_q = 0.0;
-                    act.target_qd = 0.0;
-                    act.feedforward_tau = cmd;
-                    act.max_effort = max_effort;
-                }
-            }
-        }
-        for extra in &mut self.extra_articulations {
-            for act in &mut extra.domain.actuators {
-                act.feedforward_tau = 0.0;
-            }
-        }
-        action_l2 = action_l2.sqrt();
+        let action_l2 = holdout::apply_policy_actions(self, action);
         holdout::apply_annotation_controls(self, frame_start_flicks, frame_span);
 
         let (static_cols, static_mats) = self.build_static_colliders_with_materials();

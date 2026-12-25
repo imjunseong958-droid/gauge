@@ -10,6 +10,21 @@ pub struct ScalarPcgResult {
     pub accelerator_used: bool,
 }
 
+fn true_rel_res(system: &SparseSpdScalarSystem, rhs: &[f64], x: &[f64], b_norm: f64) -> f64 {
+    if !x.iter().all(|v| v.is_finite()) {
+        return f64::INFINITY;
+    }
+    let mut ax = vec![0.0; system.n];
+    system.apply(x, &mut ax);
+    let r_sq: f64 = rhs.iter().zip(&ax).map(|(&b, &a)| (b - a) * (b - a)).sum();
+    let r_norm = r_sq.sqrt();
+    if r_norm.is_finite() {
+        r_norm / b_norm.max(1e-30)
+    } else {
+        f64::INFINITY
+    }
+}
+
 /// Solve an SPD scalar system $A x = b$ via Preconditioned Conjugate Gradient with guarded
 /// [`ScalarSpdPreconditioner`]. What a model's operator does not bring to `tol` is solved again
 /// without it, and the nearer of the two answers kept: a model may make a solve quicker, never
@@ -33,8 +48,14 @@ pub fn solve_spd_scalar_pcg(
         };
     }
     if let ScalarPrecondBackend::DirectOp(op) = &precond.backend
-        && let Some(result) = op.solve_scalar_system(system, rhs, x_out, tol, max_iters)
+        && let Some(mut result) = op.solve_scalar_system(system, rhs, x_out, tol, max_iters)
     {
+        let tr = true_rel_res(system, rhs, x_out, b_norm);
+        result.rel_res = if tr.is_finite() {
+            result.rel_res.max(tr)
+        } else {
+            f64::INFINITY
+        };
         if result.rel_res <= tol {
             return result;
         }
@@ -123,6 +144,14 @@ fn pcg(
             p[i] = z[i] + beta * p[i];
         }
         rz = rz_new;
+    }
+    if used_accel {
+        let tr = true_rel_res(system, rhs, x_out, b_norm);
+        rel_res = if tr.is_finite() {
+            rel_res.max(tr)
+        } else {
+            f64::INFINITY
+        };
     }
     ScalarPcgResult {
         iters,

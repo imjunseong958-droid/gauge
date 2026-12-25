@@ -340,50 +340,12 @@ pub fn assemble_cst_volumetric_divergence_2d(
     tri_coupling: &[f64],
     mech_free: &[bool],
 ) -> SimSolveResult<CsrMatrix> {
-    let n0 = node_pos.len();
-    if triangles.len() != tri_coupling.len() || mech_free.len() != 2 * n0 {
-        return Err(SimSolveError::InvalidInput(
-            "assemble_cst_volumetric_divergence_2d dimension mismatch".to_owned(),
-        ));
-    }
-    let mut triplets = Vec::with_capacity(triangles.len() * 18);
-    for (nodes, &coeff) in triangles.iter().zip(tri_coupling) {
-        if nodes.iter().any(|&v| v >= n0) || !coeff.is_finite() {
-            return Err(SimSolveError::InvalidInput(
-                "assemble_cst_volumetric_divergence_2d invalid triangle or coupling".to_owned(),
-            ));
-        }
-        let (p0, p1, p2) = (node_pos[nodes[0]], node_pos[nodes[1]], node_pos[nodes[2]]);
-        let twice_area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
-        if twice_area.abs() <= 1e-24 {
-            continue;
-        }
-        let inv_2a = 1.0 / twice_area;
-        let gx = [
-            (p1[1] - p2[1]) * inv_2a,
-            (p2[1] - p0[1]) * inv_2a,
-            (p0[1] - p1[1]) * inv_2a,
-        ];
-        let gy = [
-            (p2[0] - p1[0]) * inv_2a,
-            (p0[0] - p2[0]) * inv_2a,
-            (p1[0] - p0[0]) * inv_2a,
-        ];
-        let w = coeff * (0.5 * twice_area.abs()) / 3.0;
-        for &row in nodes {
-            for a in 0..3 {
-                let (cx, cy) = (2 * nodes[a], 2 * nodes[a] + 1);
-                if mech_free[cx] && gx[a] != 0.0 {
-                    triplets.push((row, cx, w * gx[a]));
-                }
-                if mech_free[cy] && gy[a] != 0.0 {
-                    triplets.push((row, cy, w * gy[a]));
-                }
-            }
-        }
-    }
-    CsrMatrix::from_triplets(n0, 2 * n0, &triplets)
-        .map_err(|e| SimSolveError::Backend(e.to_string()))
+    super::hodge::assemble_cst_volumetric_divergence_2d_impl(
+        node_pos,
+        triangles,
+        tri_coupling,
+        mech_free,
+    )
 }
 
 /// Run zero-shot Dirac-Schur coupled chip multiphysics solves using standalone subsystem bases
@@ -932,8 +894,13 @@ pub struct CochainFieldSolver {
     pub e_1: AtomCochainField,
     pub b_2: AtomCochainField,
     pub thermal_reservoir: AtomStorage,
+    /// Nodal semiconductor carrier concentration $n(x, t)$ ($\text{m}^{-3}$) coupled to $(T, \sigma)$.
+    pub carrier_density_m3: Vec<f64>,
     pub warpage_u: Vec<f64>,
     pub cache: AmortizedDeflationCache,
+    maxwell_cache: AmortizedDeflationCache,
+    thermal_cache: AmortizedDeflationCache,
+    elastic_cache: AmortizedDeflationCache,
     pub hodge_precond: Option<HodgeAuxPreconditioner>,
     pub last_metrics: ChipStepMetrics,
     is_3d: bool,
@@ -948,7 +915,13 @@ pub struct CochainFieldSolver {
     default_ext_current: Vec<f64>,
     default_ext_j_edge: Vec<f64>,
     mech_2d: Option<(CsrMatrix, Vec<bool>, CsrMatrix)>,
-    mech_3d: Option<(CsrMatrix, Vec<bool>)>,
+    mech_3d: Option<(CsrMatrix, Vec<bool>, CsrMatrix)>,
+}
+
+#[inline]
+fn intrinsic_carrier_density(temp_k: f64) -> f64 {
+    let t = temp_k.clamp(50.0, 2000.0);
+    1.5e16 * (t / 300.0).powf(1.5) * (-6500.0 * (1.0 / t - 1.0 / 300.0)).clamp(-60.0, 40.0).exp()
 }
 
 impl CochainFieldSolver {
@@ -982,7 +955,7 @@ impl CochainFieldSolver {
             .map_err(|e| SimSolveError::InvalidInput(e.to_string()))?;
 
         let hodge = HodgeStar::from_uniform_grid(&complex, h, h, hz);
-        let (n0, n1, n2) = (complex.n0, complex.n1, complex.n2);
+        let (n0, n1) = (complex.n0, complex.n1);
         let sigma = config.conductivity_s_m.max(1e-6);
         let mu = config.permeability_h_m.max(1e-12);
         let k_th = config.thermal_conductivity_w_mk.max(1e-6);
@@ -1016,12 +989,40 @@ impl CochainFieldSolver {
             .collect();
 
         let heat_capacity: Vec<f64> = hodge.star0.iter().map(|&v| rho_cp * v).collect();
-        let h_conv_nodal: Vec<f64> = vec![config.convective_coeff_w_m2k.max(0.0) * h * h; n0];
+        let h_coeff = config.convective_coeff_w_m2k.max(0.0);
+        let h_conv_nodal: Vec<f64> = if !is_3d {
+            vec![h_coeff * h * h; n0]
+        } else {
+            // Exact exterior boundary-face dual surface area: interior volume nodes have 0.0.
+            let mut hc = vec![0.0; n0];
+            for iz in 0..nz {
+                let wz = if iz == 0 || iz + 1 == nz { 0.5 } else { 1.0 };
+                for iy in 0..ny {
+                    let wy = if iy == 0 || iy + 1 == ny { 0.5 } else { 1.0 };
+                    for ix in 0..nx {
+                        let wx = if ix == 0 || ix + 1 == nx { 0.5 } else { 1.0 };
+                        let mut area = 0.0;
+                        if ix == 0 || ix + 1 == nx {
+                            area += wy * wz * h * h;
+                        }
+                        if iy == 0 || iy + 1 == ny {
+                            area += wx * wz * h * h;
+                        }
+                        if iz == 0 || iz + 1 == nz {
+                            area += wx * wy * h * h;
+                        }
+                        hc[(iz * ny + iy) * nx + ix] = h_coeff * area;
+                    }
+                }
+            }
+            hc
+        };
         let thermal_reservoir = AtomStorage::ThermalReservoir {
             heat_capacity,
             temperature_k: vec![t_amb; n0],
             ambient_k: t_amb,
         };
+        let carrier_density_m3 = vec![intrinsic_carrier_density(t_amb); n0];
 
         let phi_0 = AtomCochainField::zeros("phi_0", CochainGrade::Zero, hodge.star0.clone());
         let e_1 = AtomCochainField::zeros(
@@ -1035,22 +1036,19 @@ impl CochainFieldSolver {
         );
         let b_2 = AtomCochainField::zeros("b_2", CochainGrade::Two, hs_inv_mu_star2.clone());
 
-        // Pre-assemble thermo-elastic stiffness operator (2D CST plane stress or 3D Lamé Laplacian).
-        let mut mech_2d = None;
-        let mut mech_3d = None;
+        // Pre-assemble thermo-elastic operator (2D CST plane stress or full 3D Navier–Cauchy).
+        let e_mod = config.youngs_modulus_pa.max(1.0);
+        let nu = config.poisson_ratio.clamp(0.0, 0.48);
+        let alpha = config.thermal_expansion_per_k;
+        let (mut mech_2d, mut mech_3d) = (None, None);
         if !is_3d {
-            let e_mod = config.youngs_modulus_pa.max(1.0);
-            let nu = config.poisson_ratio.clamp(0.0, 0.48);
-            let alpha = config.thermal_expansion_per_k;
             let node_pos_2d: Vec<[f64; 2]> =
                 complex.node_pos.iter().map(|p| [p[0], p[1]]).collect();
             let mut tris = Vec::with_capacity(2 * (nx - 1) * (ny - 1));
             for j in 0..(ny - 1) {
                 for i in 0..(nx - 1) {
                     let a = j * nx + i;
-                    let b = a + 1;
-                    let c = (j + 1) * nx + i;
-                    let d = c + 1;
+                    let (b, c, d) = (a + 1, (j + 1) * nx + i, (j + 1) * nx + i + 1);
                     tris.push([a, b, d]);
                     tris.push([a, d, c]);
                 }
@@ -1063,10 +1061,10 @@ impl CochainFieldSolver {
                 mech_free[2 * left + 1] = false;
             }
             let zero_dt = vec![0.0; n0];
-            let (k_mech, _) = super::hodge::assemble_plane_stress_cst_2d(
+            let (k_mech, _) = super::hodge::assemble_plane_stress_cst_2d_with_material(
                 (nx, ny),
                 (h, h, hz),
-                &|_| false,
+                &|_| (e_mod, nu, alpha),
                 &zero_dt,
                 &mech_free,
             )?;
@@ -1074,24 +1072,22 @@ impl CochainFieldSolver {
                 assemble_cst_volumetric_divergence_2d(&node_pos_2d, &tris, &tri_te, &mech_free)?;
             mech_2d = Some((k_mech, mech_free, b_te));
         } else {
-            let e_mod = config.youngs_modulus_pa.max(1.0);
-            let nu = config.poisson_ratio.clamp(0.0, 0.48);
-            let lame_mu = e_mod / (2.0 * (1.0 + nu));
-            let star1_mech: Vec<f64> = hodge.star1.iter().map(|&s| s * lame_mu).collect();
-            let mut free_3d = vec![true; n0];
-            let mut pin_3d = vec![0.0; n0];
+            let mut mech_free = vec![true; 3 * n0];
             for i in 0..(nx * ny) {
-                free_3d[i] = false;
-                pin_3d[i] = 1.0;
+                mech_free[3 * i] = false;
+                mech_free[3 * i + 1] = false;
+                mech_free[3 * i + 2] = false;
             }
-            let k_lame = complex
-                .assemble_laplacian_0(&star1_mech, Some(&pin_3d))
-                .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-            mech_3d = Some((k_lame, free_3d));
+            let (k_mech, b_th) = super::hodge::assemble_navier_cauchy_3d(
+                [nx, ny, nz],
+                h,
+                (e_mod, nu, alpha),
+                &mech_free,
+            )?;
+            mech_3d = Some((k_mech, mech_free, b_th));
         }
 
         let warpage_u = vec![0.0; if is_3d { 3 * n0 } else { 2 * n0 }];
-        let _ = (n1, n2);
         Ok(Self {
             config,
             complex,
@@ -1100,8 +1096,12 @@ impl CochainFieldSolver {
             e_1,
             b_2,
             thermal_reservoir,
+            carrier_density_m3,
             warpage_u,
             cache: AmortizedDeflationCache::default(),
+            maxwell_cache: AmortizedDeflationCache::default(),
+            thermal_cache: AmortizedDeflationCache::default(),
+            elastic_cache: AmortizedDeflationCache::default(),
             hodge_precond: None,
             last_metrics: ChipStepMetrics {
                 peak_temp_k: t_amb,
@@ -1186,6 +1186,33 @@ impl CochainFieldSolver {
         self.complex.n2
     }
 
+    /// Advance the solver over `dt` seconds split into `substeps >= 1` micro-steps while holding
+    /// externally injected thermal port flux (`Watts`) constant across all substeps so total energy
+    /// $\int Q\,dt = Q \cdot \Delta t$ is conserved identically.
+    pub fn step_multirate_with_accelerator(
+        &mut self,
+        dt: f64,
+        substeps: usize,
+        ext_current: Option<&[f64]>,
+        ext_j_edge: Option<&[f64]>,
+        accel: &dyn PhysicsAccelerator,
+    ) -> SimSolveResult<ChipStepMetrics> {
+        let sub = substeps.max(1);
+        if sub == 1 {
+            return self.step_with_accelerator(dt, ext_current, ext_j_edge, accel);
+        }
+        let dt_sub = dt.max(1e-12) / (sub as f64);
+        let held_heat =
+            std::mem::replace(&mut self.external_heat_flux_w, vec![0.0; self.complex.n0]);
+        let mut last = ChipStepMetrics::default();
+        for _ in 0..sub {
+            self.external_heat_flux_w.copy_from_slice(&held_heat);
+            last = self.step_with_accelerator(dt_sub, ext_current, ext_j_edge, accel)?;
+        }
+        self.external_heat_flux_w.fill(0.0);
+        Ok(last)
+    }
+
     /// Advance the multiphysics cochain solver by `dt > 0` seconds under optional nodal current
     /// `ext_current` (Amperes on 0-cells) and edge current density `ext_j_edge` (on 1-cells),
     /// dispatching strictly by `self.config.axiom_mask` and accelerating via `accel`.
@@ -1205,8 +1232,6 @@ impl CochainFieldSolver {
         let mut max_div_b = 0.0;
 
         // 1. POISSON (0-form electrostatics: d0^T star1^sigma d0 phi = I_ext -> E_elec = d0 phi -> Joule)
-        //    When MAXWELL is also enabled, keep the electrostatic gradient in a separate buffer so
-        //    it does not overwrite the rotational Maxwell 1-cochain `self.e_1` (Helmholtz split).
         if mask.contains(AxiomMask::POISSON) {
             let mut i_ext = vec![0.0; n0];
             let src = ext_current.unwrap_or(&self.default_ext_current);
@@ -1254,12 +1279,24 @@ impl CochainFieldSolver {
             }
         }
 
-        // 2. MAXWELL (1-form curl-curl: (d1^T star2^{mu^-1} d1 + star1^beta) E = rhs, B = B - dt d1 E)
+        // 2. MAXWELL (SI Ampere–Maxwell + Faraday backward Euler:
+        //    (d1^T star2^{mu^-1} d1 + star1^eps/dt^2 + star1^sigma/dt) E^{n+1}
+        //      = (star1^eps/dt^2) E^n + (1/dt) d1^T star2^{mu^-1} B^n - (1/dt) J_ext;
+        //    B^{n+1} = B^n - dt d1 E^{n+1})
         if mask.contains(AxiomMask::MAXWELL) && n2 > 0 {
-            let star1_beta: Vec<f64> = self
-                .hs_elec_star1
+            let eps = self.config.permittivity_f_m.max(1e-18);
+            let inv_dt = 1.0 / dt;
+            let inv_dt2 = inv_dt * inv_dt;
+            let star1_eps_dt2: Vec<f64> = self
+                .hodge
+                .star1
                 .iter()
-                .map(|&s_sig| (s_sig / dt).max(1e-6))
+                .map(|&s| s * eps * inv_dt2)
+                .collect();
+            let star1_beta: Vec<f64> = star1_eps_dt2
+                .iter()
+                .zip(&self.hs_elec_star1)
+                .map(|(&se, &ss)| (se + ss * inv_dt).max(1e-12))
                 .collect();
             let k_m = self
                 .complex
@@ -1267,7 +1304,9 @@ impl CochainFieldSolver {
                 .map_err(|e| SimSolveError::Backend(e.to_string()))?;
             let mut hx =
                 HodgeAuxPreconditioner::build(&self.complex, &k_m, &star1_beta, None, None)?;
+            let use_hodge_primary = !accel.is_active() || accel.prefers_hodge_aux();
             if accel.is_active()
+                && use_hodge_primary
                 && let Ok(aux_spec) = DimensionlessOperatorSpec::from_csr(
                     hx.aux_laplacian(),
                     self.node_pos.clone(),
@@ -1275,12 +1314,14 @@ impl CochainFieldSolver {
                     0,
                     AxiomMask::POISSON,
                 )
-                && let Some(basis) = self.cache.get_or_build(&aux_spec, accel, &[]).cloned()
+                && let Some(basis) = self
+                    .maxwell_cache
+                    .get_or_build(&aux_spec, accel, &[])
+                    .cloned()
             {
                 let bnn = OwnedBnnDeflatedOperator::new(aux_spec, basis, None, true);
                 hx = hx.with_aux_preconditioner(Arc::new(bnn));
             }
-            // RHS = star1^beta * E^n + (1/dt) d1^T star2^{mu^-1} B^n + J_ext_edge
             let mut curl_t_b = vec![0.0; n1];
             let weighted_b: Vec<f64> = self
                 .b_2
@@ -1302,15 +1343,57 @@ impl CochainFieldSolver {
                     .copied()
                     .filter(|v| v.is_finite())
                     .unwrap_or(0.0);
-                rhs_e[e] = star1_beta[e] * self.e_1.field.values[e] + curl_t_b[e] / dt + j_ext;
+                rhs_e[e] =
+                    star1_eps_dt2[e] * self.e_1.field.values[e] + (curl_t_b[e] - j_ext) * inv_dt;
             }
             let mut e_next = vec![0.0; n1];
+            let direct_bnn = if !use_hodge_primary {
+                let edge_pos: Vec<[f32; 3]> = self
+                    .complex
+                    .edge_nodes
+                    .iter()
+                    .map(|&[u, v]| {
+                        let (pu, pv) = (self.node_pos[u as usize], self.node_pos[v as usize]);
+                        [
+                            0.5 * (pu[0] + pv[0]),
+                            0.5 * (pu[1] + pv[1]),
+                            0.5 * (pu[2] + pv[2]),
+                        ]
+                    })
+                    .collect();
+                DimensionlessOperatorSpec::from_csr(
+                    &k_m,
+                    edge_pos,
+                    vec![true; n1],
+                    1,
+                    AxiomMask::MAXWELL,
+                )
+                .ok()
+                .and_then(|spec| {
+                    let basis = self
+                        .maxwell_cache
+                        .get_or_build(&spec, accel, &[])
+                        .cloned()?;
+                    Some(OwnedBnnDeflatedOperator::new(spec, basis, None, true))
+                })
+            } else {
+                None
+            };
+            let primary_op: &dyn SpdOperator = match direct_bnn.as_ref() {
+                Some(bnn) => bnn,
+                None => &hx,
+            };
+            let fallback_op: Option<&dyn SpdOperator> = if direct_bnn.is_some() {
+                Some(&hx)
+            } else {
+                None
+            };
             let (_, rel_res, _) = crate::accel::solve_csr_pcg_certified_adelic_guarded(
                 &k_m,
                 &rhs_e,
                 &mut e_next,
-                Some(&hx),
-                None,
+                Some(primary_op),
+                fallback_op,
                 None,
                 (1e-11, 600),
             )?;
@@ -1395,7 +1478,7 @@ impl CochainFieldSolver {
             let v_null_const = vec![vec![1.0; n0]];
             let mut ctx = AmortizedSolveCtx {
                 accel,
-                cache: &mut self.cache,
+                cache: &mut self.thermal_cache,
                 v_null: &v_null_const,
                 local_precond: None,
                 tol: 1e-13,
@@ -1439,7 +1522,41 @@ impl CochainFieldSolver {
             };
         }
 
-        // 4. ELASTICITY (Thermo-elastic warpage driven by nodal temperature rise Delta T)
+        // 3b. REACTION (Semiconductor carrier density n(x,t) with implicit SRH/Auger relaxation
+        //     from updated T^{n+1} and temperature/carrier conductivity feedback sigma(T, n)).
+        if mask.contains(AxiomMask::REACTION) {
+            let t_amb = self.config.ambient_temp_k.max(1.0);
+            let n_amb = intrinsic_carrier_density(t_amb).max(1.0);
+            let inv_tau_srh = 1.0 / 1.0e-5; // 10 us SRH carrier lifetime
+            let c_auger = 1.1e-42; // Si Auger coefficient (m^6/s)
+            for i in 0..n0 {
+                let ti = self.temperature_field().get(i).copied().unwrap_or(t_amb);
+                let n_eq = intrinsic_carrier_density(ti);
+                let n_prev = self.carrier_density_m3[i].max(1.0);
+                let rate = inv_tau_srh + c_auger * n_prev * n_prev;
+                self.carrier_density_m3[i] =
+                    ((n_prev + dt * rate * n_eq) / (1.0 + dt * rate)).max(1.0);
+            }
+            let sigma0 = self.config.conductivity_s_m.max(1e-6);
+            for (e, &[u, v]) in self.complex.edge_nodes.iter().enumerate() {
+                let (ui, vi) = (u as usize, v as usize);
+                let t_avg = 0.5
+                    * (self.temperature_field().get(ui).copied().unwrap_or(t_amb)
+                        + self.temperature_field().get(vi).copied().unwrap_or(t_amb));
+                let n_avg = 0.5 * (self.carrier_density_m3[ui] + self.carrier_density_m3[vi]);
+                let mob_scale = (t_amb / t_avg.max(50.0)).powf(1.5).clamp(0.1, 10.0);
+                let carrier_scale = (1.0 + ((n_avg - n_amb) / n_amb).clamp(-0.5, 10.0)).max(0.1);
+                self.hs_elec_star1[e] = self.hodge.star1[e] * sigma0 * mob_scale * carrier_scale;
+            }
+            let mut pin_gnd = vec![0.0; n0];
+            pin_gnd[n0 - 1] = 1.0;
+            self.k_elec = self
+                .complex
+                .assemble_laplacian_0(&self.hs_elec_star1, Some(&pin_gnd))
+                .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+        }
+
+        // 4. ELASTICITY (2D plane-stress CST or full coupled 3D P1 Navier–Cauchy thermo-elasticity)
         let mut max_warpage_m = 0.0;
         if mask.contains(AxiomMask::ELASTICITY) {
             let t_amb = self.config.ambient_temp_k;
@@ -1448,95 +1565,77 @@ impl CochainFieldSolver {
                 .iter()
                 .map(|&t| t - t_amb)
                 .collect();
-            if !self.is_3d {
-                if let Some((ref k_mech, ref mech_free, ref b_te)) = self.mech_2d {
-                    let mut f_th = vec![0.0; 2 * n0];
-                    b_te.apply_transpose(&delta_t, &mut f_th)
-                        .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-                    for i in 0..(2 * n0) {
-                        if !mech_free[i] {
-                            f_th[i] = 0.0;
-                        }
-                    }
-                    let mut mech_pos = Vec::with_capacity(2 * n0);
-                    for &p in &self.node_pos {
-                        mech_pos.push(p);
+            let solve_mech = |k_mech: &CsrMatrix,
+                              mech_free: &[bool],
+                              f_th: &[f64],
+                              dofs_per_node: usize,
+                              warpage: &mut [f64],
+                              cache: &mut AmortizedDeflationCache|
+             -> SimSolveResult<f64> {
+                let mut mech_pos = Vec::with_capacity(dofs_per_node * n0);
+                for &p in &self.node_pos {
+                    for _ in 0..dofs_per_node {
                         mech_pos.push(p);
                     }
-                    let mech_prob = GenericLinearProblem {
-                        k_mat: k_mech.clone(),
-                        free_mask: mech_free.clone(),
-                        node_pos: mech_pos,
-                        cochain_grade: 0,
-                        axiom_mask: AxiomMask::ELASTICITY,
-                    };
-                    let mut ctx = AmortizedSolveCtx {
-                        accel,
-                        cache: &mut self.cache,
-                        v_null: &[],
-                        local_precond: None,
-                        tol: 1e-11,
-                        max_iters: 1500,
-                    };
-                    self.warpage_u.fill(0.0);
-                    let _ = mech_prob.solve_amortized(&f_th, &mut self.warpage_u, &mut ctx)?;
-                    max_warpage_m = self
-                        .warpage_u
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|u| u[0].hypot(u[1]))
-                        .fold(0.0, f64::max);
                 }
-            } else if let Some((ref k_lame, ref free_3d)) = self.mech_3d {
-                // 3D thermo-elastic volumetric expansion force f_axis = (E*alpha/(1-2*nu)) * d_axis(Delta T).
-                let e_mod = self.config.youngs_modulus_pa.max(1.0);
-                let nu = self.config.poisson_ratio.clamp(0.0, 0.48);
-                let alpha = self.config.thermal_expansion_per_k;
-                let coeff = e_mod * alpha / (1.0 - 2.0 * nu);
-                let mut f_axes = [vec![0.0; n0], vec![0.0; n0], vec![0.0; n0]];
-                for &[u, v] in &self.complex.edge_nodes {
-                    let (ui, vi) = (u as usize, v as usize);
-                    let pu = self.complex.node_pos[ui];
-                    let pv = self.complex.node_pos[vi];
-                    let d_pos = [pv[0] - pu[0], pv[1] - pu[1], pv[2] - pu[2]];
-                    let dt_avg = 0.5 * (delta_t[ui] + delta_t[vi]);
-                    let h = self.config.voxel_size;
-                    for ax in 0..3 {
-                        if d_pos[ax].abs() > 0.5 * h {
-                            let sgn = d_pos[ax].signum();
-                            let f = coeff * dt_avg * h * h * sgn;
-                            f_axes[ax][ui] -= f;
-                            f_axes[ax][vi] += f;
-                        }
-                    }
-                }
-                let prob_3d = GenericLinearProblem {
-                    k_mat: k_lame.clone(),
-                    free_mask: free_3d.clone(),
-                    node_pos: self.node_pos.clone(),
+                let mech_prob = GenericLinearProblem {
+                    k_mat: k_mech.clone(),
+                    free_mask: mech_free.to_vec(),
+                    node_pos: mech_pos,
                     cochain_grade: 0,
                     axiom_mask: AxiomMask::ELASTICITY,
                 };
                 let mut ctx = AmortizedSolveCtx {
                     accel,
-                    cache: &mut self.cache,
+                    cache,
                     v_null: &[],
                     local_precond: None,
                     tol: 1e-11,
-                    max_iters: 1200,
+                    max_iters: 1500,
                 };
-                let mut comp = [vec![0.0; n0], vec![0.0; n0], vec![0.0; n0]];
-                for ax in 0..3 {
-                    let _ = prob_3d.solve_amortized(&f_axes[ax], &mut comp[ax], &mut ctx)?;
+                warpage.fill(0.0);
+                let _ = mech_prob.solve_amortized(f_th, warpage, &mut ctx)?;
+                Ok(warpage
+                    .chunks_exact(dofs_per_node)
+                    .map(|u| u.iter().map(|v| v * v).sum::<f64>().sqrt())
+                    .fold(0.0, f64::max))
+            };
+            if !self.is_3d {
+                if let Some((ref k_mech, ref mech_free, ref b_te)) = self.mech_2d {
+                    let mut f_th = vec![0.0; 2 * n0];
+                    b_te.apply_transpose(&delta_t, &mut f_th)
+                        .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+                    for (fi, &free) in f_th.iter_mut().zip(mech_free) {
+                        if !free {
+                            *fi = 0.0;
+                        }
+                    }
+                    max_warpage_m = solve_mech(
+                        k_mech,
+                        mech_free,
+                        &f_th,
+                        2,
+                        &mut self.warpage_u,
+                        &mut self.elastic_cache,
+                    )?;
                 }
-                for i in 0..n0 {
-                    let (ux, uy, uz) = (comp[0][i], comp[1][i], comp[2][i]);
-                    self.warpage_u[3 * i] = ux;
-                    self.warpage_u[3 * i + 1] = uy;
-                    self.warpage_u[3 * i + 2] = uz;
-                    max_warpage_m = max_warpage_m.max((ux * ux + uy * uy + uz * uz).sqrt());
+            } else if let Some((ref k_mech, ref mech_free, ref b_th)) = self.mech_3d {
+                let mut f_th = vec![0.0; 3 * n0];
+                b_th.apply(&delta_t, &mut f_th)
+                    .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+                for (fi, &free) in f_th.iter_mut().zip(mech_free) {
+                    if !free {
+                        *fi = 0.0;
+                    }
                 }
+                max_warpage_m = solve_mech(
+                    k_mech,
+                    mech_free,
+                    &f_th,
+                    3,
+                    &mut self.warpage_u,
+                    &mut self.elastic_cache,
+                )?;
             }
         }
 
@@ -1560,170 +1659,15 @@ impl CochainFieldSolver {
     /// Extract the closed outer surface triangle mesh of this 2D/3D die displaced by `warpage_u`
     /// and shaded by nodal thermal radiance $T - T_{\text{amb}}$.
     pub fn surface_mesh_with_thermal_colors(&self) -> ChipThermalSurfaceMesh {
-        let [nx, ny, nz] = self.config.dims;
-        if nx < 2 || ny < 2 {
-            return ChipThermalSurfaceMesh::default();
-        }
-        let orig = self.config.origin;
-        let h = self.config.voxel_size.max(1e-5);
-        let temps = self.temperature_field();
-        let t_amb = self.config.ambient_temp_k;
-        let is_3d = nz >= 2;
-        let n0 = self.complex.node_pos.len();
-        let (mut pos, mut rest, mut tris, mut cols) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let node_w = |idx: usize, z_off: f64| -> ([f64; 3], [f64; 3]) {
-            let p = self.complex.node_pos.get(idx).copied().unwrap_or([0.0; 3]);
-            let r = [orig[0] + p[0], orig[1] + p[1], orig[2] + p[2] + z_off];
-            let d = if is_3d && 3 * idx + 2 < self.warpage_u.len() {
-                [
-                    self.warpage_u[3 * idx],
-                    self.warpage_u[3 * idx + 1],
-                    self.warpage_u[3 * idx + 2],
-                ]
-            } else if !is_3d && 2 * idx + 1 < self.warpage_u.len() {
-                [self.warpage_u[2 * idx], self.warpage_u[2 * idx + 1], 0.0]
-            } else {
-                [0.0; 3]
-            };
-            ([r[0] + d[0], r[1] + d[1], r[2] + d[2]], r)
-        };
-        let mut quad = |ids: [usize; 4], zs: [f64; 4]| {
-            let base = pos.len() as u32;
-            let mut t_sum = 0.0;
-            for (idx, z) in ids.into_iter().zip(zs) {
-                let (w, r) = node_w(idx, z);
-                pos.push(w);
-                rest.push(r);
-                t_sum += temps.get(idx).copied().unwrap_or(t_amb);
-            }
-            let u = ((0.25 * t_sum - t_amb).max(0.0) / 80.0).clamp(0.0, 1.0) as f32;
-            let rgb = [
-                (0.18 + 0.80 * u).clamp(0.0, 1.0),
-                (0.22 + 0.56 * u * (1.2 - 0.4 * u)).clamp(0.0, 1.0),
-                (0.28 * (1.0 - u) + 0.30 * u * u).clamp(0.0, 1.0),
-            ];
-            tris.push([base, base + 1, base + 2]);
-            tris.push([base, base + 2, base + 3]);
-            cols.push(rgb);
-            cols.push(rgb);
-        };
-        if !is_3d {
-            let hz = 0.5 * h;
-            let id = |i: usize, j: usize| (j * nx + i).min(n0.saturating_sub(1));
-            for j in 0..(ny - 1) {
-                for i in 0..(nx - 1) {
-                    let (a, b, c, d) = (id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1));
-                    quad([a, b, c, d], [hz; 4]);
-                    quad([a, d, c, b], [0.0; 4]);
-                }
-            }
-            for i in 0..(nx - 1) {
-                quad(
-                    [id(i, 0), id(i + 1, 0), id(i + 1, 0), id(i, 0)],
-                    [0.0, 0.0, hz, hz],
-                );
-                quad(
-                    [
-                        id(i + 1, ny - 1),
-                        id(i, ny - 1),
-                        id(i, ny - 1),
-                        id(i + 1, ny - 1),
-                    ],
-                    [0.0, 0.0, hz, hz],
-                );
-            }
-            for j in 0..(ny - 1) {
-                quad(
-                    [id(0, j + 1), id(0, j), id(0, j), id(0, j + 1)],
-                    [0.0, 0.0, hz, hz],
-                );
-                quad(
-                    [
-                        id(nx - 1, j),
-                        id(nx - 1, j + 1),
-                        id(nx - 1, j + 1),
-                        id(nx - 1, j),
-                    ],
-                    [0.0, 0.0, hz, hz],
-                );
-            }
-        } else {
-            let id =
-                |i: usize, j: usize, k: usize| ((k * ny + j) * nx + i).min(n0.saturating_sub(1));
-            for j in 0..(ny - 1) {
-                for i in 0..(nx - 1) {
-                    quad(
-                        [
-                            id(i, j, 0),
-                            id(i, j + 1, 0),
-                            id(i + 1, j + 1, 0),
-                            id(i + 1, j, 0),
-                        ],
-                        [0.0; 4],
-                    );
-                    quad(
-                        [
-                            id(i, j, nz - 1),
-                            id(i + 1, j, nz - 1),
-                            id(i + 1, j + 1, nz - 1),
-                            id(i, j + 1, nz - 1),
-                        ],
-                        [0.0; 4],
-                    );
-                }
-            }
-            for k in 0..(nz - 1) {
-                for i in 0..(nx - 1) {
-                    quad(
-                        [
-                            id(i, 0, k),
-                            id(i + 1, 0, k),
-                            id(i + 1, 0, k + 1),
-                            id(i, 0, k + 1),
-                        ],
-                        [0.0; 4],
-                    );
-                    quad(
-                        [
-                            id(i, ny - 1, k),
-                            id(i, ny - 1, k + 1),
-                            id(i + 1, ny - 1, k + 1),
-                            id(i + 1, ny - 1, k),
-                        ],
-                        [0.0; 4],
-                    );
-                }
-            }
-            for k in 0..(nz - 1) {
-                for j in 0..(ny - 1) {
-                    quad(
-                        [
-                            id(0, j, k),
-                            id(0, j, k + 1),
-                            id(0, j + 1, k + 1),
-                            id(0, j + 1, k),
-                        ],
-                        [0.0; 4],
-                    );
-                    quad(
-                        [
-                            id(nx - 1, j, k),
-                            id(nx - 1, j + 1, k),
-                            id(nx - 1, j + 1, k + 1),
-                            id(nx - 1, j, k + 1),
-                        ],
-                        [0.0; 4],
-                    );
-                }
-            }
-        }
-        ChipThermalSurfaceMesh {
-            positions: pos,
-            rest_positions: rest,
-            triangles: tris,
-            tri_colors: cols,
-        }
+        super::hodge::build_chip_thermal_surface_mesh(
+            self.config.dims,
+            self.config.origin,
+            self.config.voxel_size,
+            self.config.ambient_temp_k,
+            &self.complex.node_pos,
+            &self.warpage_u,
+            self.temperature_field(),
+        )
     }
 }
 
@@ -2327,6 +2271,55 @@ mod tests {
             m2.peak_temp_k > t_before,
             "apply_external_heat_flux must raise die temperature: {t_before} -> {}",
             m2.peak_temp_k
+        );
+    }
+
+    #[test]
+    fn cochain_3d_boundary_convection_carriers_and_multirate_heat_conservation() {
+        let cfg = CochainFieldConfig {
+            dims: [4, 4, 4],
+            voxel_size: 2.0e-3,
+            axiom_mask: AxiomMask::POISSON
+                .union(AxiomMask::DIFFUSION)
+                .union(AxiomMask::ELASTICITY)
+                .union(AxiomMask::REACTION),
+            ..CochainFieldConfig::default()
+        };
+        let mut s1 = CochainFieldSolver::new(cfg.clone()).expect("3D solver 1");
+        let mut s2 = CochainFieldSolver::new(cfg).expect("3D solver 2");
+        // Strictly interior node (1, 1, 1) must have zero exterior boundary convection.
+        let interior = (4 + 1) * 4 + 1;
+        assert_eq!(s1.h_conv_nodal[interior], 0.0);
+        assert!(s1.h_conv_nodal[0] > 0.0);
+
+        let n0 = s1.node_count();
+        let mut i_ext = vec![0.0; n0];
+        i_ext[0] = 6.0;
+        let q_ext = vec![0.5; n0];
+        s1.apply_external_heat_flux(&q_ext);
+        s2.apply_external_heat_flux(&q_ext);
+        let m_single = s1
+            .step_with_accelerator(0.04, Some(&i_ext), None, &ZeroModelAccelerator)
+            .unwrap();
+        let m_multi = s2
+            .step_multirate_with_accelerator(0.04, 4, Some(&i_ext), None, &ZeroModelAccelerator)
+            .unwrap();
+        assert!(m_single.max_warpage_m > 0.0 && m_multi.max_warpage_m > 0.0);
+        // Multirate energy rise must closely match single-step (within backward-Euler O(dt) splitting,
+        // NOT 1/4th of the heat!).
+        let dt_single = m_single.peak_temp_k - s1.config.ambient_temp_k;
+        let dt_multi = m_multi.peak_temp_k - s2.config.ambient_temp_k;
+        assert!(
+            (dt_multi - dt_single).abs() < 0.25 * dt_single.max(1e-6),
+            "multirate heat flux must be conserved across substeps: single={dt_single} multi={dt_multi}"
+        );
+        // Carrier density reacts to elevated temperature.
+        let n_init = intrinsic_carrier_density(s1.config.ambient_temp_k);
+        assert!(
+            s1.carrier_density_m3
+                .iter()
+                .any(|&n| (n - n_init).abs() > 0.0),
+            "REACTION axiom must evolve semiconductor carrier_density_m3"
         );
     }
 }

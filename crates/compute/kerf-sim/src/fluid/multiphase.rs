@@ -419,6 +419,22 @@ impl MultiphaseState {
                 }
                 rz = rz_new;
             }
+            if brick_precond.used_accel {
+                if !x.iter().all(|v| v.is_finite()) {
+                    return (x, f64::NAN, true);
+                }
+                apply_a(&x, &mut ap);
+                let true_sq: f64 = rhs
+                    .iter()
+                    .zip(&ap)
+                    .map(|(&b, &ax)| (b - ax) * (b - ax))
+                    .sum();
+                left = if true_sq.is_finite() {
+                    left.max(true_sq)
+                } else {
+                    f64::NAN
+                };
+            }
             (x, left, brick_precond.used_accel)
         };
         let (mut x, left, mut used_accel) = solve(&mut brick_precond);
@@ -753,7 +769,7 @@ impl super::FluidGrid {
             dims,
             self.cfg.voxel_size,
             dt,
-            0.0,
+            self.cfg.ambient_temp,
             &self.u,
             &self.v,
             &self.w,

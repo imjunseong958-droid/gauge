@@ -191,7 +191,7 @@ pub(super) fn files_named(effects: &[Effect]) -> Result<Files> {
 
 /// `adjusted`, the picture beneath an adjustment layer with its effects done to it, weighed against
 /// that picture on `canvas` by `weight` at each pixel and laid over it with `blend`.
-fn weigh_in(canvas: &mut Image, mut adjusted: Image, weight: &[f32], blend: Blend) {
+pub(super) fn weigh_in(canvas: &mut Image, mut adjusted: Image, weight: &[f32], blend: Blend) {
     if blend == Blend::Normal {
         for ((pixel, adjusted), weight) in canvas
             .px

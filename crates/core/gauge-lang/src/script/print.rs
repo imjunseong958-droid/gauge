@@ -73,7 +73,8 @@ fn context_of(op: &Op) -> Option<&Id> {
         | Op::Extract { sequence, .. }
         | Op::Blade { sequence, .. }
         | Op::AddMarker { sequence, .. }
-        | Op::SetWorld { sequence, .. } => Some(sequence),
+        | Op::SetWorld { sequence, .. }
+        | Op::Output { sequence, .. } => Some(sequence),
         _ => None,
     }
 }
@@ -128,6 +129,7 @@ fn op_line(project: &Project, steps: Option<&Steps<'_>>, catalog: &Catalog, op: 
         Op::SetSequence { sequence, change } => set_sequence_line(project, sequence, change),
         Op::RemoveSequence { sequence } => format!("sequence remove {sequence}"),
         Op::SetWorld { world, .. } => crate::world::print_world_command(world.as_ref()),
+        Op::Output { edit, .. } => crate::world::print_output_command(edit),
         Op::AddTrack {
             sequence,
             id,

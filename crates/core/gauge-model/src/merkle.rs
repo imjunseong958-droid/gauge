@@ -687,6 +687,18 @@ fn hash_effect(h: &mut Hasher, fx: &Effect) {
     hash_params(h, &fx.params);
 }
 
+pub(crate) fn digest_params(params: &Params) -> MerkleHash {
+    let mut h = Hasher::new(b"gauge.merkle.params.v1");
+    hash_params(&mut h, params);
+    h.finish()
+}
+
+pub(crate) fn digest_mask(mask: &Mask) -> MerkleHash {
+    let mut h = Hasher::new(b"gauge.merkle.mask.v1");
+    hash_mask(&mut h, mask);
+    h.finish()
+}
+
 fn hash_mask(h: &mut Hasher, mask: &Mask) {
     h.str(mask.name.as_str());
     h.str(mask.mode.name());

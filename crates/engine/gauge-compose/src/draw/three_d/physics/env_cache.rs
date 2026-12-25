@@ -576,6 +576,59 @@ impl SimEnvTimelineCache {
         })
     }
 
+    /// Resolve a Layer-P `SensorKind::Camera` index by `observer_id`, falling back to camera `0`.
+    pub(in crate::draw) fn camera_index_for(&self, observer_id: &str) -> usize {
+        if observer_id.is_empty() {
+            return 0;
+        }
+        self.spec
+            .cameras
+            .iter()
+            .position(|cam| cam.name == observer_id)
+            .unwrap_or(0)
+    }
+
+    /// Snapshot unified Layer-P geometry soup, volumes, lighting, and the exact [`MetricCam`]
+    /// (`pose`, `prev_pose`, `fov_y_deg`) for a named camera observer `observer_id` at `world_at`.
+    pub(in crate::draw) fn sample_frame_for_observer(
+        &mut self,
+        world_at: Time,
+        observer_id: &str,
+    ) -> Option<(SimEnvFrameSample, MetricCam)> {
+        let cam_idx = self.camera_index_for(observer_id);
+        let tick = self.tick_for(world_at);
+        let prev_pose = if cam_idx > 0 && tick > 0 {
+            self.env_at_tick(tick - 1)
+                .and_then(|env| env.resolved_camera_poses().get(cam_idx).copied())
+        } else {
+            None
+        };
+        let sample = self.sample_frame(world_at)?;
+        let (pose, fov_y_deg) = if cam_idx == 0 {
+            (sample.default_camera_pose, sample.default_fov_y_deg)
+        } else if let Some(env) = self.env_at_tick(tick) {
+            (
+                env.resolved_camera_poses()
+                    .get(cam_idx)
+                    .copied()
+                    .unwrap_or(sample.default_camera_pose),
+                env.active_camera_fov(cam_idx),
+            )
+        } else {
+            (sample.default_camera_pose, sample.default_fov_y_deg)
+        };
+        let cam = MetricCam {
+            pose,
+            prev_pose: prev_pose.unwrap_or(if cam_idx == 0 {
+                sample.default_prev_camera_pose
+            } else {
+                pose
+            }),
+            fov_y_deg,
+        };
+        Some((sample, cam))
+    }
+
     /// Snapshot the 6-buffer [`gauge_sim::WorldArena`] at sequence time `at`.
     pub(in crate::draw) fn arena_at(&mut self, at: Time) -> Option<gauge_sim::WorldArena> {
         self.env_at(at).map(SimEnv::arena_snapshot)

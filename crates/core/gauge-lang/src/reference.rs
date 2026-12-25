@@ -90,6 +90,7 @@ media sync m2 with=m1@1.5s  m2 recorded what m1 did, 1.5s into it
 sequence add <id> rate=<fps> size=WxH [name="…"] [start=<tc>] [color=rec2100-pq|rec2100-hlg] [metres=<m>]  ·  sequence set|remove <id> …
 warp knots={<obs>-><world>[@interp] …}|bullet_time|rewind|compose|remove
 world set|remove  a sequence's 4D world, lines under it as its document `world`; role=shell|plate: env mesh
+output cut|optical_op|audio_op|overlay|toggle|remove  granular Layer-E OutputGraph edits (preserves Layer-P physics)
 ```
 
 `snap=pause|cut|beat|onset [within=<amount>]` (0.5s) on trim, roll, split, blade, insert, overwrite, and
@@ -131,7 +132,7 @@ One operation per line, in order, all or none. Full grammar & docs: `gauge://ref
 - Positions: timecode (`01:00:04:12`), offset (`96f`, `4.5s`), or anchor (`end`, `c3.start`, `c3.end`, `beat1`, `c3@00:12:04:10`) + optional `±delta`.
 - Keyframes: `{0f:0 12f:1:ease}` (`linear|hold|ease-in|ease-out|ease|x1,y1,x2,y2`); expr `(t*90)` with math + `audio/bass/mid/high/onset(A1[,dt])`.
 - 3D/4D: `three_d=true z=0.5 rotate_y=30` under `gen=camera@1` and `gen=light@1`; `parent=c1`; `retime=flow|blend`; macros `let`, `for`, `grid`, `pills`.
-- Commands: `use`, `insert`/`overwrite` (`media=|seq=|gen=|caption=`), `delete`, `ripple-delete`, `lift`, `extract`, `trim`, `roll`, `slip`, `slide`, `split`, `blade`, `move`, `set`, `speed`, `fx <c> add|set|remove|move`, `mask <c> add|set|remove`, `transition add|set|remove`, `marker add|set|remove`, `captions`, `link`/`unlink`, `attach`/`detach`, `track add|set|remove|fx`, `media add|replace|relink|remove|sync`, `sequence add|set|remove`, `warp`, `world set|remove`, `step`.
+- Commands: `use`, `insert`/`overwrite` (`media=|seq=|gen=|caption=`), `delete`, `ripple-delete`, `lift`, `extract`, `trim`, `roll`, `slip`, `slide`, `split`, `blade`, `move`, `set`, `speed`, `fx <c> add|set|remove|move`, `mask <c> add|set|remove`, `transition add|set|remove`, `marker add|set|remove`, `captions`, `link`/`unlink`, `attach`/`detach`, `track add|set|remove|fx`, `media add|replace|relink|remove|sync`, `sequence add|set|remove`, `warp`, `world set|remove`, `output`, `step`.
 "#;
 
 /// Compact Turn-0 language reference for agents: keeps the edit script summary,
@@ -338,7 +339,6 @@ const BRIEF: &[(&str, &[&str])] = &[
     ("audio.foley", &[]),
     ("audio.gate", &[]),
     ("audio.kernel", &[]),
-    ("audio.world_mic", &[]),
     ("camera", &["pan", "tilt", "roll", "fov"]),
     (
         "mesh",

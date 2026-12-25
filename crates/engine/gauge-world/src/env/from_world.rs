@@ -1001,6 +1001,9 @@ impl EnvSpec {
                 }
             }
             for ms in &phys.media_sources {
+                if !ms.enabled {
+                    continue;
+                }
                 if ms.kind == gauge_model::world::MediaSourceKind::AcousticTransducer {
                     spec.record_foley = true;
                     spec.acoustic_emitters.push(EnvAcousticEmitterSpec {
@@ -3538,6 +3541,7 @@ mod tests {
                 start_flicks: 0,
                 rate_scale: 1.0,
                 gain_db: 0.0,
+                ..MediaSourceDecl::default()
             })
             .annotate(ControlAnnotation {
                 id: "fade".into(),

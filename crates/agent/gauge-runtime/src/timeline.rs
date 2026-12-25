@@ -94,6 +94,7 @@ pub fn timeline_view_for_with_catalog(
     view.height = Some(sequence.height);
     view.start = Some(sequence.start.seconds());
     view.duration = sequence.duration().seconds();
+    view.world = sequence.world.as_ref().map(world_view);
     view.tracks = sequence
         .tracks
         .iter()
@@ -113,6 +114,78 @@ pub fn timeline_view_for_with_catalog(
         })
         .collect();
     view
+}
+
+fn world_view(world: &gauge_model::World) -> crate::ViewWorld {
+    use gauge_model::time::FLICKS_PER_SECOND;
+    let to_sec = |f: i64| f as f64 / FLICKS_PER_SECOND as f64;
+    let op_view = |op: &gauge_model::OutputKernelOp| crate::ViewOutputKernelOp {
+        id: op.id.clone(),
+        kind: op.kind.clone(),
+        op: op.op.clone(),
+        code: op.code.clone(),
+        asset_path: op.asset_path.clone(),
+        params: op.params.clone(),
+        mix: op.mix,
+        opacity: op.opacity,
+        blend: op.blend.clone(),
+        enabled: op.enabled,
+    };
+    let output = world.output.as_deref().map(|out| crate::ViewOutputGraph {
+        cuts: out
+            .cuts
+            .iter()
+            .map(|c| crate::ViewObserverCut {
+                id: c.id.clone(),
+                observer_id: c.observer_id.clone(),
+                layer: c.layer,
+                out_start: to_sec(c.out_start_flicks),
+                duration: to_sec(c.duration_flicks),
+                world_start: to_sec(c.world_start_flicks),
+                time_scale: c.time_scale,
+                audio_observer_id: c.audio_observer_id.clone(),
+                audio_offset: to_sec(c.audio_offset_flicks),
+                transition: c.transition.clone(),
+                transition_duration: to_sec(c.transition_flicks),
+                blend: c.blend.clone(),
+                opacity: c.opacity,
+            })
+            .collect(),
+        optical_ops: out.optical_ops.iter().map(op_view).collect(),
+        audio_ops: out.audio_ops.iter().map(op_view).collect(),
+        overlays: out
+            .overlays
+            .iter()
+            .map(|ov| crate::ViewOutputOverlay {
+                id: ov.id.clone(),
+                kind: ov.kind.id().to_owned(),
+                stage: ov.stage.id().to_owned(),
+                z_order: ov.z_order,
+                start: to_sec(ov.start_flicks),
+                duration: to_sec(ov.duration_flicks),
+                text: ov.text.clone(),
+                asset_path: ov.asset_path.clone(),
+                rect_norm: ov.rect_norm,
+                opacity: ov.opacity,
+                blend: ov.blend.clone(),
+                enabled: ov.enabled,
+            })
+            .collect(),
+        annotations: out.annotations.len(),
+    });
+    let phys = world.physics.as_deref();
+    crate::ViewWorld {
+        frame: world.frame.id().to_owned(),
+        seconds: world.seconds,
+        domains: phys.map_or(0, |p| p.domains.len()),
+        sensors: phys.map_or_else(Vec::new, |p| {
+            p.sensors.iter().map(|s| s.id.clone()).collect()
+        }),
+        lights: phys.map_or(0, |p| p.lights.len()),
+        media_sources: phys.map_or(0, |p| p.media_sources.len()),
+        annotations: phys.map_or(0, |p| p.annotations.len()),
+        output,
+    }
 }
 
 fn source_view(media: &Media) -> ViewSource {

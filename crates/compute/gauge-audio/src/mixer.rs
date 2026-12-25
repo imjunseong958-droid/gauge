@@ -112,11 +112,15 @@ fn level(frames: &mut [f32], at: i64, origin: Time, gain: &Param, pan_param: &Pa
     }
 }
 
-/// A sequence's streaming audio mixer: latency-compensated tracks summed directly into stereo.
+/// A sequence's streaming audio mixer: latency-compensated tracks summed into stereo and
+/// processed through the Layer-E `OutputGraph::audio_ops` master finishing chain with full PDC.
 struct SeqNode {
     plan: Arc<SeqPlan>,
     cursor: i64,
+    sum_cursor: i64,
     tracks: Vec<TrackNode>,
+    master_chain: Chain,
+    master_primed: bool,
     scratch: Vec<f32>,
 }
 
@@ -125,10 +129,14 @@ impl SeqNode {
         let tracks = (0..plan.tracks.len())
             .map(|idx| TrackNode::new(plan.clone(), idx, library.clone(), at, held.clone()))
             .collect();
+        let master_chain = Chain::new(&plan.master_effects, Time::ZERO);
         Self {
             plan,
             cursor: at,
+            sum_cursor: at,
             tracks,
+            master_chain,
+            master_primed: false,
             scratch: Vec::new(),
         }
     }
@@ -139,9 +147,10 @@ impl SeqNode {
             .map(|tr| tr.chain.latency())
             .max()
             .unwrap_or(0)
+            + self.master_chain.latency()
     }
 
-    fn pull(&mut self, out: &mut [f32]) {
+    fn pull_tracks(&mut self, out: &mut [f32]) {
         out.fill(0.0);
         let n_samples = out.len();
         let frames = (n_samples / CHANNELS) as i64;
@@ -152,7 +161,7 @@ impl SeqNode {
             let tp = &self.plan.tracks[t_idx];
             level(
                 &mut self.scratch,
-                self.cursor,
+                self.sum_cursor,
                 Time::ZERO,
                 &tp.gain,
                 &tp.pan,
@@ -161,8 +170,24 @@ impl SeqNode {
                 *dst += src;
             }
         }
+        self.sum_cursor += frames;
+    }
 
-        self.cursor += frames;
+    fn pull(&mut self, out: &mut [f32]) {
+        let latency = self.master_chain.latency() as i64;
+        if !self.master_primed {
+            self.master_primed = true;
+            if latency > 0 {
+                let mut ahead = vec![0.0; latency as usize * CHANNELS];
+                self.pull_tracks(&mut ahead);
+                self.master_chain.run(&mut ahead, self.cursor);
+            }
+        }
+        self.pull_tracks(out);
+        if !self.master_chain.is_empty() {
+            self.master_chain.run(out, self.cursor + latency);
+        }
+        self.cursor += (out.len() / CHANNELS) as i64;
     }
 }
 
@@ -260,7 +285,7 @@ enum Play {
     Stretched(Stretch),
 }
 
-/// A clip, heard from where it opened.
+/// A clip or Layer-P media source, heard from where it opened.
 struct VoiceNode {
     plan: Arc<SeqPlan>,
     at: (usize, usize),
@@ -268,6 +293,7 @@ struct VoiceNode {
     play: Play,
     /// Where its grains and its input are counted from.
     anchor: i64,
+    spatial: Option<crate::spatial::SpatialTransducerProcessor>,
     chain: Chain,
     /// The sample its next output frame plays at, and where it stops being heard.
     cursor: i64,
@@ -478,6 +504,10 @@ impl VoiceNode {
             SourcePlan::Atomic(spec) => Box::new(AtomicReader::new(spec)),
             SourcePlan::WorldPcm(pcm) => Box::new(WorldPcmReader { pcm: pcm.clone() }),
         };
+        let spatial = voice
+            .spatial
+            .clone()
+            .map(crate::spatial::SpatialTransducerProcessor::new);
         let chain = Chain::new(&voice.effects, voice.start);
         let hi = voice.hi;
         Self {
@@ -487,6 +517,7 @@ impl VoiceNode {
             at,
             play,
             anchor,
+            spatial,
             chain,
             cursor: open,
             hi,
@@ -538,7 +569,11 @@ impl VoiceNode {
             self.primed = true;
             if latency > 0 {
                 let mut ahead = vec![0.0; latency as usize * CHANNELS];
+                let r0 = self.reading;
                 self.source(&mut ahead);
+                if let Some(spatial) = &mut self.spatial {
+                    spatial.process_interleaved(&mut ahead, r0);
+                }
                 self.chain.run(&mut ahead, self.cursor);
             }
         }
@@ -548,6 +583,9 @@ impl VoiceNode {
         sound.resize(frames as usize * CHANNELS, 0.0);
         let reading = self.reading;
         self.source(&mut sound);
+        if let Some(spatial) = &mut self.spatial {
+            spatial.process_interleaved(&mut sound, reading);
+        }
         if !self.chain.is_empty() {
             self.chain.run(&mut sound, reading);
         }
@@ -934,6 +972,164 @@ mod tests {
             &chunked,
             &offline,
             "Mixer chunked pull audio.atomic vs offline",
+        );
+    }
+
+    #[test]
+    fn trackless_world_output_graph_audio_bed_transducer_and_master_ops_work() {
+        use gauge_geom::acoustics::{solve_acoustic_transfer, AcousticScene};
+        use gauge_geom::bvh::TriangleBvh;
+        use gauge_model::world::physics::Se3;
+        use gauge_model::world::{MediaSourceDecl, MediaSourceKind, SensorDecl, SensorKind};
+        use gauge_model::{Catalog, Id, OutputKernelOp, Sequence, World};
+        use std::collections::BTreeMap;
+
+        // Synthesize a 0.25s 440 Hz stereo sine stem in memory.
+        struct ToneLibrary;
+        struct ToneReader;
+        impl Reader for ToneReader {
+            fn read(&mut self, first: i64, out: &mut [f32]) {
+                for (i, pair) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let t = (first + i as i64) as f64 / f64::from(RATE);
+                    let v = (std::f64::consts::TAU * 440.0 * t).sin() as f32 * 0.5;
+                    pair[0] = v;
+                    pair[1] = v;
+                }
+            }
+        }
+        impl Library for ToneLibrary {
+            fn open(&self, path: &str) -> Option<Box<dyn Reader>> {
+                (!path.is_empty()).then(|| Box::new(ToneReader) as Box<dyn Reader>)
+            }
+        }
+
+        let build_project = |kind: MediaSourceKind, with_master_kernel: bool| {
+            let mut w = World::metric_y_up();
+            w.seconds = Some(0.25);
+            w.physics_mut().sensors.push(SensorDecl {
+                id: "mic0".into(),
+                kind: SensorKind::AcousticMic,
+                pose: Se3::from_translation([0.0, 0.0, 2.0]),
+                mount_domain: None,
+                width: None,
+                height: None,
+                fov_y_deg: None,
+            });
+            w.add_media_source(MediaSourceDecl {
+                id: "stem0".into(),
+                kind,
+                media_path: "virtual/tone.wav".into(),
+                pose: Se3::from_translation([0.0, 0.0, -2.0]),
+                duration_flicks: Some(gauge_model::time::FLICKS_PER_SECOND / 4),
+                ..Default::default()
+            });
+            if with_master_kernel {
+                w.add_audio_op(OutputKernelOp {
+                    id: "k_half".into(),
+                    kind: "audio.kernel".into(),
+                    code: Some("vec2(left * 0.5, right * 0.5)".into()),
+                    enabled: true,
+                    ..Default::default()
+                })
+                .add_audio_op(OutputKernelOp {
+                    id: "lim0".into(),
+                    kind: "audio.limiter".into(),
+                    params: BTreeMap::from([("limit_db".into(), -6.0)]),
+                    enabled: true,
+                    ..Default::default()
+                });
+            }
+            let seq = Sequence {
+                id: Id::new("main").unwrap(),
+                name: "Main".into(),
+                rate: gauge_model::Rate::FPS_24,
+                drop_frame: false,
+                width: 640,
+                height: 360,
+                sample_rate: RATE,
+                color: gauge_model::ColorSpace::Rec709,
+                start: Time::ZERO,
+                metres: None,
+                tracks: Vec::new(), // ZERO DAW tracks!
+                markers: Vec::new(),
+                world: Some(w),
+                warp: None,
+            };
+            let mut p = gauge_model::Project::new("TracklessAudio");
+            p.sequences.push(seq);
+            p
+        };
+
+        let lib: Arc<dyn Library> = Arc::new(ToneLibrary);
+        let frames = 12_000usize;
+
+        // 1. Trackless AudioBed + Layer-E master audio.kernel (0.5x) + audio.limiter (PDC).
+        let dry_proj = build_project(MediaSourceKind::AudioBed, false);
+        let fx_proj = build_project(MediaSourceKind::AudioBed, true);
+        let dry_prog = Program::new(&dry_proj, Catalog::builtin(), Some("main")).unwrap();
+        let fx_prog = Program::new(&fx_proj, Catalog::builtin(), Some("main")).unwrap();
+        let dry_pcm = dry_prog.render(lib.clone(), 0, frames);
+        let fx_pcm = fx_prog.render(lib.clone(), 0, frames);
+        assert!(rms(&dry_pcm) > 0.25, "AudioBed must be audible");
+        assert!(
+            rms(&fx_pcm) < rms(&dry_pcm) * 0.65 && rms(&fx_pcm) > 0.05,
+            "Layer-E OutputGraph::audio_ops must process trackless audio: dry={} fx={}",
+            rms(&dry_pcm),
+            rms(&fx_pcm)
+        );
+
+        // 2. Layer-P AcousticTransducer behind a 3D BVH wall attenuates cleanly + stays chunk-size invariant.
+        let p_wall = vec![
+            [-4.0, -4.0, 0.0],
+            [4.0, -4.0, 0.0],
+            [4.0, 4.0, 0.0],
+            [-4.0, 4.0, 0.0],
+        ];
+        let tris = vec![[0, 1, 2], [0, 2, 3]];
+        let normals = vec![[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]];
+        let bvh = Arc::new(TriangleBvh::build(&p_wall, &tris));
+        let bvh_normals = Arc::new(normals);
+        let walled_provider: Arc<crate::spatial::AcousticTransferProvider> =
+            Arc::new(move |_seq, _em, _t, emitter, listener| {
+                let scene = AcousticScene::new(&bvh, &bvh_normals);
+                solve_acoustic_transfer(&scene, emitter, listener)
+            });
+
+        let trans_proj = build_project(MediaSourceKind::AcousticTransducer, true);
+        let open_prog = Program::new(&trans_proj, Catalog::builtin(), Some("main")).unwrap();
+        let walled_prog = Program::new_in_dir_with_providers(
+            &trans_proj,
+            Catalog::builtin(),
+            Some("main"),
+            None,
+            None,
+            Some(walled_provider),
+        )
+        .unwrap();
+        let open_pcm = open_prog.render(lib.clone(), 0, frames);
+        let walled_pcm = walled_prog.render(lib.clone(), 0, frames);
+        assert!(
+            rms(&walled_pcm) < rms(&open_pcm) * 0.6,
+            "Layer-P AcousticTransducer behind BVH wall must attenuate: open={} walled={}",
+            rms(&open_pcm),
+            rms(&walled_pcm)
+        );
+
+        // Chunk-size invariance across arbitrary block splits with PDC master chain + BVH spatializer.
+        let mut mixer = Mixer::new(&walled_prog, lib, 0);
+        assert!(mixer.pdc_latency_samples() > 0, "limiter must report PDC");
+        let mut chunked = vec![0.0f32; frames * CHANNELS];
+        let mut pos = 0usize;
+        for &sz in &[13usize, 79, 257, 1024, 3000, 7627] {
+            let take = sz.min(frames - pos);
+            mixer.pull(&mut chunked[pos * CHANNELS..(pos + take) * CHANNELS]);
+            pos += take;
+        }
+        assert_eq!(pos, frames);
+        assert_bit_exact(
+            &walled_pcm,
+            &chunked,
+            "Trackless World + AcousticTransducer + master OutputGraph PDC chunk-size invariance",
         );
     }
 }

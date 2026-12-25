@@ -1695,6 +1695,7 @@ pub fn validate_kernels(project: &gauge_model::Project) -> Vec<KernelCompileErro
                 }
             }
         }
+        transition::validate_output_kernels(sequence, &mut errors);
     }
     errors
 }

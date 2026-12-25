@@ -466,30 +466,9 @@ impl Validator<'_> {
     }
 
     /// Validate audio effect invariants across clips and tracks:
-    /// - `audio.world_mic` `emitter` (when non-empty) must name a clip in `sequence`.
     /// - `audio.kernel` `code` (when static text) must be non-empty.
     fn audio_effects(&mut self, sequence: &Sequence) {
-        let clip_ids: HashSet<&str> = sequence
-            .tracks
-            .iter()
-            .flat_map(|t| t.clips.iter().map(|c| c.id.as_str()))
-            .collect();
         let check_effect = |this: &mut Self, owner: &Id, effect: &crate::Effect| {
-            if effect.fx == "audio.world_mic"
-                && let Some(Param::Static(Value::Text(emitter))) = effect.params.get("emitter")
-            {
-                let trimmed = emitter.trim();
-                if !trimmed.is_empty() && !clip_ids.contains(trimmed) {
-                    this.error(
-                        "audio.emitter_unknown",
-                        owner,
-                        format!(
-                            "`{owner}` audio.world_mic: `emitter` names `{trimmed}`, which is not a clip of sequence `{}`",
-                            sequence.id
-                        ),
-                    );
-                }
-            }
             if effect.fx == "audio.kernel"
                 && let Some(Param::Static(Value::Text(code))) = effect.params.get("code")
                 && code.trim().is_empty()

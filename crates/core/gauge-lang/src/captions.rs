@@ -331,6 +331,38 @@ fn cues(sequence: &Sequence, track: Option<&Id>) -> Vec<Cue> {
             ));
         }
     }
+    if track.is_none()
+        && let Some(output) = sequence
+            .world
+            .as_ref()
+            .and_then(|world| world.output.as_deref())
+    {
+        let base_idx = sequence.tracks.len();
+        for (i, ov) in output.overlays.iter().enumerate() {
+            if !ov.enabled || ov.kind != gauge_model::OverlayKind::Subtitle {
+                continue;
+            }
+            let Some(text) = ov.text.as_deref() else {
+                continue;
+            };
+            let lines: Vec<String> = text
+                .lines()
+                .map(|line| line.trim().to_owned())
+                .filter(|line| !line.is_empty())
+                .collect();
+            if lines.is_empty() {
+                continue;
+            }
+            cues.push((
+                base_idx + i,
+                Cue {
+                    start: Time::from_flicks(ov.start_flicks),
+                    end: Time::from_flicks(ov.end_flicks()),
+                    lines,
+                },
+            ));
+        }
+    }
     cues.sort_by_key(|(index, cue)| (cue.start, *index));
     cues.into_iter().map(|(_, cue)| cue).collect()
 }

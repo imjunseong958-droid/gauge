@@ -940,6 +940,9 @@ impl Drawing {
         angle: Option<&gauge_model::Id>,
     ) -> bool {
         let plan = &self.sequences[index];
+        if plan.output.is_some() {
+            return false;
+        }
         let (w, h) = output_size(plan.width, plan.height, scale);
         if !gpu.fits(w, h) || !self.gpu_can_draw_depth(gpu, plan, at, scale, angle) {
             return false;

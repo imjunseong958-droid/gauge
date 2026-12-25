@@ -493,7 +493,11 @@ impl Planned {
                 res.ok().map(|(p, _)| p)
             };
             for sound in &mut plan.sounds {
-                sound.stem = seq_heard.as_ref().and_then(|p| p.track(sound.id.as_str()));
+                sound.stem = if sound.id == "__world_mix" {
+                    seq_heard.clone()
+                } else {
+                    seq_heard.as_ref().and_then(|p| p.track(sound.id.as_str()))
+                };
             }
             audio_signals::bind_sequence_audio(plan, sounds);
         }

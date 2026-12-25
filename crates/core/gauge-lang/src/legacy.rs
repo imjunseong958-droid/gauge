@@ -530,17 +530,32 @@ fn physics_json(phys: &PhysicsSystem) -> Json {
         .media_sources
         .iter()
         .map(|ms| {
-            json!({
-                "id": ms.id,
-                "kind": ms.kind.id(),
-                "media_path": ms.media_path,
-                "pos": ms.pose.trans,
-                "q_wxyz": [ms.pose.rot.w, ms.pose.rot.x, ms.pose.rot.y, ms.pose.rot.z],
-                "size_m": ms.size_m,
-                "start_flicks": ms.start_flicks,
-                "rate_scale": ms.rate_scale,
-                "gain_db": ms.gain_db,
-            })
+            let mut m = Map::new();
+            m.insert("id".into(), ms.id.as_str().into());
+            m.insert("kind".into(), ms.kind.id().into());
+            m.insert("media_path".into(), ms.media_path.as_str().into());
+            m.insert("pos".into(), json!(ms.pose.trans));
+            m.insert(
+                "q_wxyz".into(),
+                json!([ms.pose.rot.w, ms.pose.rot.x, ms.pose.rot.y, ms.pose.rot.z]),
+            );
+            m.insert("size_m".into(), json!(ms.size_m));
+            m.insert("start_flicks".into(), ms.start_flicks.into());
+            if ms.source_in_flicks != 0 {
+                m.insert("source_in_flicks".into(), ms.source_in_flicks.into());
+            }
+            if let Some(dur) = ms.duration_flicks {
+                m.insert("duration_flicks".into(), dur.into());
+            }
+            m.insert("rate_scale".into(), ms.rate_scale.into());
+            m.insert("gain_db".into(), ms.gain_db.into());
+            if ms.loop_media {
+                m.insert("loop_media".into(), true.into());
+            }
+            if !ms.enabled {
+                m.insert("enabled".into(), false.into());
+            }
+            Json::Object(m)
         })
         .collect();
     if !media_sources.is_empty() {
@@ -582,31 +597,35 @@ fn physics_json(phys: &PhysicsSystem) -> Json {
 }
 
 fn output_json(output: &gauge_model::OutputGraph) -> Json {
-    let cuts: Vec<Json> = output
-        .cuts
-        .iter()
-        .map(|c| {
-            let mut m = Map::new();
-            m.insert("id".into(), c.id.as_str().into());
-            m.insert("observer_id".into(), c.observer_id.as_str().into());
-            m.insert("out_start_flicks".into(), c.out_start_flicks.into());
-            m.insert("duration_flicks".into(), c.duration_flicks.into());
-            m.insert("world_start_flicks".into(), c.world_start_flicks.into());
-            m.insert("time_scale".into(), c.time_scale.into());
-            if let Some(tr) = &c.transition {
-                m.insert("transition".into(), tr.as_str().into());
-            }
-            if c.transition_flicks != 0 {
-                m.insert("transition_flicks".into(), c.transition_flicks.into());
-            }
-            Json::Object(m)
-        })
-        .collect();
     let op_json = |op: &gauge_model::OutputKernelOp| -> Json {
         let mut m = Map::new();
         m.insert("id".into(), op.id.as_str().into());
         m.insert("kind".into(), op.kind.as_str().into());
+        if let Some(sub) = &op.op {
+            m.insert("op".into(), sub.as_str().into());
+        }
+        if let Some(code) = &op.code {
+            m.insert("code".into(), code.as_str().into());
+        }
+        if let Some(aux) = &op.aux {
+            m.insert("aux".into(), aux.as_str().into());
+        }
         m.insert("enabled".into(), op.enabled.into());
+        if (op.opacity - 1.0).abs() > 0.0 {
+            m.insert("opacity".into(), op.opacity.into());
+        }
+        if (op.mix - 1.0).abs() > 0.0 {
+            m.insert("mix".into(), op.mix.into());
+        }
+        if let Some(blend) = &op.blend {
+            m.insert("blend".into(), blend.as_str().into());
+        }
+        if let Some(start) = op.start_flicks {
+            m.insert("start_flicks".into(), start.into());
+        }
+        if let Some(dur) = op.duration_flicks {
+            m.insert("duration_flicks".into(), dur.into());
+        }
         if let Some(a) = &op.asset_path {
             m.insert("asset_path".into(), a.as_str().into());
         }
@@ -615,6 +634,62 @@ fn output_json(output: &gauge_model::OutputGraph) -> Json {
         }
         Json::Object(m)
     };
+    let cuts: Vec<Json> = output
+        .cuts
+        .iter()
+        .map(|c| {
+            let mut m = Map::new();
+            m.insert("id".into(), c.id.as_str().into());
+            m.insert("observer_id".into(), c.observer_id.as_str().into());
+            if c.layer != 0 {
+                m.insert("layer".into(), c.layer.into());
+            }
+            m.insert("out_start_flicks".into(), c.out_start_flicks.into());
+            m.insert("duration_flicks".into(), c.duration_flicks.into());
+            m.insert("world_start_flicks".into(), c.world_start_flicks.into());
+            m.insert("time_scale".into(), c.time_scale.into());
+            if let Some(aobs) = &c.audio_observer_id {
+                m.insert("audio_observer_id".into(), aobs.as_str().into());
+            }
+            if c.audio_offset_flicks != 0 {
+                m.insert("audio_offset_flicks".into(), c.audio_offset_flicks.into());
+            }
+            if let Some(tr) = &c.transition {
+                m.insert("transition".into(), tr.as_str().into());
+            }
+            if c.transition_flicks != 0 {
+                m.insert("transition_flicks".into(), c.transition_flicks.into());
+            }
+            if let Some(code) = &c.transition_code {
+                m.insert("transition_code".into(), code.as_str().into());
+            }
+            if let Some(cf) = &c.audio_crossfade {
+                m.insert("audio_crossfade".into(), cf.as_str().into());
+            }
+            if !c.optical_ops.is_empty() {
+                m.insert(
+                    "optical_ops".into(),
+                    Json::Array(c.optical_ops.iter().map(op_json).collect()),
+                );
+            }
+            if !c.audio_ops.is_empty() {
+                m.insert(
+                    "audio_ops".into(),
+                    Json::Array(c.audio_ops.iter().map(op_json).collect()),
+                );
+            }
+            if c.rect_norm != [0.0, 0.0, 1.0, 1.0] {
+                m.insert("rect_norm".into(), json!(c.rect_norm));
+            }
+            if let Some(blend) = &c.blend {
+                m.insert("blend".into(), blend.as_str().into());
+            }
+            if (c.opacity - 1.0).abs() > 0.0 {
+                m.insert("opacity".into(), c.opacity.into());
+            }
+            Json::Object(m)
+        })
+        .collect();
     let optical_ops: Vec<Json> = output.optical_ops.iter().map(op_json).collect();
     let audio_ops: Vec<Json> = output.audio_ops.iter().map(op_json).collect();
     let overlays: Vec<Json> = output
@@ -624,10 +699,20 @@ fn output_json(output: &gauge_model::OutputGraph) -> Json {
             let mut m = Map::new();
             m.insert("id".into(), ov.id.as_str().into());
             m.insert("kind".into(), ov.kind.id().into());
+            m.insert("stage".into(), ov.stage.id().into());
+            if ov.z_order != 0 {
+                m.insert("z_order".into(), ov.z_order.into());
+            }
             m.insert("start_flicks".into(), ov.start_flicks.into());
             m.insert("duration_flicks".into(), ov.duration_flicks.into());
             m.insert("rect_norm".into(), json!(ov.rect_norm));
             m.insert("opacity".into(), ov.opacity.into());
+            if let Some(blend) = &ov.blend {
+                m.insert("blend".into(), blend.as_str().into());
+            }
+            if !ov.enabled {
+                m.insert("enabled".into(), false.into());
+            }
             if let Some(t) = &ov.text {
                 m.insert("text".into(), t.as_str().into());
             }
@@ -636,6 +721,12 @@ fn output_json(output: &gauge_model::OutputGraph) -> Json {
             }
             if !ov.style.is_empty() {
                 m.insert("style".into(), json!(ov.style));
+            }
+            if !ov.effects.is_empty() {
+                m.insert(
+                    "effects".into(),
+                    Json::Array(ov.effects.iter().map(op_json).collect()),
+                );
             }
             Json::Object(m)
         })

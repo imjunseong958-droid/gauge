@@ -171,19 +171,21 @@ fn merge_world(
             &theirs.clock_strata,
             clashes,
         ),
-        physics: pick(
-            "physics",
-            &base.physics,
-            &ours.physics,
-            &theirs.physics,
+        physics: merge_physics_opt(
+            base.physics.as_deref(),
+            ours.physics.as_deref(),
+            theirs.physics.as_deref(),
+            sequence,
             clashes,
+            conflicts,
         ),
-        output: pick(
-            "output",
-            &base.output,
-            &ours.output,
-            &theirs.output,
+        output: merge_output_opt(
+            base.output.as_deref(),
+            ours.output.as_deref(),
+            theirs.output.as_deref(),
+            sequence,
             clashes,
+            conflicts,
         ),
         fps: pick("fps", &base.fps, &ours.fps, &theirs.fps, clashes),
         seconds: pick(
@@ -258,4 +260,180 @@ fn merge_entity(
         has: pick("has", &base.has, &ours.has, &theirs.has, clashes),
         said: pick("said", &base.said, &ours.said, &theirs.said, clashes),
     }
+}
+
+fn merge_by_id<T: Clone + PartialEq>(
+    [base, ours, theirs]: [&[T]; 3],
+    id_of: impl Fn(&T) -> &str,
+    label: &str,
+    sequence: &Id,
+    conflicts: &mut Vec<Conflict>,
+) -> Vec<T> {
+    let keyed = |list: &[T]| -> Vec<(String, T)> {
+        list.iter()
+            .map(|item| (id_of(item).to_owned(), item.clone()))
+            .collect()
+    };
+    merge_list(
+        [&keyed(base), &keyed(ours), &keyed(theirs)],
+        super::three_way::whole,
+        |id, _| format!("{sequence} world {label} {id}"),
+        conflicts,
+    )
+    .into_iter()
+    .map(|(_, item)| item)
+    .collect()
+}
+
+fn merge_physics_opt(
+    base: Option<&gauge_model::world::PhysicsSystem>,
+    ours: Option<&gauge_model::world::PhysicsSystem>,
+    theirs: Option<&gauge_model::world::PhysicsSystem>,
+    sequence: &Id,
+    clashes: &mut Vec<String>,
+    conflicts: &mut Vec<Conflict>,
+) -> Option<Box<gauge_model::world::PhysicsSystem>> {
+    if ours == base {
+        return theirs.cloned().map(Box::new);
+    }
+    if theirs == base || theirs == ours {
+        return ours.cloned().map(Box::new);
+    }
+    let (Some(o), Some(t)) = (ours, theirs) else {
+        clashes.push("physics".to_owned());
+        return ours.cloned().map(Box::new);
+    };
+    let default_base = gauge_model::world::PhysicsSystem::default();
+    let b = base.unwrap_or(&default_base);
+    Some(Box::new(gauge_model::world::PhysicsSystem {
+        gravity: pick(
+            "physics.gravity",
+            &b.gravity,
+            &o.gravity,
+            &t.gravity,
+            clashes,
+        ),
+        ground_y: pick(
+            "physics.ground_y",
+            &b.ground_y,
+            &o.ground_y,
+            &t.ground_y,
+            clashes,
+        ),
+        substeps: pick(
+            "physics.substeps",
+            &b.substeps,
+            &o.substeps,
+            &t.substeps,
+            clashes,
+        ),
+        domains: merge_by_id(
+            [&b.domains, &o.domains, &t.domains],
+            gauge_model::world::PhysicsDomainSpec::id,
+            "physics domain",
+            sequence,
+            conflicts,
+        ),
+        ports: merge_by_id(
+            [&b.ports, &o.ports, &t.ports],
+            |p| p.id.as_str(),
+            "physics port",
+            sequence,
+            conflicts,
+        ),
+        sensors: merge_by_id(
+            [&b.sensors, &o.sensors, &t.sensors],
+            |s| s.id.as_str(),
+            "physics sensor",
+            sequence,
+            conflicts,
+        ),
+        emitters: merge_by_id(
+            [&b.emitters, &o.emitters, &t.emitters],
+            |e| e.id.as_str(),
+            "physics emitter",
+            sequence,
+            conflicts,
+        ),
+        lights: merge_by_id(
+            [&b.lights, &o.lights, &t.lights],
+            |l| l.id.as_str(),
+            "physics light",
+            sequence,
+            conflicts,
+        ),
+        media_sources: merge_by_id(
+            [&b.media_sources, &o.media_sources, &t.media_sources],
+            |ms| ms.id.as_str(),
+            "physics media_source",
+            sequence,
+            conflicts,
+        ),
+        annotations: merge_by_id(
+            [&b.annotations, &o.annotations, &t.annotations],
+            |a| a.id.as_str(),
+            "physics annotation",
+            sequence,
+            conflicts,
+        ),
+    }))
+}
+
+fn merge_output_opt(
+    base: Option<&gauge_model::OutputGraph>,
+    ours: Option<&gauge_model::OutputGraph>,
+    theirs: Option<&gauge_model::OutputGraph>,
+    sequence: &Id,
+    clashes: &mut Vec<String>,
+    conflicts: &mut Vec<Conflict>,
+) -> Option<Box<gauge_model::OutputGraph>> {
+    if ours == base {
+        return theirs.cloned().map(Box::new);
+    }
+    if theirs == base || theirs == ours {
+        return ours.cloned().map(Box::new);
+    }
+    let (Some(o), Some(t)) = (ours, theirs) else {
+        clashes.push("output".to_owned());
+        return ours.cloned().map(Box::new);
+    };
+    let default_base = gauge_model::OutputGraph::default();
+    let b = base.unwrap_or(&default_base);
+    Some(Box::new(gauge_model::OutputGraph {
+        cuts: merge_by_id(
+            [&b.cuts, &o.cuts, &t.cuts],
+            |c| c.id.as_str(),
+            "output cut",
+            sequence,
+            conflicts,
+        ),
+        optical_ops: merge_by_id(
+            [&b.optical_ops, &o.optical_ops, &t.optical_ops],
+            |op| op.id.as_str(),
+            "output optical_op",
+            sequence,
+            conflicts,
+        ),
+        audio_ops: merge_by_id(
+            [&b.audio_ops, &o.audio_ops, &t.audio_ops],
+            |op| op.id.as_str(),
+            "output audio_op",
+            sequence,
+            conflicts,
+        ),
+        overlays: merge_by_id(
+            [&b.overlays, &o.overlays, &t.overlays],
+            |ov| ov.id.as_str(),
+            "output overlay",
+            sequence,
+            conflicts,
+        ),
+        annotations: merge_by_id(
+            [&b.annotations, &o.annotations, &t.annotations],
+            |a| a.id.as_str(),
+            "output annotation",
+            sequence,
+            conflicts,
+        ),
+    }))
 }

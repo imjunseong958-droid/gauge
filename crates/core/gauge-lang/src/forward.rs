@@ -345,7 +345,8 @@ impl Place<'_> {
             | Op::AddTrack { .. }
             | Op::SetTrack { .. }
             | Op::RemoveTrack { .. }
-            | Op::SetTrackRole { .. } => op.clone(),
+            | Op::SetTrackRole { .. }
+            | Op::Output { .. } => op.clone(),
             Op::SetWorld { sequence, world } => Op::SetWorld {
                 sequence: sequence.clone(),
                 world: world.as_ref().map(|world| self.world(sequence, world)),

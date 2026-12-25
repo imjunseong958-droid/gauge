@@ -1285,25 +1285,7 @@ fn phase4_merge_repairs_audio_exprs_buses_sync_and_world_mic_emitters() {
         merged.text
     );
 
-    // 2. Ours removes clip `c2` while theirs attaches `audio.world_mic emitter="c2"` on A1:
-    //    merge restores `c2` (referenced by world_mic) so validation stays clean!
-    let ours_del_c2 = edit(BASE, &[(C2, "")]);
-    let theirs_mic = edit(
-        BASE,
-        &[(
-            "  track A1 audio\n",
-            "  track A1 audio\n    fx audio.world_mic@1 emitter=\"c2\"\n",
-        )],
-    );
-    let merged_mic = merge(BASE, &ours_del_c2, &theirs_mic);
-    assert!(merged_mic.text.contains("clip c2 "), "{}", merged_mic.text);
-    assert!(
-        merged_mic.text.contains("emitter=\"c2\""),
-        "{}",
-        merged_mic.text
-    );
-
-    // 4. Ours removes media `m2` (and c2 using it) while theirs adds `sync=m2@1s` on `m1`:
+    // 2. Ours removes media `m2` (and c2 using it) while theirs adds `sync=m2@1s` on `m1`:
     //    merge restores `m2` so `media.sync` stays valid.
     let base_sync = edit(BASE, &[(C2, "")]);
     let ours_del_m2 = edit(
@@ -1331,4 +1313,50 @@ fn phase4_merge_repairs_audio_exprs_buses_sync_and_world_mic_emitters() {
         "{}",
         merged_sync.text
     );
+}
+
+#[test]
+fn merges_world_physics_and_output_graph_by_id_without_conflicts() {
+    let base = "\
+gauge 1
+project name=\"WorldMerge\"
+sequence s1 rate=24 size=1920x1080
+  world seconds=4
+    physics gravity=0,-9.81,0 substeps=4
+      sensor cam_main kind=camera pos=0,1.5,4 q=1,0,0,0
+    output
+      cut c0 observer=cam_main out=0 dur=705600000 world=0
+";
+    let ours = "\
+gauge 1
+project name=\"WorldMerge\"
+sequence s1 rate=24 size=1920x1080
+  world seconds=4
+    physics gravity=0,-9.81,0 substeps=4
+      sensor cam_main kind=camera pos=0,1.5,4 q=1,0,0,0
+      sensor mic_main kind=acoustic_mic pos=0,1.5,2 q=1,0,0,0
+    output
+      cut c0 observer=cam_main out=0 dur=705600000 world=0
+      optical_op grade0 kind=grade.filmic
+";
+    let theirs = "\
+gauge 1
+project name=\"WorldMerge\"
+sequence s1 rate=24 size=1920x1080
+  world seconds=4
+    physics gravity=0,-9.81,0 substeps=4
+      sensor cam_main kind=camera pos=0,1.5,4 q=1,0,0,0
+      media_source bed0 kind=audio_bed media=\"bed.wav\" pos=0,0,0 q=1,0,0,0 size=1,1
+    output
+      cut c0 observer=cam_main out=0 dur=705600000 world=0
+      audio_op lim0 kind=audio.limiter
+      overlay title0 kind=title start=0 dur=352800000 rect=0.1,0.8,0.8,0.1 text=\"Hi\"
+";
+    let merged = merge(base, ours, theirs);
+    assert!(merged.conflicts.is_empty(), "{:?}", merged.conflicts);
+    assert!(merged.text.contains("sensor mic_main"), "{}", merged.text);
+    assert!(merged.text.contains("media_source bed0"), "{}", merged.text);
+    assert!(merged.text.contains("optical_op grade0"), "{}", merged.text);
+    assert!(merged.text.contains("audio_op lim0"), "{}", merged.text);
+    assert!(merged.text.contains("overlay title0"), "{}", merged.text);
 }

@@ -89,6 +89,110 @@ pub(crate) fn synthesize_foley_with_provider(
     })
 }
 
+/// Control-rate stride for Layer-P `AcousticTransducer -> AcousticMic` BVH acoustic transfer
+/// updates (256 samples @ 48 kHz = 187.5 Hz, strictly chunk-size invariant).
+const TRANSDUCER_CTRL_STEP: i64 = 256;
+
+/// Layer-P spatial acoustics binding for a `MediaSourceKind::AcousticTransducer` emitting into
+/// a `SensorKind::AcousticMic` through the 4D BVH [`AcousticTransferProvider`].
+#[derive(Clone)]
+pub(crate) struct SpatialTransducerPlan {
+    pub sequence_id: String,
+    pub emitter_id: String,
+    pub emitter_pos: [f64; 3],
+    pub listener_pose: gauge_geom::lie::Se3,
+    pub provider: Option<std::sync::Arc<AcousticTransferProvider>>,
+}
+
+impl std::fmt::Debug for SpatialTransducerPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpatialTransducerPlan")
+            .field("sequence_id", &self.sequence_id)
+            .field("emitter_id", &self.emitter_id)
+            .field("emitter_pos", &self.emitter_pos)
+            .field("has_provider", &self.provider.is_some())
+            .finish()
+    }
+}
+
+/// Streaming, chunk-size-invariant Layer-P spatializer for `MediaSourceKind::AcousticTransducer`.
+pub(crate) struct SpatialTransducerProcessor {
+    plan: SpatialTransducerPlan,
+    stage: SpatialStage,
+    last_ctrl_bucket: Option<i64>,
+}
+
+impl SpatialTransducerProcessor {
+    pub(crate) fn new(plan: SpatialTransducerPlan) -> Self {
+        Self {
+            plan,
+            stage: SpatialStage::Bypass,
+            last_ctrl_bucket: None,
+        }
+    }
+
+    fn update_transfer_at(&mut self, seq_sample: i64) {
+        let emitter = AcousticEmitter::new(
+            self.plan.emitter_id.clone(),
+            self.plan.emitter_pos,
+            [0.0; 3],
+        );
+        let listener = AcousticListener::new(self.plan.listener_pose, [0.0; 3]);
+        let t = crate::time_of(seq_sample.max(0));
+        let transfer = if let Some(provider) = &self.plan.provider {
+            provider(
+                &self.plan.sequence_id,
+                &self.plan.emitter_id,
+                t,
+                &emitter,
+                &listener,
+            )
+        } else {
+            let (direct, _) = gauge_geom::acoustics::solve_retarded_direct_path(
+                &emitter,
+                &listener,
+                0.35,
+                gauge_geom::acoustics::SPEED_OF_SOUND_MPS,
+            );
+            AcousticTransfer {
+                emitter_id: self.plan.emitter_id.clone(),
+                direct,
+                early_reflections: Vec::new(),
+                late_reverb: gauge_geom::acoustics::LateReverbEstimate::default(),
+                diffraction_edges: Vec::new(),
+            }
+        };
+        match &mut self.stage {
+            SpatialStage::Active(node) => node.set_transfer(&transfer),
+            SpatialStage::Bypass => {
+                let mut node = AcousticTransferNode::new(SpatialTransferConfig::default());
+                node.set_transfer(&transfer);
+                self.stage = SpatialStage::Active(Box::new(node));
+            }
+        }
+    }
+
+    pub(crate) fn process_interleaved(&mut self, frames: &mut [f32], seq_sample: i64) {
+        let total = (frames.len() / crate::CHANNELS) as i64;
+        let mut done = 0i64;
+        while done < total {
+            let cur = seq_sample + done;
+            let bucket = cur.div_euclid(TRANSDUCER_CTRL_STEP);
+            let phase = cur.rem_euclid(TRANSDUCER_CTRL_STEP);
+            let until = (done + TRANSDUCER_CTRL_STEP - phase).min(total);
+            if self.stage.is_bypass() || self.last_ctrl_bucket != Some(bucket) {
+                self.update_transfer_at(bucket * TRANSDUCER_CTRL_STEP);
+                self.last_ctrl_bucket = Some(bucket);
+            }
+            let slice = &mut frames[(done * 2) as usize..(until * 2) as usize];
+            if let SpatialStage::Active(node) = &mut self.stage {
+                node.process_interleaved_in_place(slice);
+            }
+            done = until;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

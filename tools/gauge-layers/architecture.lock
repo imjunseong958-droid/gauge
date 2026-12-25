@@ -911,6 +911,7 @@ module crates/agent/gauge-runtime/src/crash/native.rs::unix
 module crates/agent/gauge-runtime/src/crash/native.rs::windows
 module crates/agent/gauge-runtime/src/ipc.rs lines=2220
 module crates/agent/gauge-runtime/src/kernel.rs lines=2041
+module crates/agent/gauge-runtime/src/kernel/output.rs
 module crates/agent/gauge-runtime/src/lib.rs
 module crates/agent/gauge-runtime/src/logging.rs pub
 module crates/agent/gauge-runtime/src/named_pipe.rs
@@ -1269,7 +1270,7 @@ module crates/core/gauge-lang/src/sound.rs
 module crates/core/gauge-lang/src/text.rs
 module crates/core/gauge-lang/src/world.rs
 module crates/core/gauge-lang/src/world/physics.rs
-module crates/core/gauge-model/src/catalog.rs pub lines=1652
+module crates/core/gauge-model/src/catalog.rs pub lines=1619
 module crates/core/gauge-model/src/clock.rs pub
 module crates/core/gauge-model/src/clock/tests.rs
 module crates/core/gauge-model/src/diag.rs pub
@@ -1294,9 +1295,10 @@ module crates/core/gauge-model/src/path.rs
 module crates/core/gauge-model/src/program.rs pub
 module crates/core/gauge-model/src/speed.rs pub
 module crates/core/gauge-model/src/time_map.rs pub
-module crates/core/gauge-model/src/validate.rs pub lines=1686
+module crates/core/gauge-model/src/validate.rs pub lines=1666
 module crates/core/gauge-model/src/value.rs pub
 module crates/core/gauge-model/src/world.rs pub
+module crates/core/gauge-model/src/world/output.rs
 module crates/core/gauge-paths/src/canonical.rs
 module crates/core/gauge-paths/src/kept.rs
 module crates/core/gauge-paths/src/lib.rs
@@ -1355,6 +1357,7 @@ module crates/engine/gauge-compose/src/draw/ready.rs
 module crates/engine/gauge-compose/src/draw/share.rs
 module crates/engine/gauge-compose/src/draw/spare.rs
 module crates/engine/gauge-compose/src/draw/stack.rs
+module crates/engine/gauge-compose/src/draw/stack/output_graph.rs
 module crates/engine/gauge-compose/src/draw/stack/radiance.rs
 module crates/engine/gauge-compose/src/draw/three_d.rs lines=3263
 module crates/engine/gauge-compose/src/draw/three_d/gltf.rs lines=2612

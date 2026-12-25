@@ -429,6 +429,19 @@ pub(crate) fn bind_sequence_audio(
             }
         }
     }
+    if let Some(graph) = sequence.output.as_ref() {
+        for ov in &graph.overlays {
+            if ov.enabled && ov.kind == gauge_model::world::OverlayKind::SoundViz {
+                let track = ov
+                    .style
+                    .get("track")
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("__world_mix");
+                needed.insert(track.to_owned());
+            }
+        }
+    }
     if !sequence.sounds.is_empty() && sequence_has_audio_kernel(sequence) {
         for sound in &sequence.sounds {
             needed.insert(sound.id.clone());
@@ -490,6 +503,24 @@ fn sequence_has_audio_kernel(sequence: &SequencePlan) -> bool {
             }
         }
     }
+    if let Some(graph) = sequence.output.as_ref() {
+        let op_reads = |op: &gauge_model::world::OutputKernelOp| {
+            op.enabled && super::kernel::params_read_audio(&op.to_optical_effect().params, false)
+        };
+        if graph.optical_ops.iter().any(op_reads)
+            || graph.cuts.iter().any(|c| {
+                c.optical_ops.iter().any(op_reads)
+                    || (c.transition.is_some()
+                        && super::kernel::params_read_audio(&c.transition_params, true))
+            })
+            || graph
+                .overlays
+                .iter()
+                .any(|ov| ov.enabled && ov.effects.iter().any(op_reads))
+        {
+            return true;
+        }
+    }
     sequence
         .rigs
         .values()
@@ -548,6 +579,13 @@ fn collect_clip_plan_tracks(plan: &ClipPlan, out: &mut BTreeSet<String>) {
     }
 }
 
+fn collect_output_op_tracks(op: &gauge_model::world::OutputKernelOp, out: &mut BTreeSet<String>) {
+    collect_params_tracks(&op.typed_params, out);
+    for mask in &op.masks {
+        collect_params_tracks(&mask.params, out);
+    }
+}
+
 fn collect_sequence_tracks(sequence: &SequencePlan, out: &mut BTreeSet<String>) {
     for track in &sequence.tracks {
         for shown in &track.shown {
@@ -559,6 +597,29 @@ fn collect_sequence_tracks(sequence: &SequencePlan, out: &mut BTreeSet<String>) 
     }
     for rig in sequence.rigs.values() {
         collect_clip_tracks(&rig.clip, out);
+    }
+    if let Some(graph) = sequence.output.as_ref() {
+        for op in &graph.optical_ops {
+            collect_output_op_tracks(op, out);
+        }
+        for cut in &graph.cuts {
+            collect_params_tracks(&cut.transition_params, out);
+            for mask in &cut.masks {
+                collect_params_tracks(&mask.params, out);
+            }
+            for op in &cut.optical_ops {
+                collect_output_op_tracks(op, out);
+            }
+        }
+        for ov in &graph.overlays {
+            collect_params_tracks(&ov.params, out);
+            for mask in &ov.masks {
+                collect_params_tracks(&mask.params, out);
+            }
+            for op in &ov.effects {
+                collect_output_op_tracks(op, out);
+            }
+        }
     }
 }
 
@@ -624,6 +685,13 @@ fn bind_clip_plan(plan: &mut ClipPlan, table: &Arc<AudioTable>) {
     }
 }
 
+fn bind_output_op(op: &mut gauge_model::world::OutputKernelOp, table: &Arc<AudioTable>) {
+    bind_params(&mut op.typed_params, table, Time::ZERO);
+    for mask in &mut op.masks {
+        bind_params(&mut mask.params, table, Time::ZERO);
+    }
+}
+
 fn bind_sequence_table(sequence: &mut SequencePlan, table: &Arc<AudioTable>) {
     for track in &mut sequence.tracks {
         for shown in &mut track.shown {
@@ -635,6 +703,30 @@ fn bind_sequence_table(sequence: &mut SequencePlan, table: &Arc<AudioTable>) {
     }
     for rig in sequence.rigs.values_mut() {
         bind_clip(&mut rig.clip, table);
+    }
+    if let Some(graph) = sequence.output.as_mut() {
+        for op in &mut graph.optical_ops {
+            bind_output_op(op, table);
+        }
+        for cut in &mut graph.cuts {
+            bind_params(&mut cut.transition_params, table, Time::ZERO);
+            for mask in &mut cut.masks {
+                bind_params(&mut mask.params, table, Time::ZERO);
+            }
+            for op in &mut cut.optical_ops {
+                bind_output_op(op, table);
+            }
+        }
+        for ov in &mut graph.overlays {
+            let start = Time::from_flicks(ov.start_flicks);
+            bind_params(&mut ov.params, table, start);
+            for mask in &mut ov.masks {
+                bind_params(&mut mask.params, table, start);
+            }
+            for op in &mut ov.effects {
+                bind_output_op(op, table);
+            }
+        }
     }
 }
 

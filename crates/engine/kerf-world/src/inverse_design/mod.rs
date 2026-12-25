@@ -852,6 +852,21 @@ pub struct ControlAnnotationOptimizeRequest {
     /// Optional target RMS amplitude for physical `AcousticBody`/`AnalogCircuit` radiation.
     #[serde(default)]
     pub target_audio_rms: Option<f64>,
+    /// Optional target camera linear RGB buffer (HWC `3*W*H` floats or `[r, g, b]` constant color)
+    /// evaluated against live `SimEnv::render_multiview_aovs()` pixels.
+    #[serde(default, alias = "target_rgb")]
+    pub target_image: Option<Vec<f32>>,
+    /// Optional camera name selector when `target_image` is set (defaults to the first camera).
+    #[serde(default)]
+    pub target_camera: Option<String>,
+    /// Jointly optimize physical material parameters (modal `(omega, sigma, airy_sqrt_c, tanh_i_sat,
+    /// readout)` in adjoint mode, or Layer-1 body/chip material scalars in coupled rollout mode)
+    /// alongside `ControlAnnotation` curves.
+    #[serde(default)]
+    pub optimize_materials: bool,
+    /// Optional `[min, max]` parameter bounds enforced smoothly during optimization.
+    #[serde(default)]
+    pub param_bounds: Option<[f64; 2]>,
     /// Number of coupled `SimEnv` rollout ticks when multi-domain rollout targets are active.
     #[serde(default)]
     pub rollout_steps: Option<usize>,
@@ -883,6 +898,7 @@ impl ControlAnnotationOptimizeRequest {
             || !self.target_body_pos.is_empty()
             || !self.target_chip_temp_k.is_empty()
             || self.target_audio_rms.is_some()
+            || self.target_image.is_some()
     }
 }
 
@@ -893,6 +909,8 @@ pub struct CoupledRolloutMetrics {
     pub body_pos: std::collections::BTreeMap<String, [f64; 3]>,
     pub chip_peak_temp_k: std::collections::BTreeMap<String, f64>,
     pub audio_rms: f64,
+    pub camera_rgb: Vec<f32>,
+    pub waveform: Vec<f64>,
 }
 
 /// Report returned by [`run_control_annotation_optimize`] and [`run_coupled_control_annotation_optimize`].
@@ -912,165 +930,107 @@ pub struct ControlAnnotationOptimizeReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub achieved_ee_pos: Option<[f64; 3]>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub achieved_body_pos: std::collections::BTreeMap<String, [f64; 3]>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub achieved_chip_temps_k: std::collections::BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub achieved_audio_rms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub achieved_image_mse: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optimized_materials: Option<serde_json::Value>,
     pub parameter_count: usize,
 }
 
-struct AnnotationParamBinding {
-    ann_idx: usize,
-    /// `(slot_kind, key_or_kf_idx, vec_elem_idx)` mapping each scalar parameter in `theta`.
-    slots: Vec<AnnotationScalarSlot>,
-}
-
-enum AnnotationScalarSlot {
-    Scalar,
-    VecElem(usize),
-    MapKey(String),
-    CurveElem(usize, usize),
-}
-
-fn collect_annotation_params(
-    annotations: &[kerf_model::world::ControlAnnotation],
-    domain: Option<&str>,
-    port: Option<&str>,
-) -> (Vec<AnnotationParamBinding>, Vec<f64>) {
-    use kerf_model::world::AnnotationValue;
-    let mut bindings = Vec::new();
-    let mut theta = Vec::new();
-    for (idx, ann) in annotations.iter().enumerate() {
-        if let Some(d) = domain
-            && ann.domain != d
-        {
-            continue;
-        }
-        if let Some(p) = port
-            && ann.port != p
-        {
-            continue;
-        }
-        let mut slots = Vec::new();
-        match &ann.value {
-            AnnotationValue::Scalar(v) => {
-                slots.push(AnnotationScalarSlot::Scalar);
-                theta.push(*v);
-            }
-            AnnotationValue::Vec(vs) => {
-                for (i, &v) in vs.iter().enumerate() {
-                    slots.push(AnnotationScalarSlot::VecElem(i));
-                    theta.push(v);
-                }
-            }
-            AnnotationValue::Map(m) => {
-                for (k, &v) in m {
-                    slots.push(AnnotationScalarSlot::MapKey(k.clone()));
-                    theta.push(v);
-                }
-            }
-            AnnotationValue::Curve(kfs) => {
-                for (ki, (_, vals)) in kfs.iter().enumerate() {
-                    for (vi, &v) in vals.iter().enumerate() {
-                        slots.push(AnnotationScalarSlot::CurveElem(ki, vi));
-                        theta.push(v);
-                    }
-                }
-            }
-            AnnotationValue::Se3Spline(_) => {}
-        }
-        if !slots.is_empty() {
-            bindings.push(AnnotationParamBinding {
-                ann_idx: idx,
-                slots,
-            });
-        }
-    }
-    (bindings, theta)
-}
-
-fn apply_annotation_params(
-    annotations: &[kerf_model::world::ControlAnnotation],
-    bindings: &[AnnotationParamBinding],
-    theta: &[f64],
-) -> Vec<kerf_model::world::ControlAnnotation> {
-    use kerf_model::world::AnnotationValue;
-    let mut out = annotations.to_vec();
-    let mut cursor = 0usize;
-    for b in bindings {
-        let ann = &mut out[b.ann_idx];
-        for slot in &b.slots {
-            let val = theta[cursor];
-            cursor += 1;
-            match (slot, &mut ann.value) {
-                (AnnotationScalarSlot::Scalar, AnnotationValue::Scalar(v)) => *v = val,
-                (AnnotationScalarSlot::VecElem(i), AnnotationValue::Vec(vs)) => {
-                    if let Some(s) = vs.get_mut(*i) {
-                        *s = val;
-                    }
-                }
-                (AnnotationScalarSlot::MapKey(k), AnnotationValue::Map(m)) => {
-                    m.insert(k.clone(), val);
-                }
-                (AnnotationScalarSlot::CurveElem(ki, vi), AnnotationValue::Curve(kfs)) => {
-                    if let Some((_, vals)) = kfs.get_mut(*ki)
-                        && let Some(s) = vals.get_mut(*vi)
-                    {
-                        *s = val;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    out
-}
-
-/// Linear piecewise-hat basis matrix mapping `p` control parameters onto `n_steps` drive samples.
-fn control_drive_basis_weights(n_steps: usize, p: usize) -> Vec<Vec<f64>> {
-    if p == 0 || n_steps == 0 {
-        return Vec::new();
-    }
-    let mut w = vec![vec![0.0; p]; n_steps];
-    if p == 1 {
-        for row in &mut w {
-            row[0] = 1.0;
-        }
-        return w;
-    }
-    let denom = (n_steps.saturating_sub(1).max(1)) as f64;
-    for (n, row) in w.iter_mut().enumerate() {
-        let s = (n as f64 / denom) * ((p - 1) as f64);
-        let i0 = (s.floor() as usize).min(p - 2);
-        let frac = (s - i0 as f64).clamp(0.0, 1.0);
-        row[i0] = 1.0 - frac;
-        row[i0 + 1] = frac;
-    }
-    w
-}
+use rollout::{
+    apply_annotation_params, build_annotation_drive_basis, collect_annotation_params,
+    coupled_rollout_loss_with_breakdown, AnnotationParamBinding,
+};
 
 struct ControlAnnotationAdjointEnergy<'a> {
     solver: &'a kerf_sim::acoustics::SymplecticModalAdjoint,
-    params: &'a kerf_sim::acoustics::SymplecticAdjointParams,
+    base_params: &'a kerf_sim::acoustics::SymplecticAdjointParams,
     basis: &'a [Vec<f64>],
+    n_ann_params: usize,
+    optimize_materials: bool,
     target_waveform: &'a [f64],
     target_spectrum: &'a [f64],
+    param_bounds: Option<[f64; 2]>,
     dt: f64,
     regularization: f64,
+}
+
+impl ControlAnnotationAdjointEnergy<'_> {
+    fn unpack_params(&self, q: &[f64]) -> kerf_sim::acoustics::SymplecticAdjointParams {
+        if !self.optimize_materials {
+            return self.base_params.clone();
+        }
+        let k = self.base_params.omega.len();
+        let r = self.base_params.airy_sqrt_c.len();
+        let mut c = self.n_ann_params;
+        let omega: Vec<f64> = (0..k)
+            .map(|i| {
+                let v = q.get(c + i).copied().unwrap_or(self.base_params.omega[i]);
+                v.max(10.0)
+            })
+            .collect();
+        c += k;
+        let sigma: Vec<f64> = (0..k)
+            .map(|i| {
+                let v = q.get(c + i).copied().unwrap_or(self.base_params.sigma[i]);
+                v.max(0.1)
+            })
+            .collect();
+        c += k;
+        let airy_sqrt_c: Vec<f64> = (0..r)
+            .map(|i| {
+                q.get(c + i)
+                    .copied()
+                    .unwrap_or(self.base_params.airy_sqrt_c[i])
+                    .max(0.0)
+            })
+            .collect();
+        c += r;
+        let tanh_i_sat = q
+            .get(c)
+            .copied()
+            .unwrap_or(self.base_params.tanh_i_sat)
+            .max(1e-3);
+        c += 1;
+        let readout: Vec<f64> = (0..k)
+            .map(|i| q.get(c + i).copied().unwrap_or(self.base_params.readout[i]))
+            .collect();
+        kerf_sim::acoustics::SymplecticAdjointParams {
+            omega,
+            sigma,
+            airy_sqrt_c,
+            tanh_i_sat,
+            tanh_v_t: self.base_params.tanh_v_t,
+            readout,
+        }
+    }
 }
 
 impl VariationalEnergy for ControlAnnotationAdjointEnergy<'_> {
     fn evaluate(&self, q: &[f64]) -> EnergyEvaluation {
         let n_steps = self.basis.len();
-        let p = q.len();
+        let p_ann = self.n_ann_params;
+        if q.iter().any(|v| !v.is_finite()) {
+            return EnergyEvaluation {
+                energy: 1.0e18,
+                residual_grad: vec![0.0; q.len()],
+            };
+        }
         let mut u_drive = vec![0.0; n_steps];
         for (n, row) in self.basis.iter().enumerate() {
             let mut acc = 0.0;
-            for k in 0..p {
+            for k in 0..p_ann {
                 acc += row[k] * q[k];
             }
             u_drive[n] = acc;
         }
-        let (y, traj) = self.solver.forward(self.params, &u_drive, self.dt, true);
+        let params = self.unpack_params(q);
+        let (y, traj) = self.solver.forward(&params, &u_drive, self.dt, true);
         let mut loss = 0.0;
         let mut d_loss_dy = vec![0.0; n_steps];
 
@@ -1120,21 +1080,74 @@ impl VariationalEnergy for ControlAnnotationAdjointEnergy<'_> {
             }
         }
 
-        let adj = self
-            .solver
-            .backward(self.params, &traj, &d_loss_dy, self.dt);
-        let mut grad = vec![0.0; p];
+        let adj = self.solver.backward(&params, &traj, &d_loss_dy, self.dt);
+        let mut grad = vec![0.0; q.len()];
         for (n, row) in self.basis.iter().enumerate() {
             let du = adj.d_u_drive[n];
-            for k in 0..p {
+            for k in 0..p_ann {
                 grad[k] += row[k] * du;
             }
         }
+        if self.optimize_materials {
+            let k = params.omega.len();
+            let r = params.airy_sqrt_c.len();
+            let mut c = p_ann;
+            for i in 0..k {
+                if c + i < grad.len() {
+                    grad[c + i] += adj.d_omega.get(i).copied().unwrap_or(0.0);
+                }
+            }
+            c += k;
+            for i in 0..k {
+                if c + i < grad.len() {
+                    grad[c + i] += adj.d_sigma.get(i).copied().unwrap_or(0.0);
+                }
+            }
+            c += k;
+            for i in 0..r {
+                if c + i < grad.len() {
+                    grad[c + i] += adj.d_airy_sqrt_c.get(i).copied().unwrap_or(0.0);
+                }
+            }
+            c += r;
+            if c < grad.len() {
+                grad[c] += adj.d_tanh_i_sat;
+            }
+            c += 1;
+            for i in 0..k {
+                if c + i < grad.len() {
+                    grad[c + i] += adj.d_readout.get(i).copied().unwrap_or(0.0);
+                }
+            }
+        }
         if self.regularization > 0.0 {
-            for k in 0..p {
+            for k in 0..p_ann {
                 loss += 0.5 * self.regularization * q[k] * q[k];
                 grad[k] += self.regularization * q[k];
             }
+        }
+        if let Some([lo, hi]) = self.param_bounds
+            && lo.is_finite()
+            && hi.is_finite()
+            && lo <= hi
+        {
+            for k in 0..p_ann {
+                if q[k] < lo {
+                    let d = lo - q[k];
+                    loss += 50.0 * d * d;
+                    grad[k] -= 100.0 * d;
+                } else if q[k] > hi {
+                    let d = q[k] - hi;
+                    loss += 50.0 * d * d;
+                    grad[k] += 100.0 * d;
+                }
+            }
+        }
+        if !loss.is_finite() || grad.iter().any(|g| !g.is_finite()) {
+            return EnergyEvaluation {
+                energy: 1.0e18,
+                residual_grad: vec![0.0; q.len()],
+            };
         }
         EnergyEvaluation {
             energy: loss,
@@ -1226,15 +1239,15 @@ pub fn run_control_annotation_optimize_for_physics(
     run_control_annotation_optimize(annotations, &resolved)
 }
 
-/// Optimize `World` `ControlAnnotation` curves using exact discrete symplectic IFT adjoints
-/// (`kerf_sim::acoustics::SymplecticModalAdjoint`) + L-BFGS (`default_physics_optimizer`).
+/// Optimize `World` `ControlAnnotation` curves (and optionally modal material parameters) using
+/// exact discrete symplectic IFT adjoints (`kerf_sim::acoustics::SymplecticModalAdjoint`) + L-BFGS.
 pub fn run_control_annotation_optimize(
     annotations: &[kerf_model::world::ControlAnnotation],
     req: &ControlAnnotationOptimizeRequest,
 ) -> Result<ControlAnnotationOptimizeReport> {
-    let (bindings, init_theta) =
+    let (bindings, ann_theta) =
         collect_annotation_params(annotations, req.domain.as_deref(), req.port.as_deref());
-    if init_theta.is_empty() {
+    if ann_theta.is_empty() && !req.optimize_materials {
         return Err(EngineError::msg(
             "no numeric ControlAnnotation parameters matched domain/port filter",
         ));
@@ -1278,13 +1291,29 @@ pub fn run_control_annotation_optimize(
     } else {
         req.steps.unwrap_or(48).clamp(8, 2048)
     };
-    let basis = control_drive_basis_weights(n_steps, init_theta.len());
+    let basis = if ann_theta.is_empty() {
+        vec![Vec::new(); n_steps]
+    } else {
+        build_annotation_drive_basis(annotations, &bindings, n_steps, dt)
+    };
+    let mut init_theta = ann_theta.clone();
+    if req.optimize_materials {
+        init_theta.extend_from_slice(&params.omega);
+        init_theta.extend_from_slice(&params.sigma);
+        init_theta.extend_from_slice(&params.airy_sqrt_c);
+        init_theta.push(params.tanh_i_sat);
+        init_theta.extend_from_slice(&params.readout);
+    }
+    let n_ann_params = ann_theta.len();
     let energy = ControlAnnotationAdjointEnergy {
         solver: &solver,
-        params: &params,
+        base_params: &params,
         basis: &basis,
+        n_ann_params,
+        optimize_materials: req.optimize_materials,
         target_waveform: &req.target_waveform,
         target_spectrum: &req.target_spectrum,
+        param_bounds: req.param_bounds,
         dt,
         regularization: req.regularization.max(0.0),
     };
@@ -1303,7 +1332,15 @@ pub fn run_control_annotation_optimize(
     let state = VariationalState {
         q: init_theta.clone(),
         q_tilde: init_theta,
-        inv_mass: vec![1.0; basis[0].len()],
+        inv_mass: vec![
+            1.0;
+            energy.n_ann_params
+                + if req.optimize_materials {
+                    3 * k + params.airy_sqrt_c.len() + 1
+                } else {
+                    0
+                }
+        ],
         dt: 0.5,
     };
     let outcome = default_physics_optimizer(None)
@@ -1319,7 +1356,25 @@ pub fn run_control_annotation_optimize(
         )
         .map_err(|e| EngineError::msg(format!("control annotation adjoint L-BFGS failed: {e}")))?;
 
-    let optimized_annotations = apply_annotation_params(annotations, &bindings, &outcome.q)
+    let mut opt_ann_q = outcome.q[..n_ann_params].to_vec();
+    if let Some([lo, hi]) = req.param_bounds
+        && lo <= hi
+    {
+        for v in &mut opt_ann_q {
+            *v = v.clamp(lo, hi);
+        }
+    }
+    let optimized_materials = req.optimize_materials.then(|| {
+        let p = energy.unpack_params(&outcome.q);
+        serde_json::json!({
+            "modal_omega": p.omega,
+            "modal_sigma": p.sigma,
+            "airy_sqrt_c": p.airy_sqrt_c,
+            "tanh_i_sat": p.tanh_i_sat,
+            "readout": p.readout,
+        })
+    });
+    let optimized_annotations = apply_annotation_params(annotations, &bindings, &opt_ann_q)
         .into_iter()
         .map(|a| {
             serde_json::from_str(&a.to_json())
@@ -1342,94 +1397,67 @@ pub fn run_control_annotation_optimize(
         used_acoustic_adjoint: true,
         used_coupled_multiphysics_rollout: false,
         achieved_ee_pos: None,
+        achieved_body_pos: std::collections::BTreeMap::new(),
         achieved_chip_temps_k: std::collections::BTreeMap::new(),
         achieved_audio_rms: None,
+        achieved_image_mse: None,
+        optimized_materials,
         parameter_count: outcome.q.len(),
     })
-}
-
-/// Evaluate dimensionless multi-domain coupled rollout objective $\mathcal{L}(\theta)$ across
-/// articulation EE (m), rigid bodies (m), chip DEC peak temperatures (relative to $T^*$), and
-/// 5-Atom acoustic/circuit RMS (relative to $\mathrm{RMS}^*$).
-fn coupled_rollout_loss(
-    metrics: &CoupledRolloutMetrics,
-    req: &ControlAnnotationOptimizeRequest,
-    theta: &[f64],
-) -> f64 {
-    let mut loss = 0.0;
-    if let (Some(target), Some(actual)) = (req.target_ee_pos, metrics.ee_pos) {
-        let dx = actual[0] - target[0];
-        let dy = actual[1] - target[1];
-        let dz = actual[2] - target[2];
-        loss += 0.5 * (dx * dx + dy * dy + dz * dz);
-    }
-    for (id, target) in &req.target_body_pos {
-        if let Some(actual) = metrics.body_pos.get(id) {
-            let dx = actual[0] - target[0];
-            let dy = actual[1] - target[1];
-            let dz = actual[2] - target[2];
-            loss += 0.5 * (dx * dx + dy * dy + dz * dz);
-        }
-    }
-    for (id, &target_k) in &req.target_chip_temp_k {
-        if let Some(&actual_k) = metrics.chip_peak_temp_k.get(id) {
-            let scale = target_k.abs().max(298.15);
-            let dt = (actual_k - target_k) / scale;
-            loss += 0.5 * dt * dt;
-        }
-    }
-    if let Some(target_rms) = req.target_audio_rms {
-        let scale = target_rms.abs().max(1e-2);
-        let dr = (metrics.audio_rms - target_rms) / scale;
-        loss += 0.5 * dr * dr;
-    }
-    let reg = req.regularization.max(0.0);
-    if reg > 0.0 {
-        loss += 0.5 * reg * theta.iter().map(|v| v * v).sum::<f64>();
-    }
-    loss
 }
 
 struct CoupledControlRolloutEnergy<'a, F> {
     annotations: &'a [kerf_model::world::ControlAnnotation],
     bindings: &'a [AnnotationParamBinding],
+    n_ann_params: usize,
     req: &'a ControlAnnotationOptimizeRequest,
     eval_rollout: &'a F,
 }
 
 impl<F> VariationalEnergy for CoupledControlRolloutEnergy<'_, F>
 where
-    F: Fn(&[kerf_model::world::ControlAnnotation]) -> Result<CoupledRolloutMetrics> + Sync,
+    F: Fn(&[kerf_model::world::ControlAnnotation], &[f64]) -> Result<CoupledRolloutMetrics> + Sync,
 {
     fn evaluate(&self, q: &[f64]) -> EnergyEvaluation {
         use rayon::prelude::*;
 
-        let base_anns = apply_annotation_params(self.annotations, self.bindings, q);
-        let base_loss = match (self.eval_rollout)(&base_anns) {
-            Ok(m) => coupled_rollout_loss(&m, self.req, q),
-            Err(_) => 1.0e12,
+        if q.iter().any(|v| !v.is_finite()) {
+            return EnergyEvaluation {
+                energy: 1.0e18,
+                residual_grad: vec![0.0; q.len()],
+            };
+        }
+        let eval_point = |cand: &[f64]| -> Option<f64> {
+            let anns = apply_annotation_params(
+                self.annotations,
+                self.bindings,
+                &cand[..self.n_ann_params],
+            );
+            let mat_q = &cand[self.n_ann_params..];
+            let m = (self.eval_rollout)(&anns, mat_q).ok()?;
+            let (l, _) = coupled_rollout_loss_with_breakdown(&m, self.req, cand);
+            l.is_finite().then_some(l)
+        };
+        let Some(base_loss) = eval_point(q) else {
+            return EnergyEvaluation {
+                energy: 1.0e18,
+                residual_grad: vec![0.0; q.len()],
+            };
         };
         let grad: Vec<f64> = (0..q.len())
             .into_par_iter()
             .map(|k| {
-                let eps = 1e-4 * q[k].abs().max(1.0);
+                let eps = 1e-4 * q[k].abs().max(1e-3);
                 let mut qp = q.to_vec();
                 qp[k] += eps;
                 let mut qm = q.to_vec();
                 qm[k] -= eps;
-                let lp = (self.eval_rollout)(&apply_annotation_params(
-                    self.annotations,
-                    self.bindings,
-                    &qp,
-                ))
-                .map_or(base_loss, |m| coupled_rollout_loss(&m, self.req, &qp));
-                let lm = (self.eval_rollout)(&apply_annotation_params(
-                    self.annotations,
-                    self.bindings,
-                    &qm,
-                ))
-                .map_or(base_loss, |m| coupled_rollout_loss(&m, self.req, &qm));
-                let g = (lp - lm) / (2.0 * eps);
+                let g = match (eval_point(&qp), eval_point(&qm)) {
+                    (Some(lp), Some(lm)) => (lp - lm) / (2.0 * eps),
+                    (Some(lp), None) => (lp - base_loss) / eps,
+                    (None, Some(lm)) => (base_loss - lm) / eps,
+                    (None, None) => 0.0,
+                };
                 if g.is_finite() {
                     g
                 } else {
@@ -1445,7 +1473,7 @@ where
 }
 
 /// Optimize `World` `ControlAnnotation` curves across arbitrary coupled Layer-P domains
-/// (`Articulation`, `RigidBody`, `ChipCochainField`, `AcousticBody`, `AnalogCircuit`, etc.)
+/// (`Articulation`, `RigidBody`, `ChipCochainField`, `AcousticBody`, `AnalogCircuit`, cameras)
 /// using deterministic Rayon-parallel central-difference sensitivities over the live coupled
 /// `SimEnv` rollout and Kerf's L-BFGS optimizer (`default_physics_optimizer`).
 pub fn run_coupled_control_annotation_optimize<F>(
@@ -1456,16 +1484,35 @@ pub fn run_coupled_control_annotation_optimize<F>(
 where
     F: Fn(&[kerf_model::world::ControlAnnotation]) -> Result<CoupledRolloutMetrics> + Sync,
 {
-    let (bindings, init_theta) =
+    run_coupled_control_and_material_optimize(annotations, &[], req, |anns, _| eval_rollout(anns))
+        .map(|(rep, _)| rep)
+}
+
+/// Jointly optimize `ControlAnnotation` parameters and optional physical material scalars over a
+/// live coupled `SimEnv` rollout (including real camera pixel losses via `render_multiview_aovs`).
+pub fn run_coupled_control_and_material_optimize<F>(
+    annotations: &[kerf_model::world::ControlAnnotation],
+    init_material_params: &[f64],
+    req: &ControlAnnotationOptimizeRequest,
+    eval_rollout: F,
+) -> Result<(ControlAnnotationOptimizeReport, Vec<f64>)>
+where
+    F: Fn(&[kerf_model::world::ControlAnnotation], &[f64]) -> Result<CoupledRolloutMetrics> + Sync,
+{
+    let (bindings, ann_theta) =
         collect_annotation_params(annotations, req.domain.as_deref(), req.port.as_deref());
+    let n_ann_params = ann_theta.len();
+    let mut init_theta = ann_theta;
+    init_theta.extend_from_slice(init_material_params);
     if init_theta.is_empty() {
         return Err(EngineError::msg(
-            "no numeric ControlAnnotation parameters matched domain/port filter",
+            "no numeric ControlAnnotation or material parameters matched optimization filter",
         ));
     }
     let energy = CoupledControlRolloutEnergy {
         annotations,
         bindings: &bindings,
+        n_ann_params,
         req,
         eval_rollout: &eval_rollout,
     };
@@ -1486,7 +1533,7 @@ where
         .iter()
         .zip(&init_theta)
         .map(|(&g, &x)| {
-            let scale = x.abs().max(1.0);
+            let scale = x.abs().max(1e-2);
             if g.abs() > 1e-12 {
                 (scale / g.abs()).clamp(1e-4, 100.0)
             } else {
@@ -1513,8 +1560,18 @@ where
         )
         .map_err(|e| EngineError::msg(format!("coupled control rollout L-BFGS failed: {e}")))?;
 
-    let opt_anns = apply_annotation_params(annotations, &bindings, &outcome.q);
-    let final_metrics = eval_rollout(&opt_anns).unwrap_or_default();
+    let mut opt_q = outcome.q.clone();
+    if let Some([lo, hi]) = req.param_bounds
+        && lo <= hi
+    {
+        for v in &mut opt_q[..n_ann_params] {
+            *v = v.clamp(lo, hi);
+        }
+    }
+    let opt_anns = apply_annotation_params(annotations, &bindings, &opt_q[..n_ann_params]);
+    let opt_mats = opt_q[n_ann_params..].to_vec();
+    let final_metrics = eval_rollout(&opt_anns, &opt_mats).unwrap_or_default();
+    let (_, achieved_image_mse) = coupled_rollout_loss_with_breakdown(&final_metrics, req, &opt_q);
     let optimized_annotations = opt_anns
         .into_iter()
         .map(|a| {
@@ -1526,7 +1583,7 @@ where
         .iter()
         .map(|b| annotations[b.ann_idx].id.clone())
         .collect();
-    Ok(ControlAnnotationOptimizeReport {
+    let report = ControlAnnotationOptimizeReport {
         name: req.name.clone(),
         optimized_annotation_ids,
         optimized_annotations,
@@ -1538,14 +1595,18 @@ where
         used_acoustic_adjoint: false,
         used_coupled_multiphysics_rollout: true,
         achieved_ee_pos: final_metrics.ee_pos,
+        achieved_body_pos: final_metrics.body_pos,
         achieved_chip_temps_k: final_metrics.chip_peak_temp_k,
         achieved_audio_rms: if req.target_audio_rms.is_some() {
             Some(final_metrics.audio_rms)
         } else {
             None
         },
-        parameter_count: outcome.q.len(),
-    })
+        achieved_image_mse,
+        optimized_materials: None,
+        parameter_count: opt_q.len(),
+    };
+    Ok((report, opt_mats))
 }
 
 #[cfg(test)]
@@ -1941,9 +2002,30 @@ mod tests {
         };
         use std::collections::BTreeMap;
 
-        let true_theta = [0.45, -0.30, 0.60, 0.15];
+        let ann = ControlAnnotation {
+            id: "bow_opt".to_owned(),
+            domain: "cello".to_owned(),
+            port: "bow_contact".to_owned(),
+            t_flicks: 0,
+            duration_flicks: Some(705_600_000),
+            value: AnnotationValue::Curve(vec![
+                (0, vec![0.05, 0.05]),
+                (705_600_000, vec![0.05, 0.05]),
+            ]),
+            interpolation: AnnotationInterpolation::Linear,
+            origin: AnnotationOrigin::UserControl,
+            tags: BTreeMap::new(),
+        };
         let n_steps = 32usize;
-        let basis = control_drive_basis_weights(n_steps, true_theta.len());
+        let dt = 1.0 / 48_000.0;
+        let (bindings, _) = collect_annotation_params(
+            std::slice::from_ref(&ann),
+            Some("cello"),
+            Some("bow_contact"),
+        );
+        let basis =
+            build_annotation_drive_basis(std::slice::from_ref(&ann), &bindings, n_steps, dt);
+        let true_theta = [0.45, -0.30, 0.60, 0.15];
         let omega = vec![1200.0, 2450.0, 3900.0];
         let sigma = vec![4.0, 6.5, 9.0];
         let mut b0 = vec![0.0; 9];
@@ -1964,7 +2046,6 @@ mod tests {
             tanh_v_t: 0.3,
             readout: vec![1.0, 0.8, 1.0 / 1.5],
         };
-        let dt = 1.0 / 48_000.0;
         let true_drive: Vec<f64> = basis
             .iter()
             .map(|row| row.iter().zip(true_theta.iter()).map(|(w, t)| w * t).sum())
@@ -1972,21 +2053,30 @@ mod tests {
         let (target_waveform, _) = solver.forward(&params, &true_drive, dt, false);
         let target_spectrum = vec![0.4, 0.3, 0.2, 0.1];
 
-        // 1. Finite-difference gradient check (< 1e-5) on combined waveform + ERB-W1 objective.
+        // 1. Finite-difference gradient check (< 1e-5) on combined waveform + ERB-W1 objective
+        //    covering BOTH control parameters AND material parameters (`optimize_materials = true`).
         let energy = ControlAnnotationAdjointEnergy {
             solver: &solver,
-            params: &params,
+            base_params: &params,
             basis: &basis,
+            n_ann_params: true_theta.len(),
+            optimize_materials: true,
             target_waveform: &target_waveform,
             target_spectrum: &target_spectrum,
+            param_bounds: None,
             dt,
             regularization: 1e-4,
         };
-        let q0 = vec![0.1, 0.05, -0.1, 0.02];
+        let mut q0 = vec![0.1, 0.05, -0.1, 0.02];
+        q0.extend_from_slice(&params.omega);
+        q0.extend_from_slice(&params.sigma);
+        q0.extend_from_slice(&params.airy_sqrt_c);
+        q0.push(params.tanh_i_sat);
+        q0.extend_from_slice(&params.readout);
         let eval0 = energy.evaluate(&q0);
-        let eps = 1e-6;
         let mut max_rel = 0.0f64;
         for k in 0..q0.len() {
+            let eps = 1e-6 * q0[k].abs().max(1.0);
             let mut qp = q0.clone();
             let mut qm = q0.clone();
             qp[k] += eps;
@@ -1997,24 +2087,10 @@ mod tests {
         }
         assert!(
             max_rel < 1e-5,
-            "control annotation adjoint vs FD mismatch: max_rel = {max_rel:.3e}"
+            "control + material adjoint vs FD mismatch: max_rel = {max_rel:.3e}"
         );
 
         // 2. Full L-BFGS convergence recovering target waveform via ControlAnnotation curve.
-        let ann = ControlAnnotation {
-            id: "bow_opt".to_owned(),
-            domain: "cello".to_owned(),
-            port: "bow_contact".to_owned(),
-            t_flicks: 0,
-            duration_flicks: Some(705_600_000),
-            value: AnnotationValue::Curve(vec![
-                (0, vec![0.05, 0.05]),
-                (705_600_000, vec![0.05, 0.05]),
-            ]),
-            interpolation: AnnotationInterpolation::Linear,
-            origin: AnnotationOrigin::UserControl,
-            tags: BTreeMap::new(),
-        };
         let req = ControlAnnotationOptimizeRequest {
             name: "cello_opt".to_owned(),
             domain: Some("cello".to_owned()),
@@ -2027,6 +2103,10 @@ mod tests {
             target_body_pos: BTreeMap::new(),
             target_chip_temp_k: BTreeMap::new(),
             target_audio_rms: None,
+            target_image: None,
+            target_camera: None,
+            optimize_materials: false,
+            param_bounds: None,
             rollout_steps: None,
             seed: None,
             coupled_rollout: false,

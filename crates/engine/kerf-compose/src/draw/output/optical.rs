@@ -157,7 +157,8 @@ impl Drawing {
         scale: f64,
         gpu_surface_aovs: Option<&kerf_gpu::depth::SurfaceAovsOnGpu>,
     ) -> kerf_gpu::Picture {
-        if self.pass != Pass::Picture || !self.optical_oracle.is_active() {
+        let oracle = self.current_optical_oracle();
+        if self.pass != Pass::Picture || !oracle.is_active() {
             return canvas;
         }
         let is_cut_or_seek = {
@@ -180,7 +181,7 @@ impl Drawing {
                 nfe: self.glint_nfe,
                 ..Default::default()
             };
-            match self.optical_oracle.open_session(Some(frame.gpu()), &spec) {
+            match oracle.open_session(Some(frame.gpu()), &spec) {
                 Ok(s) => *sess_guard = Some(s),
                 Err(_) => return canvas,
             }
@@ -343,7 +344,8 @@ impl Drawing {
     /// visibility AOVs (`mesh_aovs`), exact backward `disocclusion`, and decomposed radiance
     /// passes (`scene_radiance_parts`) whenever 3D meshes or a `SimEnv` are active.
     pub(super) fn refine_picture_cpu(&self, image: &mut Image, at: Time, scale: f64) {
-        if self.pass != Pass::Picture || !self.optical_oracle.is_active() {
+        let oracle = self.current_optical_oracle();
+        if self.pass != Pass::Picture || !oracle.is_active() {
             return;
         }
         let (w, h) = (image.w, image.h);
@@ -370,7 +372,7 @@ impl Drawing {
                 nfe: self.glint_nfe,
                 ..Default::default()
             };
-            match self.optical_oracle.open_session(None, &spec) {
+            match oracle.open_session(None, &spec) {
                 Ok(s) => *sess_guard = Some(s),
                 Err(_) => return,
             }

@@ -546,8 +546,12 @@ pub(crate) struct Drawing {
     titles: std::sync::Mutex<Vec<(String, Arc<Image>)>>,
     /// The work it shares with drawings of other passes of the sequence ([`crate::Compositor::passes`]).
     sharing: Option<Sharing>,
-    /// Resolved Tier-2 optical residual oracle (`ZeroModelOpticalResidual` or embedded `GLINT`).
-    pub(super) optical_oracle: Arc<dyn kerf_gpu::optical::OpticalResidualOracle>,
+    /// Configured GLINT mode (`Auto` watches the process-wide optical oracle digest for hot-reload).
+    pub(super) glint_mode: kerf_gpu::optical::OpticalMode,
+    /// Resolved Tier-2 optical residual oracle (`ZeroModelOpticalResidual` or embedded `GLINT`)
+    /// paired with the global digest it was resolved from.
+    pub(super) optical_oracle:
+        std::sync::Mutex<(u64, Arc<dyn kerf_gpu::optical::OpticalResidualOracle>)>,
     /// Optional GLINT ODE step override (`1..=4`).
     pub(super) glint_nfe: Option<u32>,
     /// Lazy stateful causal session for sequential/scrubbed Tier-2 optical refinement.
@@ -558,6 +562,33 @@ pub(crate) struct Drawing {
 }
 
 impl Drawing {
+    pub(super) fn current_optical_oracle(
+        &self,
+    ) -> Arc<dyn kerf_gpu::optical::OpticalResidualOracle> {
+        let mut guard = self
+            .optical_oracle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.glint_mode == kerf_gpu::optical::OpticalMode::Auto {
+            let live = kerf_gpu::optical::optical_residual_digest_u64();
+            if guard.0 != live
+                && let Ok(fresh) = kerf_gpu::optical::resolve_optical_residual(&self.glint_mode)
+            {
+                guard.0 = live;
+                guard.1 = fresh;
+                *self
+                    .optical_session
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *self
+                    .optical_last_at
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+        Arc::clone(&guard.1)
+    }
+
     pub fn new(project: &Project, catalog: &Catalog, options: &ComposeOptions) -> Result<Self> {
         let plan = crate::CompiledWorldsheet::compile_in_dir(
             project,
@@ -583,6 +614,7 @@ impl Drawing {
         }
         let optical_oracle = kerf_gpu::optical::resolve_optical_residual(&options.glint)
             .map_err(ComposeError::Invalid)?;
+        let optical_digest = kerf_gpu::optical::optical_residual_digest_u64();
         // A matte is the ids pass with one clip's color made white.
         let pass = match options.matte.is_empty() {
             false => Pass::Ids,
@@ -635,7 +667,8 @@ impl Drawing {
             clear: std::sync::Mutex::default(),
             titles: std::sync::Mutex::default(),
             sharing: None,
-            optical_oracle,
+            glint_mode: options.glint.clone(),
+            optical_oracle: std::sync::Mutex::new((optical_digest, optical_oracle)),
             glint_nfe: options.glint_nfe,
             optical_session: std::sync::Mutex::new(None),
             optical_last_at: std::sync::Mutex::new(None),

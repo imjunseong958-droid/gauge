@@ -182,6 +182,7 @@ class Wave6ZeroFakeGatesTests(unittest.TestCase):
                     origin=(-0.32, 0.0, 0.13),
                     particle_spacing=0.06,
                 )
+                .add_sensor("cam0", kind="camera", pos=(0.0, 1.0, 3.0), size=(32, 24), fov=45.0)
             )
 
             usd_path = root / "bake" / "all_domains.usda"
@@ -199,24 +200,36 @@ class Wave6ZeroFakeGatesTests(unittest.TestCase):
             self.assertGreaterEqual(counts.get("rods", 0), 1, f"missing rod: {counts}")
             self.assertGreaterEqual(counts.get("fluids", 0), 1, f"missing fluid: {counts}")
             self.assertGreaterEqual(counts.get("mpms", 0), 1, f"missing mpm: {counts}")
+            self.assertGreaterEqual(counts.get("cameras", 0), 1, f"missing camera: {counts}")
 
             usda = usd_path.read_text(encoding="utf-8")
             self.assertIn("def SkelRoot ", usda)
+            self.assertNotIn('def SkelRoot "world_root"', usda)
             self.assertIn("def Skeleton ", usda)
             self.assertIn("def SkelAnimation ", usda)
             self.assertIn("SkelBindingAPI", usda)
             self.assertIn("rel skel:skeleton =", usda)
+            self.assertIn('interpolation = "vertex"', usda)
+            self.assertIn("primvars:skel:jointIndices", usda)
             self.assertIn('def Xform "Fracture_glass_block"', usda)
             self.assertIn('def Mesh "Cloth_banner"', usda)
             self.assertIn('def Mesh "TetFem_gel_cube"', usda)
             self.assertIn('def BasisCurves "Rod_cable"', usda)
             self.assertIn("point3f[] points.timeSamples", usda)
             self.assertIn('def Volume "Fluid_plume_density"', usda)
+            self.assertIn("asset filePath.timeSamples", usda)
             self.assertIn('def Mesh "Mpm_water_drop"', usda)
+            self.assertIn('def Camera "Camera_cam0"', usda)
 
             kvdb_path = usd_path.parent / "plume_fluid.kvdb"
             self.assertTrue(kvdb_path.is_file(), f"expected sparse fluid kvdb at {kvdb_path}")
             self.assertGreater(kvdb_path.stat().st_size, 16)
+            per_frame_kvdbs = sorted(usd_path.parent.glob("plume_fluid_*.kvdb"))
+            self.assertGreaterEqual(
+                len(per_frame_kvdbs),
+                1,
+                f"expected per-frame plume_fluid_*.kvdb sequence beside {usd_path}",
+            )
 
     def test_gate9_control_annotation_symplectic_adjoint_optimize(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kerf-gate9-opt-") as tmp:
@@ -259,12 +272,38 @@ class Wave6ZeroFakeGatesTests(unittest.TestCase):
             self.assertEqual(opt_ann["id"], "bow_drive")
             self.assertEqual(opt_ann["value"]["kind"], "curve")
 
+            # Coupled rollout optimize + apply_optimization roundtrip on RigidBody force control
+            w_coupled = (
+                World(out_dir=root, fps=30.0, duration_s=1.0, gravity=(0.0, 0.0, 0.0), ground_y=None, substeps=2)
+                .add_rigid("slider", pos=(0.0, 0.5, 0.0), mass=1.0, collider=Collider.box((0.1, 0.1, 0.1)))
+                .annotate("slider", "force", t_flicks=0, value=[0.5, 0.0, 0.0], id="push_slider")
+            )
+            rep_c = w_coupled.optimize(
+                targets={"target_body_pos": {"slider": [0.35, 0.5, 0.0]}, "rollout_steps": 6},
+                max_iters=20,
+                geode="off",
+                glint="off",
+            )
+            self.assertTrue(rep_c.used_coupled_multiphysics_rollout)
+            self.assertLess(rep_c.final_loss, rep_c.initial_loss * 0.25)
+            self.assertIn("slider", rep_c.achieved_body_pos)
+            w_coupled.apply_optimization(rep_c)
+            applied = [a for a in w_coupled.physics_annotations if a.get("id") == "push_slider"]
+            self.assertEqual(len(applied), 1)
+            self.assertGreater(applied[0]["value"]["data"][0], 1.0)
+
     def test_gate9_rayon_batch_dataset_export_with_flicks_annotations_and_kpb2(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kerf-gate9-ds-") as tmp:
             root = Path(tmp)
             w = (
                 World(out_dir=root, fps=30.0, duration_s=1.0, gravity=(0.0, -9.81, 0.0), ground_y=0.0)
-                .add_rigid("crate", pos=(0.0, 0.4, 0.0), mass=1.2, collider=Collider.box((0.12, 0.12, 0.12)))
+                .add_rigid(
+                    "crate",
+                    pos=(0.0, 0.20, 0.0),
+                    vel=(0.0, -2.5, 0.0),
+                    mass=1.2,
+                    collider=Collider.box((0.12, 0.12, 0.12)),
+                )
                 .add_sensor("cam0", kind="camera", pos=(0.0, 0.8, 2.0), size=(32, 24), fov=48.0)
                 .add_sensor("mic0", kind="microphone", pos=(0.0, 0.6, 1.0))
                 .annotate(
@@ -281,7 +320,7 @@ class Wave6ZeroFakeGatesTests(unittest.TestCase):
             rep_a = w.export_dataset(
                 out_a,
                 episodes=3,
-                steps_per_episode=4,
+                steps_per_episode=6,
                 seed=42,
                 write_kpb2=True,
                 write_exr=False,
@@ -289,26 +328,41 @@ class Wave6ZeroFakeGatesTests(unittest.TestCase):
                 glint="off",
             )
             self.assertEqual(rep_a["episodes"], 3)
-            self.assertEqual(rep_a["steps_per_episode"], 4)
+            self.assertEqual(rep_a["steps_per_episode"], 6)
             self.assertGreaterEqual(rep_a["total_annotations"], 3)
 
             ep_meta = Path(rep_a["episodes_jsonl"])
             ann_meta = Path(rep_a["annotations_jsonl"])
+            ann_arrow = Path(rep_a["annotations_arrow"])
             ann_schema = out_a / "meta" / "annotations_schema.json"
             self.assertTrue(ep_meta.is_file())
             self.assertTrue(ann_meta.is_file())
+            self.assertTrue(ann_arrow.is_file())
             self.assertTrue(ann_schema.is_file())
+
+            # Verify valid Apache Arrow IPC Stream framing (continuation 0xFFFFFFFF + EOS marker)
+            arrow_bytes = ann_arrow.read_bytes()
+            self.assertGreater(len(arrow_bytes), 64)
+            self.assertEqual(arrow_bytes[:4], b"\xff\xff\xff\xff")
+            self.assertEqual(arrow_bytes[-8:], b"\xff\xff\xff\xff\x00\x00\x00\x00")
+            ep_arrow = out_a / "annotations" / "episode_000000.arrow"
+            self.assertTrue(ep_arrow.is_file())
+            self.assertEqual(ep_arrow.read_bytes()[:4], b"\xff\xff\xff\xff")
 
             ep_lines = ep_meta.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(ep_lines), 3)
             ann_lines = [json.loads(line) for line in ann_meta.read_text(encoding="utf-8").splitlines() if line.strip()]
             self.assertTrue(any(rec.get("id") == "kick_0" for rec in ann_lines))
+            self.assertTrue(
+                any(rec.get("origin") == "auto_recorded_event" for rec in ann_lines),
+                f"expected auto_recorded_event impact annotations in meta/annotations.jsonl: {ann_lines}",
+            )
             self.assertTrue(all("t_flicks" in rec and "episode_index" in rec for rec in ann_lines))
 
             traj0 = out_a / "data" / "episode_000000.jsonl"
             self.assertTrue(traj0.is_file())
             traj_rows = [json.loads(line) for line in traj0.read_text(encoding="utf-8").splitlines() if line.strip()]
-            self.assertEqual(len(traj_rows), 4)
+            self.assertEqual(len(traj_rows), 6)
             self.assertTrue(all("timestamp_flicks" in row for row in traj_rows))
 
             kpb2_paths = rep_a.get("kpb2_paths") or []
@@ -316,14 +370,16 @@ class Wave6ZeroFakeGatesTests(unittest.TestCase):
             for kp in kpb2_paths:
                 p = Path(kp)
                 self.assertTrue(p.is_file(), f"missing kpb2 file {p}")
-                self.assertGreater(p.stat().st_size, 32)
+                raw_kpb2 = p.read_bytes()
+                self.assertGreater(len(raw_kpb2), 32)
+                self.assertEqual(raw_kpb2[:4], b"KPB2")
 
             # Determinism check: identical seed produces bit-identical metadata & annotations
             out_b = root / "ds_b"
             rep_b = w.export_dataset(
                 out_b,
                 episodes=3,
-                steps_per_episode=4,
+                steps_per_episode=6,
                 seed=42,
                 write_kpb2=False,
                 write_exr=False,
@@ -333,6 +389,10 @@ class Wave6ZeroFakeGatesTests(unittest.TestCase):
             self.assertEqual(
                 Path(rep_a["annotations_jsonl"]).read_text(encoding="utf-8"),
                 Path(rep_b["annotations_jsonl"]).read_text(encoding="utf-8"),
+            )
+            self.assertEqual(
+                Path(rep_a["annotations_arrow"]).read_bytes(),
+                Path(rep_b["annotations_arrow"]).read_bytes(),
             )
 
 

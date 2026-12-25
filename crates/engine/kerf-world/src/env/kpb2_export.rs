@@ -7,17 +7,14 @@ use kerf_generate_api::kpb2::{
     encode_canonical_sequence_kpb2_with_options, CanonicalHoldoutFrame, CanonicalPairedRef,
     CanonicalSequenceFrame, CanonicalSequenceOptions, HOLDOUT_OBSERVATION_VERSION,
 };
-use kerf_generate_api::posterior::{
-    AudioWindow, Camera as PosteriorCamera, Clock as PosteriorClock, Continuity, Intrinsics, Light,
-    LightKind, Lighting, Pose as PosteriorPose, PosteriorPolicy, StreamC,
-};
-use kerf_geom::epistemic;
 use kerf_media::error::{EngineError, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::holdout::{build_sim_holdout, EpisodeHoldoutSpec};
+use super::holdout::{
+    build_sim_holdout, build_stream_c, compute_sequence_disocclusion, EpisodeHoldoutSpec,
+};
 use super::{
     default_true, CameraAovFrame, DiffusionMetadata, DomainRandomizationSpec, EnvAction, EnvSpec,
     SampledRandomization, SimEnv,
@@ -69,6 +66,8 @@ pub struct EpisodeExportSummary {
     pub foley_wav_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotations_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations_arrow_path: Option<String>,
     #[serde(default)]
     pub annotation_count: usize,
     pub randomization: SampledRandomization,
@@ -87,6 +86,8 @@ pub struct DatasetExportReport {
     pub episodes_meta_path: PathBuf,
     #[serde(default)]
     pub annotations_meta_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations_arrow_path: Option<PathBuf>,
     pub summaries: Vec<EpisodeExportSummary>,
 }
 
@@ -102,7 +103,15 @@ pub fn encode_episode_kpb2(
     randomization: &SampledRandomization,
     diffusion: &DiffusionMetadata,
 ) -> Result<Vec<u8>> {
-    encode_episode_kpb2_impl(frames, fps, episode_index, randomization, diffusion, None)
+    encode_episode_kpb2_impl(
+        frames,
+        fps,
+        episode_index,
+        randomization,
+        diffusion,
+        None,
+        &[],
+    )
 }
 
 /// Encode a sequence of multi-AOV frames into a cross-time holdout Posterior v2 `.kpb2` training
@@ -122,128 +131,8 @@ pub fn encode_episode_kpb2_with_holdout(
         randomization,
         diffusion,
         Some(holdout),
+        &[],
     )
-}
-
-fn build_stream_c(
-    f: &CameraAovFrame,
-    fi: usize,
-    fps: f64,
-    dt_flicks: i64,
-    shot_id: &str,
-    role: Option<&str>,
-    preserve_min_precision: Option<f64>,
-) -> StreamC {
-    const FLICKS_PER_SEC: f64 = 705_600_000.0;
-    let fov_rad = f.fov_y_deg.clamp(5.0, 160.0).to_radians();
-    let fy = 0.5 * (f.height.max(1) as f64) / (0.5 * fov_rad).tan();
-    let fx = fy;
-    let cx = 0.5 * (f.width.max(1) as f64);
-    let cy = 0.5 * (f.height.max(1) as f64);
-    let q = f.camera_pose.rot;
-    let light_len = (f.light_dir[0] * f.light_dir[0]
-        + f.light_dir[1] * f.light_dir[1]
-        + f.light_dir[2] * f.light_dir[2])
-        .sqrt();
-    let dir = if light_len > 1e-12 {
-        [
-            f.light_dir[0] / light_len,
-            f.light_dir[1] / light_len,
-            f.light_dir[2] / light_len,
-        ]
-    } else {
-        [0.0, 1.0, 0.0]
-    };
-    let time_flicks = (f.time_s * FLICKS_PER_SEC).round() as i64;
-    let audio_window = (!f.audio_sources.is_empty()).then(|| AudioWindow {
-        start_flicks: time_flicks,
-        duration_flicks: dt_flicks,
-        sample_rate: 48_000,
-        channels: 2,
-        pcm: None,
-        features: None,
-        sources: f.audio_sources.clone(),
-    });
-    let mut policy = PosteriorPolicy::default();
-    if let Some(min_p) = preserve_min_precision {
-        policy.preserve_observed_min_precision = Some(min_p);
-    }
-    let mut extra = Map::new();
-    if let Some(r) = role {
-        extra.insert("role".to_owned(), Value::String(r.to_owned()));
-    }
-    StreamC {
-        camera: PosteriorCamera {
-            intrinsics: Intrinsics {
-                fx,
-                fy,
-                cx,
-                cy,
-                width: f.width,
-                height: f.height,
-            },
-            world_from_camera: PosteriorPose {
-                rotation_wxyz: [q.w, q.x, q.y, q.z],
-                translation_m: f.camera_pose.trans,
-            },
-            focus_distance_m: None,
-            f_stop: None,
-            shutter_s: Some(0.5 / fps.max(1e-6)),
-        },
-        clock: PosteriorClock {
-            time_flicks,
-            dt_flicks,
-            speed_ratio: 1.0,
-            shot_id: shot_id.to_owned(),
-            continuity: if fi == 0 {
-                Continuity::Cut
-            } else {
-                Continuity::Continuous
-            },
-            transition_alpha: None,
-        },
-        lighting: Lighting {
-            lights: vec![Light {
-                kind: LightKind::Directional,
-                radiance: f.light_radiance,
-                position_m: None,
-                direction: Some(dir),
-                cone_deg: None,
-                size_m: None,
-                inst_id: None,
-            }],
-            sh: None,
-        },
-        entities: f.visible_entities.clone(),
-        audio_window,
-        paired_refs: Vec::new(),
-        policy,
-        extra,
-    }
-}
-
-/// Each frame's `disocclusion` since the frame before it ([`epistemic::disocclusion`]).
-fn compute_sequence_disocclusion(frames: &[CameraAovFrame]) -> Vec<Vec<f32>> {
-    fn shown(frame: &CameraAovFrame) -> epistemic::Shown<'_> {
-        epistemic::Shown {
-            entity: (&frame.entity_id).into(),
-            depth: (&frame.depth).into(),
-            canonical: (&frame.canonical_xyz).into(),
-        }
-    }
-    frames
-        .iter()
-        .enumerate()
-        .map(|(fi, cur)| {
-            let size = (cur.width as usize, cur.height as usize);
-            let before = fi
-                .checked_sub(1)
-                .map(|prev| &frames[prev])
-                .filter(|prev| (prev.width, prev.height) == (cur.width, cur.height));
-            let before = before.map(shown);
-            epistemic::disocclusion(size, &cur.motion_bwd, &shown(cur), before.as_ref())
-        })
-        .collect()
 }
 
 fn encode_episode_kpb2_impl(
@@ -253,6 +142,7 @@ fn encode_episode_kpb2_impl(
     randomization: &SampledRandomization,
     diffusion: &DiffusionMetadata,
     holdout: Option<&EpisodeHoldoutSpec>,
+    annotations: &[kerf_model::world::ControlAnnotation],
 ) -> Result<Vec<u8>> {
     if frames.is_empty() {
         return Err(EngineError::msg(
@@ -306,26 +196,34 @@ fn encode_episode_kpb2_impl(
         .collect();
 
     let mut extra = Map::new();
+    extra.insert("format".into(), Value::String("kerf-env-kpb2".into()));
+    extra.insert("fps".into(), serde_json::json!(fps));
+    extra.insert("episode_index".into(), serde_json::json!(episode_index));
     extra.insert(
-        "format".to_owned(),
-        Value::String("kerf-env-kpb2".to_owned()),
-    );
-    extra.insert("fps".to_owned(), serde_json::json!(fps));
-    extra.insert("episode_index".to_owned(), serde_json::json!(episode_index));
-    extra.insert(
-        "camera".to_owned(),
+        "camera".into(),
         Value::String(frames[0].camera_name.clone()),
     );
     extra.insert(
-        "randomization".to_owned(),
+        "randomization".into(),
         serde_json::to_value(randomization)
             .map_err(|e| EngineError::msg(format!("serializing randomization: {e}")))?,
     );
     extra.insert(
-        "diffusion".to_owned(),
+        "diffusion".into(),
         serde_json::to_value(diffusion)
             .map_err(|e| EngineError::msg(format!("serializing diffusion metadata: {e}")))?,
     );
+    if !annotations.is_empty() {
+        let ann_vals: Vec<Value> = annotations
+            .iter()
+            .filter_map(|a| serde_json::from_str(&a.to_json()).ok())
+            .collect();
+        extra.insert(
+            "annotations_flicks_per_second".into(),
+            serde_json::json!(705_600_000i64),
+        );
+        extra.insert("annotations".into(), Value::Array(ann_vals));
+    }
 
     if let Some(ref built) = holdout_built {
         let spec = holdout.expect("holdout spec present");
@@ -427,7 +325,7 @@ pub fn export_dataset_batch(
 }
 
 /// Rayon-parallel headless batch dataset export with optional per-export GEODE/GLINT oracle
-/// overrides and automatic Flicks-indexed `AnnotationTable` emission.
+/// overrides and automatic Flicks-indexed `AnnotationTable` emission (JSONL + Arrow IPC + `.kpb2`).
 pub fn export_dataset_batch_with_oracles(
     req: &DatasetExportRequest,
     base_dir: &Path,
@@ -436,30 +334,49 @@ pub fn export_dataset_batch_with_oracles(
 ) -> Result<DatasetExportReport> {
     let episodes = req.episodes.max(1);
     let steps = req.steps_per_episode.max(1);
-    let out_root = base_dir.join(&req.output_dir);
-    std::fs::create_dir_all(out_root.join("meta"))
-        .map_err(|e| EngineError::msg(format!("creating dataset meta dir: {e}")))?;
-    std::fs::create_dir_all(out_root.join("data"))
-        .map_err(|e| EngineError::msg(format!("creating dataset data dir: {e}")))?;
-    std::fs::create_dir_all(out_root.join("annotations"))
-        .map_err(|e| EngineError::msg(format!("creating dataset annotations dir: {e}")))?;
+    let out_root = if req.output_dir.is_absolute()
+        || (!base_dir.as_os_str().is_empty() && req.output_dir.starts_with(base_dir))
+    {
+        req.output_dir.clone()
+    } else {
+        base_dir.join(&req.output_dir)
+    };
+    for sub in ["meta", "data", "annotations"] {
+        std::fs::create_dir_all(out_root.join(sub))
+            .map_err(|e| EngineError::msg(format!("creating dataset {sub} dir: {e}")))?;
+    }
     if req.write_kpb2 {
         std::fs::create_dir_all(out_root.join("kpb2"))
             .map_err(|e| EngineError::msg(format!("creating dataset kpb2 dir: {e}")))?;
     }
-    let emit_foley = req.write_foley_wav && (req.env.record_foley || !req.env.sensors.is_empty());
+    let emit_foley = req.write_foley_wav;
     if emit_foley {
         std::fs::create_dir_all(out_root.join("audio"))
             .map_err(|e| EngineError::msg(format!("creating dataset audio dir: {e}")))?;
     }
 
-    let mut template_env = SimEnv::new(req.env.clone())?;
+    let mut env_spec = req.env.clone();
+    if emit_foley {
+        env_spec.record_foley = true;
+    }
+    let mut template_env = SimEnv::new(env_spec)?;
     if accel_override.is_some() || glint_mode.is_some() {
         template_env.set_oracles(accel_override, glint_mode);
     }
-    let n_dof = template_env.articulation.q.len();
+    let n_dof = template_env.articulation.q.len()
+        + template_env
+            .extra_articulations
+            .iter()
+            .map(|a| a.domain.q.len())
+            .sum::<usize>();
 
-    let ep_results: Vec<Result<(EpisodeExportSummary, String)>> = (0..episodes)
+    let ep_results: Vec<
+        Result<(
+            EpisodeExportSummary,
+            String,
+            Vec<kerf_model::world::ControlAnnotation>,
+        )>,
+    > = (0..episodes)
         .into_par_iter()
         .map(|ep| {
             let ep_seed = req
@@ -511,10 +428,20 @@ pub fn export_dataset_batch_with_oracles(
                     }
                 }
 
-                let mut state_vec =
-                    Vec::with_capacity(step_res.obs.q.len() + step_res.obs.qd.len());
+                let mut state_vec = Vec::with_capacity(n_dof * 2);
                 state_vec.extend_from_slice(&step_res.obs.q);
+                for extra in &env.extra_articulations {
+                    state_vec.extend_from_slice(&extra.domain.q);
+                }
                 state_vec.extend_from_slice(&step_res.obs.qd);
+                for extra in &env.extra_articulations {
+                    state_vec.extend_from_slice(&extra.domain.qd);
+                }
+                let extra_arts: Vec<Value> = env
+                    .extra_articulations
+                    .iter()
+                    .map(|a| serde_json::json!({"id": a.id, "q": a.domain.q, "qd": a.domain.qd}))
+                    .collect();
                 let row = serde_json::json!({
                     "episode_index": ep,
                     "frame_index": step_i,
@@ -523,7 +450,9 @@ pub fn export_dataset_batch_with_oracles(
                     "observation.state": state_vec,
                     "observation.q": step_res.obs.q,
                     "observation.qd": step_res.obs.qd,
+                    "observation.extra_articulations": extra_arts,
                     "observation.sensors": step_res.obs.sensors,
+                    "observation.multiphysics": step_res.obs.multiphysics,
                     "action": action.values,
                     "link_poses_6dof": step_res.obs.link_poses,
                     "objects_6dof": step_res.obs.objects,
@@ -543,6 +472,15 @@ pub fn export_dataset_batch_with_oracles(
             std::fs::write(out_root.join(&traj_rel), jsonl_lines)
                 .map_err(|e| EngineError::msg(format!("writing `{traj_rel}`: {e}")))?;
 
+            // Combine input UserControl + auto-recorded physical annotations BEFORE `.kpb2` encoding
+            // so the exact Flicks-indexed table is embedded inside every `.kpb2`, JSONL, and `.arrow`.
+            let mut combined_records = env.spec.annotations.clone();
+            if let Some(table) = env.recorded_annotations() {
+                combined_records.extend(table.records.iter().cloned());
+            }
+            combined_records.sort_by_key(|a| a.t_flicks);
+            let annotation_count = combined_records.len();
+
             let mut kpb2_paths = Vec::new();
             if req.write_kpb2 {
                 let ep_holdout = req.holdout.as_ref().map(|h| EpisodeHoldoutSpec {
@@ -561,6 +499,7 @@ pub fn export_dataset_batch_with_oracles(
                         &env.sampled,
                         &env.spec.diffusion,
                         ep_holdout.as_ref(),
+                        &combined_records,
                     )?;
                     std::fs::write(out_root.join(&rel), bytes)
                         .map_err(|e| EngineError::msg(format!("writing `{rel}`: {e}")))?;
@@ -581,21 +520,20 @@ pub fn export_dataset_batch_with_oracles(
                 None
             };
 
-            // Combine input UserControl annotations + auto-recorded physical event annotations
-            // into one unified Flicks-indexed AnnotationTable per episode.
-            let mut combined_records = env.spec.annotations.clone();
-            if let Some(table) = env.recorded_annotations() {
-                combined_records.extend(table.records.iter().cloned());
-            }
-            combined_records.sort_by_key(|a| a.t_flicks);
-            let annotation_count = combined_records.len();
             let ann_table = kerf_model::world::AnnotationTable {
                 records: combined_records.clone(),
             };
             let ann_rel = format!("annotations/episode_{ep:06}.jsonl");
-            let ann_jsonl = ann_table.to_jsonl();
-            std::fs::write(out_root.join(&ann_rel), &ann_jsonl)
+            std::fs::write(out_root.join(&ann_rel), ann_table.to_jsonl())
                 .map_err(|e| EngineError::msg(format!("writing `{ann_rel}`: {e}")))?;
+            let ann_arrow_rel = format!("annotations/episode_{ep:06}.arrow");
+            let ep_arrow_rows: Vec<(usize, u64, &kerf_model::world::ControlAnnotation)> =
+                combined_records.iter().map(|r| (ep, ep_seed, r)).collect();
+            std::fs::write(
+                out_root.join(&ann_arrow_rel),
+                super::holdout::encode_annotations_arrow_ipc(&ep_arrow_rows),
+            )
+            .map_err(|e| EngineError::msg(format!("writing `{ann_arrow_rel}`: {e}")))?;
 
             let mut agg_lines = String::new();
             for rec in &combined_records {
@@ -621,26 +559,32 @@ pub fn export_dataset_batch_with_oracles(
                     exr_count,
                     foley_wav_path,
                     annotations_path: Some(ann_rel),
+                    annotations_arrow_path: Some(ann_arrow_rel),
                     annotation_count,
                     randomization: env.sampled.clone(),
                     diffusion: env.spec.diffusion.clone(),
                 },
                 agg_lines,
+                combined_records,
             ))
         })
         .collect();
 
-    let mut pairs = Vec::with_capacity(episodes);
+    let mut triples = Vec::with_capacity(episodes);
     for r in ep_results {
-        pairs.push(r?);
+        triples.push(r?);
     }
-    pairs.sort_by_key(|(s, _)| s.episode_index);
+    triples.sort_by_key(|(s, _, _)| s.episode_index);
     let mut summaries = Vec::with_capacity(episodes);
     let mut all_annotations_buf = String::new();
+    let mut all_arrow_owned: Vec<(usize, u64, kerf_model::world::ControlAnnotation)> = Vec::new();
     let mut total_annotations = 0usize;
-    for (s, agg) in pairs {
+    for (s, agg, recs) in triples {
         total_annotations += s.annotation_count;
         all_annotations_buf.push_str(&agg);
+        for rec in recs {
+            all_arrow_owned.push((s.episode_index, s.seed, rec));
+        }
         summaries.push(s);
     }
 
@@ -659,9 +603,20 @@ pub fn export_dataset_batch_with_oracles(
     let annotations_meta_path = out_root.join("meta/annotations.jsonl");
     std::fs::write(&annotations_meta_path, all_annotations_buf)
         .map_err(|e| EngineError::msg(format!("writing meta/annotations.jsonl: {e}")))?;
+    let annotations_arrow_path = out_root.join("meta/annotations.arrow");
+    let all_arrow_refs: Vec<(usize, u64, &kerf_model::world::ControlAnnotation)> = all_arrow_owned
+        .iter()
+        .map(|(e, sd, r)| (*e, *sd, r))
+        .collect();
+    std::fs::write(
+        &annotations_arrow_path,
+        super::holdout::encode_annotations_arrow_ipc(&all_arrow_refs),
+    )
+    .map_err(|e| EngineError::msg(format!("writing meta/annotations.arrow: {e}")))?;
     let annotations_schema_path = out_root.join("meta/annotations_schema.json");
     let annotations_schema = serde_json::json!({
         "format": "kerf-annotation-table-v2",
+        "arrow_ipc_stream": "meta/annotations.arrow",
         "time_unit": "flicks",
         "flicks_per_second": 705_600_000i64,
         "arrow_fields": [
@@ -675,7 +630,7 @@ pub fn export_dataset_batch_with_oracles(
             {"name": "interpolation", "type": "utf8", "nullable": false},
             {"name": "origin", "type": "utf8", "nullable": false},
             {"name": "value", "type": "utf8_json", "nullable": false},
-            {"name": "tags", "type": "map<utf8,utf8>", "nullable": false},
+            {"name": "tags", "type": "utf8_json", "nullable": false},
         ],
     });
     std::fs::write(
@@ -689,7 +644,7 @@ pub fn export_dataset_batch_with_oracles(
     let info_path = out_root.join("meta/info.json");
     let info_json = serde_json::json!({
         "codebase_version": "kerf-dataset-v2",
-        "compat": ["lerobot-v2", "rlds", "posterior-v2-kpb2", "kerf-annotation-table-v2"],
+        "compat": ["lerobot-v2", "rlds", "posterior-v2-kpb2", "kerf-annotation-table-v2", "arrow-ipc-stream-v5"],
         "robot_name": req.env.name,
         "fps": req.env.fps,
         "flicks_per_second": 705_600_000i64,
@@ -697,6 +652,7 @@ pub fn export_dataset_batch_with_oracles(
         "total_frames": total_frames,
         "total_annotations": total_annotations,
         "annotations_meta_path": "meta/annotations.jsonl",
+        "annotations_arrow_path": "meta/annotations.arrow",
         "annotations_schema_path": "meta/annotations_schema.json",
         "dof_count": n_dof,
         "features": {
@@ -726,6 +682,7 @@ pub fn export_dataset_batch_with_oracles(
         info_path,
         episodes_meta_path,
         annotations_meta_path,
+        annotations_arrow_path: Some(annotations_arrow_path),
         summaries,
     })
 }
@@ -864,6 +821,7 @@ impl SimEnv {
         self.physics_accelerator = physics_accelerator.map(EnvPhysicsHandle);
         self.glint_mode = normalize_glint_mode(glint_mode);
         self.deflation_cache.invalidate();
+        self.flush_glint_session();
     }
 
     /// Resolve the active [`kerf_sim::accel::PhysicsAccelerator`] for this environment (per-env
@@ -882,13 +840,14 @@ impl SimEnv {
         self.glint_mode.as_deref()
     }
 
-    /// Active GLINT optical residual mode string when GLINT is enabled (not `None`/`"off"`/`"0"`/`"none"`).
+    /// Active GLINT optical residual mode string when GLINT is enabled (not `None`/`"off"`/`"0"`/`"none"`/`"false"`).
     pub(crate) fn active_glint_mode(&self) -> Option<&str> {
         let mode = self.glint_mode.as_deref()?.trim();
         if mode.is_empty()
             || mode.eq_ignore_ascii_case("off")
             || mode == "0"
             || mode.eq_ignore_ascii_case("none")
+            || mode.eq_ignore_ascii_case("false")
         {
             None
         } else {
@@ -1161,11 +1120,11 @@ pub fn bake_sim_env_to_usd(
     let mut env = SimEnv::new(spec)?;
     let _initial_obs = env.reset(seed, None)?;
 
-    let has_primary_art = !env.spec.articulations.is_empty();
+    let has_primary_art =
+        !env.spec.articulations.is_empty() && !super::holdout::is_synthetic_world_root(&env);
 
     let prop_count = env.props.len();
     let mut prop_samples: Vec<MatrixTrack> = vec![Vec::with_capacity(frames + 1); prop_count];
-
     let art_count = usize::from(has_primary_art) + env.extra_articulations.len();
     let mut art_trajs: Vec<Vec<(f64, Vec<f64>)>> = vec![Vec::with_capacity(frames + 1); art_count];
 
@@ -1199,8 +1158,46 @@ pub fn bake_sim_env_to_usd(
     let mut rod_tracks: Vec<PointsTrack> = vec![Vec::with_capacity(frames + 1); n_rods];
     let mut fluid_tracks: Vec<Vec<(f64, String)>> = vec![Vec::with_capacity(frames + 1); n_fluids];
     let mut kvdb_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    let mut mpm_com_tracks: Vec<Vec<(f64, [f64; 3])>> =
-        vec![Vec::with_capacity(frames + 1); n_mpms];
+    let mut mpm_particle_tracks: Vec<PointsTrack> = vec![Vec::with_capacity(frames + 1); n_mpms];
+    let mpm_init_geos: Vec<Option<kerf_geom::geo::GeoTable>> = env
+        .multiphysics
+        .as_ref()
+        .map(|mp| {
+            mp.mpms
+                .iter()
+                .map(|m| {
+                    let pts = m.domain.particles();
+                    if pts.is_empty() {
+                        return None;
+                    }
+                    let vox = (m.domain.config().voxel_size * 0.9).max(0.02);
+                    m.domain
+                        .reconstruct_surface_geo(vox, (vox * 1.35).max(0.025))
+                        .ok()
+                        .filter(|g| g.point_count() > 0)
+                        .or_else(|| {
+                            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                            for p in pts {
+                                for k in 0..3 {
+                                    lo[k] = lo[k].min(p.pos[k]);
+                                    hi[k] = hi[k].max(p.pos[k]);
+                                }
+                            }
+                            let sz = [0, 1, 2].map(|k| (hi[k] - lo[k]).max(0.04));
+                            let ctr = [0, 1, 2].map(|k| 0.5 * (lo[k] + hi[k]));
+                            kerf_geom::sop::seed_box(sz, [1, 1, 1]).ok().map(|mut g| {
+                                for pos in &mut g.positions {
+                                    for k in 0..3 {
+                                        pos[k] += ctr[k];
+                                    }
+                                }
+                                g
+                            })
+                        })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let mut cam_tracks: Vec<MatrixTrack> =
         vec![Vec::with_capacity(frames + 1); env.spec.cameras.len()];
 
@@ -1230,11 +1227,7 @@ pub fn bake_sim_env_to_usd(
         }
         for (ci, pose) in env.resolved_camera_poses().into_iter().enumerate() {
             if let Some(track) = cam_tracks.get_mut(ci) {
-                let q = pose.rot;
-                track.push((
-                    tc,
-                    UsdTransform::matrix_from_se3(pose.trans, [q.x, q.y, q.z, q.w]),
-                ));
+                track.push((tc, super::holdout::opencv_pose_to_usd_matrix(pose)));
             }
         }
         if let Some(ref mp) = env.multiphysics {
@@ -1300,16 +1293,9 @@ pub fn bake_sim_env_to_usd(
             for (mi, mpm_named) in mp.mpms.iter().enumerate() {
                 let pts = mpm_named.domain.particles();
                 if !pts.is_empty()
-                    && let Some(track) = mpm_com_tracks.get_mut(mi)
+                    && let Some(track) = mpm_particle_tracks.get_mut(mi)
                 {
-                    let inv_n = 1.0 / pts.len() as f64;
-                    let mut com = [0.0f64; 3];
-                    for p in pts {
-                        com[0] += p.pos[0] * inv_n;
-                        com[1] += p.pos[1] * inv_n;
-                        com[2] += p.pos[2] * inv_n;
-                    }
-                    track.push((tc, com));
+                    track.push((tc, pts.iter().map(|p| p.pos).collect()));
                 }
             }
         }
@@ -1348,31 +1334,66 @@ pub fn bake_sim_env_to_usd(
     stage.end_frame = Some(frames as f64);
 
     let mut counts = WorldBakeDomainCounts::default();
+    let mut used_names = std::collections::HashSet::<String>::new();
+    let se3_to_xf = |p: kerf_geom::lie::Se3| {
+        if p == kerf_geom::lie::Se3::IDENTITY {
+            UsdTransform::Identity
+        } else {
+            UsdTransform::Matrix(UsdTransform::matrix_from_se3(
+                p.trans,
+                [p.rot.x, p.rot.y, p.rot.z, p.rot.w],
+            ))
+        }
+    };
 
-    // 1. RigidBody props (Box, Sphere, Capsule, Cup)
+    // 0. Static ground plane and explicit static half-space planes
+    if env.spec.ground_y.is_finite() {
+        let name = super::holdout::dedup_usd_name(&mut used_names, "GroundPlane".into());
+        let geo = super::holdout::build_plane_mesh([0.0, 1.0, 0.0], env.spec.ground_y, 10.0);
+        stage
+            .children
+            .push(UsdPrim::Mesh(UsdMesh::from_geo(name, geo)));
+    }
+    for pl in &env.spec.static_planes {
+        let name = super::holdout::dedup_usd_name(
+            &mut used_names,
+            format!("Plane_{}", sanitize_ident(&pl.id)),
+        );
+        let geo = super::holdout::build_plane_mesh(pl.domain.normal, pl.domain.offset, 10.0);
+        stage
+            .children
+            .push(UsdPrim::Mesh(UsdMesh::from_geo(name, geo)));
+    }
+
+    // 1. RigidBody props (Box, Sphere, Capsule, Cup) preserving PBR material properties
     for (idx, (prop_spec, samples)) in env.spec.props.iter().zip(prop_samples).enumerate() {
         let geo = env.prop_meshes.get(idx).cloned().unwrap_or_default();
-        let mat_name = format!("Mat_{idx}_{}", sanitize_ident(&prop_spec.name));
+        let prim_name =
+            super::holdout::dedup_usd_name(&mut used_names, sanitize_ident(&prop_spec.name));
+        let mat_name = format!("Mat_{idx}_{prim_name}");
         stage.materials.push(UsdMaterial {
             name: mat_name.clone(),
             diffuse_color: prop_spec.color,
-            roughness: 0.45,
-            metallic: 0.0,
-            opacity: 1.0,
+            roughness: f64::from(prop_spec.roughness).clamp(0.04, 1.0),
+            metallic: f64::from(prop_spec.metallic).clamp(0.0, 1.0),
+            opacity: (1.0 - f64::from(prop_spec.transmission)).clamp(0.0, 1.0),
             emissive_color: None,
-            ior: 1.5,
+            ior: f64::from(prop_spec.ior).max(1.0),
         });
-        let mut mesh = UsdMesh::from_geo(sanitize_ident(&prop_spec.name), geo);
+        let mut mesh = UsdMesh::from_geo(prim_name, geo);
         mesh.transform = UsdTransform::TimeSampledMatrices(samples);
         mesh.material_binding = Some(stage.material_path(&mat_name));
         stage.children.push(UsdPrim::Mesh(mesh));
         counts.rigids += 1;
     }
 
-    // 2. Articulations / URDFs (`UsdSkelRoot` + `UsdSkeleton` + `UsdSkelAnimation` + real mesh)
+    // 2. Articulations / URDFs (`UsdSkelRoot` + `UsdSkeleton` + `UsdSkelAnimation` + skinned mesh)
     let mut art_iter_idx = 0usize;
     if has_primary_art {
-        let art_id = sanitize_ident(&env.primary_articulation_id);
+        let art_id = super::holdout::dedup_usd_name(
+            &mut used_names,
+            sanitize_ident(&env.primary_articulation_id),
+        );
         let anim = UsdSkelAnimation::from_trajectory(
             format!("{art_id}_anim"),
             &env.articulation.skeleton,
@@ -1386,9 +1407,14 @@ pub fn bake_sim_env_to_usd(
         } else {
             Vec::new()
         };
+        let base_pose = env
+            .spec
+            .articulations
+            .first()
+            .map_or(kerf_geom::lie::Se3::IDENTITY, |a| a.domain.base_pose);
         stage.children.push(UsdPrim::SkelRoot(UsdSkelRoot {
             name: art_id,
-            transform: UsdTransform::Identity,
+            transform: se3_to_xf(base_pose),
             skeleton: UsdSkeleton::from_skeleton(&env.articulation.skeleton),
             animation: Some(anim),
             meshes,
@@ -1397,7 +1423,7 @@ pub fn bake_sim_env_to_usd(
         counts.articulations += 1;
     }
     for (ei, extra) in env.extra_articulations.iter().enumerate() {
-        let art_id = sanitize_ident(&extra.id);
+        let art_id = super::holdout::dedup_usd_name(&mut used_names, sanitize_ident(&extra.id));
         let anim = UsdSkelAnimation::from_trajectory(
             format!("{art_id}_anim"),
             &extra.domain.skeleton,
@@ -1409,9 +1435,14 @@ pub fn bake_sim_env_to_usd(
             .filter(|g| g.point_count() > 0)
             .map(|g| vec![UsdMesh::from_geo(format!("{art_id}_mesh"), g.clone())])
             .unwrap_or_default();
+        let base_pose = env
+            .spec
+            .articulations
+            .get(1 + ei)
+            .map_or(kerf_geom::lie::Se3::IDENTITY, |a| a.domain.base_pose);
         stage.children.push(UsdPrim::SkelRoot(UsdSkelRoot {
             name: art_id,
-            transform: UsdTransform::Identity,
+            transform: se3_to_xf(base_pose),
             skeleton: UsdSkeleton::from_skeleton(&extra.domain.skeleton),
             animation: Some(anim),
             meshes,
@@ -1420,11 +1451,14 @@ pub fn bake_sim_env_to_usd(
         counts.articulations += 1;
     }
 
-    // 3..7. Coupled Multiphysics domains (Fracture, Cloth, TetFEM, CosseratRod, Fluid, MPM)
+    // 3..10. Coupled Multiphysics domains
     if let Some(ref mp) = env.multiphysics {
-        // 3. Fracture (`UsdXform` + per-shard `UsdMesh` with `TimeSampledMatrices`)
         for (fi, fw_named) in mp.fractures.iter().enumerate() {
-            let mut xform = UsdXform::new(format!("Fracture_{}", sanitize_ident(&fw_named.id)));
+            let xname = super::holdout::dedup_usd_name(
+                &mut used_names,
+                format!("Fracture_{}", sanitize_ident(&fw_named.id)),
+            );
+            let mut xform = UsdXform::new(xname);
             let shard_geos = env.fracture_shard_meshes.get(fi);
             let shard_tracks = fracture_tracks.get(fi);
             for (pi, piece) in fw_named.domain.pieces.iter().enumerate() {
@@ -1446,8 +1480,6 @@ pub fn bake_sim_env_to_usd(
             stage.children.push(UsdPrim::Xform(xform));
             counts.fractures += 1;
         }
-
-        // 4. Cloth (`UsdMesh` with `points.timeSamples`)
         for (ci, cloth_named) in mp.cloths.iter().enumerate() {
             let init_pts = cloth_tracks
                 .get(ci)
@@ -1455,8 +1487,11 @@ pub fn bake_sim_env_to_usd(
                 .map(|(_, p)| p.as_slice())
                 .unwrap_or(&cloth_named.domain.state.positions);
             if let Ok(geo) = cloth_spec_to_geo(&cloth_named.domain.spec, init_pts) {
-                let mut mesh =
-                    UsdMesh::from_geo(format!("Cloth_{}", sanitize_ident(&cloth_named.id)), geo);
+                let cname = super::holdout::dedup_usd_name(
+                    &mut used_names,
+                    format!("Cloth_{}", sanitize_ident(&cloth_named.id)),
+                );
+                let mut mesh = UsdMesh::from_geo(cname, geo);
                 if let Some(track) = cloth_tracks.get(ci) {
                     mesh.points_time_samples = track.clone();
                 }
@@ -1464,13 +1499,17 @@ pub fn bake_sim_env_to_usd(
                 counts.cloths += 1;
             }
         }
-
-        // 5. TetFEM (`UsdMesh` with `points.timeSamples`)
         for (ti, tet_named) in mp.tet_bodies.iter().enumerate() {
             let (tspec, tstate) = &tet_named.domain;
-            if let Ok(geo) = tspec.to_geo_table(tstate) {
-                let mut mesh =
-                    UsdMesh::from_geo(format!("TetFem_{}", sanitize_ident(&tet_named.id)), geo);
+            if let Ok(mut geo) = tspec.to_geo_table(tstate) {
+                if let Some(first) = tet_tracks.get(ti).and_then(|t| t.first()) {
+                    geo.positions = first.1.clone();
+                }
+                let tname = super::holdout::dedup_usd_name(
+                    &mut used_names,
+                    format!("TetFem_{}", sanitize_ident(&tet_named.id)),
+                );
+                let mut mesh = UsdMesh::from_geo(tname, geo);
                 if let Some(track) = tet_tracks.get(ti) {
                     mesh.points_time_samples = track.clone();
                 }
@@ -1478,12 +1517,16 @@ pub fn bake_sim_env_to_usd(
                 counts.tet_fems += 1;
             }
         }
-
-        // 6. CosseratRod (`UsdCurves` with `points.timeSamples`)
         for (ri, rod_named) in mp.rods.iter().enumerate() {
-            if let Ok(geo) = rod_named.domain.to_geo_table() {
-                let mut curves =
-                    UsdCurves::from_geo(format!("Rod_{}", sanitize_ident(&rod_named.id)), geo);
+            if let Ok(mut geo) = rod_named.domain.to_geo_table() {
+                if let Some(first) = rod_tracks.get(ri).and_then(|t| t.first()) {
+                    geo.positions = first.1.clone();
+                }
+                let rname = super::holdout::dedup_usd_name(
+                    &mut used_names,
+                    format!("Rod_{}", sanitize_ident(&rod_named.id)),
+                );
+                let mut curves = UsdCurves::from_geo(rname, geo);
                 if let Some(track) = rod_tracks.get(ri) {
                     curves.points_time_samples = track.clone();
                 }
@@ -1491,9 +1534,6 @@ pub fn bake_sim_env_to_usd(
                 counts.rods += 1;
             }
         }
-
-        // 7. Fluid (per-frame `.kvdb` sparse volume sequence + canonical `{fid}_fluid.kvdb`
-        // fallback + `UsdVolume` `filePath.timeSamples`)
         for (fi, fluid_named) in mp.fluids.iter().enumerate() {
             let Some(track) = fluid_tracks.get(fi).filter(|t| !t.is_empty()) else {
                 continue;
@@ -1521,111 +1561,47 @@ pub fn bake_sim_env_to_usd(
                 lo[1] + cfg.dims[1] as f64 * vs,
                 lo[2] + cfg.dims[2] as f64 * vs,
             ];
-            stage.children.push(UsdPrim::Volume(UsdVolume {
-                name: format!("Fluid_{fid}_density"),
-                file_path: default_kvdb.clone(),
-                file_path_time_samples: track.clone(),
-                grid_name: "density".to_owned(),
-                voxel_size: vs,
-                extent: [lo, hi],
-                transform: UsdTransform::Identity,
-            }));
-            stage.children.push(UsdPrim::Volume(UsdVolume {
-                name: format!("Fluid_{fid}_temperature"),
-                file_path: default_kvdb,
-                file_path_time_samples: track.clone(),
-                grid_name: "temperature".to_owned(),
-                voxel_size: vs,
-                extent: [lo, hi],
-                transform: UsdTransform::Identity,
-            }));
+            for field in ["density", "temperature"] {
+                let vname =
+                    super::holdout::dedup_usd_name(&mut used_names, format!("Fluid_{fid}_{field}"));
+                stage.children.push(UsdPrim::Volume(UsdVolume {
+                    name: vname,
+                    file_path: default_kvdb.clone(),
+                    file_path_time_samples: track.clone(),
+                    grid_name: field.to_owned(),
+                    voxel_size: vs,
+                    extent: [lo, hi],
+                    transform: UsdTransform::Identity,
+                }));
+            }
             counts.fluids += 1;
         }
-
-        // 8. MPM reconstructed surface `UsdMesh` with per-frame COM `TimeSampledMatrices`
+        // 8. MPM per-frame deforming surface `UsdMesh` (`points.timeSamples`)
         for (mi, mpm_named) in mp.mpms.iter().enumerate() {
-            let mpm = &mpm_named.domain;
-            if mpm.particles().is_empty() {
+            let Some(init_geo) = mpm_init_geos.get(mi).and_then(Clone::clone) else {
                 continue;
-            }
-            let vox = (mpm.config().voxel_size * 0.9).max(0.02);
-            let rad = (vox * 1.35).max(0.025);
-            let surf = mpm
-                .reconstruct_surface_geo(vox, rad)
-                .ok()
-                .filter(|g| g.point_count() > 0)
-                .or_else(|| {
-                    let mut lo = [f64::INFINITY; 3];
-                    let mut hi = [f64::NEG_INFINITY; 3];
-                    for p in mpm.particles() {
-                        for k in 0..3 {
-                            lo[k] = lo[k].min(p.pos[k]);
-                            hi[k] = hi[k].max(p.pos[k]);
-                        }
-                    }
-                    let size = [
-                        (hi[0] - lo[0]).max(0.04),
-                        (hi[1] - lo[1]).max(0.04),
-                        (hi[2] - lo[2]).max(0.04),
-                    ];
-                    let center = [
-                        0.5 * (lo[0] + hi[0]),
-                        0.5 * (lo[1] + hi[1]),
-                        0.5 * (lo[2] + hi[2]),
-                    ];
-                    kerf_geom::sop::seed_box(size, [1, 1, 1]).ok().map(|mut g| {
-                        for pos in &mut g.positions {
-                            pos[0] += center[0];
-                            pos[1] += center[1];
-                            pos[2] += center[2];
-                        }
-                        g
-                    })
-                });
-            if let Some(mut geo) = surf {
-                let mut transform = UsdTransform::Identity;
-                if let Some(com_track) = mpm_com_tracks.get(mi).filter(|t| !t.is_empty()) {
-                    let final_com = com_track.last().map(|(_, c)| *c).unwrap_or([0.0; 3]);
-                    for pos in &mut geo.positions {
-                        pos[0] -= final_com[0];
-                        pos[1] -= final_com[1];
-                        pos[2] -= final_com[2];
-                    }
-                    let mats: MatrixTrack = com_track
-                        .iter()
-                        .map(|&(tc, c)| {
-                            (tc, UsdTransform::matrix_from_se3(c, [0.0, 0.0, 0.0, 1.0]))
-                        })
-                        .collect();
-                    transform = UsdTransform::TimeSampledMatrices(mats);
-                }
-                let mut mesh =
-                    UsdMesh::from_geo(format!("Mpm_{}", sanitize_ident(&mpm_named.id)), geo);
-                mesh.transform = transform;
-                stage.children.push(UsdPrim::Mesh(mesh));
-                counts.mpms += 1;
-            }
+            };
+            let empty = Vec::new();
+            let track = mpm_particle_tracks.get(mi).unwrap_or(&empty);
+            let (geo, pts_ts) = super::holdout::build_mpm_deforming_mesh(track, init_geo);
+            let mname = super::holdout::dedup_usd_name(
+                &mut used_names,
+                format!("Mpm_{}", sanitize_ident(&mpm_named.id)),
+            );
+            let mut mesh = UsdMesh::from_geo(mname, geo);
+            mesh.points_time_samples = pts_ts;
+            stage.children.push(UsdPrim::Mesh(mesh));
+            counts.mpms += 1;
         }
-
-        // 9. Chip/EM CochainField domains (`UsdMesh` bounding die with peak temp / Joule metadata)
         for chip_named in &mp.chip_fields {
             let chip = &chip_named.domain;
             let vs = chip.config.voxel_size.max(1e-5);
-            let size = [
-                (chip.config.dims[0].max(1) as f64) * vs,
-                (chip.config.dims[1].max(1) as f64) * vs,
-                (chip.config.dims[2].max(1) as f64) * vs,
-            ];
-            let center = [
-                chip.config.origin[0] + 0.5 * size[0],
-                chip.config.origin[1] + 0.5 * size[1],
-                chip.config.origin[2] + 0.5 * size[2],
-            ];
+            let size = [0, 1, 2].map(|k| (chip.config.dims[k].max(1) as f64) * vs);
             if let Ok(mut geo) = kerf_geom::sop::seed_box(size, [1, 1, 1]) {
                 for p in &mut geo.positions {
-                    p[0] += center[0];
-                    p[1] += center[1];
-                    p[2] += center[2];
+                    for k in 0..3 {
+                        p[k] += chip.config.origin[k] + 0.5 * size[k];
+                    }
                 }
                 let peak_t = chip
                     .temperature_field()
@@ -1636,78 +1612,82 @@ pub fn bake_sim_env_to_usd(
                     "chip_peak_temp_k".to_owned(),
                     kerf_geom::geo::AttrValue::Float(peak_t),
                 );
-                let mesh =
-                    UsdMesh::from_geo(format!("Chip_{}", sanitize_ident(&chip_named.id)), geo);
-                stage.children.push(UsdPrim::Mesh(mesh));
+                let cname = super::holdout::dedup_usd_name(
+                    &mut used_names,
+                    format!("Chip_{}", sanitize_ident(&chip_named.id)),
+                );
+                stage
+                    .children
+                    .push(UsdPrim::Mesh(UsdMesh::from_geo(cname, geo)));
                 counts.chips += 1;
             }
         }
-
-        // 10. AcousticCavity, AcousticBody, and AnalogCircuit domains
         for cav_named in &mp.acoustic_cavities {
             let ext = cav_named.domain.grid.extents_m();
             let orig = cav_named.domain.grid.origin_m;
             if let Ok(mut geo) = kerf_geom::sop::seed_box(ext, [1, 1, 1]) {
                 for p in &mut geo.positions {
-                    p[0] += orig[0] + 0.5 * ext[0];
-                    p[1] += orig[1] + 0.5 * ext[1];
-                    p[2] += orig[2] + 0.5 * ext[2];
+                    for k in 0..3 {
+                        p[k] += orig[k] + 0.5 * ext[k];
+                    }
                 }
                 geo.detail_attrs.insert(
                     "air_cells".to_owned(),
                     kerf_geom::geo::AttrValue::Float(cav_named.domain.air_cell_count() as f64),
                 );
-                let mesh = UsdMesh::from_geo(
+                let cname = super::holdout::dedup_usd_name(
+                    &mut used_names,
                     format!("AcousticCavity_{}", sanitize_ident(&cav_named.id)),
-                    geo,
                 );
-                stage.children.push(UsdPrim::Mesh(mesh));
+                stage
+                    .children
+                    .push(UsdPrim::Mesh(UsdMesh::from_geo(cname, geo)));
                 counts.acoustic_cavities += 1;
             }
         }
         for ab_named in &mp.acoustic_bodies {
-            let mut xf = UsdXform::new(format!("AcousticBody_{}", sanitize_ident(&ab_named.id)));
-            let p = ab_named.domain.pose;
-            let q = p.rot;
-            xf.transform =
-                UsdTransform::Matrix(UsdTransform::matrix_from_se3(p.trans, [q.x, q.y, q.z, q.w]));
+            let mut xf = UsdXform::new(super::holdout::dedup_usd_name(
+                &mut used_names,
+                format!("AcousticBody_{}", sanitize_ident(&ab_named.id)),
+            ));
+            xf.transform = se3_to_xf(ab_named.domain.pose);
             stage.children.push(UsdPrim::Xform(xf));
             counts.acoustic_bodies += 1;
         }
         for ac_named in &mp.analog_circuits {
-            let mut xf = UsdXform::new(format!("AnalogCircuit_{}", sanitize_ident(&ac_named.id)));
-            let p = ac_named.domain.pose;
-            let q = p.rot;
-            xf.transform =
-                UsdTransform::Matrix(UsdTransform::matrix_from_se3(p.trans, [q.x, q.y, q.z, q.w]));
+            let mut xf = UsdXform::new(super::holdout::dedup_usd_name(
+                &mut used_names,
+                format!("AnalogCircuit_{}", sanitize_ident(&ac_named.id)),
+            ));
+            xf.transform = se3_to_xf(ac_named.domain.pose);
             stage.children.push(UsdPrim::Xform(xf));
             counts.analog_circuits += 1;
         }
     }
 
-    // 11. World Cameras (`UsdCamera` with per-frame `TimeSampledMatrices`)
+    // 11. World Cameras (`UsdCamera` converted to OpenUSD `(right, up, -Z)` convention)
     let cam_poses = env.resolved_camera_poses();
     for (ci, cam) in env.spec.cameras.iter().enumerate() {
         let pose = cam_poses
             .get(ci)
             .copied()
             .unwrap_or(kerf_geom::lie::Se3::IDENTITY);
-        let q = pose.rot;
         let fov_rad = cam.fov_y_deg.clamp(5.0, 150.0).to_radians();
         let v_ap = 24.0;
         let focal = (0.5 * v_ap) / (0.5 * fov_rad).tan();
         let aspect = (cam.width.max(1) as f64) / (cam.height.max(1) as f64);
         let transform = match cam_tracks.get(ci) {
             Some(track) if track.len() > 1 => UsdTransform::TimeSampledMatrices(track.clone()),
-            _ => UsdTransform::Matrix(UsdTransform::matrix_from_se3(
-                pose.trans,
-                [q.x, q.y, q.z, q.w],
-            )),
+            _ => UsdTransform::Matrix(super::holdout::opencv_pose_to_usd_matrix(pose)),
         };
+        let cname = super::holdout::dedup_usd_name(
+            &mut used_names,
+            format!("Camera_{}", sanitize_ident(&cam.name)),
+        );
         stage
             .children
             .push(UsdPrim::Camera(kerf_interchange::usd::UsdCamera {
-                name: format!("Camera_{}", sanitize_ident(&cam.name)),
+                name: cname,
                 focal_length_mm: focal,
                 horizontal_aperture_mm: v_ap * aspect,
                 vertical_aperture_mm: v_ap,

@@ -2267,6 +2267,12 @@ class InverseDesignReport:
     used_coupled_multiphysics_rollout: bool = False
     optimized_annotation_ids: tuple[str, ...] = ()
     optimized_annotations: tuple[dict[str, Any], ...] = ()
+    achieved_ee_pos: tuple[float, float, float] | None = None
+    achieved_body_pos: dict[str, tuple[float, float, float]] = field(default_factory=dict)
+    achieved_chip_temps_k: dict[str, float] = field(default_factory=dict)
+    achieved_audio_rms: float | None = None
+    achieved_image_mse: float | None = None
+    optimized_materials: dict[str, Any] | None = None
     control_optimization: dict[str, Any] | None = None
     final_centroid: tuple[float, float, float] = (0.0, 0.0, 0.0)
     final_rms_extent: tuple[float, float, float] = (0.0, 0.0, 0.0)
@@ -2285,6 +2291,27 @@ class InverseDesignReport:
             for a in (data.get("optimized_annotations") or ())
             if isinstance(a, dict)
         )
+        ee_raw = data.get("achieved_ee_pos")
+        ee_pos = (
+            (float(ee_raw[0]), float(ee_raw[1]), float(ee_raw[2]))
+            if isinstance(ee_raw, (list, tuple)) and len(ee_raw) == 3
+            else None
+        )
+        body_raw = data.get("achieved_body_pos")
+        body_pos: dict[str, tuple[float, float, float]] = {}
+        if isinstance(body_raw, dict):
+            for k, v in body_raw.items():
+                if isinstance(v, (list, tuple)) and len(v) == 3:
+                    body_pos[str(k)] = (float(v[0]), float(v[1]), float(v[2]))
+        chips_raw = data.get("achieved_chip_temps_k")
+        chip_temps = (
+            {str(k): float(v) for k, v in chips_raw.items()}
+            if isinstance(chips_raw, dict)
+            else {}
+        )
+        audio_rms_raw = data.get("achieved_audio_rms")
+        image_mse_raw = data.get("achieved_image_mse")
+        opt_mats_raw = data.get("optimized_materials")
         return cls(
             name=str(data.get("name", "inverse_design")),
             point_count=int(data.get("point_count", 0)),
@@ -2304,6 +2331,12 @@ class InverseDesignReport:
             used_coupled_multiphysics_rollout=bool(data.get("used_coupled_multiphysics_rollout", False)),
             optimized_annotation_ids=tuple(str(s) for s in (data.get("optimized_annotation_ids") or ())),
             optimized_annotations=opt_anns,
+            achieved_ee_pos=ee_pos,
+            achieved_body_pos=body_pos,
+            achieved_chip_temps_k=chip_temps,
+            achieved_audio_rms=float(audio_rms_raw) if audio_rms_raw is not None else None,
+            achieved_image_mse=float(image_mse_raw) if image_mse_raw is not None else None,
+            optimized_materials=dict(opt_mats_raw) if isinstance(opt_mats_raw, dict) else None,
             control_optimization=dict(ctrl_opt) if isinstance(ctrl_opt, dict) else None,
             final_centroid=(float(c[0]), float(c[1]), float(c[2])),
             final_rms_extent=(float(e[0]), float(e[1]), float(e[2])),
@@ -4447,6 +4480,8 @@ class World:
         wrangle: str | None = None,
         graph: Any = None,
         usd_out: str | Path | None = None,
+        geode: str = "auto",
+        glint: str = "off",
     ) -> InverseDesignReport:
         """Run bi-level differentiable 4D inverse design on the persistent worker (`world.optimize`)."""
         from . import _worker
@@ -4470,9 +4505,74 @@ class World:
             wrangle=wrangle,
             graph=graph_spec,
             usd_out=Path(usd_out).resolve() if usd_out is not None else None,
+            geode=str(geode),
+            glint=str(glint),
             base_dir=self.out_dir,
         )
         return InverseDesignReport.from_json(rep)
+
+    def apply_optimization(self, report: InverseDesignReport) -> World:
+        """Write optimized `ControlAnnotation` curves and physical material scalars from an
+        `InverseDesignReport` back onto this `World` for subsequent `to_kerf()`/`export_usd()`/
+        `export_dataset()` calls."""
+        for ann in report.optimized_annotations:
+            if not isinstance(ann, dict):
+                continue
+            aid = str(ann.get("id", "")).strip()
+            dom = str(ann.get("domain", "")).strip()
+            prt = str(ann.get("port", "")).strip()
+            if not aid or not dom or not prt or "value" not in ann:
+                continue
+            entry: dict[str, Any] = {
+                "id": aid,
+                "domain": dom,
+                "port": prt,
+                "t_flicks": int(ann.get("t_flicks", 0)),
+                "interpolation": _normalize_annotation_interp(ann.get("interpolation", "linear")),
+                "origin": _normalize_annotation_origin(ann.get("origin", "user_control")),
+                "value": _normalize_annotation_value(ann["value"]),
+            }
+            if ann.get("duration_flicks") is not None:
+                entry["duration_flicks"] = int(ann["duration_flicks"])
+            tags = ann.get("tags")
+            if isinstance(tags, dict) and tags:
+                entry["tags"] = {str(k): str(v) for k, v in sorted(tags.items())}
+            self._replace_or_append_entry(self._physics_annotations, entry)
+
+        if isinstance(report.optimized_materials, dict):
+            color_ch = {"r": 0, "g": 1, "b": 2}
+            for key, raw_val in report.optimized_materials.items():
+                if not isinstance(raw_val, (int, float)) or isinstance(raw_val, bool):
+                    continue
+                val = float(raw_val)
+                parts = str(key).split(".")
+                if len(parts) < 2:
+                    continue
+                dom_id = parts[0]
+                dom_entry = next(
+                    (d for d in self._physics_domains if d.get("id") == dom_id),
+                    None,
+                )
+                if dom_entry is not None:
+                    if len(parts) == 3 and parts[1] == "color" and parts[2] in color_ch:
+                        rgb = list(dom_entry.get("color") or [0.75, 0.35, 0.22])
+                        while len(rgb) < 3:
+                            rgb.append(0.5)
+                        rgb[color_ch[parts[2]]] = max(0.0, min(1.0, val))
+                        dom_entry["color"] = rgb[:3]
+                    elif parts[1] in ("friction", "restitution", "roughness", "metallic", "drive_current_a"):
+                        dom_entry[parts[1]] = val
+                obj = self._objects.get(dom_id)
+                if obj is not None:
+                    if parts[1] == "roughness":
+                        obj.roughness = max(0.045, min(1.0, val))
+                    elif parts[1] == "metallic":
+                        obj.metallic = max(0.0, min(1.0, val))
+                    elif parts[1] == "friction":
+                        obj.friction = max(0.0, val)
+                    elif parts[1] == "restitution":
+                        obj.restitution = max(0.0, min(1.0, val))
+        return self
 
     def export_usd(
         self,
@@ -4513,6 +4613,8 @@ class World:
         seed: int = 0,
         randomization: Any = None,
         policy: dict[str, Any] | None = None,
+        holdout: dict[str, Any] | None = None,
+        action_mode: str | dict[str, Any] | None = None,
         write_kpb2: bool = False,
         render_aovs: bool = False,
         write_exr: bool | None = None,
@@ -4524,8 +4626,9 @@ class World:
         """Export deterministic episodes in parallel via Rust Rayon (`world.export_dataset` RPC).
 
         Writes `meta/episodes.jsonl`, unified Flicks `meta/annotations.jsonl` +
-        `meta/annotations_schema.json`, per-episode `data/episode_*.jsonl` with
-        `timestamp_flicks`, and optional `.kpb2` / EXR / Foley WAV artifacts.
+        `meta/annotations.arrow` + `meta/annotations_schema.json`, per-episode
+        `data/episode_*.jsonl` with `timestamp_flicks`, and optional `.kpb2` / EXR / Foley WAV
+        artifacts.
         """
         from . import _worker
 
@@ -4565,6 +4668,8 @@ class World:
             sequence=sequence,
             randomization=rand_payload,
             policy=policy,
+            holdout=dict(holdout) if holdout is not None else None,
+            action_mode=action_mode,
             write_exr=eff_write_exr,
             write_kpb2=bool(write_kpb2),
             write_foley_wav=bool(write_foley_wav),

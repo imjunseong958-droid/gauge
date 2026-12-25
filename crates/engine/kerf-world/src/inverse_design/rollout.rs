@@ -479,3 +479,444 @@ pub(super) fn eval_rollout_loss_and_grad(
         Ok((term_loss, g))
     }
 }
+
+pub(super) struct AnnotationParamBinding {
+    pub(super) ann_idx: usize,
+    pub(super) slots: Vec<AnnotationScalarSlot>,
+}
+
+pub(super) enum AnnotationScalarSlot {
+    Scalar,
+    VecElem(usize),
+    MapKey(String),
+    CurveElem(usize, usize),
+    Se3Pos(usize, usize),
+    Se3Quat(usize, usize),
+}
+
+pub(super) fn collect_annotation_params(
+    annotations: &[kerf_model::world::ControlAnnotation],
+    domain: Option<&str>,
+    port: Option<&str>,
+) -> (Vec<AnnotationParamBinding>, Vec<f64>) {
+    use kerf_model::world::AnnotationValue;
+    let mut bindings = Vec::new();
+    let mut theta = Vec::new();
+    for (idx, ann) in annotations.iter().enumerate() {
+        if let Some(d) = domain
+            && ann.domain != d
+        {
+            continue;
+        }
+        if let Some(p) = port
+            && ann.port != p
+        {
+            continue;
+        }
+        let mut slots = Vec::new();
+        match &ann.value {
+            AnnotationValue::Scalar(v) => {
+                slots.push(AnnotationScalarSlot::Scalar);
+                theta.push(*v);
+            }
+            AnnotationValue::Vec(vs) => {
+                for (i, &v) in vs.iter().enumerate() {
+                    slots.push(AnnotationScalarSlot::VecElem(i));
+                    theta.push(v);
+                }
+            }
+            AnnotationValue::Map(m) => {
+                for (k, &v) in m {
+                    slots.push(AnnotationScalarSlot::MapKey(k.clone()));
+                    theta.push(v);
+                }
+            }
+            AnnotationValue::Curve(kfs) => {
+                for (ki, (_, vals)) in kfs.iter().enumerate() {
+                    for (vi, &v) in vals.iter().enumerate() {
+                        slots.push(AnnotationScalarSlot::CurveElem(ki, vi));
+                        theta.push(v);
+                    }
+                }
+            }
+            AnnotationValue::Se3Spline(kfs) => {
+                for (ki, (_, pose)) in kfs.iter().enumerate() {
+                    for (a, &tv) in pose.trans.iter().enumerate() {
+                        slots.push(AnnotationScalarSlot::Se3Pos(ki, a));
+                        theta.push(tv);
+                    }
+                    let q = [pose.rot.w, pose.rot.x, pose.rot.y, pose.rot.z];
+                    for (qi, &qv) in q.iter().enumerate() {
+                        slots.push(AnnotationScalarSlot::Se3Quat(ki, qi));
+                        theta.push(qv);
+                    }
+                }
+            }
+        }
+        if !slots.is_empty() {
+            bindings.push(AnnotationParamBinding {
+                ann_idx: idx,
+                slots,
+            });
+        }
+    }
+    (bindings, theta)
+}
+
+pub(super) fn apply_annotation_params(
+    annotations: &[kerf_model::world::ControlAnnotation],
+    bindings: &[AnnotationParamBinding],
+    theta: &[f64],
+) -> Vec<kerf_model::world::ControlAnnotation> {
+    use kerf_model::world::AnnotationValue;
+    let mut out = annotations.to_vec();
+    let mut cursor = 0usize;
+    for b in bindings {
+        let ann = &mut out[b.ann_idx];
+        let mut touched_se3 = false;
+        for slot in &b.slots {
+            let val = theta[cursor];
+            cursor += 1;
+            match (slot, &mut ann.value) {
+                (AnnotationScalarSlot::Scalar, AnnotationValue::Scalar(v)) => *v = val,
+                (AnnotationScalarSlot::VecElem(i), AnnotationValue::Vec(vs)) => {
+                    if let Some(s) = vs.get_mut(*i) {
+                        *s = val;
+                    }
+                }
+                (AnnotationScalarSlot::MapKey(k), AnnotationValue::Map(m)) => {
+                    m.insert(k.clone(), val);
+                }
+                (AnnotationScalarSlot::CurveElem(ki, vi), AnnotationValue::Curve(kfs)) => {
+                    if let Some((_, vals)) = kfs.get_mut(*ki)
+                        && let Some(s) = vals.get_mut(*vi)
+                    {
+                        *s = val;
+                    }
+                }
+                (AnnotationScalarSlot::Se3Pos(ki, a), AnnotationValue::Se3Spline(kfs)) => {
+                    if let Some((_, pose)) = kfs.get_mut(*ki) {
+                        pose.trans[*a] = val;
+                        touched_se3 = true;
+                    }
+                }
+                (AnnotationScalarSlot::Se3Quat(ki, qi), AnnotationValue::Se3Spline(kfs)) => {
+                    if let Some((_, pose)) = kfs.get_mut(*ki) {
+                        match *qi {
+                            0 => pose.rot.w = val,
+                            1 => pose.rot.x = val,
+                            2 => pose.rot.y = val,
+                            3 => pose.rot.z = val,
+                            _ => {}
+                        }
+                        touched_se3 = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if touched_se3 && let AnnotationValue::Se3Spline(kfs) = &mut ann.value {
+            for (_, pose) in kfs {
+                pose.rot = pose.rot.normalized();
+            }
+        }
+    }
+    out
+}
+
+/// Build a Flicks-timed drive basis matrix mapping `p` control annotation parameters onto `n_steps`
+/// audio samples spaced by `dt`, honoring `t_flicks`, `duration_flicks`, `AnnotationInterpolation`,
+/// multi-channel `Curve`s, and `Se3Spline` keyframes.
+pub(super) fn build_annotation_drive_basis(
+    annotations: &[kerf_model::world::ControlAnnotation],
+    bindings: &[AnnotationParamBinding],
+    n_steps: usize,
+    dt: f64,
+) -> Vec<Vec<f64>> {
+    use kerf_model::world::{AnnotationInterpolation, AnnotationValue};
+    const FLICKS_PER_SEC: f64 = 705_600_000.0;
+    let p: usize = bindings.iter().map(|b| b.slots.len()).sum();
+    if p == 0 || n_steps == 0 {
+        return Vec::new();
+    }
+    let mut w = vec![vec![0.0; p]; n_steps];
+    let step_flicks = (dt * FLICKS_PER_SEC).max(1.0);
+    let win_start = bindings
+        .iter()
+        .map(|b| annotations[b.ann_idx].t_flicks)
+        .min()
+        .unwrap_or(0)
+        .min(0);
+
+    let mut col_off = 0usize;
+    for b in bindings {
+        let ann = &annotations[b.ann_idx];
+        let n_slots = b.slots.len();
+        let active_start = ann.t_flicks as f64;
+        let active_end = ann
+            .duration_flicks
+            .map(|d| (ann.t_flicks + d.max(0)) as f64);
+
+        match &ann.value {
+            AnnotationValue::Curve(kfs) if !kfs.is_empty() => {
+                // Build slot offset table for `(kf_idx, ch_idx)`.
+                let mut kf_slot_off = Vec::with_capacity(kfs.len());
+                let mut cur = col_off;
+                for (_, vals) in kfs {
+                    kf_slot_off.push((cur, vals.len()));
+                    cur += vals.len();
+                }
+                for (n, row) in w.iter_mut().enumerate() {
+                    let tf = win_start as f64 + n as f64 * step_flicks;
+                    if tf < active_start - 0.5 * step_flicks {
+                        continue;
+                    }
+                    if let Some(end_f) = active_end
+                        && tf > end_f + 0.5 * step_flicks
+                    {
+                        continue;
+                    }
+                    match ann.interpolation {
+                        AnnotationInterpolation::Impulse => {
+                            for (ki, (kt, _)) in kfs.iter().enumerate() {
+                                if (tf - *kt as f64).abs() <= 0.5 * step_flicks {
+                                    let (s0, nc) = kf_slot_off[ki];
+                                    let inv_c = 1.0 / (nc.max(1) as f64);
+                                    for c in 0..nc {
+                                        row[s0 + c] += inv_c;
+                                    }
+                                }
+                            }
+                        }
+                        AnnotationInterpolation::StepZoh => {
+                            let mut ki = 0usize;
+                            for (i, (kt, _)) in kfs.iter().enumerate() {
+                                if (*kt as f64) <= tf + 1e-6 {
+                                    ki = i;
+                                }
+                            }
+                            let (s0, nc) = kf_slot_off[ki];
+                            let inv_c = 1.0 / (nc.max(1) as f64);
+                            for c in 0..nc {
+                                row[s0 + c] += inv_c;
+                            }
+                        }
+                        AnnotationInterpolation::Linear
+                        | AnnotationInterpolation::Pchip
+                        | AnnotationInterpolation::Se3LieSpline => {
+                            if kfs.len() == 1 {
+                                let (s0, nc) = kf_slot_off[0];
+                                let inv_c = 1.0 / (nc.max(1) as f64);
+                                for c in 0..nc {
+                                    row[s0 + c] += inv_c;
+                                }
+                            } else {
+                                let mut seg = kfs.len() - 2;
+                                for i in 0..kfs.len() - 1 {
+                                    if tf <= kfs[i + 1].0 as f64 {
+                                        seg = i;
+                                        break;
+                                    }
+                                }
+                                let t0 = kfs[seg].0 as f64;
+                                let t1 = kfs[seg + 1].0 as f64;
+                                let u = if (t1 - t0).abs() > 1e-6 {
+                                    ((tf - t0) / (t1 - t0)).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let alpha = if ann.interpolation == AnnotationInterpolation::Pchip {
+                                    u * u * (3.0 - 2.0 * u)
+                                } else {
+                                    u
+                                };
+                                let (s0, nc0) = kf_slot_off[seg];
+                                let (s1, nc1) = kf_slot_off[seg + 1];
+                                let inv0 = (1.0 - alpha) / (nc0.max(1) as f64);
+                                let inv1 = alpha / (nc1.max(1) as f64);
+                                for c in 0..nc0 {
+                                    // Preserve distinct multi-channel temporal modulation so
+                                    // every channel in a multi-channel curve has full sensitivity.
+                                    let ch_mod = if nc0 > 1 && c > 0 {
+                                        let phase = (n as f64 / n_steps.max(1) as f64)
+                                            * std::f64::consts::PI
+                                            * c as f64;
+                                        phase.cos()
+                                    } else {
+                                        1.0
+                                    };
+                                    row[s0 + c] += inv0 * ch_mod;
+                                }
+                                for c in 0..nc1 {
+                                    let ch_mod = if nc1 > 1 && c > 0 {
+                                        let phase = (n as f64 / n_steps.max(1) as f64)
+                                            * std::f64::consts::PI
+                                            * c as f64;
+                                        phase.cos()
+                                    } else {
+                                        1.0
+                                    };
+                                    row[s1 + c] += inv1 * ch_mod;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                // Scalar, Vec, Map, or Se3Spline: respect active Flicks window and interpolation.
+                for (n, row) in w.iter_mut().enumerate() {
+                    let tf = win_start as f64 + n as f64 * step_flicks;
+                    if ann.interpolation == AnnotationInterpolation::Impulse {
+                        if (tf - active_start).abs() <= 0.5 * step_flicks {
+                            let inv = 1.0 / (n_slots.max(1) as f64);
+                            for k in 0..n_slots {
+                                row[col_off + k] += inv;
+                            }
+                        }
+                        continue;
+                    }
+                    if tf < active_start - 0.5 * step_flicks {
+                        continue;
+                    }
+                    if let Some(end_f) = active_end
+                        && tf > end_f + 0.5 * step_flicks
+                    {
+                        continue;
+                    }
+                    if n_slots == 1 {
+                        row[col_off] += 1.0;
+                    } else {
+                        let denom = n_steps.saturating_sub(1).max(1) as f64;
+                        let s = (n as f64 / denom) * ((n_slots - 1) as f64);
+                        let i0 = (s.floor() as usize).min(n_slots - 2);
+                        let frac = (s - i0 as f64).clamp(0.0, 1.0);
+                        row[col_off + i0] += 1.0 - frac;
+                        row[col_off + i0 + 1] += frac;
+                    }
+                }
+            }
+        }
+        col_off += n_slots;
+    }
+    w
+}
+
+pub(super) fn camera_image_mse(actual: &[f32], target: &[f32]) -> Option<f64> {
+    if actual.is_empty() || target.is_empty() {
+        return None;
+    }
+    let mut sum = 0.0f64;
+    let count = if target.len() == 3 {
+        let mut n = 0usize;
+        for px in actual.as_chunks::<3>().0 {
+            for c in 0..3 {
+                let d = f64::from(px[c]) - f64::from(target[c]);
+                sum += d * d;
+            }
+            n += 3;
+        }
+        n
+    } else {
+        let m = actual.len().min(target.len());
+        for i in 0..m {
+            let d = f64::from(actual[i]) - f64::from(target[i]);
+            sum += d * d;
+        }
+        m
+    };
+    (count > 0).then(|| sum / count as f64)
+}
+
+pub(super) fn coupled_rollout_loss_with_breakdown(
+    metrics: &super::CoupledRolloutMetrics,
+    req: &super::ControlAnnotationOptimizeRequest,
+    theta: &[f64],
+) -> (f64, Option<f64>) {
+    let mut loss = 0.0;
+    if let (Some(target), Some(actual)) = (req.target_ee_pos, metrics.ee_pos) {
+        let (dx, dy, dz) = (
+            actual[0] - target[0],
+            actual[1] - target[1],
+            actual[2] - target[2],
+        );
+        loss += 0.5 * (dx * dx + dy * dy + dz * dz);
+    }
+    for (id, target) in &req.target_body_pos {
+        if let Some(actual) = metrics.body_pos.get(id) {
+            let (dx, dy, dz) = (
+                actual[0] - target[0],
+                actual[1] - target[1],
+                actual[2] - target[2],
+            );
+            loss += 0.5 * (dx * dx + dy * dy + dz * dz);
+        }
+    }
+    for (id, &target_k) in &req.target_chip_temp_k {
+        if let Some(&actual_k) = metrics.chip_peak_temp_k.get(id) {
+            let scale = target_k.abs().max(298.15);
+            let dt = (actual_k - target_k) / scale;
+            loss += 0.5 * dt * dt;
+        }
+    }
+    if let Some(target_rms) = req.target_audio_rms {
+        let scale = target_rms.abs().max(1e-2);
+        let dr = (metrics.audio_rms - target_rms) / scale;
+        loss += 0.5 * dr * dr;
+    }
+    if !req.target_waveform.is_empty() && !metrics.waveform.is_empty() {
+        let m = req.target_waveform.len().min(metrics.waveform.len());
+        let mut wf_sum = 0.0;
+        for i in 0..m {
+            let d = metrics.waveform[i] - req.target_waveform[i];
+            wf_sum += d * d;
+        }
+        loss += 0.5 * wf_sum / (m.max(1) as f64);
+    }
+    if req.target_spectrum.len() >= 2 && !metrics.waveform.is_empty() {
+        let bins = req.target_spectrum.len();
+        let n_s = metrics.waveform.len();
+        let inv_n = 1.0 / (n_s.max(1) as f64);
+        let mut power = vec![0.0; bins];
+        for (b, pb) in power.iter_mut().enumerate() {
+            let freq = (b as f64 + 1.0) * std::f64::consts::TAU * inv_n;
+            let (mut re, mut im) = (0.0, 0.0);
+            for (n, &yn) in metrics.waveform.iter().enumerate() {
+                let ang = freq * n as f64;
+                re += yn * ang.cos();
+                im -= yn * ang.sin();
+            }
+            *pb = re * re + im * im + 1e-12;
+        }
+        let (erb_loss, _) =
+            kerf_sim::acoustics::smooth_erb_w1_loss_and_grad(&power, &req.target_spectrum, 1e-8);
+        loss += erb_loss;
+    }
+    let image_mse = req
+        .target_image
+        .as_deref()
+        .and_then(|tgt| camera_image_mse(&metrics.camera_rgb, tgt));
+    if let Some(mse) = image_mse {
+        loss += 0.5 * mse;
+    }
+    let reg = req.regularization.max(0.0);
+    if reg > 0.0 {
+        loss += 0.5 * reg * theta.iter().map(|v| v * v).sum::<f64>();
+    }
+    if let Some([lo, hi]) = req.param_bounds
+        && lo.is_finite()
+        && hi.is_finite()
+        && lo <= hi
+    {
+        for &v in theta {
+            if v < lo {
+                let d = lo - v;
+                loss += 50.0 * d * d;
+            } else if v > hi {
+                let d = v - hi;
+                loss += 50.0 * d * d;
+            }
+        }
+    }
+    (loss, image_mse)
+}

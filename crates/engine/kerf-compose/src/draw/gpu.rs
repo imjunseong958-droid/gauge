@@ -454,7 +454,7 @@ impl Drawing {
         scale: f64,
         multi: Option<&mut MultiPassCache>,
     ) -> Option<GpuPicture> {
-        let use_opt = self.pass == Pass::Picture && self.optical_oracle.is_active();
+        let use_opt = self.pass == Pass::Picture && self.current_optical_oracle().is_active();
         let mut local = (multi.is_none() && use_opt).then(|| MultiPassCache {
             bare_scene: None,
             bare_built: None,

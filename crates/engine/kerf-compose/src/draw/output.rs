@@ -623,7 +623,7 @@ impl Drawing {
         if scale >= 1.0
             && self.hdr.is_none()
             && self.pass == Pass::Picture
-            && !self.optical_oracle.is_active()
+            && !self.current_optical_oracle().is_active()
             && let Some(frame) = self.plain_frame(at)
         {
             return frame;
@@ -791,9 +791,9 @@ impl Drawing {
         if self.pass != Pass::Picture {
             self.pass.hash(&mut hash);
         }
-        if self.pass == Pass::Picture && self.optical_oracle.is_active() {
-            kerf_gpu::optical::optical_residual_digest_u64_for(self.optical_oracle.as_ref())
-                .hash(&mut hash);
+        let oracle = self.current_optical_oracle();
+        if self.pass == Pass::Picture && oracle.is_active() {
+            kerf_gpu::optical::optical_residual_digest_u64_for(oracle.as_ref()).hash(&mut hash);
             self.glint_nfe.hash(&mut hash);
         }
         // A motion pass (or a Picture pass whose active camera optics read velocity AOV) depends

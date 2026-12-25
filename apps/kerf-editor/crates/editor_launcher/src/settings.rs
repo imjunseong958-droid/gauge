@@ -694,6 +694,7 @@ impl SettingsView {
     /// The generation file read again, and, with a project open, the models
     /// its providers reach.
     fn reload_generation(&mut self, cx: &mut Context<Self>) {
+        kerf_bridge::init_unified_backends();
         self.generation = Generation::read(&kerf_generate::Generator::default_file());
         if let Ok(settings) = &self.generation {
             let local = settings.local_models();
@@ -737,6 +738,11 @@ impl SettingsView {
             if !raw.is_empty() {
                 let path = Path::new(raw);
                 if !path.is_file() {
+                    self.zero_model = self
+                        .generation
+                        .as_ref()
+                        .map(|settings| settings.local_models().zero_model)
+                        .unwrap_or(false);
                     self.kmdl_status = Some((
                         format!("{label} capsule not found: {}", path.display()).into(),
                         true,
@@ -759,10 +765,7 @@ impl SettingsView {
                 .map_err(|error| format!("{} could not be written: {error}", home_relative(&file)))
         });
         self.kmdl_status = Some(match written {
-            Ok(()) => {
-                kerf_bridge::init_unified_backends();
-                ("Saved and reloaded local model settings".into(), false)
-            }
+            Ok(()) => ("Saved and reloaded local model settings".into(), false),
             Err(why) => (why.into(), true),
         });
         self.reload_generation(cx);
@@ -815,19 +818,25 @@ impl SettingsView {
                         discovered: &LocalKmdlDiscovery,
                         fallback_chip: &'static str,
                         fallback_detail: &'static str| {
-            let (chip, detail) = if self.zero_model {
-                ("ZeroModel", "Analytical fallback enabled".to_owned())
-            } else if let Some(custom) = override_path.filter(|p| !p.is_empty()) {
-                let path = Path::new(custom);
-                let chip = if path.is_file() { "Custom" } else { "Missing" };
-                (chip, home_relative(path))
-            } else {
-                match discovered {
-                    LocalKmdlDiscovery::Found(path) => ("Installed", home_relative(path)),
-                    LocalKmdlDiscovery::DisabledByEnv => {
-                        ("ZeroModel", "Disabled by environment variable".to_owned())
+            // Runtime precedence: ENV override > generation.json > ~/.kerf/models/ > fallback.
+            let (chip, detail) = match discovered {
+                LocalKmdlDiscovery::EnvFound(path) => ("Env Override", home_relative(path)),
+                LocalKmdlDiscovery::EnvMissing(path) => ("Env Missing", home_relative(path)),
+                LocalKmdlDiscovery::DisabledByEnv => {
+                    ("ZeroModel", "Disabled by environment variable".to_owned())
+                }
+                LocalKmdlDiscovery::ModelsDirFound(_) | LocalKmdlDiscovery::None => {
+                    if self.zero_model {
+                        ("ZeroModel", "Analytical fallback enabled".to_owned())
+                    } else if let Some(custom) = override_path.filter(|p| !p.is_empty()) {
+                        let path = Path::new(custom);
+                        let chip = if path.is_file() { "Custom" } else { "Missing" };
+                        (chip, home_relative(path))
+                    } else if let LocalKmdlDiscovery::ModelsDirFound(path) = discovered {
+                        ("Installed", home_relative(path))
+                    } else {
+                        (fallback_chip, fallback_detail.to_owned())
                     }
-                    LocalKmdlDiscovery::None => (fallback_chip, fallback_detail.to_owned()),
                 }
             };
             div()
@@ -2519,8 +2528,10 @@ pub fn model_summary(model: &ListedModel) -> String {
 }
 
 enum LocalKmdlDiscovery {
-    Found(PathBuf),
+    EnvFound(PathBuf),
+    EnvMissing(PathBuf),
     DisabledByEnv,
+    ModelsDirFound(PathBuf),
     None,
 }
 
@@ -2542,15 +2553,17 @@ fn discover_local_kmdl(
             return LocalKmdlDiscovery::DisabledByEnv;
         }
         let path = PathBuf::from(trimmed);
-        if path.is_file() {
-            return LocalKmdlDiscovery::Found(path);
-        }
+        return if path.is_file() {
+            LocalKmdlDiscovery::EnvFound(path)
+        } else {
+            LocalKmdlDiscovery::EnvMissing(path)
+        };
     }
     if let Some(dir) = models_dir {
         for name in candidates {
             let path = dir.join(name);
             if path.is_file() {
-                return LocalKmdlDiscovery::Found(path);
+                return LocalKmdlDiscovery::ModelsDirFound(path);
             }
         }
     }

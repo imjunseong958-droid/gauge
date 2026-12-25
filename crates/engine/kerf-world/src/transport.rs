@@ -515,6 +515,7 @@ pub struct SceneTransportOutput {
     pub world_xyz: Vec<f32>,
     pub canonical_xyz: Vec<f32>,
     pub entity_id: Vec<u32>,
+    pub albedo: Vec<f32>,
     pub pbr: Vec<f32>,
     pub indirect_diffuse: Vec<f32>,
     pub indirect_specular: Vec<f32>,
@@ -546,6 +547,7 @@ struct PrimaryPixel {
 struct ShadedPixel {
     beauty: [f32; 3],
     direct: [f32; 3],
+    albedo: [f32; 3],
     pbr: [f32; 4],
     indirect_diffuse: [f32; 3],
     indirect_specular: [f32; 3],
@@ -761,6 +763,7 @@ pub fn render_scene_transport_aovs(input: &SceneTransportInput<'_>) -> SceneTran
                 return ShadedPixel {
                     beauty: sky,
                     direct: sky,
+                    albedo: [0.0; 3],
                     pbr: [f32::NAN; 4],
                     indirect_diffuse: [0.0; 3],
                     indirect_specular: [0.0; 3],
@@ -834,6 +837,7 @@ pub fn render_scene_transport_aovs(input: &SceneTransportInput<'_>) -> SceneTran
             ShadedPixel {
                 beauty,
                 direct,
+                albedo: hit.mat.albedo,
                 pbr: [
                     hit.mat.roughness.clamp(0.0, 1.0),
                     hit.mat.metallic.clamp(0.0, 1.0),
@@ -849,6 +853,7 @@ pub fn render_scene_transport_aovs(input: &SceneTransportInput<'_>) -> SceneTran
 
     let mut rgb = vec![0.0f32; n_px * 3];
     let mut direct_rgb = vec![0.0f32; n_px * 3];
+    let mut albedo = vec![0.0f32; n_px * 3];
     let mut pbr = vec![f32::NAN; n_px * 4];
     let mut indirect_diffuse = vec![0.0f32; n_px * 3];
     let mut indirect_specular = vec![0.0f32; n_px * 3];
@@ -857,6 +862,7 @@ pub fn render_scene_transport_aovs(input: &SceneTransportInput<'_>) -> SceneTran
         for c in 0..3 {
             rgb[3 * idx + c] = sp.beauty[c];
             direct_rgb[3 * idx + c] = sp.direct[c];
+            albedo[3 * idx + c] = sp.albedo[c];
             indirect_diffuse[3 * idx + c] = sp.indirect_diffuse[c];
             indirect_specular[3 * idx + c] = sp.indirect_specular[c];
             sss_radiance[3 * idx + c] = sp.sss_radiance[c];
@@ -873,6 +879,7 @@ pub fn render_scene_transport_aovs(input: &SceneTransportInput<'_>) -> SceneTran
         world_xyz,
         canonical_xyz,
         entity_id,
+        albedo,
         pbr,
         indirect_diffuse,
         indirect_specular,

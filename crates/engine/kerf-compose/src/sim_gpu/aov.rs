@@ -295,8 +295,10 @@ impl kerf_world::backend::AovRenderBackend for WgpuAovRenderBackend {
         if n_px == 0 || frame.rgb.len() != n_px * 3 {
             return Ok(());
         }
+        let oracle_digest = kerf_gpu::optical::optical_residual_digest_u64_for(oracle.as_ref());
         let key: CameraGlintSessionKey = (
             session_id,
+            oracle_digest,
             glint_mode.to_owned(),
             frame.camera_name.clone(),
             w,
@@ -360,46 +362,67 @@ impl kerf_world::backend::AovRenderBackend for WgpuAovRenderBackend {
             )
         });
         let base_is_beauty = frame.direct_rgb.is_none() || !frame.has_decomposed_indirect();
-        let inputs = kerf_gpu::optical::OpticalFrameCpuInputs {
-            width: w,
-            height: h,
+        let aov_slices = CameraAovSlices {
             frame_index: cur_idx,
             is_cut_or_seek,
             base_is_beauty,
-            base_rgb: frame.direct_radiance_slice(),
-            indirect_diffuse: frame.indirect_diffuse.as_deref(),
-            indirect_specular: frame.indirect_specular.as_deref(),
-            volume_radiance: frame.volume_radiance.as_deref(),
-            sss_radiance: frame.sss_radiance.as_deref(),
-            albedo: None,
+            albedo: frame.albedo.as_deref().filter(|a| a.len() == n_px * 3),
+            pbr: frame.pbr.as_deref().filter(|p| p.len() == n_px * 4),
             normals_cam: (frame.normals_cam.len() == n_px * 3)
                 .then_some(frame.normals_cam.as_slice()),
             depth: (frame.depth.len() == n_px).then_some(frame.depth.as_slice()),
-            pbr: frame.pbr.as_deref(),
             motion_bwd: (frame.motion_bwd.len() == n_px * 2).then_some(frame.motion_bwd.as_slice()),
             disocclusion: disocc_buf.as_deref(),
             canonical_xyz: (frame.canonical_xyz.len() == n_px * 3)
                 .then_some(frame.canonical_xyz.as_slice()),
             entity_id: (frame.entity_id.len() == n_px).then_some(frame.entity_id.as_slice()),
-            footage_rgb: None,
-            footage_alpha: None,
-            precision: None,
-            anisotropy: None,
-            fixed_noise: None,
-            nfe_override: None,
         };
-        let out = entry
-            .session
-            .refine_cpu(&inputs)
-            .map_err(|e| e.to_string())?;
+
+        let refined_rgb = try_refine_camera_aov_gpu(&mut *entry.session, frame, &aov_slices);
+        let hdr_rgb = match refined_rgb {
+            Some(rgb) => rgb,
+            None => {
+                let inputs = kerf_gpu::optical::OpticalFrameCpuInputs {
+                    width: w,
+                    height: h,
+                    frame_index: aov_slices.frame_index,
+                    is_cut_or_seek: aov_slices.is_cut_or_seek,
+                    base_is_beauty: aov_slices.base_is_beauty,
+                    base_rgb: frame.direct_radiance_slice(),
+                    indirect_diffuse: frame.indirect_diffuse.as_deref(),
+                    indirect_specular: frame.indirect_specular.as_deref(),
+                    volume_radiance: frame.volume_radiance.as_deref(),
+                    sss_radiance: frame.sss_radiance.as_deref(),
+                    albedo: aov_slices.albedo,
+                    normals_cam: aov_slices.normals_cam,
+                    depth: aov_slices.depth,
+                    pbr: aov_slices.pbr,
+                    motion_bwd: aov_slices.motion_bwd,
+                    disocclusion: aov_slices.disocclusion,
+                    canonical_xyz: aov_slices.canonical_xyz,
+                    entity_id: aov_slices.entity_id,
+                    footage_rgb: None,
+                    footage_alpha: None,
+                    precision: None,
+                    anisotropy: None,
+                    fixed_noise: None,
+                    nfe_override: None,
+                };
+                entry
+                    .session
+                    .refine_cpu(&inputs)
+                    .map_err(|e| e.to_string())?
+                    .hdr_rgb
+            }
+        };
         entry.frame_counter = cur_idx.saturating_add(1);
         if has_vis {
             entry.prev_entity = frame.entity_id.clone();
             entry.prev_depth = frame.depth.clone();
             entry.prev_canonical = frame.canonical_xyz.clone();
         }
-        if out.hdr_rgb.len() == n_px * 3 {
-            frame.rgb = out.hdr_rgb;
+        if hdr_rgb.len() == n_px * 3 {
+            frame.rgb = hdr_rgb;
         }
         Ok(())
     }
@@ -413,7 +436,113 @@ impl kerf_world::backend::AovRenderBackend for WgpuAovRenderBackend {
     }
 }
 
-type CameraGlintSessionKey = (u64, String, String, u32, u32);
+type CameraGlintSessionKey = (u64, u64, String, String, u32, u32);
+
+struct CameraAovSlices<'a> {
+    frame_index: u64,
+    is_cut_or_seek: bool,
+    base_is_beauty: bool,
+    albedo: Option<&'a [f32]>,
+    pbr: Option<&'a [f32]>,
+    normals_cam: Option<&'a [f32]>,
+    depth: Option<&'a [f32]>,
+    motion_bwd: Option<&'a [f32]>,
+    disocclusion: Option<&'a [f32]>,
+    canonical_xyz: Option<&'a [f32]>,
+    entity_id: Option<&'a [u32]>,
+}
+
+fn try_refine_camera_aov_gpu(
+    session: &mut dyn kerf_gpu::optical::OpticalResidualSession,
+    frame: &kerf_world::env::CameraAovFrame,
+    slices: &CameraAovSlices<'_>,
+) -> Option<Vec<f32>> {
+    let gpu = kerf_gpu::shared()?;
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let fb_rgb = |rgb: &[f32]| -> kerf_gpu::FrameBuffer {
+        let mut px = Vec::with_capacity(w * h * 4);
+        for c in rgb.as_chunks::<3>().0 {
+            px.extend_from_slice(&[c[0], c[1], c[2], 1.0]);
+        }
+        kerf_gpu::FrameBuffer::from_px(w, h, px)
+    };
+    let fb_scalar = |s: &[f32]| -> kerf_gpu::FrameBuffer {
+        let mut px = Vec::with_capacity(w * h * 4);
+        for &v in s {
+            px.extend_from_slice(&[v, 0.0, 0.0, 1.0]);
+        }
+        kerf_gpu::FrameBuffer::from_px(w, h, px)
+    };
+    let fb_vec2 = |v: &[f32]| -> kerf_gpu::FrameBuffer {
+        let mut px = Vec::with_capacity(w * h * 4);
+        for c in v.as_chunks::<2>().0 {
+            px.extend_from_slice(&[c[0], c[1], 0.0, 1.0]);
+        }
+        kerf_gpu::FrameBuffer::from_px(w, h, px)
+    };
+    let mut gf = gpu.frame();
+    let base_pic = gf.image(&fb_rgb(frame.direct_radiance_slice()));
+    let idiff_pic = frame
+        .indirect_diffuse
+        .as_deref()
+        .map(|s| gf.image(&fb_rgb(s)));
+    let ispec_pic = frame
+        .indirect_specular
+        .as_deref()
+        .map(|s| gf.image(&fb_rgb(s)));
+    let ivol_pic = frame
+        .volume_radiance
+        .as_deref()
+        .map(|s| gf.image(&fb_rgb(s)));
+    let isss_pic = frame.sss_radiance.as_deref().map(|s| gf.image(&fb_rgb(s)));
+    let alb_pic = slices.albedo.map(|s| gf.image(&fb_rgb(s)));
+    let pbr_pic = slices
+        .pbr
+        .map(|s| gf.image(&kerf_gpu::FrameBuffer::from_px(w, h, s.to_vec())));
+    let depth_pic = slices.depth.map(|s| gf.image(&fb_scalar(s)));
+    let norm_pic = slices.normals_cam.map(|s| gf.image(&fb_rgb(s)));
+    let mot_pic = slices.motion_bwd.map(|s| gf.image(&fb_vec2(s)));
+    let dis_pic = slices.disocclusion.map(|s| gf.image(&fb_scalar(s)));
+    let can_pic = slices.canonical_xyz.map(|s| gf.image(&fb_rgb(s)));
+    let dst = gf.take(frame.width, frame.height);
+    let gpu_inputs = kerf_gpu::optical::OpticalFrameGpuInputs {
+        width: frame.width,
+        height: frame.height,
+        frame_index: slices.frame_index,
+        is_cut_or_seek: slices.is_cut_or_seek,
+        base_is_beauty: slices.base_is_beauty,
+        base_radiance: &base_pic.view,
+        indirect_diffuse: idiff_pic.as_ref().map(|p| &p.view),
+        indirect_specular: ispec_pic.as_ref().map(|p| &p.view),
+        volume_radiance: ivol_pic.as_ref().map(|p| &p.view),
+        sss_radiance: isss_pic.as_ref().map(|p| &p.view),
+        albedo: alb_pic.as_ref().map(|p| &p.view),
+        pbr: pbr_pic.as_ref().map(|p| &p.view),
+        depth: depth_pic.as_ref().map(|p| &p.view),
+        normals: norm_pic.as_ref().map(|p| &p.view),
+        motion_bwd: mot_pic.as_ref().map(|p| &p.view),
+        ids: None,
+        footage_rgb: None,
+        footage_alpha: None,
+        precision: None,
+        anisotropy: None,
+        disocclusion: dis_pic.as_ref().map(|p| &p.view),
+        canonical_xyz: can_pic.as_ref().map(|p| &p.view),
+        entity_id: slices.entity_id,
+        surface_aovs: None,
+        fixed_noise: None,
+        nfe_override: None,
+    };
+    session
+        .refine_gpu(gpu, gf.encoder_mut(), &gpu_inputs, &dst.view)
+        .ok()?;
+    let rgba = gf.read_floats(&dst)?;
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for px in rgba.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&px[0..3]);
+    }
+    Some(rgb)
+}
 
 struct CameraGlintSessionEntry {
     session: Box<dyn kerf_gpu::optical::OpticalResidualSession>,
@@ -816,6 +945,7 @@ pub(crate) fn shade_env_surface_aovs(
     let (mut rgb, mut depth) = (vec![0.0f32; n_px * 3], vec![f32::INFINITY; n_px]);
     let (mut normals_cam, mut motion_bwd) = (vec![0.0f32; n_px * 3], vec![0.0f32; n_px * 2]);
     let (mut world_xyz, mut entity_id) = (vec![f32::NAN; n_px * 3], vec![0u32; n_px]);
+    let (mut albedo, mut pbr) = (vec![0.0f32; n_px * 3], vec![f32::NAN; n_px * 4]);
 
     for py in 0..h {
         for px in 0..w {
@@ -867,9 +997,16 @@ pub(crate) fn shade_env_surface_aovs(
                 entity_id[idx] = 1;
                 for k in 0..3 {
                     rgb[3 * idx + k] = lit[k];
+                    albedo[3 * idx + k] = mat.albedo[k];
                     world_xyz[3 * idx + k] = p_g[k] as f32;
                     normals_cam[3 * idx + k] = n_cam[k] as f32;
                 }
+                pbr[4 * idx..4 * idx + 4].copy_from_slice(&[
+                    mat.roughness.clamp(0.0, 1.0),
+                    mat.metallic.clamp(0.0, 1.0),
+                    1.0,
+                    0.0,
+                ]);
                 let p_prev_cam = prev_inv.apply_point(p_g);
                 if p_prev_cam[2] > 1e-4 {
                     motion_bwd[2 * idx] =
@@ -893,9 +1030,16 @@ pub(crate) fn shade_env_surface_aovs(
                 entity_id[idx] = req.tri_entity_ids[src_ti];
                 for k in 0..3 {
                     rgb[3 * idx + k] = lit[k];
+                    albedo[3 * idx + k] = mat.albedo[k];
                     world_xyz[3 * idx + k] = sp.world[k];
                     normals_cam[3 * idx + k] = n_cam[k];
                 }
+                pbr[4 * idx..4 * idx + 4].copy_from_slice(&[
+                    mat.roughness.clamp(0.0, 1.0),
+                    mat.metallic.clamp(0.0, 1.0),
+                    1.0,
+                    0.0,
+                ]);
                 if let Some([mx, my]) = sp.motion {
                     motion_bwd[2 * idx] = mx;
                     motion_bwd[2 * idx + 1] = my;
@@ -916,6 +1060,8 @@ pub(crate) fn shade_env_surface_aovs(
         motion_bwd,
         world_xyz,
         entity_id,
+        albedo: Some(albedo),
+        pbr: Some(pbr),
     }
 }
 

@@ -10,8 +10,8 @@ pub mod shapes;
 pub mod textures;
 pub use crate::inverse_design::{
     run_control_annotation_optimize, run_control_annotation_optimize_for_physics,
-    run_coupled_control_annotation_optimize, ControlAnnotationOptimizeReport,
-    ControlAnnotationOptimizeRequest, CoupledRolloutMetrics,
+    run_coupled_control_and_material_optimize, run_coupled_control_annotation_optimize,
+    ControlAnnotationOptimizeReport, ControlAnnotationOptimizeRequest, CoupledRolloutMetrics,
 };
 
 use std::collections::{BTreeSet, HashMap};
@@ -1359,12 +1359,126 @@ pub fn run_scene_spec(spec: &SceneSpec, base_dir: &Path) -> Result<SceneReport> 
 /// domains:
 /// - Acoustic waveform / ERB spectrum targets use exact discrete `SymplecticModalAdjoint` IFT.
 /// - Multi-domain physical targets (`target_ee_pos`, `target_body_pos`, `target_chip_temp_k`,
-///   `target_audio_rms`, or `coupled_rollout = true`) roll out the full coupled [`crate::env::SimEnv`]
-///   with Rayon-parallel L-BFGS optimization.
+///   `target_audio_rms`, `target_image`, or `coupled_rollout = true`) roll out the full coupled
+///   [`crate::env::SimEnv`] with Rayon-parallel L-BFGS optimization.
 pub fn run_control_annotation_optimize_for_world(
     world: &kerf_model::World,
     metres_per_frame_height: f64,
     req: &ControlAnnotationOptimizeRequest,
+) -> Result<ControlAnnotationOptimizeReport> {
+    run_control_annotation_optimize_for_world_with_oracles(
+        world,
+        metres_per_frame_height,
+        req,
+        None,
+        None,
+    )
+}
+
+#[derive(Clone, Debug)]
+enum WorldMaterialSlot {
+    PropColor(usize, usize),
+    PropRoughness(usize),
+    PropMetallic(usize),
+    PropFriction(usize),
+    PropRestitution(usize),
+    ChipDriveCurrent(usize),
+}
+
+fn collect_world_material_slots(
+    spec: &crate::env::EnvSpec,
+    domain_filter: Option<&str>,
+    visual_target: bool,
+) -> (Vec<(String, WorldMaterialSlot)>, Vec<f64>) {
+    let mut slots = Vec::new();
+    let mut vals = Vec::new();
+    for (i, prop) in spec.props.iter().enumerate() {
+        if let Some(dom) = domain_filter
+            && prop.name != dom
+        {
+            continue;
+        }
+        if visual_target {
+            for (c, ch) in ["r", "g", "b"].into_iter().enumerate() {
+                slots.push((
+                    format!("{}.color.{ch}", prop.name),
+                    WorldMaterialSlot::PropColor(i, c),
+                ));
+                vals.push(prop.color[c]);
+            }
+            slots.push((
+                format!("{}.roughness", prop.name),
+                WorldMaterialSlot::PropRoughness(i),
+            ));
+            vals.push(f64::from(prop.roughness));
+            slots.push((
+                format!("{}.metallic", prop.name),
+                WorldMaterialSlot::PropMetallic(i),
+            ));
+            vals.push(f64::from(prop.metallic));
+        } else {
+            slots.push((
+                format!("{}.friction", prop.name),
+                WorldMaterialSlot::PropFriction(i),
+            ));
+            vals.push(prop.friction);
+            slots.push((
+                format!("{}.restitution", prop.name),
+                WorldMaterialSlot::PropRestitution(i),
+            ));
+            vals.push(prop.restitution);
+        }
+    }
+    for (i, ch) in spec.chip_fields.iter().enumerate() {
+        if let Some(dom) = domain_filter
+            && ch.id != dom
+        {
+            continue;
+        }
+        slots.push((
+            format!("{}.drive_current_a", ch.id),
+            WorldMaterialSlot::ChipDriveCurrent(i),
+        ));
+        vals.push(ch.domain.drive_current_a);
+    }
+    (slots, vals)
+}
+
+fn apply_world_material_slots(
+    spec: &mut crate::env::EnvSpec,
+    slots: &[(String, WorldMaterialSlot)],
+    vals: &[f64],
+) {
+    for ((_, slot), &v) in slots.iter().zip(vals) {
+        if !v.is_finite() {
+            continue;
+        }
+        match *slot {
+            WorldMaterialSlot::PropColor(i, c) => spec.props[i].color[c] = v.clamp(0.0, 1.0),
+            WorldMaterialSlot::PropRoughness(i) => {
+                spec.props[i].roughness = v.clamp(0.04, 1.0) as f32;
+            }
+            WorldMaterialSlot::PropMetallic(i) => {
+                spec.props[i].metallic = v.clamp(0.0, 1.0) as f32;
+            }
+            WorldMaterialSlot::PropFriction(i) => spec.props[i].friction = v.clamp(0.0, 4.0),
+            WorldMaterialSlot::PropRestitution(i) => spec.props[i].restitution = v.clamp(0.0, 1.0),
+            WorldMaterialSlot::ChipDriveCurrent(i) => {
+                spec.chip_fields[i].domain.drive_current_a = v;
+            }
+        }
+    }
+}
+
+/// Oracle-aware `World.optimize()` entry point supporting per-request GEODE/GLINT overrides,
+/// coupled camera pixel MSE targets (`target_image`), acoustic waveform/spectrum targets, and
+/// joint Layer-1 physical material optimization (`optimize_materials`).
+pub fn run_control_annotation_optimize_for_world_with_oracles(
+    world: &kerf_model::World,
+    metres_per_frame_height: f64,
+    req: &ControlAnnotationOptimizeRequest,
+    accel_override: Option<std::sync::Arc<dyn kerf_sim::accel::PhysicsAccelerator>>,
+    glint_mode: Option<String>,
 ) -> Result<ControlAnnotationOptimizeReport> {
     if !req.needs_coupled_rollout() {
         return run_control_annotation_optimize_for_physics(world.physics.as_deref(), req);
@@ -1376,51 +1490,157 @@ pub fn run_control_annotation_optimize_for_world(
     };
     let steps = req.rollout_steps.unwrap_or(6).clamp(1, 240);
     let seed = req.seed.unwrap_or(0);
-    let base_spec =
+    let mut base_spec =
         crate::env::EnvSpec::from_world(req.name.clone(), world, metres_per_frame_height);
+    let needs_image = req.target_image.as_ref().is_some_and(|img| !img.is_empty());
+    let needs_audio_wave = !req.target_waveform.is_empty() || !req.target_spectrum.is_empty();
+    if needs_image && base_spec.cameras.is_empty() {
+        let n_px = req
+            .target_image
+            .as_ref()
+            .map_or(32 * 24, |img| (img.len() / 3).max(1));
+        let (w, h) = if n_px == 32 * 24 {
+            (32, 24)
+        } else if n_px == 64 * 36 {
+            (64, 36)
+        } else {
+            let s = (n_px as f64).sqrt().round() as usize;
+            if s > 0 && s * s == n_px {
+                (s as u32, s as u32)
+            } else {
+                (n_px as u32, 1)
+            }
+        };
+        base_spec.cameras.push(crate::env::EnvCameraSpec {
+            name: req
+                .target_camera
+                .clone()
+                .unwrap_or_else(|| "opt_cam".to_owned()),
+            width: w,
+            height: h,
+            fov_y_deg: 45.0,
+            eye: [0.0, 1.0, 3.0],
+            target: [0.0, 0.5, 0.0],
+            mount_articulation: 0,
+            mount_link: None,
+            mount_offset: Default::default(),
+        });
+    }
+    if needs_audio_wave {
+        base_spec.record_foley = true;
+    }
 
-    run_coupled_control_annotation_optimize(&phys.annotations, req, |candidate_anns| {
-        let mut spec = base_spec.clone();
-        spec.annotations = candidate_anns.to_vec();
-        spec.max_steps = steps.max(1);
-        let mut env = crate::env::SimEnv::new(spec)?;
-        let _ = env.reset(seed, None)?;
-        let mut max_audio_rms = 0.0f64;
-        for _ in 0..steps {
-            let _ = env.step(&crate::env::EnvAction::default())?;
+    let (mat_slots, init_mat_vals) = if req.optimize_materials {
+        collect_world_material_slots(&base_spec, req.domain.as_deref(), needs_image)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let (mut report, opt_mats) = run_coupled_control_and_material_optimize(
+        &phys.annotations,
+        &init_mat_vals,
+        req,
+        |candidate_anns, mat_q| {
+            let mut spec = base_spec.clone();
+            spec.annotations = candidate_anns.to_vec();
+            spec.max_steps = steps.max(1);
+            if !mat_slots.is_empty() {
+                apply_world_material_slots(&mut spec, &mat_slots, mat_q);
+            }
+            let mut env = crate::env::SimEnv::new(spec)?
+                .with_oracles(accel_override.clone(), glint_mode.clone());
+            let _ = env.reset(seed, None)?;
+            let mut max_audio_rms = 0.0f64;
+            for _ in 0..steps {
+                let _ = env.step(&crate::env::EnvAction::default())?;
+                if let Some(mp) = env.multiphysics.as_ref() {
+                    for ab in &mp.acoustic_bodies {
+                        max_audio_rms = max_audio_rms.max(ab.domain.last_rms);
+                    }
+                    for ac in &mp.analog_circuits {
+                        max_audio_rms = max_audio_rms.max(ac.domain.last_rms);
+                    }
+                }
+            }
+            let ee_pos = env.articulation.link_poses().last().map(|p| p.trans);
+            let mut body_pos = std::collections::BTreeMap::new();
+            for (prop_spec, body) in env.spec.props.iter().zip(&env.props) {
+                body_pos.insert(prop_spec.name.clone(), body.pose.trans);
+            }
+            let mut chip_peak_temp_k = std::collections::BTreeMap::new();
             if let Some(mp) = env.multiphysics.as_ref() {
-                for ab in &mp.acoustic_bodies {
-                    max_audio_rms = max_audio_rms.max(ab.domain.last_rms);
-                }
-                for ac in &mp.analog_circuits {
-                    max_audio_rms = max_audio_rms.max(ac.domain.last_rms);
+                for ch in &mp.chip_fields {
+                    let peak = ch
+                        .domain
+                        .temperature_field()
+                        .iter()
+                        .copied()
+                        .fold(ch.domain.config.ambient_temp_k, f64::max);
+                    chip_peak_temp_k.insert(ch.id.clone(), peak);
                 }
             }
+            let camera_rgb = if needs_image {
+                let frames = env.render_multiview_aovs()?;
+                let chosen = req
+                    .target_camera
+                    .as_deref()
+                    .and_then(|name| frames.iter().find(|f| f.camera_name == name))
+                    .or_else(|| frames.first());
+                chosen.map(|f| f.rgb.clone()).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let waveform = if needs_audio_wave {
+                let dur = env.time_sec.max(0.05);
+                let want = req
+                    .target_waveform
+                    .len()
+                    .max(req.steps.unwrap_or(256))
+                    .min(4096);
+                env.render_world_audio_pcm(dur)
+                    .map(|pcm| {
+                        pcm.as_chunks::<2>()
+                            .0
+                            .iter()
+                            .take(want)
+                            .map(|lr| 0.5 * (f64::from(lr[0]) + f64::from(lr[1])))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            Ok(CoupledRolloutMetrics {
+                ee_pos,
+                body_pos,
+                chip_peak_temp_k,
+                audio_rms: max_audio_rms,
+                camera_rgb,
+                waveform,
+            })
+        },
+    )?;
+
+    if !mat_slots.is_empty() {
+        let mut final_spec = base_spec;
+        apply_world_material_slots(&mut final_spec, &mat_slots, &opt_mats);
+        let mut map = serde_json::Map::new();
+        for (name, slot) in &mat_slots {
+            let val = match *slot {
+                WorldMaterialSlot::PropColor(i, c) => final_spec.props[i].color[c],
+                WorldMaterialSlot::PropRoughness(i) => f64::from(final_spec.props[i].roughness),
+                WorldMaterialSlot::PropMetallic(i) => f64::from(final_spec.props[i].metallic),
+                WorldMaterialSlot::PropFriction(i) => final_spec.props[i].friction,
+                WorldMaterialSlot::PropRestitution(i) => final_spec.props[i].restitution,
+                WorldMaterialSlot::ChipDriveCurrent(i) => {
+                    final_spec.chip_fields[i].domain.drive_current_a
+                }
+            };
+            map.insert(name.clone(), serde_json::json!(val));
         }
-        let ee_pos = env.articulation.link_poses().last().map(|p| p.trans);
-        let mut body_pos = std::collections::BTreeMap::new();
-        for (prop_spec, body) in env.spec.props.iter().zip(&env.props) {
-            body_pos.insert(prop_spec.name.clone(), body.pose.trans);
-        }
-        let mut chip_peak_temp_k = std::collections::BTreeMap::new();
-        if let Some(mp) = env.multiphysics.as_ref() {
-            for ch in &mp.chip_fields {
-                let peak = ch
-                    .domain
-                    .temperature_field()
-                    .iter()
-                    .copied()
-                    .fold(ch.domain.config.ambient_temp_k, f64::max);
-                chip_peak_temp_k.insert(ch.id.clone(), peak);
-            }
-        }
-        Ok(CoupledRolloutMetrics {
-            ee_pos,
-            body_pos,
-            chip_peak_temp_k,
-            audio_rms: max_audio_rms,
-        })
-    })
+        report.optimized_materials = Some(serde_json::Value::Object(map));
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -1531,6 +1751,83 @@ mod coupled_opt_tests {
         assert!(
             rep.final_loss < rep.initial_loss * 1e-2,
             "coupled chip+rigid optimization must converge >100x: init={:.4e} final={:.4e}",
+            rep.initial_loss,
+            rep.final_loss
+        );
+    }
+
+    #[test]
+    fn coupled_world_optimize_target_image_and_materials_converges() {
+        let make_world = |albedo: [f32; 3]| {
+            let mut w = kerf_model::World::metric_y_up();
+            w.fps = Some(30.0);
+            w.physics = Some(Box::new(PhysicsSystem {
+                gravity: [0.0, 0.0, 0.0],
+                ground_y: Some(-10.0),
+                substeps: 1,
+                domains: vec![PhysicsDomainSpec::RigidBody {
+                    id: "panel".to_owned(),
+                    pose: Se3::from_translation([0.0, 0.5, 0.0]),
+                    linear_vel: [0.0; 3],
+                    angular_vel: [0.0; 3],
+                    mass: 0.0,
+                    restitution: 0.2,
+                    friction: 0.5,
+                    collider: ColliderDecl::Box {
+                        half_extents: [0.8, 0.8, 0.1],
+                    },
+                    color: albedo,
+                    is_static: true,
+                }],
+                sensors: vec![kerf_model::world::SensorDecl {
+                    id: "cam0".to_owned(),
+                    kind: kerf_model::world::SensorKind::Camera,
+                    pose: Se3::from_translation([0.0, 0.5, 1.5]),
+                    mount_domain: None,
+                    width: Some(16),
+                    height: Some(12),
+                    fov_y_deg: Some(45.0),
+                }],
+                ..Default::default()
+            }));
+            w
+        };
+        let target_world = make_world([0.85, 0.20, 0.15]);
+        let gt_env =
+            crate::env::SimEnv::from_world("gt_img", &target_world, 1.0, 0).expect("gt img env");
+        let gt_rgb: Vec<f64> = gt_env.render_multiview_aovs().expect("gt aovs")[0]
+            .rgb
+            .iter()
+            .map(|&v| f64::from(v))
+            .collect();
+
+        let init_world = make_world([0.20, 0.75, 0.70]);
+        let req: ControlAnnotationOptimizeRequest = serde_json::from_value(serde_json::json!({
+            "name": "img_mat_opt",
+            "domain": "panel",
+            "target_image": gt_rgb,
+            "target_camera": "cam0",
+            "optimize_materials": true,
+            "rollout_steps": 1,
+            "max_iters": 12,
+            "grad_tol": 1e-6
+        }))
+        .expect("parse img req");
+
+        let rep = run_control_annotation_optimize_for_world_with_oracles(
+            &init_world,
+            1.0,
+            &req,
+            Some(std::sync::Arc::new(kerf_sim::ZeroModelAccelerator)),
+            None,
+        )
+        .expect("image + material optimize");
+        assert!(rep.used_coupled_multiphysics_rollout);
+        assert!(rep.achieved_image_mse.is_some());
+        assert!(rep.optimized_materials.is_some());
+        assert!(
+            rep.final_loss < rep.initial_loss * 0.25,
+            "target_image + optimize_materials must reduce pixel MSE: init={:.4e} final={:.4e}",
             rep.initial_loss,
             rep.final_loss
         );

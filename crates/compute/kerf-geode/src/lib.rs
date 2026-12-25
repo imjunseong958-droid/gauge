@@ -260,7 +260,12 @@ impl PhysicsAcceleratorLoader for GeodeLoader {
 
 fn is_geode_disabled_env(val: &OsStr) -> bool {
     let s = val.to_string_lossy();
-    s.is_empty() || s.eq_ignore_ascii_case("off") || s == "0"
+    let s = s.trim();
+    s.is_empty()
+        || s.eq_ignore_ascii_case("off")
+        || s == "0"
+        || s.eq_ignore_ascii_case("none")
+        || s.eq_ignore_ascii_case("false")
 }
 
 fn init_default_physics_accelerator_with(

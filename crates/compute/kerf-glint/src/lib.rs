@@ -59,7 +59,12 @@ pub fn resolve_default_glint_kmdl_in(models_dir: &Path) -> Option<PathBuf> {
 
 fn is_glint_disabled_env(val: &OsStr) -> bool {
     let s = val.to_string_lossy();
-    s.is_empty() || s.eq_ignore_ascii_case("off") || s == "0"
+    let s = s.trim();
+    s.is_empty()
+        || s.eq_ignore_ascii_case("off")
+        || s == "0"
+        || s.eq_ignore_ascii_case("none")
+        || s.eq_ignore_ascii_case("false")
 }
 
 /// Locate an installed GLINT `.kmdl` capsule with precedence:

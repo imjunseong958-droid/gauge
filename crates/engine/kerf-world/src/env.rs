@@ -601,6 +601,8 @@ pub struct CameraAovFrame {
     pub indirect_specular: Option<Vec<f32>>,
     pub volume_radiance: Option<Vec<f32>>,
     pub sss_radiance: Option<Vec<f32>>,
+    /// Optional linear surface albedo (`len == w * h * 3`).
+    pub albedo: Option<Vec<f32>>,
     /// Optional Stream B PBR material channels (`roughness, metallic, ao, emissive`, `len == w * h * 4`).
     pub pbr: Option<Vec<f32>>,
 }
@@ -778,6 +780,13 @@ impl Drop for SimEnv {
 }
 
 impl SimEnv {
+    pub(crate) fn flush_glint_session(&mut self) {
+        let old = self.glint_session.rotate();
+        if let Some(backend) = crate::backend::aov_render_backend() {
+            backend.clear_camera_aov_sessions(old);
+        }
+    }
+
     /// Read-only access to this environment's amortized `GEODE 0006` deflation cache.
     pub fn deflation_cache(&self) -> &kerf_sim::accel::AmortizedDeflationCache {
         &self.deflation_cache
@@ -1835,6 +1844,7 @@ impl SimEnv {
                 mut world_xyz,
                 mut canonical_xyz,
                 mut entity_id,
+                albedo,
                 pbr,
                 mut indirect_diffuse,
                 mut indirect_specular,
@@ -1875,7 +1885,8 @@ impl SimEnv {
                     gpu_out.world_xyz,
                     canonical,
                     gpu_out.entity_id,
-                    None,
+                    gpu_out.albedo,
+                    gpu_out.pbr,
                     None,
                     None,
                     None,
@@ -1922,6 +1933,7 @@ impl SimEnv {
                     out.world_xyz,
                     out.canonical_xyz,
                     out.entity_id,
+                    Some(out.albedo),
                     Some(out.pbr),
                     ind_d,
                     ind_s,
@@ -2059,6 +2071,7 @@ impl SimEnv {
                 indirect_specular,
                 volume_radiance,
                 sss_radiance,
+                albedo,
                 pbr,
             };
             if let Some(mode) = self.active_glint_mode()

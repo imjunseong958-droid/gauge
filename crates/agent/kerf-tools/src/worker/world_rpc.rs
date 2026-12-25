@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 
 use kerf_engine::world::env::{
     bake_sim_env_to_usd, export_dataset_batch_with_oracles, ActionMode, BatchPolicySpec,
-    CameraAovFrame, DatasetExportRequest, DomainRandomizationSpec, EnvSpec, SimEnv, VecSimEnv,
+    CameraAovFrame, DatasetExportRequest, DomainRandomizationSpec, EnvSpec, EpisodeHoldoutSpec,
+    SimEnv, VecSimEnv,
 };
 use kerf_engine::world::scene_glb::{
-    run_control_annotation_optimize_for_world, run_scene_request, ControlAnnotationOptimizeRequest,
-    SceneRequest,
+    run_control_annotation_optimize_for_world_with_oracles, run_scene_request,
+    ControlAnnotationOptimizeRequest, SceneRequest,
 };
 use kerf_model::world::{PhysicsDomainSpec, SpatialFrame, World};
 use kerf_model::Catalog;
@@ -232,7 +233,7 @@ fn resolve_env_oracles(params: &mut Map<String, Value>) -> Result<ResolvedEnvOra
     let geode_lc = geode_mode.to_ascii_lowercase();
     let physics_accelerator: std::sync::Arc<dyn kerf_sim::PhysicsAccelerator> =
         match geode_lc.as_str() {
-            "off" | "0" | "none" => std::sync::Arc::new(kerf_sim::ZeroModelAccelerator),
+            "off" | "0" | "none" | "false" => std::sync::Arc::new(kerf_sim::ZeroModelAccelerator),
             "" | "auto" => kerf_sim::physics_accelerator(),
             _ => {
                 let p = Path::new(&geode_mode);
@@ -520,6 +521,7 @@ pub(super) fn handle_world_optimize(
         .remove("domain")
         .and_then(|v| v.as_str().map(str::to_owned));
     let parsed = parse_world_from_params(&mut params)?;
+    let oracles = resolve_env_oracles(&mut params)?;
     let (world_graph, world_wrangle) =
         extract_world_graph_and_wrangle(&parsed.world, domain_id.as_deref());
 
@@ -627,6 +629,13 @@ pub(super) fn handle_world_optimize(
             || tmap.contains_key("target_body_pos")
             || tmap.contains_key("target_chip_temp_k")
             || tmap.contains_key("target_audio_rms")
+            || tmap.contains_key("target_image")
+            || tmap.contains_key("target_rgb")
+            || tmap
+                .get("optimize_materials")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || tmap.contains_key("param_bounds")
             || tmap
                 .get("coupled_rollout")
                 .and_then(Value::as_bool)
@@ -653,18 +662,25 @@ pub(super) fn handle_world_optimize(
                         format!("building control annotation optimize request: {e}"),
                     )
                 })?;
-            let rep = run_control_annotation_optimize_for_world(
+            let rep = run_control_annotation_optimize_for_world_with_oracles(
                 &parsed.world,
                 parsed.metres_per_frame_height,
                 &ctrl_req,
+                Some(std::sync::Arc::clone(&oracles.physics_accelerator)),
+                oracles.glint_mode.clone(),
             )
             .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
-            control_report = Some(serde_json::to_value(&rep).map_err(|e| {
+            let mut ctrl_val = serde_json::to_value(&rep).map_err(|e| {
                 McpError::new(
                     McpCode::HandlerFailed,
                     format!("serializing control optimize report: {e}"),
                 )
-            })?);
+            })?;
+            if let Some(cobj) = ctrl_val.as_object_mut() {
+                cobj.insert("geode".to_owned(), oracles.geode_meta.clone());
+                cobj.insert("glint".to_owned(), oracles.glint_meta.clone());
+            }
+            control_report = Some(ctrl_val);
         }
 
         if let Some(c) = tmap.get("target_centroid").or_else(|| tmap.get("centroid")) {
@@ -761,27 +777,32 @@ pub(super) fn handle_world_optimize(
             format!("parsing inverse_design report JSON: {e}"),
         )
     })?;
-    if let Some(ctrl_val) = control_report
-        && let Some(obj) = report.as_object_mut()
-    {
-        let used_adj = ctrl_val
-            .get("used_acoustic_adjoint")
-            .cloned()
-            .unwrap_or(Value::Bool(false));
-        obj.insert("used_acoustic_adjoint".to_owned(), used_adj);
-        if let Some(used_coupled) = ctrl_val.get("used_coupled_multiphysics_rollout") {
-            obj.insert(
-                "used_coupled_multiphysics_rollout".to_owned(),
-                used_coupled.clone(),
-            );
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert("geode".to_owned(), oracles.geode_meta);
+        obj.insert("glint".to_owned(), oracles.glint_meta);
+        if let Some(ctrl_val) = control_report {
+            let used_adj = ctrl_val
+                .get("used_acoustic_adjoint")
+                .cloned()
+                .unwrap_or(Value::Bool(false));
+            obj.insert("used_acoustic_adjoint".to_owned(), used_adj);
+            for key in [
+                "used_coupled_multiphysics_rollout",
+                "optimized_annotations",
+                "optimized_annotation_ids",
+                "achieved_ee_pos",
+                "achieved_body_pos",
+                "achieved_chip_temps_k",
+                "achieved_audio_rms",
+                "achieved_image_mse",
+                "optimized_materials",
+            ] {
+                if let Some(val) = ctrl_val.get(key) {
+                    obj.insert(key.to_owned(), val.clone());
+                }
+            }
+            obj.insert("control_optimization".to_owned(), ctrl_val);
         }
-        if let Some(anns) = ctrl_val.get("optimized_annotations") {
-            obj.insert("optimized_annotations".to_owned(), anns.clone());
-        }
-        if let Some(ids) = ctrl_val.get("optimized_annotation_ids") {
-            obj.insert("optimized_annotation_ids".to_owned(), ids.clone());
-        }
-        obj.insert("control_optimization".to_owned(), ctrl_val);
     }
     Ok(report)
 }
@@ -809,7 +830,43 @@ pub(super) fn handle_world_bake(
 
     let resolved_out = out_path.map(|p| if p.is_absolute() { p } else { base_dir.join(p) });
     if let Some(ref target) = resolved_out {
-        check_worker_write_paths(router, "world.bake.out", std::slice::from_ref(target))?;
+        let mut write_paths = vec![target.clone()];
+        if let Some(phys) = parsed.world.physics.as_deref() {
+            let parent = target.parent().unwrap_or(Path::new("."));
+            for dom in &phys.domains {
+                if let PhysicsDomainSpec::Fluid { id, .. } = dom {
+                    let mut fid: String = id
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    if fid.is_empty() || fid.as_bytes()[0].is_ascii_digit() {
+                        fid.insert(0, '_');
+                    }
+                    let prefix = format!("{fid}_fluid_");
+                    write_paths.push(parent.join(format!("{prefix}0000.kvdb")));
+                    if frames > 0 {
+                        write_paths.push(parent.join(format!("{prefix}{frames:04}.kvdb")));
+                    }
+                    if let Ok(entries) = std::fs::read_dir(parent) {
+                        for entry in entries.flatten() {
+                            if let Some(name) = entry.file_name().to_str()
+                                && name.starts_with(&prefix)
+                                && name.ends_with(".kvdb")
+                            {
+                                write_paths.push(entry.path());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        check_worker_write_paths(router, "world.bake.out", &write_paths)?;
     }
 
     let spec = EnvSpec::from_world(
@@ -828,26 +885,24 @@ pub(super) fn handle_world_bake(
 }
 
 fn check_dataset_output_dir(router: &KerfMcpRouter, out_dir: &Path) -> Result<(), McpError> {
-    if std::env::var_os(crate::ACTING_AS).is_some() {
-        return check_worker_write_paths(
-            router,
-            "world.export_dataset.out_dir",
-            std::slice::from_ref(&out_dir.to_path_buf()),
-        );
-    }
-    let resolved = kerf_paths::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
-    if resolved.join("project.kerf").is_file() {
+    let real = super::real_worker_write_place(out_dir, "world.export_dataset.out_dir")?;
+    if real.join("project.kerf").is_file() {
         return Err(McpError::new(
             McpCode::InvalidArguments,
             format!(
                 "`world.export_dataset.out_dir` cannot target a Kerf project root directly: {}",
-                resolved.display()
+                real.display()
             ),
         ));
     }
-    for anc in resolved.ancestors() {
+    check_worker_write_paths(
+        router,
+        "world.export_dataset.out_dir",
+        &[out_dir.join("meta/info.json")],
+    )?;
+    for anc in real.ancestors() {
         if anc.join("project.kerf").is_file()
-            && let Ok(rel) = resolved.strip_prefix(anc)
+            && let Ok(rel) = real.strip_prefix(anc)
         {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             if rel_str == ".kerf"
@@ -921,6 +976,16 @@ pub(super) fn handle_world_export_dataset(
         .remove("write_foley_wav")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let action_mode = parse_action_mode(params.remove("action_mode"))?;
+    let holdout: Option<EpisodeHoldoutSpec> = match params.remove("holdout") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value(v).map_err(|e| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                format!("parsing `holdout` for world.export_dataset: {e}"),
+            )
+        })?),
+    };
     let randomization = parse_randomization(params.remove("randomization"))?.unwrap_or_default();
     let policy: BatchPolicySpec = match params.remove("policy") {
         None | Some(Value::Null) => BatchPolicySpec::Zero,
@@ -938,6 +1003,9 @@ pub(super) fn handle_world_export_dataset(
         &parsed.world,
         parsed.metres_per_frame_height,
     );
+    if let Some(mode) = action_mode {
+        spec.action_mode = mode;
+    }
     spec.max_steps = steps_per_episode;
     if write_kpb2 && spec.cameras.is_empty() {
         // Ensure at least one default camera exists when `.kpb2` export is requested.
@@ -965,11 +1033,11 @@ pub(super) fn handle_world_export_dataset(
         write_exr,
         write_kpb2,
         write_foley_wav,
-        holdout: None,
+        holdout,
     };
     let report = export_dataset_batch_with_oracles(
         &req,
-        &base_dir,
+        Path::new(""),
         Some(oracles.physics_accelerator),
         oracles.glint_mode,
     )
@@ -990,6 +1058,12 @@ pub(super) fn handle_world_export_dataset(
             "annotations_jsonl".to_owned(),
             json!(report.annotations_meta_path.to_string_lossy()),
         );
+        if let Some(ref arrow_path) = report.annotations_arrow_path {
+            obj.insert(
+                "annotations_arrow".to_owned(),
+                json!(arrow_path.to_string_lossy()),
+            );
+        }
         let all_kpb2: Vec<String> = report
             .summaries
             .iter()

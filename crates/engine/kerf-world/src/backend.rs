@@ -203,6 +203,8 @@ pub struct MeshAovFrameOutput {
     pub motion_bwd: Vec<f32>,
     pub world_xyz: Vec<f32>,
     pub entity_id: Vec<u32>,
+    pub albedo: Option<Vec<f32>>,
+    pub pbr: Option<Vec<f32>>,
 }
 
 /// Unified GPU/compositor AOV rendering backend for volumetric & multi-AOV world passes.

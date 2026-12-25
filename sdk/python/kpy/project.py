@@ -4386,7 +4386,7 @@ class Project:
         at: str | int | float = "0f",
         sequence: str | None = None,
         pass_kind: str | None = None,
-        matte: str | None = None,
+        matte: str | Sequence[str] | None = None,
         captions: bool = False,
         gpu: bool = False,
         aov: bool = False,
@@ -4401,6 +4401,7 @@ class Project:
         out_p = Path(out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         at_str = _fmt_time(at, float(self.rate))
+        matte_list = ([matte] if isinstance(matte, str) else [str(m) for m in matte]) if matte else []
         if not aov and geode == "auto" and glint == "auto":
             worker_params: dict[str, Any] = {
                 "project": str(doc),
@@ -4413,8 +4414,8 @@ class Project:
                 worker_params["sequence"] = sequence
             if pass_kind:
                 worker_params["pass"] = pass_kind
-            if matte:
-                worker_params["matte"] = [matte] if isinstance(matte, str) else list(matte)
+            if matte_list:
+                worker_params["matte"] = matte_list
             if frames is not None:
                 worker_params["frames"] = int(frames)
             if sheet is not None:
@@ -4430,8 +4431,8 @@ class Project:
             cmd.extend(["--sequence", sequence])
         if pass_kind:
             cmd.extend(["--pass", pass_kind])
-        if matte:
-            cmd.extend(["--matte", matte])
+        for m in matte_list:
+            cmd.extend(["--matte", m])
         if captions:
             cmd.append("--captions")
         if gpu:
@@ -4457,7 +4458,7 @@ class Project:
         *,
         sequence: str | None = None,
         pass_kind: str | None = None,
-        matte: str | None = None,
+        matte: str | Sequence[str] | None = None,
         preset: str | None = None,
         draft: bool = False,
         no_sound: bool = False,
@@ -4477,7 +4478,8 @@ class Project:
         if pass_kind:
             cmd.extend(["--pass", pass_kind])
         if matte:
-            cmd.extend(["--matte", matte])
+            for m in ([matte] if isinstance(matte, str) else [str(x) for x in matte]):
+                cmd.extend(["--matte", m])
         if preset is not None:
             cmd.extend(["--preset", preset])
         if draft:

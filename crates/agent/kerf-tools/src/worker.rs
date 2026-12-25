@@ -92,9 +92,19 @@ const CAPABILITIES: &[&str] = &[
     "world.optimize",
     "world.bake",
     "world.export_dataset",
+    "cli.exec",
     "kerfd",
     "shutdown",
 ];
+
+type CliExecFn = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
+static CLI_EXEC_HANDLER: OnceLock<CliExecFn> = OnceLock::new();
+
+/// Register an in-process `cli.exec` handler (installed by `apps/kerf` so both stdio and socket
+/// worker modes execute CLI subcommands in the same process).
+pub fn register_cli_exec_handler(f: impl Fn(&Value) -> Value + Send + Sync + 'static) {
+    let _ = CLI_EXEC_HANDLER.set(Arc::new(f));
+}
 
 /// Configuration for a persistent NDJSON worker server.
 #[derive(Clone, Copy, Debug)]
@@ -1012,6 +1022,13 @@ fn handle_method(
         "world.optimize" => world_rpc::handle_world_optimize(router, params),
         "world.bake" => world_rpc::handle_world_bake(router, params),
         "world.export_dataset" => world_rpc::handle_world_export_dataset(router, params),
+        "cli.exec" => {
+            if let Some(handler) = CLI_EXEC_HANDLER.get() {
+                Ok(handler(&Value::Object(params)))
+            } else {
+                Ok(json!({ "unsupported": true }))
+            }
+        }
         other => Err(McpError::new(
             McpCode::UnknownTool,
             format!(

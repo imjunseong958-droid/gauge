@@ -797,6 +797,7 @@ fn run() -> Result<()> {
         }
         Some(Command::Worker(worker_args)) => {
             kerf_engine::init_unified_backends();
+            worker::register_cli_exec_handler();
             if worker_args.stdio || worker_args.socket.is_some() || args.dir.is_some() {
                 let directory = resolve_directory(&requested.unwrap_or_else(current))?;
                 let router = open_router(&directory, args.kerfd.as_deref())?.held();

@@ -782,9 +782,17 @@ fn pytorch_parity_all_cases() {
 /// 35 AOV channels, CanonicalRefFusion (2 entities), Metric-Nyquist EWA + Dual Woodbury PCG + GN retract
 /// + hard_lock, init_noise_sigma + 2-frame Lagrangian noise/memory warp w/ disocclusion, trust [walled, open_sky]
 /// + nothing open-sky mask, and midpoint/heun/euler solvers (projects_once true & false, surface_light true & false).
+fn require_gpu_when_software() -> Option<&'static kerf_gpu::Gpu> {
+    let gpu = kerf_gpu::shared();
+    if gpu.is_none() && std::env::var("KERF_GPU").ok().as_deref() == Some("software") {
+        panic!("Gate 6: KERF_GPU=software was set, but kerf_gpu::shared() returned None");
+    }
+    gpu
+}
+
 #[test]
 fn full_aov_cpu_gpu_parity() {
-    let Some(gpu) = kerf_gpu::shared() else {
+    let Some(gpu) = require_gpu_when_software() else {
         eprintln!("[skip] no wgpu device (set WGPU_BACKEND=vulkan KERF_GPU=software)");
         return;
     };
@@ -1121,7 +1129,7 @@ fn tier2_adelic_radiometric_guard_cpu_and_gpu() {
     );
 
     // 2. GPU guard check (Zero-Copy fallback inside command buffer)
-    if let Some(gpu) = kerf_gpu::shared() {
+    if let Some(gpu) = require_gpu_when_software() {
         let mut gpu_sess = rt.open_session(Some(gpu), &spec).unwrap();
         let gpu_rgb = run_gpu_from_cpu_inputs(gpu, gpu_sess.as_mut(), &inp);
         let err = rel_l2(&gpu_rgb, &base_rgb);
@@ -1165,7 +1173,7 @@ fn tier2_adelic_radiometric_guard_cpu_and_gpu() {
         "CPU Tier-2 Adelic guard must trip on runtime Inf/NaN overflow"
     );
     assert!(rel_l2(&ovf_cpu_out.hdr_rgb, &base_rgb) < 1e-6);
-    if let Some(gpu) = kerf_gpu::shared() {
+    if let Some(gpu) = require_gpu_when_software() {
         let mut ovf_gpu = ovf_rt.open_session(Some(gpu), &spec).unwrap();
         let gpu_rgb = run_gpu_from_cpu_inputs(gpu, ovf_gpu.as_mut(), &inp);
         assert!(
@@ -1215,7 +1223,7 @@ fn tier2_adelic_radiometric_guard_cpu_and_gpu() {
         "CPU Tier-2 Adelic guard must trip when Fisher-exposure obs residual > 5e-2"
     );
     assert!(rel_l2(&obs_cpu_out.hdr_rgb, &base_rgb) < 1e-6);
-    if let Some(gpu) = kerf_gpu::shared() {
+    if let Some(gpu) = require_gpu_when_software() {
         let mut obs_gpu = obs_rt.open_session(Some(gpu), &obs_spec).unwrap();
         let gpu_rgb = run_gpu_from_cpu_inputs(gpu, obs_gpu.as_mut(), &obs_inp);
         assert!(
@@ -1229,7 +1237,7 @@ fn tier2_adelic_radiometric_guard_cpu_and_gpu() {
 /// matches CPU `refine_cpu` fed the exact readback `SurfaceAovs`.
 #[test]
 fn surface_aovs_on_gpu_band_unpack_parity() {
-    let Some(gpu) = kerf_gpu::shared() else {
+    let Some(gpu) = require_gpu_when_software() else {
         eprintln!("[skip] no wgpu device (set WGPU_BACKEND=vulkan KERF_GPU=software)");
         return;
     };

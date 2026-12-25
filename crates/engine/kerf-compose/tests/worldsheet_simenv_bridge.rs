@@ -553,6 +553,12 @@ fn unified_metric_zbuffer_bidirectional_occlusion_and_continuous_depth_cpu_and_g
     let proj_side_by_side = build_zbuf_project(0.0, 0.0, -0.38, 0.22);
 
     for accel in [Accel::Never, Accel::Always] {
+        if accel == Accel::Always && std::env::var("KERF_GPU").ok().as_deref() == Some("software") {
+            assert!(
+                kerf_gpu::shared().is_some(),
+                "Gate 3: KERF_GPU=software requires a live wgpu software device (must not silently fall back to CPU)"
+            );
+        }
         let opts = ComposeOptions {
             sequence: Some("main".to_owned()),
             accel,

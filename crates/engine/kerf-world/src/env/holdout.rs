@@ -927,3 +927,666 @@ pub(super) fn apply_policy_actions(env: &mut super::SimEnv, action: &crate::env:
     }
     action_l2.sqrt()
 }
+
+pub(super) fn dedup_usd_name(used: &mut std::collections::HashSet<String>, base: String) -> String {
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut suffix = 1usize;
+    loop {
+        let cand = format!("{base}_{suffix}");
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        suffix += 1;
+    }
+}
+
+/// Convert an OpenCV-convention camera pose (`+X` right, `+Y` down, `+Z` forward) into an OpenUSD
+/// `UsdGeomCamera` row-vector `matrix4d` (`+X` right, `+Y` up, `-Z` forward) via exact 180° X rotation.
+pub(super) fn opencv_pose_to_usd_matrix(pose: kerf_geom::lie::Se3) -> [[f64; 4]; 4] {
+    let q = pose.rot;
+    // Right-multiply by q_rx(pi) = (w=0, x=1, y=0, z=0): q * r = (-x, w, z, -y) in (w, x, y, z).
+    kerf_interchange::usd::UsdTransform::matrix_from_se3(pose.trans, [q.w, q.z, -q.y, -q.x])
+}
+
+pub(super) fn is_synthetic_world_root(env: &super::SimEnv) -> bool {
+    env.primary_articulation_id == "world_root"
+        && env.articulation.q.is_empty()
+        && env.rest_robot_geo.point_count() == 0
+        && env.articulation.skeleton.name == "world_root"
+}
+
+pub(super) fn build_plane_mesh(
+    normal: [f64; 3],
+    offset: f64,
+    half_size: f64,
+) -> kerf_geom::geo::GeoTable {
+    let n = super::normalize_or(normal, [0.0, 1.0, 0.0]);
+    let ref_ax = if n[1].abs() < 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let u = super::normalize_or(super::cross3(ref_ax, n), [1.0, 0.0, 0.0]);
+    let v = super::cross3(n, u);
+    let c = [n[0] * offset, n[1] * offset, n[2] * offset];
+    let hs = half_size.max(0.5);
+    let mut geo = kerf_geom::geo::GeoTable::new();
+    let corners = [(-hs, -hs), (hs, -hs), (hs, hs), (-hs, hs)];
+    for (su, sv) in corners {
+        let _ = geo.add_point([
+            c[0] + su * u[0] + sv * v[0],
+            c[1] + su * u[1] + sv * v[1],
+            c[2] + su * u[2] + sv * v[2],
+        ]);
+    }
+    let _ = geo.add_polygon(&[0, 1, 2, 3]);
+    let _ = geo.compute_normals();
+    geo
+}
+
+pub(super) type PointsTimeSamples = Vec<(f64, Vec<[f64; 3]>)>;
+
+/// Build an initial surface mesh for an MPM domain and bind each mesh vertex to its up-to-4 nearest
+/// frame-0 MPM particles so every baked frame emits true non-rigid `points.timeSamples`.
+pub(super) fn build_mpm_deforming_mesh(
+    mpm_frames: &[(f64, Vec<[f64; 3]>)],
+    init_geo: kerf_geom::geo::GeoTable,
+) -> (kerf_geom::geo::GeoTable, PointsTimeSamples) {
+    let Some((_, p0)) = mpm_frames.first() else {
+        return (init_geo, Vec::new());
+    };
+    if p0.is_empty() || init_geo.positions.is_empty() {
+        return (init_geo, Vec::new());
+    }
+    let k_bind = p0.len().min(4);
+    let eps2 = 1e-6;
+    let bindings: Vec<Vec<(usize, f64)>> = init_geo
+        .positions
+        .iter()
+        .map(|&v| {
+            let mut best: Vec<(usize, f64)> = Vec::with_capacity(k_bind + 1);
+            for (pi, &p) in p0.iter().enumerate() {
+                let d2 = (v[0] - p[0]).powi(2) + (v[1] - p[1]).powi(2) + (v[2] - p[2]).powi(2);
+                if best.len() < k_bind || d2 < best[best.len() - 1].1 {
+                    best.push((pi, d2));
+                    best.sort_by(|a, b| a.1.total_cmp(&b.1));
+                    if best.len() > k_bind {
+                        best.pop();
+                    }
+                }
+            }
+            let mut w_sum = 0.0;
+            let mut out: Vec<(usize, f64)> = best
+                .into_iter()
+                .map(|(pi, d2)| {
+                    let w = 1.0 / (d2 + eps2);
+                    w_sum += w;
+                    (pi, w)
+                })
+                .collect();
+            let inv = 1.0 / w_sum.max(1e-18);
+            for (_, w) in &mut out {
+                *w *= inv;
+            }
+            out
+        })
+        .collect();
+    let samples = mpm_frames
+        .iter()
+        .map(|(tc, pt)| {
+            let pts = init_geo
+                .positions
+                .iter()
+                .zip(&bindings)
+                .map(|(&v0, bind)| {
+                    let mut disp = [0.0; 3];
+                    for &(pi, w) in bind {
+                        if let Some(&p_cur) = pt.get(pi) {
+                            disp[0] += w * (p_cur[0] - p0[pi][0]);
+                            disp[1] += w * (p_cur[1] - p0[pi][1]);
+                            disp[2] += w * (p_cur[2] - p0[pi][2]);
+                        }
+                    }
+                    [v0[0] + disp[0], v0[1] + disp[1], v0[2] + disp[2]]
+                })
+                .collect();
+            (*tc, pts)
+        })
+        .collect();
+    (init_geo, samples)
+}
+
+/// Minimal backwards FlatBuffers builder for zero-dependency Apache Arrow IPC Stream (V5) emission.
+struct Fb {
+    buf: Vec<u8>,
+}
+
+impl Fb {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(512),
+        }
+    }
+    fn pos(&self) -> usize {
+        self.buf.len()
+    }
+    fn pad(&mut self, align: usize) {
+        let rem = self.buf.len() % align;
+        if rem != 0 {
+            self.buf.resize(self.buf.len() + (align - rem), 0);
+        }
+    }
+    fn push_bytes(&mut self, b: &[u8]) {
+        for &byte in b.iter().rev() {
+            self.buf.push(byte);
+        }
+    }
+    fn push_u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+    fn push_u16(&mut self, v: u16) {
+        self.pad(2);
+        self.push_bytes(&v.to_le_bytes());
+    }
+    fn push_i16(&mut self, v: i16) {
+        self.pad(2);
+        self.push_bytes(&v.to_le_bytes());
+    }
+    fn push_u32(&mut self, v: u32) {
+        self.pad(4);
+        self.push_bytes(&v.to_le_bytes());
+    }
+    fn push_i32(&mut self, v: i32) {
+        self.pad(4);
+        self.push_bytes(&v.to_le_bytes());
+    }
+    fn push_i64(&mut self, v: i64) {
+        self.pad(8);
+        self.push_bytes(&v.to_le_bytes());
+    }
+    fn push_uoff(&mut self, target: usize) {
+        self.pad(4);
+        let off = (self.pos() + 4 - target) as u32;
+        self.push_bytes(&off.to_le_bytes());
+    }
+    fn create_string(&mut self, s: &str) -> usize {
+        self.pad(4);
+        let tail_pad = (4 - ((s.len() + 1) % 4)) % 4;
+        self.buf.resize(self.buf.len() + tail_pad, 0);
+        self.push_u8(0);
+        self.push_bytes(s.as_bytes());
+        self.push_u32(s.len() as u32);
+        self.pos()
+    }
+    fn create_uoff_vec(&mut self, items: &[usize]) -> usize {
+        self.pad(4);
+        for &it in items.iter().rev() {
+            self.push_uoff(it);
+        }
+        self.push_u32(items.len() as u32);
+        self.pos()
+    }
+    fn create_i64_pair_vec(&mut self, pairs: &[(i64, i64)]) -> usize {
+        self.pad(8);
+        for &(a, b) in pairs.iter().rev() {
+            self.push_i64(b);
+            self.push_i64(a);
+        }
+        self.push_u32(pairs.len() as u32);
+        self.pos()
+    }
+    fn finish_table(&mut self, table_start: usize, fields: &[Option<usize>]) -> usize {
+        self.pad(4);
+        let obj_pos = self.pos() + 4;
+        let table_size = (obj_pos - table_start) as u16;
+        let vtable_size = (4 + 2 * fields.len()) as u16;
+        self.push_i32(0); // placeholder soffset to vtable
+        let vtable_end = self.pos();
+        for &slot in fields.iter().rev() {
+            let rel = slot.map_or(0u16, |p| (obj_pos - p) as u16);
+            self.push_u16(rel);
+        }
+        self.push_u16(table_size);
+        self.push_u16(vtable_size);
+        let vtable_pos = self.pos();
+        let soff = (vtable_pos as i32) - (obj_pos as i32);
+        let soff_bytes = soff.to_le_bytes();
+        // Reverse order inside `self.buf`: bytes at [obj_pos - 4 .. obj_pos]
+        for k in 0..4 {
+            self.buf[vtable_end - 4 + k] = soff_bytes[3 - k];
+        }
+        obj_pos
+    }
+    fn finalize(mut self, root: usize) -> Vec<u8> {
+        self.pad(4);
+        if self.buf.len().is_multiple_of(8) {
+            self.buf.resize(self.buf.len() + 4, 0);
+        }
+        self.push_uoff(root);
+        self.buf.reverse();
+        self.buf
+    }
+}
+
+fn push_arrow_ipc_message(out: &mut Vec<u8>, fb: &[u8], body: &[u8]) {
+    let pad = (8 - (fb.len() % 8)) % 8;
+    let meta_len = (fb.len() + pad) as u32;
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&meta_len.to_le_bytes());
+    out.extend_from_slice(fb);
+    out.resize(out.len() + pad, 0);
+    out.extend_from_slice(body);
+}
+
+fn encode_arrow_schema_msg() -> Vec<u8> {
+    let cols: [(&str, bool, Option<bool>); 11] = [
+        ("episode_index", false, Some(false)),
+        ("seed", false, Some(false)),
+        ("id", false, None),
+        ("domain", false, None),
+        ("port", false, None),
+        ("t_flicks", false, Some(true)),
+        ("duration_flicks", true, Some(true)),
+        ("interpolation", false, None),
+        ("origin", false, None),
+        ("value", false, None),
+        ("tags", false, None),
+    ];
+    let mut fb = Fb::new();
+    let mut field_offs = Vec::with_capacity(cols.len());
+    for (name, nullable, int_signed) in cols {
+        let name_off = fb.create_string(name);
+        let children_off = fb.create_uoff_vec(&[]);
+        let (type_id, type_off) = match int_signed {
+            Some(signed) => {
+                let ts = fb.pos();
+                fb.push_i32(64);
+                let f_bw = fb.pos();
+                fb.push_u8(u8::from(signed));
+                let f_sg = fb.pos();
+                (2u8, fb.finish_table(ts, &[Some(f_bw), Some(f_sg)]))
+            }
+            None => {
+                let ts = fb.pos();
+                (5u8, fb.finish_table(ts, &[]))
+            }
+        };
+        let ts = fb.pos();
+        fb.push_uoff(children_off);
+        let f_ch = fb.pos();
+        fb.push_uoff(type_off);
+        let f_ty = fb.pos();
+        fb.push_uoff(name_off);
+        let f_nm = fb.pos();
+        fb.push_u8(type_id);
+        let f_tt = fb.pos();
+        fb.push_u8(u8::from(nullable));
+        let f_nl = fb.pos();
+        field_offs.push(fb.finish_table(
+            ts,
+            &[
+                Some(f_nm),
+                Some(f_nl),
+                Some(f_tt),
+                Some(f_ty),
+                None,
+                Some(f_ch),
+            ],
+        ));
+    }
+    let fields_vec = fb.create_uoff_vec(&field_offs);
+    let ss = fb.pos();
+    fb.push_uoff(fields_vec);
+    let f_fields = fb.pos();
+    fb.push_i16(0); // Endianness::Little
+    let f_end = fb.pos();
+    let schema_off = fb.finish_table(ss, &[Some(f_end), Some(f_fields)]);
+
+    let ms = fb.pos();
+    fb.push_i64(0);
+    let f_bl = fb.pos();
+    fb.push_uoff(schema_off);
+    let f_hdr = fb.pos();
+    fb.push_i16(4); // MetadataVersion::V5
+    let f_ver = fb.pos();
+    fb.push_u8(1); // MessageHeader::Schema
+    let f_ht = fb.pos();
+    let msg_off = fb.finish_table(ms, &[Some(f_ver), Some(f_ht), Some(f_hdr), Some(f_bl)]);
+    fb.finalize(msg_off)
+}
+
+/// Encode Flicks-indexed `AnnotationTable` rows into a standard Apache Arrow IPC Stream (`.arrow`).
+pub(super) fn encode_annotations_arrow_ipc(
+    rows: &[(usize, u64, &kerf_model::world::ControlAnnotation)],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let schema_fb = encode_arrow_schema_msg();
+    push_arrow_ipc_message(&mut out, &schema_fb, &[]);
+
+    let n = rows.len() as i64;
+    let mut body = Vec::new();
+    let mut nodes: Vec<(i64, i64)> = Vec::with_capacity(11);
+    let mut bufs: Vec<(i64, i64)> = Vec::with_capacity(30);
+
+    let push_buf = |body: &mut Vec<u8>, bufs: &mut Vec<(i64, i64)>, data: &[u8]| {
+        let pad = (8 - (body.len() % 8)) % 8;
+        body.resize(body.len() + pad, 0);
+        let off = body.len() as i64;
+        body.extend_from_slice(data);
+        let len = data.len() as i64;
+        let tail_pad = (8 - (body.len() % 8)) % 8;
+        body.resize(body.len() + tail_pad, 0);
+        bufs.push((off, len));
+    };
+
+    let push_fixed64 = |body: &mut Vec<u8>,
+                        nodes: &mut Vec<(i64, i64)>,
+                        bufs: &mut Vec<(i64, i64)>,
+                        vals: &[u64]| {
+        nodes.push((n, 0));
+        push_buf(body, bufs, &[]);
+        let mut raw = Vec::with_capacity(vals.len() * 8);
+        for &v in vals {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        push_buf(body, bufs, &raw);
+    };
+    let push_utf8 = |body: &mut Vec<u8>,
+                     nodes: &mut Vec<(i64, i64)>,
+                     bufs: &mut Vec<(i64, i64)>,
+                     vals: &[String]| {
+        nodes.push((n, 0));
+        push_buf(body, bufs, &[]);
+        let mut offs = Vec::with_capacity((vals.len() + 1) * 4);
+        let mut data = Vec::new();
+        offs.extend_from_slice(&0i32.to_le_bytes());
+        for s in vals {
+            data.extend_from_slice(s.as_bytes());
+            offs.extend_from_slice(&(data.len() as i32).to_le_bytes());
+        }
+        push_buf(body, bufs, &offs);
+        push_buf(body, bufs, &data);
+    };
+
+    let eps: Vec<u64> = rows.iter().map(|r| r.0 as u64).collect();
+    let seeds: Vec<u64> = rows.iter().map(|r| r.1).collect();
+    let ids: Vec<String> = rows.iter().map(|r| r.2.id.clone()).collect();
+    let domains: Vec<String> = rows.iter().map(|r| r.2.domain.clone()).collect();
+    let ports: Vec<String> = rows.iter().map(|r| r.2.port.clone()).collect();
+    let tflicks: Vec<u64> = rows.iter().map(|r| r.2.t_flicks as u64).collect();
+    let interps: Vec<String> = rows
+        .iter()
+        .map(|r| r.2.interpolation.id().to_owned())
+        .collect();
+    let origins: Vec<String> = rows.iter().map(|r| r.2.origin.id().to_owned()).collect();
+    let values: Vec<String> = rows.iter().map(|r| r.2.value.to_json()).collect();
+    let tags: Vec<String> = rows
+        .iter()
+        .map(|r| serde_json::to_string(&r.2.tags).unwrap_or_else(|_| "{}".to_owned()))
+        .collect();
+
+    push_fixed64(&mut body, &mut nodes, &mut bufs, &eps);
+    push_fixed64(&mut body, &mut nodes, &mut bufs, &seeds);
+    push_utf8(&mut body, &mut nodes, &mut bufs, &ids);
+    push_utf8(&mut body, &mut nodes, &mut bufs, &domains);
+    push_utf8(&mut body, &mut nodes, &mut bufs, &ports);
+    push_fixed64(&mut body, &mut nodes, &mut bufs, &tflicks);
+
+    // Nullable `duration_flicks: int64`
+    let mut null_count = 0i64;
+    let mut validity = vec![0u8; rows.len().div_ceil(8)];
+    let mut dur_raw = Vec::with_capacity(rows.len() * 8);
+    for (i, (_, _, rec)) in rows.iter().enumerate() {
+        if let Some(d) = rec.duration_flicks {
+            validity[i / 8] |= 1u8 << (i % 8);
+            dur_raw.extend_from_slice(&d.to_le_bytes());
+        } else {
+            null_count += 1;
+            dur_raw.extend_from_slice(&0i64.to_le_bytes());
+        }
+    }
+    nodes.push((n, null_count));
+    push_buf(
+        &mut body,
+        &mut bufs,
+        if null_count > 0 { &validity } else { &[] },
+    );
+    push_buf(&mut body, &mut bufs, &dur_raw);
+
+    push_utf8(&mut body, &mut nodes, &mut bufs, &interps);
+    push_utf8(&mut body, &mut nodes, &mut bufs, &origins);
+    push_utf8(&mut body, &mut nodes, &mut bufs, &values);
+    push_utf8(&mut body, &mut nodes, &mut bufs, &tags);
+
+    let mut fb = Fb::new();
+    let bufs_vec = fb.create_i64_pair_vec(&bufs);
+    let nodes_vec = fb.create_i64_pair_vec(&nodes);
+    let rbs = fb.pos();
+    fb.push_i64(n);
+    let f_len = fb.pos();
+    fb.push_uoff(bufs_vec);
+    let f_bufs = fb.pos();
+    fb.push_uoff(nodes_vec);
+    let f_nodes = fb.pos();
+    let rb_off = fb.finish_table(rbs, &[Some(f_len), Some(f_nodes), Some(f_bufs)]);
+
+    let ms = fb.pos();
+    fb.push_i64(body.len() as i64);
+    let f_bl = fb.pos();
+    fb.push_uoff(rb_off);
+    let f_hdr = fb.pos();
+    fb.push_i16(4); // MetadataVersion::V5
+    let f_ver = fb.pos();
+    fb.push_u8(3); // MessageHeader::RecordBatch
+    let f_ht = fb.pos();
+    let msg_off = fb.finish_table(ms, &[Some(f_ver), Some(f_ht), Some(f_hdr), Some(f_bl)]);
+    let rb_fb = fb.finalize(msg_off);
+
+    push_arrow_ipc_message(&mut out, &rb_fb, &body);
+    // Arrow IPC Stream EOS marker
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out
+}
+
+pub(super) fn build_stream_c(
+    f: &CameraAovFrame,
+    fi: usize,
+    fps: f64,
+    dt_flicks: i64,
+    shot_id: &str,
+    role: Option<&str>,
+    preserve_min_precision: Option<f64>,
+) -> kerf_generate_api::posterior::StreamC {
+    use kerf_generate_api::posterior::{
+        AudioWindow, Camera as PosteriorCamera, Clock as PosteriorClock, Continuity, Intrinsics,
+        Light, LightKind, Lighting, Pose as PosteriorPose, PosteriorPolicy, StreamC,
+    };
+    const FLICKS_PER_SEC: f64 = 705_600_000.0;
+    let fov_rad = f.fov_y_deg.clamp(5.0, 160.0).to_radians();
+    let fy = 0.5 * (f.height.max(1) as f64) / (0.5 * fov_rad).tan();
+    let (fx, cx, cy) = (
+        fy,
+        0.5 * (f.width.max(1) as f64),
+        0.5 * (f.height.max(1) as f64),
+    );
+    let q = f.camera_pose.rot;
+    let dir = super::normalize_or(f.light_dir, [0.0, 1.0, 0.0]);
+    let time_flicks = (f.time_s * FLICKS_PER_SEC).round() as i64;
+    let audio_window = (!f.audio_sources.is_empty()).then(|| AudioWindow {
+        start_flicks: time_flicks,
+        duration_flicks: dt_flicks,
+        sample_rate: 48_000,
+        channels: 2,
+        pcm: None,
+        features: None,
+        sources: f.audio_sources.clone(),
+    });
+    let mut policy = PosteriorPolicy::default();
+    if let Some(min_p) = preserve_min_precision {
+        policy.preserve_observed_min_precision = Some(min_p);
+    }
+    let mut extra = serde_json::Map::new();
+    if let Some(r) = role {
+        extra.insert("role".to_owned(), serde_json::Value::String(r.to_owned()));
+    }
+    StreamC {
+        camera: PosteriorCamera {
+            intrinsics: Intrinsics {
+                fx,
+                fy,
+                cx,
+                cy,
+                width: f.width,
+                height: f.height,
+            },
+            world_from_camera: PosteriorPose {
+                rotation_wxyz: [q.w, q.x, q.y, q.z],
+                translation_m: f.camera_pose.trans,
+            },
+            focus_distance_m: None,
+            f_stop: None,
+            shutter_s: Some(0.5 / fps.max(1e-6)),
+        },
+        clock: PosteriorClock {
+            time_flicks,
+            dt_flicks,
+            speed_ratio: 1.0,
+            shot_id: shot_id.to_owned(),
+            continuity: if fi == 0 {
+                Continuity::Cut
+            } else {
+                Continuity::Continuous
+            },
+            transition_alpha: None,
+        },
+        lighting: Lighting {
+            lights: vec![Light {
+                kind: LightKind::Directional,
+                radiance: f.light_radiance,
+                position_m: None,
+                direction: Some(dir),
+                cone_deg: None,
+                size_m: None,
+                inst_id: None,
+            }],
+            sh: None,
+        },
+        entities: f.visible_entities.clone(),
+        audio_window,
+        paired_refs: Vec::new(),
+        policy,
+        extra,
+    }
+}
+
+pub(super) fn compute_sequence_disocclusion(frames: &[CameraAovFrame]) -> Vec<Vec<f32>> {
+    fn shown(frame: &CameraAovFrame) -> kerf_geom::epistemic::Shown<'_> {
+        kerf_geom::epistemic::Shown {
+            entity: (&frame.entity_id).into(),
+            depth: (&frame.depth).into(),
+            canonical: (&frame.canonical_xyz).into(),
+        }
+    }
+    frames
+        .iter()
+        .enumerate()
+        .map(|(fi, cur)| {
+            let size = (cur.width as usize, cur.height as usize);
+            let before = fi
+                .checked_sub(1)
+                .map(|prev| &frames[prev])
+                .filter(|prev| (prev.width, prev.height) == (cur.width, cur.height))
+                .map(shown);
+            kerf_geom::epistemic::disocclusion(size, &cur.motion_bwd, &shown(cur), before.as_ref())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use kerf_model::world::{
+        AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ControlAnnotation,
+    };
+
+    #[test]
+    fn arrow_ipc_stream_encodes_schema_record_batch_and_eos_correctly() {
+        let ann = ControlAnnotation {
+            id: "bow_0".to_owned(),
+            domain: "cello".to_owned(),
+            port: "bow_contact".to_owned(),
+            t_flicks: 705_600_000,
+            duration_flicks: Some(352_800_000),
+            interpolation: AnnotationInterpolation::Linear,
+            origin: AnnotationOrigin::UserControl,
+            value: AnnotationValue::Scalar(0.75),
+            tags: std::collections::BTreeMap::from([("take".to_owned(), "A".to_owned())]),
+        };
+        let bytes = encode_annotations_arrow_ipc(&[(0, 42, &ann)]);
+        assert!(bytes.len() > 64);
+        // Message 1: Schema with continuation token 0xFFFFFFFF
+        assert_eq!(&bytes[0..4], &0xFFFF_FFFFu32.to_le_bytes());
+        let schema_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        assert_eq!(schema_len % 8, 0);
+        // Schema FlatBuffer must contain our column names verbatim
+        let schema_slice = &bytes[8..8 + schema_len];
+        for col in [
+            "episode_index",
+            "seed",
+            "t_flicks",
+            "duration_flicks",
+            "value",
+            "tags",
+        ] {
+            assert!(
+                schema_slice.windows(col.len()).any(|w| w == col.as_bytes()),
+                "missing column `{col}` in Arrow Schema flatbuffer"
+            );
+        }
+        // Message 2: RecordBatch starts immediately after Schema (body_length == 0)
+        let rb_off = 8 + schema_len;
+        assert_eq!(&bytes[rb_off..rb_off + 4], &0xFFFF_FFFFu32.to_le_bytes());
+        let rb_meta_len =
+            u32::from_le_bytes(bytes[rb_off + 4..rb_off + 8].try_into().unwrap()) as usize;
+        assert_eq!(rb_meta_len % 8, 0);
+        let rb_body = &bytes[rb_off + 8 + rb_meta_len..bytes.len() - 8];
+        for needle in ["bow_0", "cello", "bow_contact", "linear", "user_control"] {
+            assert!(
+                rb_body
+                    .windows(needle.len())
+                    .any(|w| w == needle.as_bytes()),
+                "missing payload `{needle}` in Arrow RecordBatch body"
+            );
+        }
+        // Stream EOS marker (0xFFFFFFFF followed by 0x00000000)
+        assert_eq!(
+            &bytes[bytes.len() - 8..],
+            &[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn opencv_pose_to_usd_matrix_maps_down_and_forward_to_up_and_neg_z() {
+        // Identity OpenCV camera: +X right, +Y down, +Z forward -> OpenUSD: +X right, +Y up, -Z forward.
+        let pose = kerf_geom::lie::Se3::from_translation([1.0, 2.0, 3.0]);
+        let m = opencv_pose_to_usd_matrix(pose);
+        // Row-vector convention: row 0 = +X, row 1 = -Y_cv, row 2 = -Z_cv, row 3 = translation.
+        assert!((m[0][0] - 1.0).abs() < 1e-9);
+        assert!((m[1][1] + 1.0).abs() < 1e-9);
+        assert!((m[2][2] + 1.0).abs() < 1e-9);
+        assert_eq!([m[3][0], m[3][1], m[3][2], m[3][3]], [1.0, 2.0, 3.0, 1.0]);
+    }
+
+    #[test]
+    fn mpm_deforming_mesh_emits_non_rigid_per_frame_vertex_motion() {
+        let init_geo = kerf_geom::sop::seed_box([0.2, 0.2, 0.2], [1, 1, 1]).expect("box");
+        let p0 = vec![[0.0, 0.0, 0.0], [0.1, 0.1, 0.1]];
+        let p1 = vec![[0.0, -0.05, 0.0], [0.15, 0.12, 0.1]];
+        let (_geo, samples) = build_mpm_deforming_mesh(&[(0.0, p0), (1.0, p1)], init_geo);
+        assert_eq!(samples.len(), 2);
+        assert_ne!(samples[0].1, samples[1].1);
+    }
+}

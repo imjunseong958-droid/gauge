@@ -653,94 +653,68 @@ fn write_transform(out: &mut String, xf: &UsdTransform, depth: usize) {
     }
 }
 
-fn write_vec3_array(out: &mut String, pts: &[[f64; 3]]) {
+fn write_sep<T>(out: &mut String, items: &[T], mut f: impl FnMut(&mut String, &T)) {
     out.push('[');
-    for (i, p) in pts.iter().enumerate() {
+    for (i, item) in items.iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
+        f(out, item);
+    }
+    out.push(']');
+}
+
+fn write_vec3_array(out: &mut String, pts: &[[f64; 3]]) {
+    write_sep(out, pts, |o, p| {
         let _ = write!(
-            out,
+            o,
             "({}, {}, {})",
             fmt_f64(p[0]),
             fmt_f64(p[1]),
             fmt_f64(p[2])
         );
-    }
-    out.push(']');
+    });
 }
 
 fn write_vec2_array(out: &mut String, pts: &[[f64; 2]]) {
-    out.push('[');
-    for (i, p) in pts.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        let _ = write!(out, "({}, {})", fmt_f64(p[0]), fmt_f64(p[1]));
-    }
-    out.push(']');
+    write_sep(out, pts, |o, p| {
+        let _ = write!(o, "({}, {})", fmt_f64(p[0]), fmt_f64(p[1]));
+    });
 }
 
 fn write_vec4_array(out: &mut String, pts: &[[f64; 4]]) {
-    out.push('[');
-    for (i, p) in pts.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
+    write_sep(out, pts, |o, p| {
         let _ = write!(
-            out,
+            o,
             "({}, {}, {}, {})",
             fmt_f64(p[0]),
             fmt_f64(p[1]),
             fmt_f64(p[2]),
             fmt_f64(p[3])
         );
-    }
-    out.push(']');
+    });
 }
 
 fn write_f64_array(out: &mut String, vals: &[f64]) {
-    out.push('[');
-    for (i, &v) in vals.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&fmt_f64(v));
-    }
-    out.push(']');
+    write_sep(out, vals, |o, &v| o.push_str(&fmt_f64(v)));
 }
 
 fn write_i64_array(out: &mut String, vals: &[i64]) {
-    out.push('[');
-    for (i, &v) in vals.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        let _ = write!(out, "{v}");
-    }
-    out.push(']');
+    write_sep(out, vals, |o, &v| {
+        let _ = write!(o, "{v}");
+    });
 }
 
 fn write_usize_array(out: &mut String, vals: &[usize]) {
-    out.push('[');
-    for (i, &v) in vals.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        let _ = write!(out, "{v}");
-    }
-    out.push(']');
+    write_sep(out, vals, |o, &v| {
+        let _ = write!(o, "{v}");
+    });
 }
 
 fn write_u32_array(out: &mut String, vals: &[u32]) {
-    out.push('[');
-    for (i, &v) in vals.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        let _ = write!(out, "{v}");
-    }
-    out.push(']');
+    write_sep(out, vals, |o, &v| {
+        let _ = write!(o, "{v}");
+    });
 }
 
 fn write_primvar_column(
@@ -926,15 +900,32 @@ fn write_mesh_bound(out: &mut String, mesh: &UsdMesh, skel_path: Option<&str>, d
     if let Some(sp) = skel_path {
         let i1 = "    ".repeat(depth + 1);
         let i2 = "    ".repeat(depth + 2);
-        let _ = write!(
-            out,
-            "{i1}rel skel:skeleton = <{sp}>\n\
-             {i1}int[] primvars:skel:jointIndices = [0] (\n{i2}elementSize = 1\n{i2}interpolation = \"constant\"\n{i1})\n\
-             {i1}float[] primvars:skel:jointWeights = [1] (\n{i2}elementSize = 1\n{i2}interpolation = \"constant\"\n{i1})\n"
-        );
+        let _ = writeln!(out, "{i1}rel skel:skeleton = <{sp}>");
+        if let Some(AttrColumn::Int(ji)) = geo.point_attrs.get("joint_index")
+            && !ji.is_empty()
+            && ji.len() == geo.positions.len()
+        {
+            let _ = write!(out, "{i1}int[] primvars:skel:jointIndices = ");
+            write_i64_array(out, ji);
+            let _ = write!(
+                out,
+                " (\n{i2}elementSize = 1\n{i2}interpolation = \"vertex\"\n{i1})\n{i1}float[] primvars:skel:jointWeights = "
+            );
+            write_f64_array(out, &vec![1.0; ji.len()]);
+            let _ = writeln!(
+                out,
+                " (\n{i2}elementSize = 1\n{i2}interpolation = \"vertex\"\n{i1})"
+            );
+        } else {
+            let _ = write!(
+                out,
+                "{i1}int[] primvars:skel:jointIndices = [0] (\n{i2}elementSize = 1\n{i2}interpolation = \"constant\"\n{i1})\n\
+                 {i1}float[] primvars:skel:jointWeights = [1] (\n{i2}elementSize = 1\n{i2}interpolation = \"constant\"\n{i1})\n"
+            );
+        }
     }
 
-    if let Some((lo, hi)) = geo.bounds() {
+    if let Some((lo, hi)) = union_bounds(&geo.positions, &mesh.points_time_samples) {
         write_indent(out, depth + 1);
         let _ = writeln!(
             out,
@@ -971,35 +962,38 @@ fn write_mesh_bound(out: &mut String, mesh: &UsdMesh, skel_path: Option<&str>, d
         mesh.subdivision_scheme.as_str()
     );
 
-    // Normals: prefer face-varying (`vertex_attrs["N"]`) when present, else point (`point_attrs["N"]`).
-    if let Some(AttrColumn::Vec3(n_vert)) = geo.vertex_attrs.get("N") {
-        let gathered: Vec<[f64; 3]> = poly_vertex_slots
-            .iter()
-            .filter_map(|&slot| n_vert.get(slot).copied())
-            .collect();
-        if gathered.len() == face_indices.len() {
+    // Normals: omit frozen rest normals on deforming meshes (`points.timeSamples`) so DCC renderers
+    // recompute smooth per-frame normals instead of shading with stale rest-pose normals.
+    if mesh.points_time_samples.is_empty() {
+        if let Some(AttrColumn::Vec3(n_vert)) = geo.vertex_attrs.get("N") {
+            let gathered: Vec<[f64; 3]> = poly_vertex_slots
+                .iter()
+                .filter_map(|&slot| n_vert.get(slot).copied())
+                .collect();
+            if gathered.len() == face_indices.len() {
+                write_indent(out, depth + 1);
+                out.push_str("normal3f[] normals = ");
+                write_vec3_array(out, &gathered);
+                let _ = writeln!(
+                    out,
+                    " (\n{}    interpolation = \"faceVarying\"\n{})",
+                    "    ".repeat(depth + 1),
+                    "    ".repeat(depth + 1)
+                );
+            }
+        } else if let Some(AttrColumn::Vec3(n_pt)) = geo.point_attrs.get("N")
+            && n_pt.len() == geo.positions.len()
+        {
             write_indent(out, depth + 1);
             out.push_str("normal3f[] normals = ");
-            write_vec3_array(out, &gathered);
+            write_vec3_array(out, n_pt);
             let _ = writeln!(
                 out,
-                " (\n{}    interpolation = \"faceVarying\"\n{})",
+                " (\n{}    interpolation = \"vertex\"\n{})",
                 "    ".repeat(depth + 1),
                 "    ".repeat(depth + 1)
             );
         }
-    } else if let Some(AttrColumn::Vec3(n_pt)) = geo.point_attrs.get("N")
-        && n_pt.len() == geo.positions.len()
-    {
-        write_indent(out, depth + 1);
-        out.push_str("normal3f[] normals = ");
-        write_vec3_array(out, n_pt);
-        let _ = writeln!(
-            out,
-            " (\n{}    interpolation = \"vertex\"\n{})",
-            "    ".repeat(depth + 1),
-            "    ".repeat(depth + 1)
-        );
     }
 
     // UVs (`uv` or `st`) -> `texCoord2f[] primvars:st`
@@ -1166,6 +1160,18 @@ fn write_mesh_bound(out: &mut String, mesh: &UsdMesh, skel_path: Option<&str>, d
     out.push_str("}\n");
 }
 
+fn union_bounds(pts: &[[f64; 3]], ts: &[(f64, Vec<[f64; 3]>)]) -> Option<([f64; 3], [f64; 3])> {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in pts.iter().chain(ts.iter().flat_map(|(_, v)| v.iter())) {
+        for a in 0..3 {
+            lo[a] = lo[a].min(p[a]);
+            hi[a] = hi[a].max(p[a]);
+        }
+    }
+    lo[0].is_finite().then_some((lo, hi))
+}
+
 fn write_points_time_samples(out: &mut String, samples: &[(f64, Vec<[f64; 3]>)], depth: usize) {
     if samples.is_empty() {
         return;
@@ -1248,7 +1254,7 @@ fn write_curves(out: &mut String, curves: &UsdCurves, depth: usize) {
         "nonperiodic"
     };
     let _ = writeln!(out, "uniform token wrap = \"{wrap}\"");
-    if let Some((lo, hi)) = geo.bounds() {
+    if let Some((lo, hi)) = union_bounds(&curve_points, &curves.points_time_samples) {
         write_indent(out, depth + 1);
         let _ = writeln!(
             out,
@@ -1337,27 +1343,13 @@ fn write_volume(out: &mut String, vol: &UsdVolume, parent_path: &str, depth: usi
 }
 
 fn write_token_array(out: &mut String, tokens: &[String]) {
-    out.push('[');
-    for (i, tok) in tokens.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push('"');
-        out.push_str(&escape_usd_string(tok));
-        out.push('"');
-    }
-    out.push(']');
+    write_sep(out, tokens, |o, tok| {
+        let _ = write!(o, "\"{}\"", escape_usd_string(tok));
+    });
 }
 
 fn write_matrix4d_array(out: &mut String, mats: &[[[f64; 4]; 4]]) {
-    out.push('[');
-    for (i, m) in mats.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        write_matrix4d(out, m);
-    }
-    out.push(']');
+    write_sep(out, mats, write_matrix4d);
 }
 
 fn write_skel_root(out: &mut String, root: &UsdSkelRoot, parent_path: &str, depth: usize) {
@@ -2207,6 +2199,19 @@ pub fn read_usda_volumes(text: &str) -> Result<Vec<UsdVolume>, InterchangeError>
         let mut file_path_time_samples = Vec::new();
         let mut in_fp_ts = false;
         let mut grid_name = "density".to_owned();
+        let mut voxel_size = 0.05;
+        let mut extent = [[0.0; 3]; 2];
+        if let Some(ext_inner) = extract_bracket_field(body, "extent")
+            && let Ok(pts) = parse_tuple_list::<3>(ext_inner)
+            && pts.len() >= 2
+        {
+            extent = [pts[0], pts[1]];
+        }
+        let transform = match extract_block_time_samples(body).unwrap_or_default() {
+            v if v.len() > 1 => UsdTransform::TimeSampledMatrices(v),
+            v if v.len() == 1 => UsdTransform::Matrix(v[0].1),
+            _ => UsdTransform::Identity,
+        };
         for line in body.lines() {
             let l = line.trim();
             if l.contains("filePath.timeSamples") {
@@ -2229,7 +2234,14 @@ pub fn read_usda_volumes(text: &str) -> Result<Vec<UsdVolume>, InterchangeError>
                 }
                 continue;
             }
-            if l.contains("filePath")
+            if l.contains("kerf:voxelSize")
+                && let Some(eq) = l.find('=')
+                && let Ok(vs) = l[eq + 1..].trim().parse::<f64>()
+                && vs.is_finite()
+                && vs > 0.0
+            {
+                voxel_size = vs;
+            } else if l.contains("filePath")
                 && let Some(a1) = l.find('@')
                 && let Some(a2) = l[a1 + 1..].find('@')
             {
@@ -2247,9 +2259,9 @@ pub fn read_usda_volumes(text: &str) -> Result<Vec<UsdVolume>, InterchangeError>
                 file_path,
                 file_path_time_samples,
                 grid_name,
-                voxel_size: 0.05,
-                extent: [[0.0; 3]; 2],
-                transform: UsdTransform::Identity,
+                voxel_size,
+                extent,
+                transform,
             });
         }
         search = &after_q1[rb + 1..];
@@ -2622,5 +2634,75 @@ mod skel_tests {
         assert_eq!(parsed.meshes[0].geo.point_count(), 3);
         assert_eq!(parsed.meshes[0].points_time_samples.len(), 2);
         assert!((parsed.meshes[0].points_time_samples[1].1[2][1] - 1.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn usd_per_vertex_skinning_union_extent_and_volume_metadata_roundtrip() {
+        let mut skel_geo = GeoTable::new();
+        skel_geo.add_point([0.0, 0.0, 0.0]).unwrap();
+        skel_geo.add_point([1.0, 0.0, 0.0]).unwrap();
+        skel_geo.add_point([0.0, 1.0, 0.0]).unwrap();
+        skel_geo.add_polygon(&[0, 1, 2]).unwrap();
+        skel_geo.compute_normals().unwrap();
+        skel_geo
+            .set_point_attr("joint_index", AttrColumn::Int(vec![0, 1, 1]))
+            .unwrap();
+        let mut def_mesh = UsdMesh::from_geo("Deforming", skel_geo.clone());
+        def_mesh.points_time_samples = vec![
+            (0.0, vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            (1.0, vec![[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [0.0, 3.0, 0.0]]),
+        ];
+        let skel = UsdSkeleton {
+            name: "Rig".into(),
+            joints: vec!["root".into(), "root/tip".into()],
+            bind_transforms: vec![UsdTransform::matrix_from_se3([0.0; 3], [0.0, 0.0, 0.0, 1.0]); 2],
+            rest_transforms: vec![UsdTransform::matrix_from_se3([0.0; 3], [0.0, 0.0, 0.0, 1.0]); 2],
+        };
+        let mut stage = UsdStage::new("World");
+        stage.children.push(UsdPrim::SkelRoot(UsdSkelRoot {
+            name: "Bot".into(),
+            transform: UsdTransform::Identity,
+            skeleton: skel,
+            animation: None,
+            meshes: vec![UsdMesh::from_geo("BotMesh", skel_geo)],
+        }));
+        stage.children.push(UsdPrim::Mesh(def_mesh));
+        stage.children.push(UsdPrim::Volume(UsdVolume {
+            name: "Smoke".into(),
+            file_path: "smoke.kvdb".into(),
+            file_path_time_samples: vec![(0.0, "smoke_0000.kvdb".into())],
+            grid_name: "density".into(),
+            voxel_size: 0.125,
+            extent: [[-1.0, 0.0, -2.0], [1.0, 3.0, 2.0]],
+            transform: UsdTransform::Matrix(UsdTransform::matrix_from_se3(
+                [1.5, 2.0, -0.5],
+                [0.0, 0.0, 0.0, 1.0],
+            )),
+        }));
+        let usda = write_usda(&stage);
+        assert!(usda.contains("int[] primvars:skel:jointIndices = [0, 1, 1]"));
+        assert!(usda.contains("float[] primvars:skel:jointWeights = [1.0, 1.0, 1.0]"));
+        assert!(usda.contains("interpolation = \"vertex\""));
+        let def_block = usda.split("def Mesh \"Deforming\"").nth(1).unwrap();
+        let def_body = def_block.split("def Volume").next().unwrap();
+        assert!(
+            def_body.contains("(2.5, 3.0, 0.0)"),
+            "expected union extent: {def_body}"
+        );
+        assert!(
+            !def_body.contains("normal3f[] normals"),
+            "deforming mesh must omit frozen normals"
+        );
+
+        let vols = read_usda_volumes(&usda).unwrap();
+        assert_eq!(vols.len(), 1);
+        assert!((vols[0].voxel_size - 0.125).abs() < 1e-12);
+        assert_eq!(vols[0].extent, [[-1.0, 0.0, -2.0], [1.0, 3.0, 2.0]]);
+        match &vols[0].transform {
+            UsdTransform::Matrix(m) => {
+                assert!((m[3][0] - 1.5).abs() < 1e-9 && (m[3][1] - 2.0).abs() < 1e-9);
+            }
+            other => panic!("expected Matrix transform on volume, got {other:?}"),
+        }
     }
 }

@@ -27,6 +27,7 @@ from typing import Any
 from .contract import KerfError
 
 WORKER_ENDPOINT_ENV = "KERF_WORKER_ENDPOINT"
+_MAX_STATELESS_STDIO_WORKERS = 16
 
 _RELEVANT_ENV_KEYS = (
     "KERF_ACTING_AS",
@@ -297,6 +298,7 @@ class WorkerClient:
         self._transport: _UnixTransport | _NamedPipeTransport | _StdioTransport | None = None
         self._remote_dir: str | None = None
         self._remote_pid: int | None = None
+        self._has_stateful_sessions: bool = False
 
     @property
     def is_endpoint(self) -> bool:
@@ -380,6 +382,13 @@ class WorkerClient:
                     raise last_err
                 if reply.get("ok") is True:
                     result = reply.get("result")
+                    if method in (
+                        "env.create",
+                        "env.create_from_world",
+                        "env.vec_create",
+                        "env.vec_create_from_world",
+                    ):
+                        self._has_stateful_sessions = True
                     if method == "ping" and isinstance(result, dict):
                         if isinstance(result.get("dir"), str):
                             self._remote_dir = _canonical_dir(result["dir"])
@@ -476,6 +485,8 @@ class WorkerClient:
         wrangle: str | None = None,
         graph: dict[str, Any] | None = None,
         usd_out: str | Path | None = None,
+        geode: str = "auto",
+        glint: str = "off",
         base_dir: str | Path | None = None,
     ) -> dict[str, Any]:
         req: dict[str, Any] = {
@@ -484,6 +495,8 @@ class WorkerClient:
             "regime": str(regime),
             "max_iters": int(max_iters),
             "grad_tol": float(grad_tol),
+            "geode": str(geode),
+            "glint": str(glint),
         }
         if params is not None:
             req["params"] = params
@@ -541,6 +554,8 @@ class WorkerClient:
         metres_per_frame_height: float | None = None,
         randomization: dict[str, Any] | None = None,
         policy: dict[str, Any] | None = None,
+        holdout: dict[str, Any] | None = None,
+        action_mode: str | dict[str, Any] | None = None,
         write_exr: bool = False,
         write_kpb2: bool = False,
         write_foley_wav: bool = True,
@@ -570,6 +585,10 @@ class WorkerClient:
             req["randomization"] = dict(randomization)
         if policy is not None:
             req["policy"] = dict(policy)
+        if holdout is not None:
+            req["holdout"] = dict(holdout)
+        if action_mode is not None:
+            req["action_mode"] = action_mode
         if base_dir is not None:
             req["base_dir"] = str(Path(base_dir).resolve())
         return self.call("world.export_dataset", req)
@@ -626,6 +645,7 @@ class _WorkerRegistry:
         self._endpoints: dict[str, WorkerClient] = {}
         self._endpoint_dirs: dict[str, str] = {}
         self._stdio: dict[tuple[Any, ...], WorkerClient] = {}
+        self._dir_agnostic_keys: set[tuple[Any, ...]] = set()
 
     def _get_endpoint_client(self, endpoint: str) -> tuple[WorkerClient, str] | None:
         norm = _normalize_endpoint(endpoint)
@@ -699,24 +719,72 @@ class _WorkerRegistry:
         with self._lock:
             existing = self._stdio.get(key)
             if existing is not None:
+                if match_dir:
+                    self._dir_agnostic_keys.discard(key)
+                # Refresh LRU recency in dict insertion order.
+                self._stdio.pop(key, None)
+                self._stdio[key] = existing
                 return existing
             if not match_dir:
-                # Reuse any already-registered stdio worker sharing the exact binary + env
-                # so `Project`, `World`, `Scene3D`, and `KerfEnv` share one single process.
+                # Prefer a project-bound worker over a dir-agnostic one when both exist, so
+                # `Project`, `World`, `Scene3D`, and `KerfEnv` converge onto one single process.
+                fallback_client: WorkerClient | None = None
                 for other_key, other_client in self._stdio.items():
                     if other_key[1:] == key[1:]:
-                        return other_client
-            # Evict stale workers for the same (project_dir, exe) whose env/binary changed.
+                        if other_key not in self._dir_agnostic_keys:
+                            return other_client
+                        if fallback_client is None:
+                            fallback_client = other_client
+                if fallback_client is not None:
+                    return fallback_client
+            # Evict stale workers for the same (project_dir, exe) whose env/binary changed,
+            # plus idle stateless workers whose project directory was deleted (e.g. tmpdirs).
             for other_key in [
-                k for k in self._stdio if k[0] == target_dir and k[1] == exe and k != key
+                k
+                for k, c in self._stdio.items()
+                if (k[0] == target_dir and k[1] == exe and k != key)
+                or (
+                    k != key
+                    and not getattr(c, "_has_stateful_sessions", False)
+                    and not os.path.isdir(k[0])
+                )
             ]:
+                self._dir_agnostic_keys.discard(other_key)
                 stale.append(self._stdio.pop(other_key))
+            # When a project-bound worker starts after an earlier stateless `match_dir=False`
+            # worker for the same binary/env, retire the redundant stateless dir-agnostic worker
+            # so subsequent `match_dir=False` calls share this single project worker.
+            if match_dir:
+                for ag_key in [
+                    k
+                    for k in list(self._dir_agnostic_keys)
+                    if k != key and k[1:] == key[1:]
+                ]:
+                    ag_client = self._stdio.get(ag_key)
+                    if ag_client is not None and not getattr(ag_client, "_has_stateful_sessions", False):
+                        self._dir_agnostic_keys.discard(ag_key)
+                        stale.append(self._stdio.pop(ag_key))
+            # Cap live idle stateless stdio workers (LRU) so long-lived scripts/test suites
+            # never accumulate hundreds of idle subprocesses.
+            stateless_keys = [
+                k
+                for k, c in self._stdio.items()
+                if not getattr(c, "_has_stateful_sessions", False)
+            ]
+            while len(stateless_keys) >= _MAX_STATELESS_STDIO_WORKERS:
+                evict_key = stateless_keys.pop(0)
+                self._dir_agnostic_keys.discard(evict_key)
+                evicted = self._stdio.pop(evict_key, None)
+                if evicted is not None:
+                    stale.append(evicted)
             client = WorkerClient(
                 kerf_bin=exe,
                 project_dir=target_dir,
                 kerfd_bin=kerfd_bin,
             )
             self._stdio[key] = client
+            if not match_dir:
+                self._dir_agnostic_keys.add(key)
         for old in stale:
             old.close()
         return client
@@ -727,6 +795,7 @@ class _WorkerRegistry:
             self._endpoints.clear()
             self._endpoint_dirs.clear()
             self._stdio.clear()
+            self._dir_agnostic_keys.clear()
         for client in clients:
             client.close()
 
@@ -737,6 +806,7 @@ class _WorkerRegistry:
         self._endpoints = {}
         self._endpoint_dirs = {}
         self._stdio = {}
+        self._dir_agnostic_keys = set()
 
 
 _registry = _WorkerRegistry()

@@ -1052,38 +1052,24 @@ sequence main rate=24 size=320x180 audio=48000
             }
         }
 
-        // 1. Layer-P AcousticTransducer behind a static 3D wall in the sequence BVH must attenuate vs open air.
+        // 1. Layer-P AcousticTransducer behind a static Layer-P 3D wall in SimEnv BVH must attenuate vs open air.
         let open_src = r#"gauge 1
 
 sequence main rate=24 size=320x180 audio=48000
-  world seconds=0.6
+  world frame=metric_y_up seconds=0.6
     physics gravity=0,-9.81,0 substeps=4
+      body floor pos=0,-2,0 q=1,0,0,0 vel=0,0,0 omega=0,0,0 mass=0 restitution=0.2 friction=0.5 shape="box:4,0.1,4" color=0.5,0.5,0.5 static=true
       sensor mic0 kind=acoustic_mic pos=0,0,2 q=1,0,0,0
       media_source turbine kind=acoustic_transducer media="virtual/turbine.wav" pos=0,0,-2 q=1,0,0,0 size=1,1 dur=423360000
-  track v1 video
-    clip floor gen=mesh@1 at=0s dur=1s
-      set kind=box
-      set physics=static
-      set y=2.0
-      set scale_x=4.0
-      set scale_y=0.1
 "#;
         let walled_src = r#"gauge 1
 
 sequence main rate=24 size=320x180 audio=48000
-  world seconds=0.6
+  world frame=metric_y_up seconds=0.6
     physics gravity=0,-9.81,0 substeps=4
+      body wall pos=0,0,0 q=1,0,0,0 vel=0,0,0 omega=0,0,0 mass=0 restitution=0.2 friction=0.5 shape="box:3,3,0.2" color=0.5,0.5,0.5 static=true
       sensor mic0 kind=acoustic_mic pos=0,0,2 q=1,0,0,0
       media_source turbine kind=acoustic_transducer media="virtual/turbine.wav" pos=0,0,-2 q=1,0,0,0 size=1,1 dur=423360000
-  track v1 video
-    clip wall gen=mesh@1 at=0s dur=1s
-      set kind=box
-      set physics=static
-      set x=0
-      set y=0
-      set z=0
-      set scale_x=6.0
-      set scale_y=6.0
 "#;
         let open_proj = gauge_lang::parse_document(open_src, Catalog::builtin())
             .expect("parse open")

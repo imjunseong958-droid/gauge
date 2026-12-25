@@ -1368,9 +1368,13 @@ sequence main rate=30 size=160x90
 
     #[test]
     fn dataset_output_dir_allows_project_subdir_for_user_and_guards_protected_paths() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        fs::write(tmp.path().join("project.kerf"), "project \"test\" {}\n").expect("project.kerf");
-        let router = KerfMcpRouter::new(tmp.path());
+        let tmp = TempDir::new().expect("tempdir");
+        fs::write(
+            tmp.path().join("project.kerf"),
+            "kerf 1\nproject name=\"test\"\n",
+        )
+        .expect("project.kerf");
+        let router = KerfMcpRouter::new(tmp.path(), None).expect("router");
 
         let user_ds = tmp.path().join("dataset");
         assert!(

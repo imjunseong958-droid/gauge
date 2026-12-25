@@ -125,6 +125,66 @@ pub(in crate::draw) fn run_transition_gpu(
     )
 }
 
+fn check_output_optical(
+    errors: &mut Vec<KernelCompileError>,
+    seq_id: &str,
+    owner: &str,
+    op: &gauge_model::world::OutputKernelOp,
+) {
+    if !op.enabled {
+        return;
+    }
+    let effect = op.to_optical_effect();
+    let kop = kernel_op(&effect.params);
+    if !matches!(kop, KernelOp::Map | KernelOp::Surface) {
+        return;
+    }
+    let Some(code) = op.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let compiled = match kop {
+        KernelOp::Surface => three_d::surface::compile_surface_cached(&[code.to_owned()]),
+        _ => compile_cached(&[code.to_owned()]),
+    };
+    if let Err(err) = compiled {
+        errors.push(KernelCompileError {
+            sequence: seq_id.to_owned(),
+            entity: op.id.clone(),
+            message: format!("{owner} `{}` (`kernel.fx`): {err}", op.id),
+        });
+    }
+}
+
+fn check_output_audio(
+    errors: &mut Vec<KernelCompileError>,
+    seq_id: &str,
+    owner: &str,
+    op: &gauge_model::world::OutputKernelOp,
+) {
+    if !op.enabled || op.kind.as_str() != "audio.kernel" {
+        return;
+    }
+    let code = op.code.as_deref().unwrap_or("").trim();
+    if code.is_empty() {
+        errors.push(KernelCompileError {
+            sequence: seq_id.to_owned(),
+            entity: op.id.clone(),
+            message: format!(
+                "{owner} `{}` (`audio.kernel`): empty `code` expression",
+                op.id
+            ),
+        });
+        return;
+    }
+    if let Err(err) = CompiledProgram::compile_audio(code) {
+        errors.push(KernelCompileError {
+            sequence: seq_id.to_owned(),
+            entity: op.id.clone(),
+            message: format!("{owner} `{}` (`audio.kernel`): {err}", op.id),
+        });
+    }
+}
+
 /// Compile-check every inline Kernel DSL `code` inside a sequence's Layer-E `World.output`
 /// (optical `map`/`surface`, `transition_code`, and `audio.kernel`).
 pub(super) fn validate_output_kernels(
@@ -136,68 +196,20 @@ pub(super) fn validate_output_kernels(
     };
     let seq_id = sequence.id.as_str();
 
-    let mut check_optical = |owner: &str, op: &gauge_model::world::OutputKernelOp| {
-        if !op.enabled {
-            return;
-        }
-        let effect = op.to_optical_effect();
-        let kop = kernel_op(&effect.params);
-        if !matches!(kop, KernelOp::Map | KernelOp::Surface) {
-            return;
-        }
-        let Some(code) = op.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-            return;
-        };
-        let compiled = match kop {
-            KernelOp::Surface => three_d::surface::compile_surface_cached(&[code.to_owned()]),
-            _ => compile_cached(&[code.to_owned()]),
-        };
-        if let Err(err) = compiled {
-            errors.push(KernelCompileError {
-                sequence: seq_id.to_owned(),
-                entity: op.id.clone(),
-                message: format!("{owner} `{}` (`kernel.fx`): {err}", op.id),
-            });
-        }
-    };
-
-    let mut check_audio = |owner: &str, op: &gauge_model::world::OutputKernelOp| {
-        if !op.enabled || op.kind.as_str() != "audio.kernel" {
-            return;
-        }
-        let code = op.code.as_deref().unwrap_or("").trim();
-        if code.is_empty() {
-            errors.push(KernelCompileError {
-                sequence: seq_id.to_owned(),
-                entity: op.id.clone(),
-                message: format!(
-                    "{owner} `{}` (`audio.kernel`): empty `code` expression",
-                    op.id
-                ),
-            });
-            return;
-        }
-        if let Err(err) = CompiledProgram::compile_audio(code) {
-            errors.push(KernelCompileError {
-                sequence: seq_id.to_owned(),
-                entity: op.id.clone(),
-                message: format!("{owner} `{}` (`audio.kernel`): {err}", op.id),
-            });
-        }
-    };
-
     for op in &graph.optical_ops {
-        check_optical("output optical_op", op);
+        check_output_optical(errors, seq_id, "output optical_op", op);
     }
     for op in &graph.audio_ops {
-        check_audio("output audio_op", op);
+        check_output_audio(errors, seq_id, "output audio_op", op);
     }
     for cut in &graph.cuts {
+        let cut_opt = format!("output cut `{}` optical_op", cut.id);
         for op in &cut.optical_ops {
-            check_optical(&format!("output cut `{}` optical_op", cut.id), op);
+            check_output_optical(errors, seq_id, &cut_opt, op);
         }
+        let cut_aud = format!("output cut `{}` audio_op", cut.id);
         for op in &cut.audio_ops {
-            check_audio(&format!("output cut `{}` audio_op", cut.id), op);
+            check_output_audio(errors, seq_id, &cut_aud, op);
         }
         if let Some(code) = cut
             .transition_code
@@ -214,8 +226,9 @@ pub(super) fn validate_output_kernels(
         }
     }
     for ov in &graph.overlays {
+        let ov_lbl = format!("output overlay `{}` effect", ov.id);
         for op in &ov.effects {
-            check_optical(&format!("output overlay `{}` effect", ov.id), op);
+            check_output_optical(errors, seq_id, &ov_lbl, op);
         }
     }
 }

@@ -291,8 +291,9 @@ impl MultimodalSensorRig {
             })
             .collect();
 
-        let needs_bvh =
-            !self.spec.lidars.is_empty() || (!env.spec.cameras.is_empty() && !env.props.is_empty());
+        let needs_sightlines =
+            env.step_index > 0 && !env.spec.cameras.is_empty() && !env.props.is_empty();
+        let needs_bvh = !self.spec.lidars.is_empty() || needs_sightlines;
         let shared_mesh = needs_bvh.then(|| env.cached_acoustic_bvh_mesh());
 
         let lidars = if self.spec.lidars.is_empty() {
@@ -477,10 +478,7 @@ impl MultimodalSensorRig {
         }
 
         // Category 4: Optical sightline / visibility transitions (camera frustum + BVH occlusion).
-        if let Some(mesh) = shared_mesh.as_ref()
-            && !env.spec.cameras.is_empty()
-            && !env.props.is_empty()
-        {
+        if needs_sightlines && let Some(mesh) = shared_mesh.as_ref() {
             self.record_optical_sightlines(env, mesh);
         }
 
@@ -2185,9 +2183,9 @@ mod tests {
                 },
                 PhysicsDomainSpec::Fluid {
                     id: "tank".to_owned(),
-                    dims: [8, 8, 8],
-                    voxel_size: 0.1,
-                    origin: [-0.4, 0.0, -0.4],
+                    dims: [6, 6, 6],
+                    voxel_size: 0.12,
+                    origin: [-0.36, 0.0, -0.36],
                     buoyancy_beta: 1.0,
                     vorticity_confinement: 0.1,
                     field_wrangle: None,
@@ -2206,8 +2204,8 @@ mod tests {
                 },
                 PhysicsDomainSpec::AcousticCavity {
                     id: "anechoic_box".to_owned(),
-                    dims: [6, 6, 6],
-                    voxel_size: 0.4,
+                    dims: [4, 4, 4],
+                    voxel_size: 0.6,
                     origin: [0.0; 3],
                     speed_of_sound: 343.0,
                     air_density: 1.225,
@@ -2216,8 +2214,8 @@ mod tests {
                 },
                 PhysicsDomainSpec::AcousticCavity {
                     id: "concrete_box".to_owned(),
-                    dims: [6, 6, 6],
-                    voxel_size: 0.4,
+                    dims: [4, 4, 4],
+                    voxel_size: 0.6,
                     origin: [0.0; 3],
                     speed_of_sound: 343.0,
                     air_density: 1.225,

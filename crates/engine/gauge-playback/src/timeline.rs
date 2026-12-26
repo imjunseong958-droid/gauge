@@ -571,6 +571,34 @@ impl Flattener<'_> {
                 }
             }
         }
+        if let Some(output) = sequence
+            .world
+            .as_ref()
+            .and_then(|world| world.output.as_deref())
+        {
+            for overlay in &output.overlays {
+                if !overlay.enabled || overlay.kind != gauge_model::world::OverlayKind::Subtitle {
+                    continue;
+                }
+                let Some(text) = overlay
+                    .text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                else {
+                    continue;
+                };
+                let lo = Time::from_flicks(overlay.start_flicks).max(from);
+                let hi = Time::from_flicks(overlay.end_flicks()).min(to);
+                if lo < hi {
+                    self.captions.push(CaptionCue {
+                        start: place(lo).seconds(),
+                        end: place(hi).seconds(),
+                        text: text.to_owned(),
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -724,6 +752,17 @@ impl NativeCheck<'_> {
         if self.depth > MAX_NESTING {
             return;
         }
+        if sequence
+            .world
+            .as_ref()
+            .is_some_and(|world| world.physics.is_some() || world.output.is_some())
+        {
+            self.push(
+                &sequence.id,
+                PreviewRange::new(window.0.seconds(), window.1.seconds()),
+                "a 4D world program",
+            );
+        }
         for track in sequence.tracks.iter().filter(|track| track.enabled) {
             // Sound, crossfades too, plays as a render mixes it.
             if track.kind != TrackKind::Audio {
@@ -862,5 +901,70 @@ impl NativeCheck<'_> {
             message,
             FindingSeverity::Warning,
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gauge_model::time::FLICKS_PER_SECOND;
+    use gauge_model::world::{
+        ObserverCut, OutputGraph, OutputOverlay, OverlayKind, OverlayStage, World,
+    };
+
+    #[test]
+    fn trackless_world_output_graph_uses_composited_preview_and_extracts_subtitle_overlays() {
+        let mut world = World::metric_y_up();
+        world.output = Some(Box::new(OutputGraph {
+            cuts: vec![ObserverCut {
+                id: "cut1".into(),
+                observer_id: "cam0".into(),
+                out_start_flicks: 0,
+                duration_flicks: 2 * FLICKS_PER_SECOND,
+                world_start_flicks: 0,
+                ..ObserverCut::default()
+            }],
+            overlays: vec![OutputOverlay {
+                id: "sub1".into(),
+                kind: OverlayKind::Subtitle,
+                stage: OverlayStage::BurnIn,
+                start_flicks: FLICKS_PER_SECOND / 2,
+                duration_flicks: FLICKS_PER_SECOND,
+                text: Some("Hello 4D".into()),
+                ..OutputOverlay::default()
+            }],
+            ..OutputGraph::default()
+        }));
+        let seq = Sequence {
+            id: Id::new("main").unwrap(),
+            name: "Main".into(),
+            rate: Rate::FPS_24,
+            drop_frame: false,
+            width: 320,
+            height: 180,
+            sample_rate: 48_000,
+            color: gauge_model::ColorSpace::Rec709,
+            start: Time::ZERO,
+            metres: None,
+            tracks: Vec::new(),
+            markers: Vec::new(),
+            world: Some(world),
+            warp: None,
+        };
+        let mut project = Project::new("Trackless");
+        project.sequences.push(seq);
+
+        let preview = preview_plan(&project);
+        assert_eq!(preview.mode, PreviewMode::Composited);
+
+        let timeline = PlaybackTimeline::from_project(&project).expect("trackless playback plan");
+        assert!((timeline.duration - 2.0).abs() < 1e-6);
+        assert!(timeline.clips().is_empty());
+        let texts: Vec<String> = timeline
+            .captions_at(1.0)
+            .into_iter()
+            .map(|cue| cue.text)
+            .collect();
+        assert_eq!(texts, vec!["Hello 4D".to_owned()]);
     }
 }

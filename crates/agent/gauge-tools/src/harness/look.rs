@@ -776,19 +776,7 @@ impl GaugeMcpRouter {
             None => Time::ZERO,
         };
         let rows = req.rows.unwrap_or(16).clamp(1, 256);
-        let mut clips = BTreeMap::new();
-        for track in &seq.tracks {
-            for clip in &track.clips {
-                if let Some(target_id) = req.clip.as_deref()
-                    && clip.id.as_str() != target_id
-                {
-                    continue;
-                }
-                if let Some(sheet) = gauge_compose::clip_geo_spreadsheet(clip, at, rows) {
-                    clips.insert(clip.id.to_string(), sheet);
-                }
-            }
-        }
+        let clips = gauge_compose::sequence_geo_spreadsheets(seq, req.clip.as_deref(), at, rows);
         Ok(json!({
             "schema": "gauge.geo.spreadsheet.v1",
             "revision": revision,

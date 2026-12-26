@@ -5,7 +5,7 @@
 use crate::{Combine, Emitter, Figure, Outline, Paint, Shape};
 use gauge_draw::source::{Extent, PictureSource, Reading, SourceRun};
 use gauge_draw::{Image, Rect};
-use gauge_model::{Catalog, Clip, Time, SHAPE_OUTLINE};
+use gauge_model::{Catalog, Clip, Content, Effect, Params, Time, SHAPE_OUTLINE};
 
 /// The generators of this crate.
 pub const SOURCES: &[&dyn PictureSource] = &[&ShapeSource, &Particles];
@@ -19,17 +19,22 @@ impl PictureSource for ShapeSource {
         "shape"
     }
 
-    fn draw(&self, clip: &Clip, run: &SourceRun) -> Image {
+    fn draw_params(&self, params: &Params, effects: &[Effect], run: &SourceRun) -> Image {
         let (w, h) = run.picture();
         let mut image = Image::new(w, h);
-        let (shape, center) = shape_for_clip(clip, run);
+        let (shape, center) = shape_for_params(params, effects, run);
         shape.draw(&mut image, center);
         image
     }
 
-    fn extent(&self, clip: &Clip, run: &SourceRun) -> Option<Extent> {
+    fn extent_params(
+        &self,
+        params: &Params,
+        effects: &[Effect],
+        run: &SourceRun,
+    ) -> Option<Extent> {
         let [middle_x, middle_y] = run.middle();
-        let (shape, across) = shape_of(clip, run);
+        let (shape, across) = shape_of_params(params, effects, run);
         let (contours, closed) = shape.contours();
         // What `Shape::draw` puts down: a fill inside a closed outline, and a stroke along it.
         let fills =
@@ -73,20 +78,30 @@ impl PictureSource for ShapeSource {
     }
 }
 
-/// Evaluate a `gen=shape@1` clip into its [`Shape`] and pixel center for `run`.
-pub fn shape_for_clip(clip: &Clip, run: &SourceRun) -> (Shape, [f32; 2]) {
-    let (shape, across) = shape_of(clip, run);
+/// Evaluate shape `params` and optional `effects` into a [`Shape`] and pixel center for `run`.
+pub fn shape_for_params(params: &Params, effects: &[Effect], run: &SourceRun) -> (Shape, [f32; 2]) {
+    let (shape, across) = shape_of_params(params, effects, run);
     let [x, y] = run.middle();
     (shape, [(x + across) as f32, y as f32])
 }
 
-/// Evaluate a `gen=particles@1` clip into its [`Emitter`] for `run`.
-pub fn emitter_for_clip(clip: &Clip, run: &SourceRun) -> Emitter {
+/// Evaluate a `gen=shape@1` clip into its [`Shape`] and pixel center for `run`.
+pub fn shape_for_clip(clip: &Clip, run: &SourceRun) -> (Shape, [f32; 2]) {
+    static EMPTY: std::sync::LazyLock<Params> = std::sync::LazyLock::new(Params::new);
+    let params = match &clip.content {
+        Content::Generator { params, .. } => params,
+        _ => &EMPTY,
+    };
+    shape_for_params(params, &clip.effects, run)
+}
+
+/// Evaluate particle `params` into an [`Emitter`] for `run`.
+pub fn emitter_for_params(params: &Params, run: &SourceRun) -> Emitter {
     let height = run.size.1 as f64;
-    let read = Reading::generator(clip, "particles", run.at);
+    let read = Reading::params(params, "particles", run.at);
     // Who is alive and where they are comes from the rate and the rest at the start, since
     // a particle's way is worked out from its birth.
-    let start = Reading::generator(clip, "particles", Time::ZERO);
+    let start = Reading::params(params, "particles", Time::ZERO);
     let origin = run.middle();
     let bounce = start.number("bounce");
     Emitter {
@@ -120,13 +135,24 @@ pub fn emitter_for_clip(clip: &Clip, run: &SourceRun) -> Emitter {
         seed: read.number("seed").round() as u64,
     }
 }
-fn shape_of(clip: &Clip, run: &SourceRun) -> (Shape, f64) {
+
+/// Evaluate a `gen=particles@1` clip into its [`Emitter`] for `run`.
+pub fn emitter_for_clip(clip: &Clip, run: &SourceRun) -> Emitter {
+    static EMPTY: std::sync::LazyLock<Params> = std::sync::LazyLock::new(Params::new);
+    let params = match &clip.content {
+        Content::Generator { params, .. } => params,
+        _ => &EMPTY,
+    };
+    emitter_for_params(params, run)
+}
+
+fn shape_of_params(params: &Params, effects: &[Effect], run: &SourceRun) -> (Shape, f64) {
     let height = run.size.1 as f64;
-    let read = Reading::generator(clip, "shape", run.at);
+    let read = Reading::params(params, "shape", run.at);
     let size = |name: &str| (read.number(name) * height) as f32;
     let shape = Shape {
         figure: figure_of(&read, height),
-        outlines: outlines_of(clip, height, run.at),
+        outlines: outlines_of_effects(effects, height, run.at),
         offset: size("offset"),
         fill: paint_of(&read, height),
         stroke: read.color("stroke"),
@@ -184,10 +210,10 @@ impl PictureSource for Particles {
         "particles"
     }
 
-    fn draw(&self, clip: &Clip, run: &SourceRun) -> Image {
+    fn draw_params(&self, params: &Params, _effects: &[Effect], run: &SourceRun) -> Image {
         let (w, h) = run.picture();
         let mut image = Image::new(w, h);
-        emitter_for_clip(clip, run).draw_at(&mut image, run.at);
+        emitter_for_params(params, run).draw_at(&mut image, run.at);
         image
     }
 }
@@ -271,9 +297,9 @@ fn figure_of(read: &Reading, height: f64) -> Figure {
     }
 }
 
-/// A shape clip's further outlines, in the order its `fx shape.outline` lines give them.
-fn outlines_of(clip: &Clip, height: f64, time: Time) -> Vec<Outline> {
-    clip.effects
+/// A shape's further outlines, in the order its `fx shape.outline` entries give them.
+fn outlines_of_effects(effects: &[Effect], height: f64, time: Time) -> Vec<Outline> {
+    effects
         .iter()
         .filter(|effect| effect.enabled && effect.fx == SHAPE_OUTLINE)
         .map(|effect| {

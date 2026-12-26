@@ -432,13 +432,26 @@ pub(crate) fn bind_sequence_audio(
     if let Some(graph) = sequence.output.as_ref() {
         for ov in &graph.overlays {
             if ov.enabled && ov.kind == gauge_model::world::OverlayKind::SoundViz {
-                let track = ov
-                    .style
-                    .get("track")
-                    .map(String::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("__world_mix");
-                needed.insert(track.to_owned());
+                let from_params =
+                    ov.params
+                        .get("track")
+                        .and_then(|param| match param.value_at(Time::ZERO) {
+                            gauge_model::Value::Text(s) | gauge_model::Value::Enum(s)
+                                if !s.trim().is_empty() =>
+                            {
+                                Some(s)
+                            }
+                            _ => None,
+                        });
+                let track = from_params
+                    .or_else(|| {
+                        ov.style
+                            .get("track")
+                            .filter(|s| !s.trim().is_empty())
+                            .cloned()
+                    })
+                    .unwrap_or_else(|| "__world_mix".to_owned());
+                needed.insert(track);
             }
         }
     }
@@ -510,8 +523,8 @@ fn sequence_has_audio_kernel(sequence: &SequencePlan) -> bool {
         if graph.optical_ops.iter().any(op_reads)
             || graph.cuts.iter().any(|c| {
                 c.optical_ops.iter().any(op_reads)
-                    || (c.transition.is_some()
-                        && super::kernel::params_read_audio(&c.transition_params, true))
+                    || ((c.transition.is_some() || c.transition_code.is_some())
+                        && super::kernel::params_read_audio(&c.to_transition_params(), true))
             })
             || graph
                 .overlays
@@ -1074,5 +1087,74 @@ mod tests {
             max_diff <= 2,
             "CPU/GPU parity diff too high on audio-reactive clip: {max_diff}"
         );
+    }
+
+    #[test]
+    fn output_graph_transition_code_and_sound_viz_params_trigger_audio_binding() {
+        use gauge_model::time::FLICKS_PER_SECOND;
+        use gauge_model::world::{ObserverCut, OutputGraph, OutputOverlay, OverlayKind, World};
+        use gauge_model::{Param, Value};
+
+        let mut world = World::metric_y_up();
+        let mut ov_params = Params::new();
+        ov_params.insert(
+            "track".to_owned(),
+            Param::Static(Value::Text("A_custom".to_owned())),
+        );
+        world.output = Some(Box::new(OutputGraph {
+            cuts: vec![ObserverCut {
+                id: "c1".into(),
+                observer_id: "cam0".into(),
+                out_start_flicks: 0,
+                duration_flicks: FLICKS_PER_SECOND,
+                transition_code: Some(
+                    "mix(sample(a, uv), sample(b, uv), clamp(u + audio.x, 0.0, 1.0))".into(),
+                ),
+                transition_flicks: FLICKS_PER_SECOND / 4,
+                ..ObserverCut::default()
+            }],
+            overlays: vec![OutputOverlay {
+                id: "viz1".into(),
+                kind: OverlayKind::SoundViz,
+                start_flicks: 0,
+                duration_flicks: FLICKS_PER_SECOND,
+                params: ov_params,
+                ..OutputOverlay::default()
+            }],
+            ..OutputGraph::default()
+        }));
+        let seq = gauge_model::Sequence {
+            id: gauge_model::Id::new("main").unwrap(),
+            name: "Main".into(),
+            rate: gauge_model::Rate::FPS_24,
+            drop_frame: false,
+            width: 64,
+            height: 64,
+            sample_rate: 48_000,
+            color: gauge_model::ColorSpace::Rec709,
+            start: Time::ZERO,
+            metres: None,
+            tracks: Vec::new(),
+            markers: Vec::new(),
+            world: Some(world),
+            warp: None,
+        };
+        let mut project = gauge_model::Project::new("AudioSignalsOutputGraph");
+        project.sequences.push(seq);
+        let mut builder = super::super::builder::Builder {
+            project: &project,
+            catalog: gauge_model::Catalog::builtin(),
+            sequences: Vec::new(),
+            built: std::collections::HashMap::new(),
+            clips: Vec::new(),
+            nesting: Vec::new(),
+            effects: Vec::new(),
+            hdr: false,
+        };
+        let seq_plan = builder
+            .sequence(&project.sequences[0])
+            .expect("build sequence plan");
+        assert!(sequence_has_audio_kernel(&seq_plan));
+        assert!(seq_plan.sounds.iter().any(|s| s.id == "__world_mix"));
     }
 }

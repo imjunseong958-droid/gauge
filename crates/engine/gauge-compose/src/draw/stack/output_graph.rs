@@ -68,40 +68,6 @@ fn apply_masks(image: &mut Image, masks: &[gauge_model::Mask], at: Time) {
     }
 }
 
-fn transition_params_for_cut(cut: &ObserverCut) -> Params {
-    let mut params = cut.transition_params.clone();
-    if let Some(kind) = cut
-        .transition
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != kernel::KERNEL_TRANSITION)
-    {
-        params
-            .entry("stdlib".to_owned())
-            .or_insert_with(|| Param::Static(Value::Text(kind.to_owned())));
-    }
-    if let Some(code) = cut
-        .transition_code
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        params.insert(
-            "code".to_owned(),
-            Param::Static(Value::Text(code.to_owned())),
-        );
-    }
-    if let Some(aux) = cut
-        .transition_aux
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        params.insert("aux".to_owned(), Param::Static(Value::Text(aux.to_owned())));
-    }
-    params
-}
-
 fn linear_crossfade(a: &Image, b: &Image, u: f32) -> Image {
     let u = u.clamp(0.0, 1.0);
     let inv = 1.0 - u;
@@ -293,7 +259,7 @@ impl Drawing {
                 let img_b = self.render_observer_cut(ctx, incoming, pass);
 
                 let blended = if pass == Pass::Picture {
-                    let tr_params = transition_params_for_cut(incoming);
+                    let tr_params = incoming.to_transition_params();
                     let third = incoming
                         .transition_aux
                         .as_deref()
@@ -773,31 +739,8 @@ impl Drawing {
             }
             OverlayKind::Shape | OverlayKind::Particles => {
                 let &source = ctx.plan.overlay_sources.get(&ov.id)?;
-                let gen_id = source.id();
-                let synth_clip = Clip {
-                    id: Id::new(ov.id.as_str())
-                        .unwrap_or_else(|_| Id::new("ov").expect("valid id")),
-                    start: Time::from_flicks(ov.start_flicks),
-                    duration: Time::from_flicks(ov.duration_flicks.max(1)),
-                    content: Content::Generator {
-                        fx: Id::new(gen_id).expect("valid generator id"),
-                        version: 1,
-                        params: ov.params.clone(),
-                    },
-                    enabled: true,
-                    name: None,
-                    link: None,
-                    parent: None,
-                    follows: None,
-                    retime: gauge_model::Retime::Frames,
-                    angle: None,
-                    role: gauge_model::EntityRole::default(),
-                    props: Params::new(),
-                    masks: Vec::new(),
-                    effects: Vec::new(),
-                };
                 let run = SourceRun::new(local_at, (rw, rh));
-                Some(source.draw(&synth_clip, &run))
+                Some(source.draw_params(&ov.params, &[], &run))
             }
             OverlayKind::SoundViz => {
                 let track = style_text(ov, "track", "__world_mix").to_owned();

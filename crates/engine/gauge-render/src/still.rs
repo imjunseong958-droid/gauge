@@ -188,6 +188,34 @@ pub fn install_project_fonts(directory: &Path) -> usize {
 pub fn missing_glyph_warnings(project: &Project) -> Vec<String> {
     let mut warnings = Vec::new();
     for seq in &project.sequences {
+        let mut push_missing = |label: String, kind: &str, text: &str, font: &str, style: &str| {
+            if text.is_empty() {
+                return;
+            }
+            let missing = gauge_text::fonts::missing_glyphs(text, font, style);
+            if !missing.is_empty() {
+                let preview: Vec<String> = missing
+                    .iter()
+                    .take(8)
+                    .map(|c| format!("'{c}' (U+{:04X})", *c as u32))
+                    .collect();
+                let extra = if missing.len() > 8 {
+                    format!(" (+{} more)", missing.len() - 8)
+                } else {
+                    String::new()
+                };
+                let font_note = if font.is_empty() {
+                    String::new()
+                } else {
+                    format!(" for font `{font}`")
+                };
+                warnings.push(format!(
+                    "{label} ({kind} in `{}`): missing glyphs {}{extra}{font_note} — no bundled, project, or system font covers them; place a matching .ttf/.otf in `.gauge/fonts/` or `fonts/`",
+                    seq.id,
+                    preview.join(", ")
+                ));
+            }
+        };
         for track in &seq.tracks {
             for clip in &track.clips {
                 let (kind, text, font, style) = match &clip.content {
@@ -212,33 +240,53 @@ pub fn missing_glyph_warnings(project: &Project) -> Vec<String> {
                     }
                     _ => continue,
                 };
+                push_missing(format!("clip `{}`", clip.id), kind, &text, &font, &style);
+            }
+        }
+        if let Some(output) = seq.world.as_ref().and_then(|world| world.output.as_deref()) {
+            for ov in &output.overlays {
+                if !ov.enabled
+                    || !matches!(
+                        ov.kind,
+                        gauge_model::world::OverlayKind::Title
+                            | gauge_model::world::OverlayKind::Subtitle
+                            | gauge_model::world::OverlayKind::Hud
+                    )
+                {
+                    continue;
+                }
+                let text = ov.text.as_deref().map(str::trim).unwrap_or("");
                 if text.is_empty() {
                     continue;
                 }
-                let missing = gauge_text::fonts::missing_glyphs(&text, &font, &style);
-                if !missing.is_empty() {
-                    let preview: Vec<String> = missing
-                        .iter()
-                        .take(8)
-                        .map(|c| format!("'{c}' (U+{:04X})", *c as u32))
-                        .collect();
-                    let extra = if missing.len() > 8 {
-                        format!(" (+{} more)", missing.len() - 8)
-                    } else {
-                        String::new()
-                    };
-                    let font_note = if font.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" for font `{font}`")
-                    };
-                    warnings.push(format!(
-                        "clip `{}` ({kind} in `{}`): missing glyphs {}{extra}{font_note} — no bundled, project, or system font covers them; place a matching .ttf/.otf in `.gauge/fonts/` or `fonts/`",
-                        clip.id,
-                        seq.id,
-                        preview.join(", ")
-                    ));
-                }
+                let read_field = |key: &str, default: &str| -> String {
+                    ov.params
+                        .get(key)
+                        .and_then(|p| match p.value_at(Time::ZERO) {
+                            gauge_model::Value::Text(s) | gauge_model::Value::Enum(s)
+                                if !s.trim().is_empty() =>
+                            {
+                                Some(s)
+                            }
+                            _ => None,
+                        })
+                        .or_else(|| ov.style.get(key).filter(|s| !s.trim().is_empty()).cloned())
+                        .unwrap_or_else(|| default.to_owned())
+                };
+                let default_font = if ov.kind == gauge_model::world::OverlayKind::Hud {
+                    "monospace"
+                } else {
+                    ""
+                };
+                let font = read_field("font", default_font);
+                let style = read_field("style", "");
+                push_missing(
+                    format!("overlay `{}`", ov.id),
+                    ov.kind.id(),
+                    text,
+                    &font,
+                    &style,
+                );
             }
         }
     }
@@ -1224,5 +1272,61 @@ mod tests {
                 .map(String::as_str),
             Some("ACEScg")
         );
+    }
+
+    #[test]
+    fn missing_glyph_warnings_checks_output_overlays() {
+        use gauge_model::time::FLICKS_PER_SECOND;
+        use gauge_model::world::{OutputGraph, OutputOverlay, OverlayKind, OverlayStage, World};
+
+        let mut world = World::metric_y_up();
+        world.output = Some(Box::new(OutputGraph {
+            overlays: vec![
+                OutputOverlay {
+                    id: "bad_title".into(),
+                    kind: OverlayKind::Title,
+                    stage: OverlayStage::PostGrade,
+                    start_flicks: 0,
+                    duration_flicks: FLICKS_PER_SECOND,
+                    // Plane 16 Unicode noncharacter guaranteed uncovered even when GNU Unifont is installed.
+                    text: Some("\u{10FFFE}".into()),
+                    ..OutputOverlay::default()
+                },
+                OutputOverlay {
+                    id: "disabled_sub".into(),
+                    kind: OverlayKind::Subtitle,
+                    stage: OverlayStage::BurnIn,
+                    start_flicks: 0,
+                    duration_flicks: FLICKS_PER_SECOND,
+                    text: Some("\u{10FFFF}".into()),
+                    enabled: false,
+                    ..OutputOverlay::default()
+                },
+            ],
+            ..OutputGraph::default()
+        }));
+        let seq = gauge_model::Sequence {
+            id: gauge_model::Id::new("main").unwrap(),
+            name: "Main".into(),
+            rate: gauge_model::Rate::FPS_24,
+            drop_frame: false,
+            width: 160,
+            height: 90,
+            sample_rate: 48_000,
+            color: gauge_model::ColorSpace::Rec709,
+            start: Time::ZERO,
+            metres: None,
+            tracks: Vec::new(),
+            markers: Vec::new(),
+            world: Some(world),
+            warp: None,
+        };
+        let mut project = Project::new("OverlayGlyphs");
+        project.sequences.push(seq);
+
+        let warnings = missing_glyph_warnings(&project);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("overlay `bad_title` (title in `main`)"));
+        assert!(warnings[0].contains("U+10FFFE"));
     }
 }

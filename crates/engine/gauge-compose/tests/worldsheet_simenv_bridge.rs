@@ -1712,3 +1712,216 @@ fn trackless_world_backdrop_plate_and_video_screen_z_occlusion_and_timing() {
         );
     }
 }
+
+#[test]
+fn trackless_output_graph_gpu_matches_cpu_across_cuts_transitions_filters_masks_and_overlays() {
+    use gauge_model::time::FLICKS_PER_SECOND;
+    use gauge_model::world::{
+        ObserverCut, OutputGraph, OutputKernelOp, OutputOverlay, OverlayKind, OverlayStage,
+    };
+    use gauge_model::{Id, Mask, MaskShape, Param, Rgba, Value};
+    use std::collections::BTreeMap;
+
+    let doc = "gauge 1\n\nproject name=\"GpuOutputGraphParity\"\n\nsequence main rate=24 size=128x96 audio=48000\n";
+    let mut proj = gauge_lang::parse_document(doc, Catalog::builtin())
+        .expect("parse empty seq")
+        .project;
+    assert!(proj.sequences[0].tracks.is_empty());
+
+    let mut phys = PhysicsSystem {
+        gravity: [0.0, 0.0, 0.0],
+        ground_y: None,
+        substeps: 2,
+        ..PhysicsSystem::default()
+    };
+    phys.domains.push(PhysicsDomainSpec::RigidBody {
+        id: "hero_box".to_owned(),
+        collider: ColliderDecl::Box {
+            half_extents: [0.4, 0.4, 0.4],
+        },
+        mass: 0.0,
+        pose: Se3::from_translation([0.0, 0.0, 0.0]),
+        linear_vel: [0.0; 3],
+        angular_vel: [0.0; 3],
+        friction: 0.5,
+        restitution: 0.1,
+        color: [0.85, 0.35, 0.15],
+        is_static: true,
+    });
+    phys.sensors.push(SensorDecl {
+        id: "cam_a".to_owned(),
+        kind: SensorKind::Camera,
+        pose: Se3::from_translation([0.0, 0.0, 3.0]),
+        mount_domain: None,
+        width: Some(128),
+        height: Some(96),
+        fov_y_deg: Some(50.0),
+    });
+    phys.sensors.push(SensorDecl {
+        id: "cam_b".to_owned(),
+        kind: SensorKind::Camera,
+        pose: Se3::from_translation([0.8, 0.2, 2.8]),
+        mount_domain: None,
+        width: Some(128),
+        height: Some(96),
+        fov_y_deg: Some(50.0),
+    });
+
+    let mut solid_params = gauge_model::Params::new();
+    solid_params.insert(
+        "color".into(),
+        Param::Static(Value::Color(Rgba {
+            r: 20,
+            g: 230,
+            b: 70,
+            a: 255,
+        })),
+    );
+    let mut shape_params = gauge_model::Params::new();
+    shape_params.insert("shape".into(), Param::Static(Value::Enum("circle".into())));
+    shape_params.insert("radius".into(), Param::Static(Value::Number(0.25)));
+    shape_params.insert(
+        "fill".into(),
+        Param::Static(Value::Color(Rgba {
+            r: 240,
+            g: 200,
+            b: 30,
+            a: 255,
+        })),
+    );
+
+    let cut_a = ObserverCut {
+        id: "cut_a".to_owned(),
+        observer_id: "cam_a".to_owned(),
+        out_start_flicks: 0,
+        duration_flicks: FLICKS_PER_SECOND,
+        world_start_flicks: 0,
+        optical_ops: vec![OutputKernelOp {
+            id: "cut_grade".to_owned(),
+            kind: "kernel.fx".to_owned(),
+            op: Some("map".to_owned()),
+            code: Some("vec4(color.x * 1.15, color.y * 0.95, color.z * 1.05, color.w)".to_owned()),
+            enabled: true,
+            ..OutputKernelOp::default()
+        }],
+        ..ObserverCut::default()
+    };
+    let cut_b = ObserverCut {
+        id: "cut_b".to_owned(),
+        observer_id: "cam_b".to_owned(),
+        out_start_flicks: FLICKS_PER_SECOND,
+        duration_flicks: FLICKS_PER_SECOND,
+        world_start_flicks: FLICKS_PER_SECOND / 2,
+        transition: Some("transition.dissolve".to_owned()),
+        transition_flicks: FLICKS_PER_SECOND / 2,
+        ..ObserverCut::default()
+    };
+
+    let output = OutputGraph {
+        cuts: vec![cut_a, cut_b],
+        optical_ops: vec![
+            OutputKernelOp {
+                id: "master_blur".to_owned(),
+                kind: "blur".to_owned(),
+                op: Some("blur".to_owned()),
+                params: BTreeMap::from([("p0".to_owned(), 1.5)]),
+                enabled: true,
+                ..OutputKernelOp::default()
+            },
+            OutputKernelOp {
+                id: "master_masked_dim".to_owned(),
+                kind: "kernel.fx".to_owned(),
+                op: Some("map".to_owned()),
+                code: Some("vec4(color.x * 0.6, color.y * 0.6, color.z * 0.6, color.w)".to_owned()),
+                masks: vec![Mask::new(
+                    Id::new("left_half").unwrap(),
+                    MaskShape::Rect([0.0, 0.0, 0.5, 1.0]),
+                )],
+                opacity: 0.75,
+                enabled: true,
+                ..OutputKernelOp::default()
+            },
+        ],
+        overlays: vec![
+            OutputOverlay {
+                id: "badge_solid".to_owned(),
+                kind: OverlayKind::Solid,
+                stage: OverlayStage::PostGrade,
+                rect_norm: [0.02, 0.02, 0.2, 0.2],
+                params: solid_params,
+                opacity: 0.9,
+                duration_flicks: FLICKS_PER_SECOND * 2,
+                ..OutputOverlay::default()
+            },
+            OutputOverlay {
+                id: "badge_shape".to_owned(),
+                kind: OverlayKind::Shape,
+                stage: OverlayStage::PostGrade,
+                rect_norm: [0.6, 0.1, 0.35, 0.35],
+                params: shape_params,
+                opacity: 1.0,
+                duration_flicks: FLICKS_PER_SECOND * 2,
+                ..OutputOverlay::default()
+            },
+        ],
+        ..OutputGraph::default()
+    };
+
+    proj.sequences[0].world = Some(World {
+        frame: SpatialFrame::MetricYUp,
+        fps: Some(24.0),
+        seconds: Some(2.0),
+        physics: Some(Box::new(phys)),
+        output: Some(Box::new(output)),
+        ..World::default()
+    });
+
+    let ws = CompiledWorldsheet::compile(&proj, Catalog::builtin(), Some("main"))
+        .expect("compile GPU OutputGraph parity world");
+    let comp_cpu = Compositor::from_worldsheet(
+        &ws,
+        &ComposeOptions {
+            sequence: Some("main".to_owned()),
+            accel: gauge_compose::Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .expect("cpu compositor");
+    let comp_gpu = Compositor::from_worldsheet(
+        &ws,
+        &ComposeOptions {
+            sequence: Some("main".to_owned()),
+            accel: gauge_compose::Accel::Always,
+            ..ComposeOptions::default()
+        },
+    )
+    .expect("gpu compositor");
+
+    // Sample single-cut time (0.25s) and mid-transition time (1.0s).
+    for t_s in [0.25, 1.0] {
+        let t = Time::from_seconds(t_s).unwrap();
+        let cpu_f = comp_cpu.frame(t, 1.0);
+        let gpu_f = comp_gpu.frame(t, 1.0);
+        assert_eq!(cpu_f.rgba.len(), gpu_f.rgba.len());
+        let mut max_diff = 0u8;
+        let mut sum_diff = 0u64;
+        for (&a, &b) in cpu_f.rgba.iter().zip(&gpu_f.rgba) {
+            let d = a.abs_diff(b);
+            max_diff = max_diff.max(d);
+            sum_diff += u64::from(d);
+        }
+        let mean_diff = sum_diff as f64 / cpu_f.rgba.len().max(1) as f64;
+        assert!(
+            max_diff <= 12 && mean_diff < 1.0,
+            "GPU OutputGraph must match CPU reference at t={t_s}s: max_diff={max_diff}, mean_diff={mean_diff:.4}"
+        );
+    }
+    if gauge_gpu::shared().is_some() {
+        let t = Time::from_seconds(1.0).unwrap();
+        assert!(
+            comp_gpu.draws_on_gpu(t, 1.0),
+            "trackless OutputGraph must execute on GPU when GPU is available; why={:?}",
+            comp_gpu.why_on_cpu(t, 1.0)
+        );
+    }
+}

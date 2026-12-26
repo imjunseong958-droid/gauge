@@ -634,6 +634,26 @@ impl Drawing {
         }
     }
 
+    /// Render a single [`OutputOverlay`] to a CPU linear [`Image`] for GPU upload reuse.
+    pub(in crate::draw) fn render_output_overlay_image(
+        &self,
+        plan: &SequencePlan,
+        graph: &OutputGraph,
+        ov: &OutputOverlay,
+        at: Time,
+        scale: f64,
+        size: (usize, usize),
+    ) -> Option<Image> {
+        let ctx = OutputCtx {
+            plan,
+            graph,
+            at,
+            scale,
+            size,
+        };
+        self.render_output_overlay(ctx, ov)
+    }
+
     /// Rasterize a single [`OutputOverlay`] across all 10 [`OverlayKind`] variants.
     fn render_output_overlay(&self, ctx: OutputCtx<'_>, ov: &OutputOverlay) -> Option<Image> {
         let (cw, ch) = ctx.size;

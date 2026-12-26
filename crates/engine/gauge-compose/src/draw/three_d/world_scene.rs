@@ -1,0 +1,894 @@
+//! Native Layer-P 3D world-scene rendering (`VisualMesh`, full `LightDecl`, `SensorKind::Camera`)
+//! bridged isometrically between Right-Handed Metric Y-Up SI meters and `three_d`'s Y-down pixel
+//! compositor via $C = \operatorname{diag}(1, -1, -1) = R_x(\pi) \in SO(3)$.
+
+use super::physics::env_cache::{
+    self, MetricCam, SimEnvFrameSample, SimEnvRendered, ENV_DEPTH_EMPTY,
+};
+use super::*;
+use gauge_geom::lie::Se3;
+use gauge_model::world::{LightDecl, LightKind};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
+
+/// Isometric frame-bridge involution $C = \operatorname{diag}(1, -1, -1) \in SO(3)$ ($C^2 = I$).
+#[inline]
+pub(super) fn flip_yz([x, y, z]: Vector) -> Vector {
+    [x, -y, -z]
+}
+
+#[inline]
+pub(super) fn safe_mpfh(mpfh: f64) -> f64 {
+    if mpfh.is_finite() && mpfh > 0.0 {
+        mpfh
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+pub(super) fn px_per_metre(h: usize, mpfh: f64) -> f64 {
+    (h.max(1) as f64) / safe_mpfh(mpfh)
+}
+
+impl Scene {
+    /// Construct a [`Scene`] directly from Layer-P metric camera, lights, shadow casters,
+    /// per-mesh materials, and indirect transport without legacy clip tracks.
+    pub(super) fn from_world_parts(
+        camera: Camera,
+        lights: Vec<Light>,
+        standing: mesh::InTheWay,
+        materials: HashMap<Id, Material>,
+        indirect: Indirect,
+    ) -> Self {
+        Self {
+            camera,
+            lights,
+            casters: Vec::new(),
+            standing,
+            focus: 0.0,
+            aperture: 0.0,
+            carried: HashMap::new(),
+            rigged: HashMap::new(),
+            simulated: HashMap::new(),
+            simulated_surfaces: HashMap::new(),
+            materials,
+            audio: [0.0; 4],
+            onset: 0.0,
+            indirect,
+        }
+    }
+}
+
+impl Light {
+    #[inline]
+    pub(super) fn spot_attenuation(&self, way_to_light: Vector) -> f32 {
+        let Self::Spot {
+            aim,
+            cos_inner,
+            cos_outer,
+            ..
+        } = self
+        else {
+            return 1.0;
+        };
+        let cos_theta = -dot(way_to_light, *aim) as f32;
+        if cos_theta <= *cos_outer {
+            return 0.0;
+        }
+        let t = ((cos_theta - *cos_outer) / (*cos_inner - *cos_outer).max(1e-5)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+}
+
+/// Exact inverse of `env_cache::legacy_camera_to_metric`: lift a Right-Handed Metric Y-Up
+/// camera `(pose, fov_y_deg)` into a `three_d::Camera` in compositor pixel units so screen
+/// projections and depth `d_px = d_m * h / mpfh` match `SimEnvRendered` bit-for-bit.
+pub(in crate::draw) fn pose_to_scene_camera(
+    pose: Se3,
+    fov_y_deg: f64,
+    mpfh: f64,
+    (w, h): (usize, usize),
+) -> Camera {
+    let s = px_per_metre(h, mpfh);
+    let hf = h.max(1) as f64;
+    let wf = w.max(1) as f64;
+    let half_tan = (0.5 * fov_y_deg.clamp(5.0, 160.0).to_radians()).tan();
+    let focal = (0.5 * hf) / half_tan.max(1e-6);
+    Camera {
+        eye: times(flip_yz(pose.trans), s),
+        right: flip_yz(pose.rot.rotate_vec([1.0, 0.0, 0.0])),
+        down: flip_yz(pose.rot.rotate_vec([0.0, 1.0, 0.0])),
+        forward: flip_yz(pose.rot.rotate_vec([0.0, 0.0, 1.0])),
+        focal,
+        center: (0.5 * wf, 0.5 * hf),
+        height: hf,
+    }
+}
+
+/// Convert [`MetricCam`]'s current pose into a `three_d::Camera` in compositor pixel units.
+pub(in crate::draw) fn metric_camera_to_scene(
+    cam: MetricCam,
+    mpfh: f64,
+    size: (usize, usize),
+) -> Camera {
+    pose_to_scene_camera(cam.pose, cam.fov_y_deg, mpfh, size)
+}
+
+/// Extrapolate a one-step-forward camera pose (`t -> t + step`) on $SE(3)$ from
+/// `(cam.prev_pose -> cam.pose)` so `Pass::Motion` on `VisualMesh`es matches `SimEnv`'s
+/// negated backward flow (`-motion_bwd`) to first order.
+fn extrapolated_next_camera(cam: MetricCam, mpfh: f64, size: (usize, usize)) -> Camera {
+    let d_rot = cam.prev_pose.rot.inverse() * cam.pose.rot;
+    let next_rot = cam.pose.rot * d_rot;
+    let next_trans = [
+        2.0 * cam.pose.trans[0] - cam.prev_pose.trans[0],
+        2.0 * cam.pose.trans[1] - cam.prev_pose.trans[1],
+        2.0 * cam.pose.trans[2] - cam.prev_pose.trans[2],
+    ];
+    pose_to_scene_camera(Se3::new(next_rot, next_trans), cam.fov_y_deg, mpfh, size)
+}
+
+/// Exact local-to-compositor-pixel [`Affine3`] for a `VisualMesh` whose `Mesh` vertices are
+/// already stored in flipped local coordinates $p_{\text{mesh}} = C v_{\text{loc}}$:
+/// $$A = s (C R_m C) S, \qquad b = s C t_m, \qquad s = h / \text{mpfh}.$$
+pub(in crate::draw) fn visual_mesh_world_transform(
+    pose_metric: Se3,
+    scale: [f64; 3],
+    mpfh: f64,
+    h: usize,
+) -> Affine3 {
+    let s = px_per_metre(h, mpfh);
+    Affine3 {
+        x: times(
+            flip_yz(pose_metric.rot.rotate_vec([1.0, 0.0, 0.0])),
+            scale[0] * s,
+        ),
+        y: times(
+            flip_yz(pose_metric.rot.rotate_vec([0.0, -1.0, 0.0])),
+            scale[1] * s,
+        ),
+        z: times(
+            flip_yz(pose_metric.rot.rotate_vec([0.0, 0.0, -1.0])),
+            scale[2] * s,
+        ),
+        t: times(flip_yz(pose_metric.trans), s),
+    }
+}
+
+/// Resolve an optional declarative `material_override` preset into `(Material, fallback_albedo,
+/// unlit_override)`. Leaving `material_override = None` keeps `Material::DEFAULT` so authored
+/// glTF PBR factors and maps remain authoritative.
+pub(super) fn material_from_override(name: Option<&str>) -> (Material, [f32; 3], Option<bool>) {
+    let Some(raw) = name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (Material::DEFAULT, [0.78, 0.78, 0.80], None);
+    };
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "unlit" => (Material::DEFAULT, [0.85, 0.85, 0.85], Some(true)),
+        "metal" | "steel" | "iron" | "aluminum" | "chrome" => (
+            Material {
+                roughness: 0.25,
+                metallic: 0.92,
+                emissive: 0.0,
+                cel_bands: 0.0,
+            },
+            [0.76, 0.78, 0.82],
+            Some(false),
+        ),
+        "gold" | "brass" => (
+            Material {
+                roughness: 0.22,
+                metallic: 0.95,
+                emissive: 0.0,
+                cel_bands: 0.0,
+            },
+            [0.95, 0.78, 0.34],
+            Some(false),
+        ),
+        "copper" | "bronze" => (
+            Material {
+                roughness: 0.28,
+                metallic: 0.92,
+                emissive: 0.0,
+                cel_bands: 0.0,
+            },
+            [0.92, 0.55, 0.38],
+            Some(false),
+        ),
+        "glass" | "crystal" | "ice" | "water" => (
+            Material {
+                roughness: 0.08,
+                metallic: 0.0,
+                emissive: 0.0,
+                cel_bands: 0.0,
+            },
+            [0.85, 0.92, 0.96],
+            Some(false),
+        ),
+        "ceramic" | "porcelain" => (
+            Material {
+                roughness: 0.16,
+                metallic: 0.0,
+                emissive: 0.0,
+                cel_bands: 0.0,
+            },
+            [0.90, 0.90, 0.88],
+            Some(false),
+        ),
+        "plastic" | "acrylic" => (
+            Material {
+                roughness: 0.32,
+                metallic: 0.0,
+                emissive: 0.0,
+                cel_bands: 0.0,
+            },
+            [0.80, 0.80, 0.82],
+            Some(false),
+        ),
+        "wood" | "oak" | "pine" => (
+            Material {
+                roughness: 0.68,
+                metallic: 0.0,
+                emissive: 0.0,
+                cel_bands: 0.0,
+            },
+            [0.56, 0.38, 0.22],
+            Some(false),
+        ),
+        "rubber" | "concrete" | "stone" | "plaster" | "fabric" | "cloth" | "matte" => (
+            Material {
+                roughness: 0.85,
+                metallic: 0.0,
+                emissive: 0.0,
+                cel_bands: 0.0,
+            },
+            [0.72, 0.72, 0.74],
+            Some(false),
+        ),
+        "emissive" => (
+            Material {
+                roughness: 0.8,
+                metallic: 0.0,
+                emissive: 1.0,
+                cel_bands: 0.0,
+            },
+            [1.0, 1.0, 1.0],
+            Some(false),
+        ),
+        _ => (
+            Material {
+                roughness: 0.55,
+                metallic: 0.0,
+                emissive: 0.0,
+                cel_bands: 0.0,
+            },
+            [0.78, 0.78, 0.80],
+            None,
+        ),
+    }
+}
+
+/// Evaluated Layer-P [`VisualMeshPlan`] ready for direct rendering, shadow casting, or AOV packing.
+pub(super) struct EvaluatedVisualMesh {
+    pub id: Id,
+    pub raw_id: String,
+    pub is_environment_shell: bool,
+    pub material: Material,
+    pub mesh: mesh::Mesh,
+    pub space: Affine3,
+    pub points: Vec<Vector>,
+    pub normals: Vec<Vector>,
+}
+
+fn eval_geo_graph_cached(
+    spec: &gauge_geom::graph::GeoGraphSpec,
+    time_s: f64,
+) -> Option<(Arc<gauge_geom::geo::GeoTable>, bool)> {
+    type GeoEntry = (Arc<gauge_geom::geo::GeoTable>, bool);
+    type GeoCache = Mutex<HashMap<u64, GeoEntry>>;
+    const MAX_CACHE: usize = 64;
+    static CACHE: std::sync::OnceLock<GeoCache> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    0x564D_4731u64.hash(&mut hasher);
+    spec.canonical_hash().hash(&mut hasher);
+    if spec.is_time_dependent() {
+        time_s.to_bits().hash(&mut hasher);
+    }
+    let key = hasher.finish();
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return Some((Arc::clone(&hit.0), hit.1));
+    }
+    let ctx = gauge_world::geo_graph::GeoEvalContext {
+        time: Some(time_s as f32),
+        u: None,
+        param_overrides: [None; 8],
+    };
+    let eval = gauge_world::geo_graph::eval_geo_graph_with_context(spec, &ctx).ok()?;
+    let open_sheet = !eval.manifold.watertight && eval.geo.polygon_count() > 0;
+    let arc = Arc::new(eval.geo);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_CACHE {
+            guard.clear();
+        }
+        guard.insert(key, (Arc::clone(&arc), open_sheet));
+    }
+    Some((arc, open_sheet))
+}
+
+/// Evaluate one [`VisualMeshPlan`] at `time_s` (`None` = rest pose for canonical AOVs).
+pub(super) fn eval_visual_mesh(
+    vm: &VisualMeshPlan,
+    time_s: Option<f64>,
+    mpfh: f64,
+    h: usize,
+) -> Option<EvaluatedVisualMesh> {
+    let (material, color, unlit_override) = material_from_override(vm.material_override.as_deref());
+    let mesh = if let Some(spec) = vm.geo_graph.as_ref() {
+        let (geo, open_sheet) = eval_geo_graph_cached(spec, time_s.unwrap_or(0.0))?;
+        mesh::Mesh::from_geo_table(&geo, color, unlit_override, open_sheet)
+    } else {
+        let path = vm
+            .asset_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let read = mesh::loaded(path).ok()?;
+        mesh::Mesh::from_gltf_metric(&read, time_s, color, unlit_override)
+    };
+    if mesh.tris().is_empty() {
+        return None;
+    }
+    let space = visual_mesh_world_transform(vm.pose_metric, vm.scale, mpfh, h);
+    let points = mesh::in_world(&mesh, &space);
+    let normals = mesh::normals_in_world(&mesh, &space);
+    Some(EvaluatedVisualMesh {
+        id: vm.id.clone(),
+        raw_id: vm.raw_id.clone(),
+        is_environment_shell: vm.is_environment_shell,
+        material,
+        mesh,
+        space,
+        points,
+        normals,
+    })
+}
+
+/// Load and cache a panorama [`Irradiance`] map from an image path on disk for `EnvironmentIbl`.
+fn load_ibl_irradiance(path: &str) -> Option<Arc<Irradiance>> {
+    type Kept = (u64, Option<std::time::SystemTime>, Arc<Irradiance>);
+    static IBLS: Mutex<Vec<(String, Kept)>> = Mutex::new(Vec::new());
+    let meta = std::fs::metadata(path).ok()?;
+    let now = (meta.len(), meta.modified().ok());
+    if let Ok(guard) = IBLS.lock()
+        && let Some((_, (len, mtime, irr))) = guard.iter().find(|(p, _)| p == path)
+        && (*len, *mtime) == now
+    {
+        return Some(Arc::clone(irr));
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let (w, h, rgba) = gauge_decode::decode_image_rgba(&bytes).ok()?;
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return None;
+    }
+    let table = gauge_draw::color::decode_table();
+    let mut img = Image::new(w, h);
+    for i in 0..(w * h) {
+        let a = f32::from(rgba[4 * i + 3]) * (1.0 / 255.0);
+        img.px[4 * i] = table[rgba[4 * i] as usize] * a;
+        img.px[4 * i + 1] = table[rgba[4 * i + 1] as usize] * a;
+        img.px[4 * i + 2] = table[rgba[4 * i + 2] as usize] * a;
+        img.px[4 * i + 3] = a;
+    }
+    let irr = Arc::new(Irradiance::of(&img));
+    if let Ok(mut guard) = IBLS.lock() {
+        guard.retain(|(p, _)| p != path);
+        guard.push((path.to_owned(), (now.0, now.1, Arc::clone(&irr))));
+    }
+    Some(irr)
+}
+
+/// Convert Metric Y-Up "toward-light" direction `to_light_m` into `Light::Directional`'s photon
+/// travel direction in compositor pixel axes (`way_px = -C * unit(to_light_m)`).
+fn directional_way_from_metric_to_light(to_light_m: Vector) -> Vector {
+    let dir = unit(to_light_m);
+    if dot(dir, dir) < 1e-12 {
+        [0.0, 0.0, 1.0]
+    } else {
+        times(flip_yz(dir), -1.0)
+    }
+}
+
+/// Lower Layer-P [`LightDecl`]s (already lifted to Metric Y-Up SI meters) into `three_d::Light`s
+/// in compositor pixel space, falling back to `SimEnvFrameSample`'s default key + ambient light
+/// when `world_lights` is empty.
+pub(super) fn lower_world_lights(
+    world_lights: &[LightDecl],
+    sample: Option<&SimEnvFrameSample>,
+    mpfh: f64,
+    h: usize,
+) -> Vec<Light> {
+    let s = px_per_metre(h, mpfh);
+    let mut lights = Vec::with_capacity(world_lights.len().max(2));
+    for decl in world_lights {
+        let intensity = if decl.intensity.is_finite() {
+            decl.intensity.max(0.0)
+        } else {
+            1.0
+        };
+        let color = [
+            (decl.color_rgb[0].max(0.0) * intensity) as f32,
+            (decl.color_rgb[1].max(0.0) * intensity) as f32,
+            (decl.color_rgb[2].max(0.0) * intensity) as f32,
+        ];
+        let shadow = if decl.shadow { 1.0f32 } else { 0.0f32 };
+        match decl.kind {
+            LightKind::Directional => {
+                let pos = decl.pose.trans;
+                let fwd = decl.pose.rot.rotate_vec([0.0, 0.0, 1.0]);
+                let to_light = if dot(pos, pos) > 1e-12 {
+                    pos
+                } else if dot(fwd, fwd) > 1e-12 {
+                    fwd
+                } else {
+                    [0.45, 0.82, 0.35]
+                };
+                let spread = decl.radius_m.unwrap_or(0.0).clamp(0.0, 1.0);
+                lights.push(Light::Directional(
+                    directional_way_from_metric_to_light(to_light),
+                    color,
+                    shadow,
+                    spread,
+                ));
+            }
+            LightKind::Point => {
+                let place = times(flip_yz(decl.pose.trans), s);
+                let radius = decl.radius_m.unwrap_or(0.0).max(0.0) * s;
+                lights.push(Light::Point(place, color, shadow, radius));
+            }
+            LightKind::Area => {
+                let place = times(flip_yz(decl.pose.trans), s);
+                let radius = decl.radius_m.unwrap_or(0.25).max(0.0) * s;
+                lights.push(Light::Point(place, color, shadow, radius));
+            }
+            LightKind::Spot => {
+                let place = times(flip_yz(decl.pose.trans), s);
+                let aim_m = unit(decl.pose.rot.rotate_vec([0.0, 0.0, 1.0]));
+                let aim = flip_yz(if dot(aim_m, aim_m) > 1e-12 {
+                    aim_m
+                } else {
+                    [0.0, 0.0, 1.0]
+                });
+                let radius = decl.radius_m.unwrap_or(0.0).max(0.0) * s;
+                let half_outer =
+                    (decl.spot_cone_deg.unwrap_or(45.0).clamp(1.0, 179.0) * 0.5).to_radians();
+                let cos_outer = half_outer.cos() as f32;
+                let cos_inner = (half_outer * 0.8).cos() as f32;
+                lights.push(Light::Spot {
+                    place,
+                    aim,
+                    color,
+                    shadow,
+                    radius,
+                    cos_inner,
+                    cos_outer,
+                });
+            }
+            LightKind::EnvironmentIbl => {
+                if let Some(path) = decl
+                    .environment_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    && let Some(irr) = load_ibl_irradiance(path)
+                {
+                    lights.push(Light::Environment(color, path.to_owned(), Some(irr)));
+                } else {
+                    lights.push(Light::Ambient(color));
+                }
+            }
+        }
+    }
+    if lights.is_empty()
+        && let Some(sample) = sample
+    {
+        lights.push(Light::Directional(
+            directional_way_from_metric_to_light(sample.light_dir),
+            sample.light_color,
+            0.0,
+            0.0,
+        ));
+        lights.push(Light::Ambient(sample.ambient));
+    }
+    lights
+}
+
+/// Convert `SimEnv`'s metric triangle soup into a compositor-pixel shadow-caster BVH so dynamic
+/// rigid bodies / cloth / fracture cast real raytraced shadows onto `VisualMesh` surfaces.
+fn build_sim_env_standing(
+    sample: &SimEnvFrameSample,
+    mpfh: f64,
+    h: usize,
+) -> Option<mesh::Standing> {
+    if sample.soup.triangles.is_empty() {
+        return None;
+    }
+    let s = px_per_metre(h, mpfh);
+    let to_px = |idx: u32| -> Option<Vector> {
+        let p = sample.soup.positions.get(idx as usize)?;
+        Some(times(flip_yz(*p), s))
+    };
+    let mut corners = Vec::with_capacity(sample.soup.triangles.len());
+    for tri in &sample.soup.triangles {
+        if let (Some(a), Some(b), Some(c)) = (to_px(tri[0]), to_px(tri[1]), to_px(tri[2])) {
+            corners.push([a, b, c]);
+        }
+    }
+    if corners.is_empty() {
+        return None;
+    }
+    let id = Id::new("__sim_env").expect("valid synthetic sim_env caster id");
+    Some(mesh::Standing::over(id, 1.0, corners))
+}
+
+/// Build a complete metric [`Scene`] (camera + lowered `LightDecl`s + optional shadow BVHs)
+/// for `plan` viewing `cam` at `size`.
+pub(super) fn build_world_scene(
+    plan: &SequencePlan,
+    sample: Option<&SimEnvFrameSample>,
+    cam: MetricCam,
+    size: (usize, usize),
+    evaluated: &[EvaluatedVisualMesh],
+    need_shadows: bool,
+) -> Scene {
+    let mpfh = plan.metres_per_frame_height;
+    let camera = metric_camera_to_scene(cam, mpfh, size);
+    let lights = lower_world_lights(&plan.world_lights, sample, mpfh, size.1);
+    let mut materials = HashMap::with_capacity(evaluated.len());
+    for vm in evaluated {
+        if !vm.material.is_legacy() {
+            materials.insert(vm.id.clone(), vm.material);
+        }
+    }
+    let has_shadow_light = lights.iter().any(|l| {
+        matches!(
+            l,
+            Light::Point(_, _, sh, _)
+                | Light::Directional(_, _, sh, _)
+                | Light::Spot { shadow: sh, .. }
+                if *sh > 0.0
+        )
+    });
+    let standing = if need_shadows && has_shadow_light {
+        let mut casters = Vec::with_capacity(evaluated.len() + 1);
+        for vm in evaluated {
+            if !vm.is_environment_shell {
+                casters.push(mesh::Standing::of_mesh(
+                    vm.id.clone(),
+                    &vm.mesh,
+                    &vm.points,
+                    1.0,
+                ));
+            }
+        }
+        if let Some(sample) = sample
+            && let Some(env_standing) = build_sim_env_standing(sample, mpfh, size.1)
+        {
+            casters.push(env_standing);
+        }
+        mesh::InTheWay::of(casters)
+    } else {
+        mesh::InTheWay::default()
+    };
+    Scene::from_world_parts(camera, lights, standing, materials, Indirect::default())
+}
+
+/// Bundled render request for [`render_world_view_rendered`].
+pub(in crate::draw) struct WorldView<'a> {
+    pub plan: &'a SequencePlan,
+    pub sample: &'a SimEnvFrameSample,
+    pub cam: MetricCam,
+    pub world_at: Time,
+    pub step: Time,
+    pub size: (usize, usize),
+    pub pass: Pass,
+    pub gpu: Option<&'a gauge_gpu::Gpu>,
+    pub draw_sky: bool,
+    pub id_color: &'a dyn Fn(&Id) -> [f32; 3],
+}
+
+/// Render a unified Layer-P world view (`SimEnv` physics/volumes + textured/PBR/procedural
+/// `VisualMesh` domains + full `LightDecl`s + raytraced shadows) across every compositor [`Pass`],
+/// Z-composited in exact shared pixel-depth units (`d_px = d_m * h / mpfh`).
+pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvRendered {
+    let WorldView {
+        plan,
+        sample,
+        cam,
+        world_at,
+        step,
+        size,
+        pass,
+        gpu,
+        draw_sky,
+        id_color,
+    } = req;
+    let effective_sky = draw_sky && !plan.has_environment_shell;
+    let env_rendered = env_cache::render_sim_env_pass(
+        sample,
+        cam,
+        size,
+        pass,
+        plan.metres_per_frame_height,
+        gpu,
+        effective_sky,
+    );
+    let (w, h) = size;
+    if plan.visual_meshes.is_empty() || w == 0 || h == 0 {
+        return env_rendered;
+    }
+
+    let time_s = world_at.seconds();
+    let mpfh = plan.metres_per_frame_height;
+    let evaluated: Vec<EvaluatedVisualMesh> = plan
+        .visual_meshes
+        .iter()
+        .filter_map(|vm| eval_visual_mesh(vm, Some(time_s), mpfh, h))
+        .collect();
+    if evaluated.is_empty() {
+        return env_rendered;
+    }
+
+    let scene = build_world_scene(
+        plan,
+        Some(sample),
+        cam,
+        size,
+        &evaluated,
+        pass == Pass::Picture,
+    );
+
+    let motion_next = (pass == Pass::Motion).then(|| {
+        let next_cam = extrapolated_next_camera(cam, mpfh, size);
+        let next_scene = Scene::from_world_parts(
+            next_cam,
+            Vec::new(),
+            mesh::InTheWay::default(),
+            HashMap::new(),
+            Indirect::default(),
+        );
+        let later_s = (world_at + step).seconds();
+        let later_pts: Vec<Option<Vec<Vector>>> = plan
+            .visual_meshes
+            .iter()
+            .filter_map(|vm| {
+                // Keep alignment with `evaluated`: only emit for meshes that evaluated at `time_s`.
+                let cur_ok = evaluated.iter().any(|e| e.raw_id == vm.raw_id);
+                if !cur_ok {
+                    return None;
+                }
+                Some(eval_visual_mesh(vm, Some(later_s), mpfh, h).map(|later| later.points))
+            })
+            .collect();
+        (next_scene, later_pts)
+    });
+
+    let mut layers: Vec<Layer> = Vec::with_capacity(evaluated.len() + 1);
+    let env_has_coverage = env_rendered
+        .depth_px
+        .iter()
+        .any(|&d| d.is_finite() && d < ENV_DEPTH_EMPTY * 0.5);
+    if env_has_coverage {
+        layers.push(env_rendered.to_layer(Blend::Normal, false));
+    }
+
+    let mut combined_depth = env_rendered.depth_px;
+    for (idx, vm) in evaluated.iter().enumerate() {
+        let shade = match pass {
+            Pass::Picture => mesh::Shade::Lit(&vm.id),
+            Pass::Depth | Pass::Relative => mesh::Shade::Near,
+            Pass::Normals => mesh::Shade::Facing,
+            Pass::Clay => mesh::Shade::Clay,
+            Pass::Ids => mesh::Shade::Flat(id_color(&vm.id)),
+            Pass::Cue => mesh::Shade::Cue(id_color(&vm.id)),
+            Pass::Motion => {
+                let (next_scene, _) = motion_next
+                    .as_ref()
+                    .expect("motion_next initialized for Pass::Motion");
+                mesh::Shade::Moving(next_scene, None, h as f64, step.seconds())
+            }
+        };
+        let later = motion_next.as_ref().map(|(next_scene, pts)| {
+            let later_slice = pts
+                .get(idx)
+                .and_then(Option::as_deref)
+                .filter(|p| p.len() == vm.points.len())
+                .unwrap_or(&vm.points);
+            (next_scene, later_slice)
+        });
+        let input = mesh::DirectMesh {
+            mesh: &vm.mesh,
+            space: &vm.space,
+            points: &vm.points,
+            normals: &vm.normals,
+            surface_colors: None,
+            later,
+            analytical_motion: None,
+            spread: None,
+        };
+        let (pic, depth, within, _) = mesh::draw_direct(&scene, input, size, shade, None);
+        for (dst, &src_d) in combined_depth.iter_mut().zip(&depth) {
+            if src_d.is_finite() && src_d < *dst {
+                *dst = src_d;
+            }
+        }
+        layers.push(Layer {
+            picture: pic,
+            within,
+            depth,
+            opacity: 1.0,
+            blend: Blend::Normal,
+            clears: false,
+            hides: false,
+        });
+    }
+
+    let mut combined_pic = Image::new(w, h);
+    let hard = matches!(pass, Pass::Ids | Pass::Depth | Pass::Relative);
+    composite_by_depth(&mut combined_pic, &layers, hard, None);
+    SimEnvRendered {
+        sky: env_rendered.sky,
+        picture: combined_pic,
+        depth_px: combined_depth,
+    }
+}
+
+/// Evaluate and pack all `plan.visual_meshes` into a [`mesh::PackedMeshTris`] visibility stream
+/// for [`Drawing::mesh_aovs`], appending each mesh's raw ID to `clips`.
+pub(super) fn pack_visual_meshes_for_aovs(
+    scene: &Scene,
+    last_scene: Option<&Scene>,
+    plan: &SequencePlan,
+    world_at: Time,
+    before_world_at: Option<Time>,
+    size: (usize, usize),
+    clips: &mut Vec<String>,
+) -> mesh::PackedMeshTris {
+    let mpfh = plan.metres_per_frame_height;
+    let h = size.1;
+    let time_s = world_at.seconds();
+    let evaluated: Vec<(usize, EvaluatedVisualMesh)> = plan
+        .visual_meshes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, vm)| Some((i, eval_visual_mesh(vm, Some(time_s), mpfh, h)?)))
+        .collect();
+    if evaluated.is_empty() {
+        return mesh::pack_gpu_tris_direct(scene, &[], size, last_scene, true);
+    }
+    let rests: Vec<Option<Vec<Vector>>> = evaluated
+        .iter()
+        .map(|(i, cur)| {
+            let vm = &plan.visual_meshes[*i];
+            let rest = eval_visual_mesh(vm, None, mpfh, h)?;
+            (rest.points.len() == cur.points.len()).then_some(rest.points)
+        })
+        .collect();
+    let earliers: Vec<Option<Vec<Vector>>> = match (last_scene, before_world_at) {
+        (Some(_), Some(before_t)) => {
+            let before_s = before_t.seconds();
+            evaluated
+                .iter()
+                .map(|(i, cur)| {
+                    let vm = &plan.visual_meshes[*i];
+                    let prev = eval_visual_mesh(vm, Some(before_s), mpfh, h)?;
+                    (prev.points.len() == cur.points.len()).then_some(prev.points)
+                })
+                .collect()
+        }
+        _ => vec![None; evaluated.len()],
+    };
+    let mut clip_ids = Vec::with_capacity(evaluated.len());
+    for (_, ev) in &evaluated {
+        clip_ids.push(clips.len() as u32);
+        clips.push(ev.raw_id.clone());
+    }
+    let specs: Vec<mesh::DirectPackSpec<'_>> = evaluated
+        .iter()
+        .enumerate()
+        .map(|(k, (_, ev))| mesh::DirectPackSpec {
+            mesh: &ev.mesh,
+            space: &ev.space,
+            points: &ev.points,
+            normals: &ev.normals,
+            rest_points: rests[k].as_deref(),
+            surface_colors: None,
+            later_points: earliers[k].as_deref().or(Some(&ev.points)),
+            clip_mat: ev.material,
+            clip_id: clip_ids[k],
+        })
+        .collect();
+    mesh::pack_gpu_tris_direct(scene, &specs, size, last_scene, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gauge_geom::lie::Quat;
+
+    #[test]
+    fn metric_camera_and_visual_mesh_transform_preserve_metric_projection_and_depth() {
+        let cam_pose = Se3::new(
+            Quat::from_axis_angle([0.0, 1.0, 0.0], 0.35),
+            [1.2, 2.4, -4.5],
+        );
+        let cam = MetricCam {
+            pose: cam_pose,
+            prev_pose: cam_pose,
+            fov_y_deg: 55.0,
+        };
+        let mpfh = 2.5;
+        let (w, h) = (320usize, 180usize);
+        let sc = metric_camera_to_scene(cam, mpfh, (w, h));
+
+        let mesh_pose = Se3::new(
+            Quat::from_axis_angle([0.3, 0.8, -0.2], 0.7),
+            [0.4, 1.1, 1.8],
+        );
+        let scale = [1.5, 0.75, 2.0];
+        let xform = visual_mesh_world_transform(mesh_pose, scale, mpfh, h);
+
+        // Local vertex in Metric Y-Up SI meters; Mesh stores `p_mesh = C * v_loc`.
+        let v_loc = [0.3, -0.5, 0.8];
+        let p_mesh = flip_yz(v_loc);
+        let p_px = xform.apply(p_mesh);
+
+        // Ground-truth Metric Y-Up world point: R_m * (scale * v_loc) + t_m.
+        let v_scaled = [
+            v_loc[0] * scale[0],
+            v_loc[1] * scale[1],
+            v_loc[2] * scale[2],
+        ];
+        let rot_v = mesh_pose.rot.rotate_vec(v_scaled);
+        let p_m = [
+            rot_v[0] + mesh_pose.trans[0],
+            rot_v[1] + mesh_pose.trans[1],
+            rot_v[2] + mesh_pose.trans[2],
+        ];
+
+        // Compare camera-frame coordinates (u, v, d) in SimEnv metric space vs compositor pixel space.
+        let rel_m = minus(p_m, cam.pose.trans);
+        let right_m = cam.pose.rot.rotate_vec([1.0, 0.0, 0.0]);
+        let down_m = cam.pose.rot.rotate_vec([0.0, 1.0, 0.0]);
+        let fwd_m = cam.pose.rot.rotate_vec([0.0, 0.0, 1.0]);
+        let (um, vm, dm) = (dot(rel_m, right_m), dot(rel_m, down_m), dot(rel_m, fwd_m));
+
+        let rel_px = minus(p_px, sc.eye);
+        let (upx, vpx, dpx) = (
+            dot(rel_px, sc.right),
+            dot(rel_px, sc.down),
+            dot(rel_px, sc.forward),
+        );
+
+        let s = h as f64 / mpfh;
+        assert!(
+            (upx - um * s).abs() < 1e-9,
+            "u mismatch: {upx} vs {}",
+            um * s
+        );
+        assert!(
+            (vpx - vm * s).abs() < 1e-9,
+            "v mismatch: {vpx} vs {}",
+            vm * s
+        );
+        assert!(
+            (dpx - dm * s).abs() < 1e-9,
+            "depth_px must match SimEnv d_m * h / mpfh: {dpx} vs {}",
+            dm * s
+        );
+    }
+}

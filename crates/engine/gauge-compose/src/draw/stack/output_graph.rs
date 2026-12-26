@@ -322,22 +322,34 @@ impl Drawing {
             .warp
             .as_ref()
             .map_or(at, |w| w.eval(at).max(Time::ZERO));
+        let hidden: std::collections::HashSet<&str> = plan
+            .visual_meshes
+            .iter()
+            .map(|vm| vm.raw_id.as_str())
+            .collect();
         let (sample, cam) = {
             let mut cache = env_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.sample_frame_for_observer(world_at, "")?
+            cache.sample_frame_for_observer_excluding(world_at, "", &hidden)?
+        };
+        let id_color = |id: &Id| {
+            let [r, g, b, _] = self.id_color(id);
+            [r, g, b]
         };
         Some(
-            three_d::physics::env_cache::render_sim_env_pass(
-                &sample,
+            three_d::world_scene::render_world_view_rendered(three_d::world_scene::WorldView {
+                plan,
+                sample: &sample,
                 cam,
+                world_at,
+                step: self.step,
                 size,
                 pass,
-                plan.metres_per_frame_height,
-                None,
-                pass == Pass::Picture,
-            )
+                gpu: None,
+                draw_sky: pass == Pass::Picture,
+                id_color: &id_color,
+            })
             .into_flat_image(),
         )
     }
@@ -351,25 +363,39 @@ impl Drawing {
         let Some(env_arc) = ctx.plan.env_cache.as_ref() else {
             return spare::clear(w, h);
         };
+        let hidden: std::collections::HashSet<&str> = ctx
+            .plan
+            .visual_meshes
+            .iter()
+            .map(|vm| vm.raw_id.as_str())
+            .collect();
         let Some((sample, cam)) = ({
             let mut cache = env_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.sample_frame_for_observer(world_at, &cut.observer_id)
+            cache.sample_frame_for_observer_excluding(world_at, &cut.observer_id, &hidden)
         }) else {
             return spare::clear(w, h);
         };
 
-        let mut img = three_d::physics::env_cache::render_sim_env_pass(
-            &sample,
-            cam,
-            ctx.size,
-            pass,
-            ctx.plan.metres_per_frame_height,
-            None,
-            pass == Pass::Picture,
-        )
-        .into_flat_image();
+        let id_color = |id: &Id| {
+            let [r, g, b, _] = self.id_color(id);
+            [r, g, b]
+        };
+        let mut img =
+            three_d::world_scene::render_world_view_rendered(three_d::world_scene::WorldView {
+                plan: ctx.plan,
+                sample: &sample,
+                cam,
+                world_at,
+                step: self.step,
+                size: ctx.size,
+                pass,
+                gpu: None,
+                draw_sky: pass == Pass::Picture,
+                id_color: &id_color,
+            })
+            .into_flat_image();
 
         if pass == Pass::Picture && !cut.optical_ops.is_empty() {
             let active_ops: Vec<&OutputKernelOp> = cut
@@ -382,14 +408,19 @@ impl Drawing {
                     active_ops.iter().map(|op| op.to_optical_effect()).collect();
                 let req = kernel::required_inputs(&lowered);
                 let render_aov = |p: Pass| {
-                    three_d::physics::env_cache::render_sim_env_pass(
-                        &sample,
-                        cam,
-                        ctx.size,
-                        p,
-                        ctx.plan.metres_per_frame_height,
-                        None,
-                        false,
+                    three_d::world_scene::render_world_view_rendered(
+                        three_d::world_scene::WorldView {
+                            plan: ctx.plan,
+                            sample: &sample,
+                            cam,
+                            world_at,
+                            step: self.step,
+                            size: ctx.size,
+                            pass: p,
+                            gpu: None,
+                            draw_sky: false,
+                            id_color: &id_color,
+                        },
                     )
                     .into_flat_image()
                 };
@@ -518,6 +549,12 @@ impl Drawing {
             .warp
             .as_ref()
             .map_or(ctx.at, |w| w.eval(ctx.at).max(Time::ZERO));
+        let hidden: std::collections::HashSet<&str> = ctx
+            .plan
+            .visual_meshes
+            .iter()
+            .map(|vm| vm.raw_id.as_str())
+            .collect();
         let (sample, cam) = {
             let mut cache = env_arc
                 .lock()
@@ -525,18 +562,25 @@ impl Drawing {
             if !cache.spec().cameras.iter().any(|c| c.name == aux_id) {
                 return None;
             }
-            cache.sample_frame_for_observer(world_at, aux_id)?
+            cache.sample_frame_for_observer_excluding(world_at, aux_id, &hidden)?
+        };
+        let id_color = |id: &Id| {
+            let [r, g, b, _] = self.id_color(id);
+            [r, g, b]
         };
         Some(
-            three_d::physics::env_cache::render_sim_env_pass(
-                &sample,
+            three_d::world_scene::render_world_view_rendered(three_d::world_scene::WorldView {
+                plan: ctx.plan,
+                sample: &sample,
                 cam,
-                ctx.size,
-                Pass::Picture,
-                ctx.plan.metres_per_frame_height,
-                None,
-                true,
-            )
+                world_at,
+                step: self.step,
+                size: ctx.size,
+                pass: Pass::Picture,
+                gpu: None,
+                draw_sky: true,
+                id_color: &id_color,
+            })
             .into_flat_image(),
         )
     }

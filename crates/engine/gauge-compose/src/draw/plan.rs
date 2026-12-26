@@ -47,6 +47,26 @@ pub(super) struct SequencePlan {
     pub(super) overlay_pictures: HashMap<String, usize>,
     /// Pre-resolved procedural generators (`Shape` / `Particles`) for `OutputOverlay` rendering.
     pub(super) overlay_sources: HashMap<String, &'static dyn PictureSource>,
+    /// Planned Layer-P `PhysicsDomainSpec::VisualMesh` domains (poses lifted to Metric Y-Up SI m).
+    pub(super) visual_meshes: Vec<VisualMeshPlan>,
+    /// Planned Layer-P `LightDecl`s (poses lifted to Metric Y-Up SI m).
+    pub(super) world_lights: Vec<gauge_model::world::LightDecl>,
+    /// True when any `VisualMesh` declares `is_environment_shell: true` (suppresses procedural sky).
+    pub(super) has_environment_shell: bool,
+}
+
+/// Planned Layer-P `PhysicsDomainSpec::VisualMesh` ready for direct metric 3D rendering.
+#[derive(Clone)]
+pub(super) struct VisualMeshPlan {
+    pub(super) id: Id,
+    pub(super) raw_id: String,
+    pub(super) asset_path: Option<String>,
+    pub(super) geo_graph: Option<gauge_geom::graph::GeoGraphSpec>,
+    /// Pose in canonical Metric Y-Up SI meters (already lifted if sequence frame != MetricYUp).
+    pub(super) pose_metric: gauge_geom::lie::Se3,
+    pub(super) scale: [f64; 3],
+    pub(super) is_environment_shell: bool,
+    pub(super) material_override: Option<String>,
 }
 
 /// A sound track, for the effects that draw it.

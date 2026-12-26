@@ -1374,6 +1374,7 @@ module crates/engine/gauge-compose/src/draw/three_d/surface.rs
 module crates/engine/gauge-compose/src/draw/three_d/texture.rs
 module crates/engine/gauge-compose/src/draw/three_d/volume.rs
 module crates/engine/gauge-compose/src/draw/three_d/world.rs
+module crates/engine/gauge-compose/src/draw/three_d/world_scene.rs
 module crates/engine/gauge-compose/src/draw/titles.rs
 module crates/engine/gauge-compose/src/frames.rs
 module crates/engine/gauge-compose/src/lib.rs

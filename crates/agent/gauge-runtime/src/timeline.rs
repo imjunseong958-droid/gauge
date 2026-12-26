@@ -1,16 +1,9 @@
 //! Building the project snapshot view ([`TimelineView`]) carried on `WIRE_VERSION = 3`:
-//! 4D World + Layer-E OutputGraph summaries, sequences, media, and minimal clip projections.
+//! 4D World + Layer-E OutputGraph summaries, sequences, and media.
 
-use crate::{
-    TimelineView, ViewClip, ViewEffect, ViewKey, ViewParam, ViewSequence, ViewSource, ViewTake,
-    ViewTrack, ViewTrackKind, ViewTransition, ViewWarp, ViewWarpKnot,
-};
-use gauge_model::{
-    Catalog, Clip, Content, Media, Param, Params, Project, Rate, Sequence, Time, TimeWarp, Track,
-    TrackKind, Value, WarpInterp,
-};
-use serde_json::{json, Value as Json};
-use std::collections::BTreeMap;
+use crate::{TimelineView, ViewSequence, ViewSource, ViewTake, ViewWarp, ViewWarpKnot};
+use gauge_model::{Catalog, Media, Project, Sequence, TimeWarp, WarpInterp};
+use serde_json::Value as Json;
 
 /// The view as the JSON a snapshot carries, with keys in canonical sorted order so
 /// `StateSnapshot::timeline` serializes identically regardless of `serde_json/preserve_order`.
@@ -43,9 +36,6 @@ pub(crate) fn timeline_with_takes_for(
     view
 }
 
-/// The most points a signal's curve is sent as: a long clip is read every few frames.
-const SIGNAL_POINTS: usize = 512;
-
 /// The timeline view of `project`'s `sequence` (or its first sequence when `None`), without takes.
 pub fn timeline_view_for(project: &Project, sequence: Option<&str>) -> TimelineView {
     timeline_view_for_with_catalog(project, Catalog::bundled(), sequence)
@@ -54,7 +44,7 @@ pub fn timeline_view_for(project: &Project, sequence: Option<&str>) -> TimelineV
 /// [`timeline_view_for`] using an explicit project-scoped `catalog`.
 pub fn timeline_view_for_with_catalog(
     project: &Project,
-    catalog: &Catalog,
+    _catalog: &Catalog,
     sequence: Option<&str>,
 ) -> TimelineView {
     let mut view = TimelineView {
@@ -81,11 +71,6 @@ pub fn timeline_view_for_with_catalog(
     view.start = Some(sequence.start.seconds());
     view.duration = sequence.duration().seconds();
     view.world = sequence.world.as_ref().map(world_view);
-    view.tracks = sequence
-        .tracks
-        .iter()
-        .map(|track| track_view(project, catalog, sequence, track))
-        .collect();
     view
 }
 
@@ -241,202 +226,6 @@ fn sequence_view(sequence: &Sequence) -> ViewSequence {
     }
 }
 
-fn frames(rate: Rate, time: Time) -> i64 {
-    rate.frames_round(time)
-}
-
-fn track_view(
-    project: &Project,
-    catalog: &Catalog,
-    sequence: &Sequence,
-    track: &Track,
-) -> ViewTrack {
-    let rate = sequence.rate;
-    ViewTrack {
-        id: track.id.as_str().to_owned(),
-        kind: match track.kind {
-            TrackKind::Video => ViewTrackKind::Video,
-            TrackKind::Audio => ViewTrackKind::Audio,
-            TrackKind::Subtitle => ViewTrackKind::Subtitle,
-        },
-        enabled: track.enabled,
-        clips: track
-            .clips
-            .iter()
-            .map(|clip| clip_view(project, catalog, rate, clip))
-            .collect(),
-        transitions: track
-            .transitions
-            .iter()
-            .map(|transition| {
-                let cut = track
-                    .clip(transition.from.as_str())
-                    .map_or(Time::ZERO, Clip::end);
-                let (before, after) = transition.split_at_cut(rate);
-                ViewTransition {
-                    id: transition.id.as_str().to_owned(),
-                    from: transition.from.as_str().to_owned(),
-                    to: transition.to.as_str().to_owned(),
-                    fx: transition.fx.as_str().to_owned(),
-                    version: transition.version,
-                    align: transition.align.name().to_owned(),
-                    start: (cut - before).seconds(),
-                    end: (cut + after).seconds(),
-                    duration: transition.duration.seconds(),
-                }
-            })
-            .collect(),
-        name: track.name.clone(),
-    }
-}
-
-fn clip_view(project: &Project, catalog: &Catalog, rate: Rate, clip: &Clip) -> ViewClip {
-    let mut view = ViewClip {
-        id: clip.id.as_str().to_owned(),
-        timeline_start: clip.start.seconds(),
-        duration: clip.duration.seconds(),
-        start_frame: frames(rate, clip.start),
-        duration_frames: frames(rate, clip.duration),
-        enabled: clip.enabled,
-        name: clip.name.clone(),
-        link: clip.link.as_ref().map(|link| link.as_str().to_owned()),
-        parent: clip
-            .parent
-            .as_ref()
-            .map(|parent| parent.as_str().to_owned()),
-        follows: clip
-            .follows
-            .as_ref()
-            .map(|followed| followed.as_str().to_owned()),
-        ..ViewClip::default()
-    };
-    if let Some((source_in, source_out)) = clip.source_range() {
-        let speed = clip.speed();
-        view.source_in = Some(source_in.seconds());
-        view.source_out = Some(source_out.seconds());
-        view.speed = Some(speed.average(clip.duration));
-        view.speed_ratio = Some(speed.to_string());
-        view.reverse = speed.is_reverse();
-    }
-    let mut params = None;
-    match &clip.content {
-        Content::Media { media, .. } => {
-            view.kind = "media".into();
-            view.source_id = Some(media.as_str().to_owned());
-            view.source_rate = project
-                .media(media.as_str())
-                .map(|media| media.rate.to_string());
-        }
-        Content::Sequence { sequence, .. } => {
-            view.kind = "sequence".into();
-            view.sequence_id = Some(sequence.as_str().to_owned());
-            view.name = view.name.take().or_else(|| {
-                let nested = project
-                    .sequences
-                    .iter()
-                    .find(|nested| nested.id == *sequence);
-                let name = nested
-                    .map(|nested| nested.name.trim())
-                    .filter(|name| !name.is_empty());
-                Some(name.unwrap_or(sequence.as_str()).to_owned())
-            });
-        }
-        Content::Generator {
-            fx,
-            version,
-            params: generator,
-        } => {
-            view.kind = "generator".into();
-            view.fx = Some(fx.as_str().to_owned());
-            view.version = Some(*version);
-            view.name = view.name.take().or_else(|| match generator.get("text") {
-                Some(Param::Static(Value::Text(text))) => Some(text.clone()),
-                _ => Some(fx.to_string()),
-            });
-            if fx.as_str() == gauge_model::SIGNAL {
-                view.signal = signal(generator, rate, clip);
-            }
-            params = Some(generator);
-        }
-        Content::Caption { text } => {
-            view.kind = "caption".into();
-            view.text = Some(text.clone());
-            view.name = view.name.take().or_else(|| Some(text.clone()));
-        }
-    }
-    view.props = clip
-        .props
-        .iter()
-        .chain(params.into_iter().flatten())
-        .map(|(name, param)| (name.clone(), param_json(param, rate)))
-        .collect();
-    view.effects = clip
-        .effects
-        .iter()
-        .map(|effect| ViewEffect {
-            fx: effect.fx.as_str().to_owned(),
-            version: effect.version,
-            enabled: effect.enabled,
-            doc: catalog.fx(effect.fx.as_str()).map(|def| def.doc.clone()),
-            params: params_json(&effect.params, rate),
-        })
-        .collect();
-    view
-}
-
-/// A signal's number on frames along the clip, at most [`SIGNAL_POINTS`] and its last frame.
-fn signal(params: &Params, rate: Rate, clip: &Clip) -> Vec<f64> {
-    let length = frames(rate, clip.duration).max(1);
-    let step = (length as usize).div_ceil(SIGNAL_POINTS).max(1);
-    let read = |frame: i64| match params
-        .get(gauge_model::SIGNAL_VALUE)
-        .map(|value| value.value_at(rate.time_of(frame)))
-    {
-        Some(Value::Number(number)) if number.is_finite() => {
-            (number.clamp(0.0, 1.0) * 1e4).round() / 1e4
-        }
-        _ => 0.0,
-    };
-    let mut values: Vec<f64> = (0..length).step_by(step).map(read).collect();
-    if (length - 1) % step as i64 != 0 {
-        values.push(read(length - 1));
-    }
-    values
-}
-
-fn params_json(params: &Params, rate: Rate) -> BTreeMap<String, ViewParam> {
-    params
-        .iter()
-        .map(|(name, param)| (name.clone(), param_json(param, rate)))
-        .collect()
-}
-
-fn param_json(param: &Param, rate: Rate) -> ViewParam {
-    match param {
-        Param::Static(value) => ViewParam::Value(value_json(value)),
-        Param::Expr(_) => ViewParam::Value(value_json(&param.value_at(Time::ZERO))),
-        Param::Animated(keys) => ViewParam::Keyed(
-            keys.iter()
-                .map(|key| ViewKey {
-                    at: key.at.seconds(),
-                    frame: frames(rate, key.at),
-                    value: value_json(&key.value),
-                    interp: key.interp,
-                })
-                .collect(),
-        ),
-    }
-}
-
-fn value_json(value: &Value) -> Json {
-    match value {
-        Value::Number(n) => json!(n),
-        Value::Bool(b) => json!(b),
-        Value::Text(text) | Value::Enum(text) => json!(text),
-        Value::Color(color) => json!(color.to_string()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,7 +255,7 @@ sequence main rate=24 size=320x180 audio=48000
         assert_eq!(warp.knots.len(), 2);
         assert!(view.has_world_program());
         assert!(view.has_clips());
-        assert!(view.tracks.is_empty());
+        assert!(view.output_cut("main").is_some());
 
         let out = view
             .world

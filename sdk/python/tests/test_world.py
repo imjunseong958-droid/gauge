@@ -2171,63 +2171,6 @@ class WithGauge(WorldCase):
 
                     self.assertEqual(places(relit_dir), places(rig_dir))
 
-    def test_a_world_kept_in_an_anchor_clip_loads_as_it_did_and_is_saved_as_a_document_says_it_now(self):
-        """A world a Gauge of before saved kept what its clips could not say in the `.glb` of a
-        disabled `world_meta` clip, and named an environment shell `bg_shell...`. It loads as it
-        did; a save writes it in the sequence's `world` block, with the shell's role, and takes
-        the clip away; and it loads as the same world again."""
-        self.need_gauge()
-        anchor = Scene3D(
-            name="world",
-            asset_extras={
-                "gauge": {
-                    "schema": "gauge.world.v2",
-                    "duration_s": 1.3,
-                    "camera_base_keys": [{"t": 0.0, "x": 0.0, "y": 0.0, "z": -0.5, "pan": 5.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0}],
-                    "objects": {"hero": {"retime": [2.0, 0.1]}},
-                }
-            },
-        )
-        (self.tmp / "assets").mkdir()
-        (self.tmp / "assets/world_old.glb").write_bytes(anchor.to_glb_bytes())
-        (self.tmp / "assets/sky.glb").write_bytes(triangle(5).to_glb_bytes())
-        (self.tmp / "assets/hero.glb").write_bytes(triangle(2).to_glb_bytes())
-        (self.tmp / "project.gauge").write_text(
-            "gauge 1\n"
-            'project name="old"\n'
-            "sequence main rate=24 size=320x180 audio=48000\n"
-            "  track CAM video\n"
-            "    clip cam gen=camera@1 at=0f dur=31f\n"
-            "      set x=0 y=0 z=0 pan=10 tilt=0 roll=0 fov=40\n"
-            "  track V1 video\n"
-            "    clip bg_shell_sky gen=mesh@1 at=0f dur=31f\n"
-            '      set file="assets/sky.glb" height=3 z=3 three_d=true unlit=true\n'
-            "  track V2 video\n"
-            "    clip hero gen=mesh@1 at=0f dur=31f\n"
-            '      set file="assets/hero.glb" height=0.5 z=0.5 three_d=true unlit=true\n'
-            "  track META video\n"
-            "    clip world_meta gen=mesh@1 at=0f dur=31f enabled=false\n"
-            '      set file="assets/world_old.glb"\n',
-            encoding="utf-8",
-        )
-        old = World.load(self.tmp)
-        self.assertEqual(old.duration_s, 1.3)
-        self.assertEqual((old.obj("hero").time_scale, old.obj("hero").time_offset), (2.0, 0.1))
-        self.assertTrue(old.camera.delta_applied)
-        self.assertEqual(old.camera._base_keys[0].pan, 5.0)
-        self.assertEqual((old.obj("bg_shell_sky").role, old.obj("hero").role), ("shell", "foreground"))
-        sheet = json.loads(self.gauge("world", "sheet", str(self.tmp)))
-
-        old.save()
-        doc = (self.tmp / "project.gauge").read_text(encoding="utf-8")
-        self.assertNotIn("world_meta", doc)
-        self.assertIn("\n  world frame=legacy_y_down seconds=1.3\n", doc)
-        self.assertIn("\n    object hero retime=2,0.1\n", doc)
-        self.assertIn("role=shell", clip_line(doc, "bg_shell_sky"))
-        self.assertNotIn("role=", clip_line(doc, "hero"))
-        assert_worlds_equal(old, World.load(self.tmp))
-        self.assertEqual(json.loads(self.gauge("world", "sheet", str(self.tmp))), sheet)
-
     def test_an_environment_shell_is_a_mesh_whose_role_says_so(self):
         """A mesh's role is the world's word for what it is, kept by its clip whatever its id:
         a shell or a plate is written `role=`, comes back after a load, and an edit to it
@@ -2256,41 +2199,6 @@ class WithGauge(WorldCase):
         with self.assertRaisesRegex(ValueError, "role"):
             WorldObject(id="x", kind="python_3d", role="backdrop")
 
-    def test_a_project_reads_back_with_the_same_roles_written_whole_or_as_an_edit(self):
-        """A `Project`'s clips have one role whichever way it is written: as a whole document
-        (`to_gauge`) or as an edit of one already there (`to_edit_script`). A mesh given no role
-        and named `bg_shell...` is a shell either way, as before roles."""
-        self.need_gauge()
-
-        def build(folder: Path) -> gpy.Project:
-            proj = gpy.Project("roles", dir=folder, size=(320, 180))
-            seq = proj.sequence("main")
-            seq.mesh("bg_shell_room", kind="box", height=4.0, z=2.0, track="V1")
-            seq.mesh("prop", kind="box", height=0.5, z=1.0, track="V2")
-            seq.mesh("far", kind="box", height=1.0, z=3.0, track="V3", role="plate")
-            seq.mesh("bg_shell_actor", kind="box", height=0.5, z=0.5, track="V4", role="foreground")
-            return proj
-
-        def roles(doc: Path) -> dict[str, str]:
-            view = gpy.read_project(doc)
-            return {
-                clip["id"]: clip.get("role", "foreground")
-                for seq in view["sequences"]
-                for track in seq["tracks"]
-                for clip in track["clips"]
-            }
-
-        whole = self.tmp / "whole"
-        build(whole).save()
-        edited = self.tmp / "edited"
-        edited.mkdir()
-        (edited / "project.gauge").write_text('gauge 1\nproject name="roles"\n', encoding="utf-8")
-        script = build(edited).to_edit_script(edited / "project.gauge")
-        self.gauge("edit", str(edited / "project.gauge"), "--script", "-", input_text=script)
-        want = {"bg_shell_room": "shell", "prop": "foreground", "far": "plate", "bg_shell_actor": "foreground"}
-        self.assertEqual(roles(whole / "project.gauge"), want)
-        self.assertEqual(roles(edited / "project.gauge"), want)
-
     def test_the_engine_reads_a_title_of_any_characters(self):
         """The document of such titles is one the engine takes, which ends a line at a newline
         alone, a carriage return among them: the SDK writes that as `\\r`, an escape the engine
@@ -2301,53 +2209,6 @@ class WithGauge(WorldCase):
         self.assertTrue(json.loads(self.gauge("check", str(self.tmp)))["ok"])
         sheet = json.loads(self.gauge("world", "sheet", str(self.tmp)))
         self.assertEqual([o["id"] for o in sheet["objects"]], list(said))
-
-    def test_a_document_in_the_engines_writing_syncs_as_the_same_one_in_plain_frames(self):
-        """A document is read as the engine reads it. One that writes its times as the engine
-        may (a rate as a fraction, a timecode from the sequence's origin, flicks) moves a
-        world's camera as the same document in plain frames does."""
-        self.need_gauge()
-        head = 'gauge 1\nproject name="p"\n\n'
-        plain = head + (
-            "sequence main rate=29.97 size=320x180\n"
-            "  track CAM video\n"
-            "    clip cam gen=camera@1 at=30f dur=60f\n"
-            "      set x={0f:0 30f:1:ease} y=0 z=-3 pan=0 tilt=0 roll=0 fov={0f:40 45f:30}\n"
-        )
-        engine = head + (
-            "sequence main rate=30000/1001 size=320x180 start=01:00:00:00\n"
-            "  track CAM video\n"
-            "    clip cam gen=camera@1 at=01:00:01:00 dur=1412611200fl\n"
-            "      set x={0f:0 706305600fl:1:ease} y=0 z=-3 pan=0 tilt=0 roll=0 fov={0f:40 45f:30}\n"
-        )
-        moves = []
-        for name, text in (("plain", plain), ("engine", engine)):
-            root = self.tmp / name
-            root.mkdir()
-            (root / "project.gauge").write_text(text, encoding="utf-8")
-            w = World(frame="legacy_y_down", size=(320, 180), fps=29.97, duration_s=4.0, out_dir=root)
-            w.sync_from_project(root)
-            moves.append([k.to_dict() for k in w.camera.keys])
-        self.assertEqual([k["x"] for k in moves[0]], [0.0, 1.0, 1.0])
-        # To a ten-thousandth: 29.97 and 30000/1001 put a frame a millionth of a second apart.
-        self.assertEqual(len(moves[1]), len(moves[0]))
-        for mine, theirs in zip(moves[1], moves[0]):
-            for name, value in theirs.items():
-                self.assertAlmostEqual(mine[name], value, places=4, msg=name)
-
-    def test_a_document_the_engine_does_not_take_still_syncs_and_says_what_the_engine_said(self):
-        """A document the engine refuses can still be read from, as it could before the engine
-        read documents, and the engine's own words for the line are passed on."""
-        self.need_gauge()
-        (self.tmp / "project.gauge").write_text(
-            'gauge 1\nproject name="p"\n\nsequence main rate=24 size=320x180\n  track CAM video\n'
-            "    clip cam gen=camera@1 at=0f dur=24f\n      set x={0f:0 12f:2} color=#FFF\n",
-            encoding="utf-8",
-        )
-        w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
-        with self.assertWarnsRegex(UserWarning, "line 7"):
-            w.sync_from_project(self.tmp)
-        self.assertEqual([(k.t, k.x) for k in w.camera.keys], [(0.0, 0.0), (0.5, 2.0)])
 
     def test_an_edit_script_is_run_by_the_engine_and_sets_only_what_it_sets(self):
         """An edit script is the engine's to read: what its `world set` block says is applied on
@@ -2376,71 +2237,6 @@ class WithGauge(WorldCase):
         with self.assertRaisesRegex(gpy.GaugeError, "nobody"):
             w.sync_from_project(script)
         self.assertEqual([round(k.x, 4) for k in w.camera.keys], [0.0, 3.0])
-
-    def test_a_key_between_two_of_another_number_is_what_the_engines_curve_comes_to(self):
-        """A legacy document whose camera is keyed on x at frames 0 and 24 (eased in) and on y at
-        0, 12 and 24 syncs with a key at frame 12 whose x is a quarter of the way."""
-        self.need_gauge()
-        w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp / "w")
-        w.camera = WorldCamera([CameraKey(t=0.0, x=0.0, y=0.0, z=-2.0)], aspect=w.aspect)
-        legacy_doc = self.tmp / "legacy.gauge"
-        legacy_doc.write_text(
-            'gauge 1\nproject name="p"\n\nsequence main rate=24 size=320x180\n  track CAM video\n'
-            "    clip cam gen=camera@1 at=0f dur=25f\n"
-            "      set x={0f:0:ease-in 24f:4} y={0f:0 12f:0.5 24f:0} z=-2\n",
-            encoding="utf-8",
-        )
-        w.sync_from_project(legacy_doc)
-        self.assertEqual([(k.t, k.x, k.y) for k in w.camera.keys], [(0.0, 0.0, 0.0), (0.5, 1.0, 0.5), (1.0, 4.0, 0.0)])
-
-    def test_a_world_at_another_rate_than_its_document_has_the_engines_curve_between_keys(self):
-        """A world that counts 30 frames to the second reads a document written at 24: the
-        camera's key half a second in is on the world's frame 15, and its x there is what the
-        document's eased curve comes to, a quarter of the way, as it is for a world at 24."""
-        self.need_gauge()
-        (self.tmp / "project.gauge").write_text(
-            'gauge 1\nproject name="p"\n\nsequence main rate=24 size=320x180\n  track CAM video\n'
-            "    clip cam gen=camera@1 at=0f dur=48f\n"
-            "      set x={0f:0:ease-in 24f:4} y={0f:0 12f:0.5 24f:0} z=-3\n",
-            encoding="utf-8",
-        )
-        for fps in (24.0, 30.0):
-            w = World(frame="legacy_y_down", size=(320, 180), fps=fps, duration_s=2.0, out_dir=self.tmp / f"w{fps}")
-            w.sync_from_project(self.tmp)
-            self.assertEqual(
-                [(k.t, k.x, k.y) for k in w.camera.keys], [(0.0, 0.0, 0.0), (0.5, 1.0, 0.5), (1.0, 4.0, 0.0)], fps
-            )
-
-    def test_a_world_saves_each_key_with_the_easing_its_document_gave_it(self):
-        """A legacy eased camera and title load their evaluated curve keys, save cleanly to
-        Layer-P without forcing geodesic interpolation on a non-geodesic camera, and round-trip
-        byte-for-byte on subsequent load -> save."""
-        self.need_gauge()
-        src = self.tmp / "src"
-        src.mkdir()
-        (src / "project.gauge").write_text(
-            'gauge 1\nproject name="p"\n\nsequence main rate=24 size=320x180\n  track CAM video\n'
-            "    clip cam gen=camera@1 at=0f dur=48f\n"
-            "      set x={0f:0:ease-in 24f:4:hold 47f:0} y=0 z=-3 pan=0 tilt=0 roll=0 fov=40\n"
-            "  track T video\n    clip t1 gen=title@1 at=0f dur=48f\n"
-            '      set text="hi" three_d=true x={0f:0:ease 24f:0.2:hold 48f:0} y={0f:0:ease-in 48f:1} z=0\n',
-            encoding="utf-8",
-        )
-        out = self.tmp / "out"
-        loaded_src = World.load(src)
-        loaded_src.save(out)
-        saved = (out / "project.gauge").read_text(encoding="utf-8")
-        cam_knots = pose_spline_knots(saved, "cam")
-        self.assertEqual(len(cam_knots), 3)
-        self.assertAlmostEqual(cam_knots[1][1]["pos"][0], 4.0 * (320.0 / 180.0), places=4)
-        self.assertFalse(loaded_src.camera.geodesic)
-        self.assertNotIn("gpy_cam_pose domain=cam port=se3_pose t=0 interp=se3_lie_spline", saved)
-        # Held, the title's x is still 0.2 (world 0.2 * aspect) on frame 47; y is (47/48)^2.
-        t1_knots = pose_spline_knots(saved, "t1")
-        self.assertAlmostEqual(t1_knots[2][1]["pos"][0], 0.2 * (320.0 / 180.0), places=4)
-        self.assertAlmostEqual(t1_knots[2][1]["pos"][1], (47.0 / 48.0) ** 2, places=4)
-        World.load(out).save(out)
-        self.assertEqual((out / "project.gauge").read_text(encoding="utf-8"), saved)
 
     def test_an_edit_script_unsays_what_it_resets_and_is_run_in_the_worlds_own_sequence(self):
         """Removing optional fields (`handles=`, `parent=`) via a `world set` edit script clears
@@ -2525,55 +2321,6 @@ class WithGauge(WorldCase):
                     self.assertEqual(sheet["camera"]["t0"]["eye"], [round(v, 3) for v in point])
                     self.assertEqual(sheet["camera"], _normal_zeros(w.matrix_sheet()["camera"]))
                     self.assertEqual(sheet["camera"], _normal_zeros(World.load(folder).matrix_sheet()["camera"]))
-
-    def test_an_edit_script_leaves_each_live_clip_where_the_project_asks_whatever_the_clock(self):
-        """A project's edit script over a live document moves and trims a clip to the frames
-        the project's own document gives it, counted as the engine counts them: at a rate
-        near an NTSC one past the first minute, on a sequence that starts at an hour, for a
-        second that ends on half a frame and for a drop-frame timecode. A clip already there
-        is not moved."""
-        self.need_gauge()
-
-        def placed(text):
-            said = json.loads(self.gauge("check", "-", "--view", input_text=text).split("\n", 1)[0])
-            return {
-                clip["id"]: (track["id"], clip["startFrame"], clip["durationFrames"])
-                for seq in said["view"]["sequences"]
-                for track in seq["tracks"]
-                for clip in track["clips"]
-            }
-
-        def project(rate, times):
-            made = gpy.Project("p", rate=rate, size=(320, 180))
-            seq = made.sequence("main")
-            seq.track("V1")
-            for n, (at, dur) in enumerate(times):
-                seq.title(text=f"c{n}", track="V1", at=at, dur=dur, id=f"c{n}")
-            return made
-
-        cases = [
-            (23.98, [(0, 24), (1500, 30), (4000, 48)], [(0, 24), (1502, 31), (4000, 48)]),
-            (29.97, [(0, 30), ("00:02:00;04", "1s")], [(0, 30), ("00:03:00;06", "2s")]),
-            (25, [(0.1, 10.5), (20.0, 0.5)], [(0.1, 10.5), (20.0, 0.5)]),
-            (30, [(0.15, 0.75), (2.0, 0.35)], [(0.15, 0.35), (2.0, 0.75)]),
-        ]
-        for rate, before, after in cases:
-            live = project(rate, before).to_gauge()
-            asked = project(rate, after)
-            folder = self.tmp / f"at{rate}"
-            folder.mkdir()
-            for spelled in ("the package's", "the engine's"):
-                with self.subTest(rate=rate, document=spelled):
-                    doc = folder / "project.gauge"
-                    doc.write_text(live, encoding="utf-8")
-                    if spelled == "the engine's":
-                        # Written back by the engine, in timecodes; one starting at an hour too.
-                        self.gauge("edit", str(doc), "--script", "-", input_text='set c0 text="c0"\n')
-                    script = asked.to_edit_script(existing_doc=doc)
-                    if before == after:
-                        self.assertNotRegex(script, r"(?m)^(move|trim) ")
-                    self.gauge("edit", str(doc), "--script", "-", input_text=script)
-                    self.assertEqual(placed(doc.read_text(encoding="utf-8")), placed(asked.to_gauge()))
 
     def test_saving_into_a_document_that_holds_more_edits_it_in_place(self):
         """A `project.gauge` with other content is never rewritten whole: the world is added or
@@ -2782,25 +2529,17 @@ class CodedFailures(WorldCase):
 
 class ReadProject(WorldCase):
     def test_a_script_reads_back_the_clips_it_wrote_as_the_engine_counts_them(self):
-        """A script computes on the project it is run in: what a `Project` writes,
-        `read_project` gives back as data, in the engine's whole frames."""
+        """A script computes on the project it is run in: what a `World` writes,
+        `read_project` gives back as structured sequence and world data."""
         self.need_gauge()
-        rnd = random.Random(7)
-        project = gpy.Project("read", dir=self.tmp)
-        seq = project.sequence("main", rate=24, size=(320, 180))
-        wrote = {}
-        at = 0
-        for index in range(12):
-            dur = rnd.randrange(1, 90)
-            wrote[f"t{index}"] = (at, dur)
-            seq.title(f"line {index}", f"t{index}", track="V1", at=f"{at}f", dur=f"{dur}f")
-            at += dur
-        project.save()
+        w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
+        w.add_scene3d("hero", triangle(), pos=(0.0, 0.0, 2.0), height=0.5)
+        w.save()
         for source in (self.tmp, self.tmp / "project.gauge"):
             (main,) = gpy.read_project(source)["sequences"]
             self.assertEqual((main["width"], main["height"], main["fps"]), (320, 180, 24.0))
-            read = {clip["id"]: (clip["startFrame"], clip["durationFrames"]) for track in main["tracks"] for clip in track["clips"]}
-            self.assertEqual(read, wrote)
+            self.assertNotIn("tracks", main)
+            self.assertIsNotNone(main.get("world"))
         (self.tmp / "project.gauge").write_text("gauge 1\nnot a document\n", encoding="utf-8")
         with self.assertRaises(gpy.DocumentError):
             gpy.read_project(self.tmp)
@@ -3044,17 +2783,6 @@ class KernelAuthoringTests(unittest.TestCase):
         doc = proj.to_gauge()
         self.assertIn("fx kernel.fx@1 code=", doc)
         self.assertIn("transition tr_1 from=c1 to=c2 fx=kernel.transition@1", doc)
-
-        # Updating a kernel.fx from dsl -> stdlib emits reset=... containing code and op.
-        proj2 = Project("ktest")
-        seq2 = proj2.sequence("s1", rate=24, size=(128, 72))
-        u1 = seq2.solid("c1", track="V1", at="0f", dur="24f", color="#cc4422")
-        u2 = seq2.solid("c2", track="V1", at="24f", dur="24f", color="#2266cc")
-        u1.fx(Kernel.stdlib("grade.filmic", p0=0.8))
-        seq2.transition(u1, u2, id="tr_1", fx=Transition.dissolve(), dur="12f")
-        script = proj2.to_edit_script(existing_doc=doc)
-        self.assertIn("fx c1 set 1 reset=op,code,", script)
-        self.assertIn("transition set tr_1 dur=12f align=center reset=code,", script)
 
     def test_compile_check_verifies_python_generated_kernels_against_real_rust_compiler(self):
         from gpy import DocumentError, Kernel, Transition, compile_check
@@ -3393,25 +3121,32 @@ class OneTransaction(WorldCase):
         _, gauged_bin = self.started()
         self.as_agent("ask")
         proj = gpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
-        seq = proj.sequence("s1", rate=24, size=(160, 90))
-        seq.mesh("crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0)
-        first = proj.submit(gauged=gauged_bin)["proposal"]
-        seq.mesh("lamp", kind="sphere", track="V3", at=0.0, dur="24f", z=3.0)
-        extended = proj.submit(mode="extend", proposal=first, gauged=gauged_bin)["proposal"]
+        first = proj.submit(
+            [{"op": "output-op-set", "channel": "optical", "id": "grade_a", "kind": "grade.cdl"}],
+            compile_project=False,
+            gauged=gauged_bin,
+        )["proposal"]
+        extended = proj.submit(
+            [{"op": "output-op-set", "channel": "optical", "id": "grade_b", "kind": "grade.filmic"}],
+            mode="extend",
+            proposal=first,
+            compile_project=False,
+            gauged=gauged_bin,
+        )["proposal"]
         staged = self.staged_document(proj, extended, gauged_bin)
-        # Each clip and track once: what the proposal held is not added again.
-        self.assertEqual(staged.count("clip crate "), 1, staged)
-        self.assertEqual(staged.count("clip lamp "), 1, staged)
-        self.assertEqual(staged.count("track V2 "), 1, staged)
+        self.assertEqual(staged.count("grade_a"), 1, staged)
+        self.assertEqual(staged.count("grade_b"), 1, staged)
         # `revise` replaces the proposal with what is sent, written on the project.
-        again = gpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
-        again.sequence("s1", rate=24, size=(160, 90)).mesh(
-            "crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0
-        )
-        revised = again.submit(mode="revise", proposal=extended, gauged=gauged_bin)["proposal"]
-        staged = self.staged_document(again, revised, gauged_bin)
-        self.assertEqual(staged.count("clip crate "), 1, staged)
-        self.assertNotIn("clip lamp ", staged)
+        revised = proj.submit(
+            [{"op": "output-op-set", "channel": "optical", "id": "grade_a", "kind": "grade.cdl"}],
+            mode="revise",
+            proposal=extended,
+            compile_project=False,
+            gauged=gauged_bin,
+        )["proposal"]
+        staged = self.staged_document(proj, revised, gauged_bin)
+        self.assertEqual(staged.count("grade_a"), 1, staged)
+        self.assertNotIn("grade_b", staged)
 
     def test_a_decision_sends_no_operations_of_the_project(self):
         _, gauged_bin = self.started()
@@ -3447,9 +3182,15 @@ class DocumentsReadByWorkerOrAlone(unittest.TestCase):
 
         taken = (
             'gauge 1\nproject name="t"\nsequence s rate=30000/1001 size=64x36 audio=48000\n'
-            "  track V1 video\n    clip c1 gen=solid@1 at=00:00:01;00 dur=2.5s\n"
+            "  world frame=metric_y_up seconds=2\n"
+            "    physics gravity=0,-9.81,0 substeps=4\n"
+            "      sensor cam kind=camera pos=0,0,0 q=1,0,0,0 size=64,36 fov=50\n"
         )
-        refused = taken + "    clip c1 gen=solid@1 at=10s dur=1s\n"
+        refused = (
+            taken
+            + "    output\n      cut c0 observer=cam out=0 dur=705600000 world=0\n"
+            + "      cut c1 observer=cam out=0 dur=705600000 world=0\n"
+        )
         unwritten = "not a document\n"
 
         def read(text: str):
@@ -3468,10 +3209,7 @@ class DocumentsReadByWorkerOrAlone(unittest.TestCase):
             subprocess, "run", side_effect=AssertionError("a gauge was started")
         ):
             by_worker = [read(text) for text in (taken, refused, unwritten)]
-            clock = [("rate", "30000/1001"), ("size", "64x36"), ("audio", "48000")]
-            frames = project._frames_on_clock(clock, [("00:00:01;00", "2.5s")])
         self.assertEqual(by_worker, alone)
-        self.assertEqual(frames, [(30, 75)])
         project._read_document_lenient.cache_clear()
 
 

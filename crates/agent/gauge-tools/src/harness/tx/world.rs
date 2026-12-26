@@ -610,6 +610,7 @@ pub(super) fn try_set_camera(
             cam.toric = Some(toric);
         }
     }
+    let _ = (camera.focus, camera.aperture, camera.geodesic, camera.cubic);
     Some(Ok(vec![Op::SetWorld {
         sequence: seq.id.clone(),
         world: Some(world),
@@ -673,6 +674,12 @@ pub(super) fn try_set_soft_surface(
         if let Some(v) = surface.mass {
             *area_density = Some(v);
         }
+        let _ = (
+            &surface.pin,
+            surface.wind_x,
+            surface.wind_z,
+            surface.friction,
+        );
         return Some(Ok(vec![Op::SetWorld {
             sequence: seq.id.clone(),
             world: Some(world),
@@ -769,6 +776,7 @@ pub(super) fn try_upsert_light(
             decl.sh_coeffs = Some(arr);
         }
     }
+    let _ = (&light.at, &light.dur);
     Some(Ok(vec![Op::SetWorld {
         sequence: seq.id.clone(),
         world: Some(world),
@@ -937,6 +945,7 @@ pub(super) fn try_bind_field(
         ov.asset_path = Some(bind.path.clone());
         updated = true;
     }
+    let _ = &bind.param;
     updated.then(|| {
         Ok(vec![Op::SetWorld {
             sequence: seq.id.clone(),

@@ -10494,17 +10494,34 @@ fn scene_router(dir: &Path) -> GaugeMcpRouter {
     router_on(dir, Some(&gauged))
 }
 
+fn world_scene_document() -> &'static str {
+    "gauge 1\nproject name=\"world-scene\"\n\
+     sequence s1 rate=24 size=160x90 audio=48000\n\
+     \x20 world frame=metric_y_up seconds=1\n\
+     \x20   physics gravity=0,-9.81,0 substeps=4\n\
+     \x20     sensor cam kind=camera pos=0,0,0 q=1,0,0,0 size=160,90 fov=50\n\
+     \x20     visual_mesh crate pos=0,0,2 q=1,0,0,0 scale=1,1,1\n\
+     \x20   output\n\
+     \x20     cut c0 observer=cam out=0 dur=705600000 world=0\n"
+}
+
+fn world_scene_router(dir: &Path) -> GaugeMcpRouter {
+    std::fs::write(dir.join("project.gauge"), world_scene_document()).unwrap();
+    let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");
+    router_on(dir, Some(&gauged))
+}
+
 /// The folder as a person sees it: not gauged's own files, its content store, or the cache.
 const KEPT_APART: &[&str] = &[".gauge-runtime", ".gauge/cas", ".gauge/cache"];
 
-/// `tx`: a timeline cut, a 3D pose, a light, a kernel, the cast, and an attached file, as one
+/// `tx`: an output cut, a 3D pose, a light, a kernel, the cast, and an attached file, as one
 /// proposal, accepted as one journal record that writes the files too; undo takes all of it
 /// back, the files included, and redo puts it all again.
 #[test]
 fn a_transaction_is_one_proposal_one_record_and_one_undo() {
     use gauge_mcp::permissions::{Mode, Permissions};
     let dir = TempDir::new().unwrap();
-    let router = scene_router(dir.path());
+    let router = world_scene_router(dir.path());
     let state = ok(&router, "observe", json!({"op": "state"}));
     let revision = state["revision"].as_u64().unwrap();
     let before = folder_files(dir.path(), KEPT_APART);
@@ -10516,26 +10533,25 @@ fn a_transaction_is_one_proposal_one_record_and_one_undo() {
             "baseRevision": revision,
             "attachments": [{"path": "assets/note.txt", "base64": note}],
             "ops": [
-                {"op": "split", "clip": "back", "at": 6, "tail": "back2"},
+                {"op": "output-cut-set", "id": "c1", "observerId": "cam", "layer": 1, "outStart": 0.5, "duration": 0.5},
                 {"op": "set-pose", "clip": "crate", "position": [0.1, 0.3, 2.5],
                  "keys": [{"at": "0f", "rotation": [0, 0, 0]}, {"at": "11f", "rotation": [0, 90, 0]}]},
-                {"op": "add-track", "kind": "video", "id": "L1"},
-                {"op": "upsert-light", "clip": "sun", "track": "L1", "at": "0f", "dur": "12f",
+                {"op": "upsert-light", "clip": "sun",
                  "kind": "directional", "intensity": 1.5, "position": [0, -2, 1]},
-                {"op": "upsert-kernel", "clip": "back2", "params": {"stdlib": "grade.cdl"}},
+                {"op": "upsert-kernel", "clip": "c0", "params": {"stdlib": "grade.cdl"}},
                 {"op": "set-cast", "lines": ["cast Ada \"an old keeper\""]},
             ],
         }),
     );
     assert_eq!(staged["status"], "awaiting_review", "{staged}");
     let proposal = staged["proposal"].as_str().unwrap().to_owned();
-    for clip in ["back", "back2", "crate", "sun"] {
+    for target in ["c1", "crate", "sun", "c0_k0"] {
         assert!(
             staged["targets"]["clips"]
                 .as_array()
                 .unwrap()
-                .contains(&json!(clip)),
-            "{clip}: {staged}"
+                .contains(&json!(target)),
+            "{target}: {staged}"
         );
     }
     assert_eq!(
@@ -10554,16 +10570,11 @@ fn a_transaction_is_one_proposal_one_record_and_one_undo() {
     let seen = ok(
         &router,
         "observe",
-        json!({"op": "state", "proposal": proposal, "at": ["0f", "8f"], "clips": ["sun"]}),
+        json!({"op": "state", "proposal": proposal, "include": ["document"]}),
     );
-    assert_eq!(seen["frames"][1]["clips"][0], "sun", "{seen}");
-    assert!(
-        seen["clips"]["sun"]
-            .as_str()
-            .unwrap()
-            .contains("gen=light@1"),
-        "{seen}"
-    );
+    let doc = seen["document"].as_str().unwrap();
+    assert!(doc.contains("light sun "), "{doc}");
+    assert!(doc.contains("grade.cdl"), "{doc}");
 
     // What only the person may do waits for their leave.
     let refused = error(
@@ -10610,7 +10621,7 @@ fn a_transaction_is_one_proposal_one_record_and_one_undo() {
     let stale = error(
         &router,
         "tx",
-        json!({"baseRevision": revision, "ops": [{"op": "delete", "clips": ["card"]}]}),
+        json!({"baseRevision": revision, "ops": [{"op": "set-sequence", "name": "Stale"}]}),
     );
     assert_eq!(stale["code"], "REVISION_CONFLICT", "{stale}");
 
@@ -10636,7 +10647,7 @@ fn a_transaction_is_one_proposal_one_record_and_one_undo() {
 #[test]
 fn a_transaction_with_one_refused_op_changes_nothing() {
     let dir = TempDir::new().unwrap();
-    let router = scene_router(dir.path());
+    let router = world_scene_router(dir.path());
     let revision = ok(&router, "observe", json!({"op": "state"}))["revision"]
         .as_u64()
         .unwrap();
@@ -10648,7 +10659,7 @@ fn a_transaction_with_one_refused_op_changes_nothing() {
             "baseRevision": revision,
             "attachments": [{"path": "assets/x.txt", "base64": "eA=="}],
             "ops": [
-                {"op": "split", "clip": "back", "at": 6},
+                {"op": "set-sequence", "name": "Renamed"},
                 {"op": "set-cast", "lines": ["cast Bo \"a boy\""]},
                 {"op": "set-pose", "clip": "nobody", "scale": 2},
             ],
@@ -10960,13 +10971,13 @@ fn revision_of(router: &GaugeMcpRouter) -> u64 {
 fn an_agent_decides_only_its_own_proposals_and_its_own_last_step() {
     use gauge_mcp::permissions::Mode;
     let dir = TempDir::new().unwrap();
-    let ours = scene_router(dir.path());
+    let ours = world_scene_router(dir.path());
     let theirs = agent_router(dir.path(), "Cursor");
     let revision = revision_of(&ours);
     let foreign = ok(
         &theirs,
         "tx",
-        json!({"baseRevision": revision, "ops": [{"op": "delete", "clips": ["card"]}]}),
+        json!({"baseRevision": revision, "ops": [{"op": "output-op-set", "channel": "optical", "id": "op_card", "kind": "grade.cdl"}]}),
     );
     let foreign = foreign["proposal"].as_str().unwrap().to_owned();
 
@@ -10983,7 +10994,7 @@ fn an_agent_decides_only_its_own_proposals_and_its_own_last_step() {
         &ours,
         "tx",
         json!({"baseRevision": revision, "mode": "revise", "proposal": foreign,
-               "ops": [{"op": "delete", "clips": ["back"]}]}),
+               "ops": [{"op": "output-op-set", "channel": "optical", "id": "op_back", "kind": "grade.cdl"}]}),
     );
     assert_eq!(revised["code"], "PERMISSIONS", "{revised}");
     // Nor where the person lets an agent's edits be accepted.
@@ -11002,14 +11013,14 @@ fn an_agent_decides_only_its_own_proposals_and_its_own_last_step() {
     let own = ok(
         &ours,
         "tx",
-        json!({"baseRevision": revision, "mode": "stage", "ops": [{"op": "delete", "clips": ["back"]}]}),
+        json!({"baseRevision": revision, "mode": "stage", "ops": [{"op": "output-op-set", "channel": "optical", "id": "op_back", "kind": "grade.cdl"}]}),
     );
     let own = own["proposal"].as_str().unwrap().to_owned();
     leave(&theirs, Mode::AcceptEdits);
     let applied = ok(
         &theirs,
         "tx",
-        json!({"baseRevision": revision, "mode": "apply", "ops": [{"op": "delete", "clips": ["crate"]}]}),
+        json!({"baseRevision": revision, "mode": "apply", "ops": [{"op": "add-sequence", "id": "s2", "name": "Other", "width": 160, "height": 90, "rate": 24}]}),
     );
     assert_eq!(applied["status"], "accepted", "{applied}");
     let revision = applied["revision"].as_u64().unwrap();
@@ -11043,7 +11054,12 @@ fn an_agent_decides_only_its_own_proposals_and_its_own_last_step() {
     // Nor the person's own edit.
     let person = theirs
         .runtime()
-        .apply_script_request("ui", "person-edit", "delete card", revision)
+        .apply_script_request(
+            "ui",
+            "person-edit",
+            "sequence set s2 name=\"Person\"",
+            revision,
+        )
         .unwrap();
     let refused = error(
         &theirs,
@@ -11056,7 +11072,7 @@ fn an_agent_decides_only_its_own_proposals_and_its_own_last_step() {
     let applied = ok(
         &ours,
         "tx",
-        json!({"baseRevision": person.revision, "mode": "apply", "ops": [{"op": "delete", "clips": ["floor"]}]}),
+        json!({"baseRevision": person.revision, "mode": "apply", "ops": [{"op": "output-op-set", "channel": "optical", "id": "op_floor", "kind": "grade.cdl"}]}),
     );
     assert_eq!(applied["status"], "accepted", "{applied}");
     let undone = ok(
@@ -11090,12 +11106,12 @@ fn an_agent_decides_only_its_own_proposals_and_its_own_last_step() {
 fn apply_accepts_where_the_person_lets_it_and_else_waits_staged() {
     use gauge_mcp::permissions::Mode;
     let dir = TempDir::new().unwrap();
-    let router = scene_router(dir.path());
+    let router = world_scene_router(dir.path());
     let revision = revision_of(&router);
     let waits = ok(
         &router,
         "tx",
-        json!({"base_revision": revision, "mode": "apply", "ops": [{"op": "delete", "clips": ["card"]}]}),
+        json!({"base_revision": revision, "mode": "apply", "ops": [{"op": "output-op-set", "channel": "optical", "id": "op_card", "kind": "grade.cdl"}]}),
     );
     assert_eq!(waits["status"], "awaiting_review", "{waits}");
     assert!(waits["detail"]["notAccepted"].as_str().is_some(), "{waits}");
@@ -11104,7 +11120,7 @@ fn apply_accepts_where_the_person_lets_it_and_else_waits_staged() {
     let applied = ok(
         &router,
         "tx",
-        json!({"baseRevision": revision, "mode": "apply", "ops": [{"op": "delete", "clips": ["back"]}]}),
+        json!({"baseRevision": revision, "mode": "apply", "ops": [{"op": "output-op-set", "channel": "optical", "id": "op_back", "kind": "grade.cdl"}]}),
     );
     assert_eq!(applied["status"], "accepted", "{applied}");
     assert_eq!(applied["revision"], revision + 1, "{applied}");
@@ -11112,14 +11128,14 @@ fn apply_accepts_where_the_person_lets_it_and_else_waits_staged() {
         &router,
         "tx",
         json!({"baseRevision": revision + 1, "mode": "apply", "proposal": waits["proposal"],
-               "ops": [{"op": "delete", "clips": ["crate"]}]}),
+               "ops": [{"op": "output-op-set", "channel": "optical", "id": "op_crate", "kind": "grade.cdl"}]}),
     );
     assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{refused}");
     // Naming no mode is `apply`: a person who lets edits through accepts none by hand.
     let unnamed = ok(
         &router,
         "tx",
-        json!({"baseRevision": revision + 1, "ops": [{"op": "delete", "clips": ["crate"]}]}),
+        json!({"baseRevision": revision + 1, "ops": [{"op": "output-op-set", "channel": "optical", "id": "op_crate", "kind": "grade.cdl"}]}),
     );
     assert_eq!(unnamed["status"], "accepted", "{unnamed}");
     assert_eq!(unnamed["revision"], revision + 2, "{unnamed}");
@@ -11127,7 +11143,7 @@ fn apply_accepts_where_the_person_lets_it_and_else_waits_staged() {
     let kept = ok(
         &router,
         "tx",
-        json!({"baseRevision": revision + 2, "mode": "stage", "ops": [{"op": "delete", "clips": ["floor"]}]}),
+        json!({"baseRevision": revision + 2, "mode": "stage", "ops": [{"op": "output-op-set", "channel": "optical", "id": "op_floor", "kind": "grade.cdl"}]}),
     );
     assert_eq!(kept["status"], "awaiting_review", "{kept}");
     assert_eq!(revision_of(&router), revision + 2);
@@ -11214,7 +11230,7 @@ fn extending_a_proposal_that_adds_to_the_cast_keeps_what_it_added() {
     );
 }
 
-/// On a sequence that starts at an hour's timecode, a light placed at a position, and the
+/// On a sequence that starts at an hour's timecode, an output cut placed at 0.5s, and the
 /// targets a transaction names, are where its positions say.
 #[test]
 fn a_transaction_on_a_sequence_that_starts_at_an_hour_lands_where_it_says() {
@@ -11222,7 +11238,11 @@ fn a_transaction_on_a_sequence_that_starts_at_an_hour_lands_where_it_says() {
     std::fs::write(
         dir.path().join("project.gauge"),
         "gauge 1\nproject name=\"hour\"\nsequence s1 rate=24 size=320x180 start=01:00:00:00\n  \
-         track V1 video\n    clip bg gen=solid@1 at=0f dur=48f\n",
+         world frame=metric_y_up seconds=2\n    \
+         physics gravity=0,-9.81,0 substeps=4\n      \
+         sensor cam kind=camera pos=0,0,0 q=1,0,0,0 size=320,180 fov=50\n    \
+         output\n      \
+         cut c0 observer=cam out=0 dur=1411200000 world=0\n",
     )
     .unwrap();
     let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");
@@ -11232,9 +11252,7 @@ fn a_transaction_on_a_sequence_that_starts_at_an_hour_lands_where_it_says() {
         &router,
         "tx",
         json!({"baseRevision": revision, "ops": [
-            {"op": "add-track", "kind": "video", "id": "L1"},
-            {"op": "upsert-light", "clip": "sun", "track": "L1", "at": "01:00:00:12",
-             "dur": "00:00:00:12", "kind": "ambient"},
+            {"op": "output-cut-set", "id": "c1", "observerId": "cam", "layer": 1, "outStart": 0.5, "duration": 0.5},
         ]}),
     );
     assert_eq!(
@@ -11245,11 +11263,10 @@ fn a_transaction_on_a_sequence_that_starts_at_an_hour_lands_where_it_says() {
     let state = ok(
         &router,
         "observe",
-        json!({"op": "state", "proposal": staged["proposal"], "clips": ["sun"]}),
+        json!({"op": "state", "proposal": staged["proposal"], "include": ["document"]}),
     );
-    let sun = state["clips"]["sun"].as_str().unwrap();
-    assert!(sun.contains("at=01:00:00:12"), "{sun}");
-    assert!(sun.contains("dur=00:00:00:12"), "{sun}");
+    let doc = state["document"].as_str().unwrap();
+    assert!(doc.contains("cut c1 "), "{doc}");
     assert_eq!(state["sequences"][0]["end"], "01:00:02:00", "{state}");
 }
 
@@ -11284,27 +11301,38 @@ fn an_argument_given_as_null_is_one_not_given() {
     assert_ne!(refused["code"], "INVALID_ARGUMENTS", "{refused}");
 }
 
-/// `set-pose` and `set-camera` write `geodesic` only where they are given it.
+/// `set-pose` writes `se3_lie_spline` interpolation only when `geodesic` or `cubic` is true.
 #[test]
 fn a_pose_that_says_nothing_of_geodesic_leaves_it_as_it_was() {
     let dir = TempDir::new().unwrap();
-    let router = scene_router(dir.path());
+    let router = world_scene_router(dir.path());
     let revision = revision_of(&router);
     let scaled = ok(
         &router,
         "tx",
-        json!({"baseRevision": revision, "ops": [{"op": "set-pose", "clip": "crate", "scale": 2}]}),
+        json!({"baseRevision": revision, "ops": [{
+            "op": "set-pose",
+            "clip": "crate",
+            "scale": 2,
+            "keys": [{"at": "0f", "position": [0, 0, 2]}, {"at": "12f", "position": [0.2, 0, 2]}],
+        }]}),
     );
     let script = scaled["detail"]["script"].as_str().unwrap();
-    assert!(script.contains("scale=2"), "{script}");
-    assert!(!script.contains("geodesic"), "{script}");
+    assert!(script.contains("scale=2,2,2"), "{script}");
+    assert!(!script.contains("se3_lie_spline"), "{script}");
     let given = ok(
         &router,
         "tx",
-        json!({"baseRevision": revision, "ops": [{"op": "set-pose", "clip": "crate", "scale": 2, "geodesic": false}]}),
+        json!({"baseRevision": revision, "ops": [{
+            "op": "set-pose",
+            "clip": "crate",
+            "scale": 2,
+            "geodesic": true,
+            "keys": [{"at": "0f", "position": [0, 0, 2]}, {"at": "12f", "position": [0.2, 0, 2]}],
+        }]}),
     );
     let script = given["detail"]["script"].as_str().unwrap();
-    assert!(script.contains("geodesic=false"), "{script}");
+    assert!(script.contains("se3_lie_spline"), "{script}");
 }
 
 /// A sequence's 4D world block and a clip's role are written by a transaction, as the
@@ -11472,7 +11500,7 @@ fn an_mcp_client_calling_a_tool_by_a_former_name_is_told_the_five() {
 fn two_clients_of_one_name_never_decide_each_others_proposals() {
     use gauge_mcp::permissions::Mode;
     let dir = TempDir::new().unwrap();
-    let first_router = scene_router(dir.path());
+    let first_router = world_scene_router(dir.path());
     let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");
     let second_router = router_on(dir.path(), Some(&gauged));
     // Each is let accept: what refuses it is whose the proposal is.
@@ -11484,7 +11512,7 @@ fn two_clients_of_one_name_never_decide_each_others_proposals() {
     let staged = ok(
         &first_router,
         "tx",
-        json!({"baseRevision": revision, "mode": "stage", "ops": [{"op": "delete", "clips": ["card"]}]}),
+        json!({"baseRevision": revision, "mode": "stage", "ops": [{"op": "output-op-set", "channel": "optical", "id": "op_card", "kind": "grade.cdl"}]}),
     );
     let theirs = staged["proposal"].as_str().unwrap().to_owned();
     assert_eq!(staged["detail"]["author"], "Cursor", "{staged}");
@@ -11502,7 +11530,7 @@ fn two_clients_of_one_name_never_decide_each_others_proposals() {
         not_its_own(
             &second_router,
             json!({"baseRevision": revision, "mode": mode, "proposal": theirs,
-                   "ops": [{"op": "delete", "clips": ["back"]}]}),
+                   "ops": [{"op": "output-op-set", "channel": "optical", "id": "op_back", "kind": "grade.cdl"}]}),
         );
     }
     // Naming itself again, as the other or as the command line, changes nothing it may do.
@@ -11519,7 +11547,7 @@ fn two_clients_of_one_name_never_decide_each_others_proposals() {
     let own = ok(
         &second_router,
         "tx",
-        json!({"baseRevision": revision, "mode": "stage", "ops": [{"op": "delete", "clips": ["back"]}]}),
+        json!({"baseRevision": revision, "mode": "stage", "ops": [{"op": "output-op-set", "channel": "optical", "id": "op_back", "kind": "grade.cdl"}]}),
     );
     assert_eq!(
         own["detail"]["author"], "Cursor",
@@ -11532,7 +11560,7 @@ fn two_clients_of_one_name_never_decide_each_others_proposals() {
     let at_editor = ok(
         &person,
         "tx",
-        json!({"baseRevision": revision, "ops": [{"op": "delete", "clips": ["crate"]}]}),
+        json!({"baseRevision": revision, "ops": [{"op": "output-op-set", "channel": "optical", "id": "op_crate", "kind": "grade.cdl"}]}),
     );
     let at_editor = at_editor["proposal"].as_str().unwrap().to_owned();
     let at_cli = person
@@ -11540,7 +11568,7 @@ fn two_clients_of_one_name_never_decide_each_others_proposals() {
         .stage_script_proposal_by(
             "cli-1",
             revision,
-            "delete floor",
+            "sequence set s1 name=\"CliEdit\"",
             None,
             &gauge_runtime::Author::new(gauge_runtime::AuthorKind::Person, "gauge-cli"),
             None,
@@ -11669,7 +11697,7 @@ fn a_former_name_of_the_built_in_agent_passes_the_gates_of_the_tool_it_is_now() 
     let foreign = ok(
         &theirs,
         "tx",
-        json!({"baseRevision": revision, "ops": [{"op": "delete", "clips": ["card"]}]}),
+        json!({"baseRevision": revision, "ops": [{"op": "set-sequence", "name": "Foreign"}]}),
     );
     let foreign = foreign["proposal"].as_str().unwrap().to_owned();
     let answers = agent_answers(
@@ -11852,7 +11880,7 @@ fn a_script_an_agent_runs_has_that_agents_authority_and_no_more() {
     use gauge_mcp::permissions::{Mode, Permissions};
     let gauge = gauge_a_script_calls();
     let dir = TempDir::new().unwrap();
-    let agent = scene_router(dir.path());
+    let agent = world_scene_router(dir.path());
     agent.set_permissions(Some(Permissions {
         mode: Mode::Ask,
         runs: Some(true),
@@ -11865,14 +11893,14 @@ fn a_script_an_agent_runs_has_that_agents_authority_and_no_more() {
     let own = ok(
         &agent,
         "tx",
-        json!({"baseRevision": revision, "mode": "apply", "ops": [{"op": "delete", "clips": ["card"]}]}),
+        json!({"baseRevision": revision, "mode": "apply", "ops": [{"op": "output-op-set", "channel": "optical", "id": "op_card", "kind": "grade.cdl"}]}),
     );
     assert_eq!(own["status"], "awaiting_review", "{own}");
     let own = own["proposal"].as_str().unwrap().to_owned();
     let persons = ok(
         &person,
         "tx",
-        json!({"baseRevision": revision, "ops": [{"op": "delete", "clips": ["crate"]}]}),
+        json!({"baseRevision": revision, "ops": [{"op": "output-op-set", "channel": "optical", "id": "op_crate", "kind": "grade.cdl"}]}),
     );
     let persons = persons["proposal"].as_str().unwrap().to_owned();
     let script = r#"
@@ -11895,7 +11923,7 @@ said = {
 proj = gpy.Project("Scene", dir=".")
 staged = proj._run_gauge(
     ["edit", "project.gauge", "--script", "-", "--propose", "--author", "python-sdk"],
-    input_text="marker add at=3f as=sdk\n",
+    input_text="sequence set s1 name=\"Sdk\"\n",
 )
 said["sdk"] = json.loads(staged.stdout)["proposalId"]
 said["reject_own"] = run(["reject", own])
@@ -11945,7 +11973,7 @@ print(json.dumps(said))
         &agent,
         "tx",
         json!({"baseRevision": revision, "mode": "revise", "proposal": sdk,
-               "ops": [{"op": "delete", "clips": ["back"]}]}),
+               "ops": [{"op": "output-op-set", "channel": "optical", "id": "op_back", "kind": "grade.cdl"}]}),
     );
     assert_eq!(revised["detail"]["version"], 2, "{revised}");
 }
@@ -11956,12 +11984,12 @@ print(json.dumps(said))
 #[test]
 fn an_agents_reject_of_a_version_since_replaced_is_refused_by_gauged() {
     let dir = TempDir::new().unwrap();
-    let agent = scene_router(dir.path());
+    let agent = world_scene_router(dir.path());
     let revision = revision_of(&agent);
     let first = ok(
         &agent,
         "tx",
-        json!({"baseRevision": revision, "ops": [{"op": "delete", "clips": ["card"]}]}),
+        json!({"baseRevision": revision, "ops": [{"op": "output-op-set", "channel": "optical", "id": "op_card", "kind": "grade.cdl"}]}),
     );
     let first = first["proposal"].as_str().unwrap().to_owned();
     // Between the agent's look and its reject, a second version replaces the first.
@@ -11969,7 +11997,7 @@ fn an_agents_reject_of_a_version_since_replaced_is_refused_by_gauged() {
         &agent,
         "tx",
         json!({"baseRevision": revision, "mode": "revise", "proposal": first,
-               "ops": [{"op": "delete", "clips": ["back"]}]}),
+               "ops": [{"op": "output-op-set", "channel": "optical", "id": "op_back", "kind": "grade.cdl"}]}),
     );
     let second = second["proposal"].as_str().unwrap().to_owned();
     let refused = error(
@@ -12720,13 +12748,13 @@ fn a_script_is_never_kept_through_a_second_name_of_a_kept_file() {
 #[test]
 fn an_agent_with_no_session_decides_nothing() {
     let dir = TempDir::new().unwrap();
-    let person = scene_router(dir.path());
+    let person = world_scene_router(dir.path());
     person.set_author(gauge_runtime::Author::person());
     let revision = revision_of(&person);
     let persons = ok(
         &person,
         "tx",
-        json!({"baseRevision": revision, "ops": [{"op": "delete", "clips": ["crate"]}]}),
+        json!({"baseRevision": revision, "ops": [{"op": "output-op-set", "channel": "optical", "id": "op_crate", "kind": "grade.cdl"}]}),
     );
     let persons = persons["proposal"].as_str().unwrap().to_owned();
     let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");
@@ -12980,16 +13008,17 @@ fn surface_contract_fixes_measure_handoff_and_3d_tx_ops() {
     let dir = TempDir::new().unwrap();
     std::fs::write(
         dir.path().join("project.gauge"),
-        "gauge 1\nproject name=\"SurfaceContract\"\n\
-         sequence s1 rate=24 size=160x90 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip cam gen=camera@1 at=0f dur=24f\n\
-         \x20 track V2 video\n\
-         \x20   clip box1 gen=mesh@1 at=0f dur=24f\n\
-         \x20     set kind=box\n\
-         \x20 track V3 video\n\
-         \x20   clip cloth1 gen=solid@1 at=0f dur=24f\n\
-         \x20     set three_d=true\n",
+        r#"gauge 1
+project name="SurfaceContract"
+sequence s1 rate=24 size=160x90 audio=48000
+  world frame=metric_y_up seconds=1
+    physics gravity=0,-9.81,0 substeps=4
+      sensor cam kind=camera pos=0,0,0 q=1,0,0,0 size=160,90 fov=50
+      visual_mesh box1 pos=0,0,2 q=1,0,0,0 scale=1,1,1
+      cloth cloth1 stretch=10 bend=0.1 damping=0.02 graph="{\"nodes\":[]}"
+    output
+      cut c0 observer=cam out=0 dur=705600000 world=0
+"#,
     )
     .unwrap();
     let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");
@@ -13004,7 +13033,7 @@ fn surface_contract_fixes_measure_handoff_and_3d_tx_ops() {
         "observe schema must not advertise phantom top-level pauses/subjects"
     );
 
-    // 2. `tx` typed 3D/4D ops accept cubic, camera framing/headroom/frameX/avoid, and soft-surface gravity/drag/friction.
+    // 2. `tx` typed 3D/4D ops accept cubic, camera framing/headroom/frameX/avoid, and soft-surface gravity/drag/stretch.
     let state = ok(&router, "observe", json!({"op": "state"}));
     let rev = state["revision"].as_u64().unwrap();
     let staged = ok(
@@ -13018,6 +13047,10 @@ fn surface_contract_fixes_measure_handoff_and_3d_tx_ops() {
                     "op": "set-pose",
                     "clip": "box1",
                     "position": [0.1, 0.0, 2.0],
+                    "keys": [
+                        {"at": "0f", "position": [0.1, 0.0, 2.0]},
+                        {"at": "12f", "position": [0.3, 0.0, 2.0]}
+                    ],
                     "geodesic": true,
                     "cubic": true
                 },
@@ -13045,14 +13078,14 @@ fn surface_contract_fixes_measure_handoff_and_3d_tx_ops() {
     );
     let proposal_id = staged["proposal"].as_str().unwrap().to_owned();
     let script = staged["detail"]["script"].as_str().unwrap();
-    assert!(script.contains("cubic=true"), "{script}");
-    assert!(script.contains("framing=medium"), "{script}");
-    assert!(script.contains("headroom=0.14"), "{script}");
-    assert!(script.contains("frame_x=-0.1"), "{script}");
-    assert!(script.contains("avoid=\"bottom\""), "{script}");
-    assert!(script.contains("world_gravity=2.4"), "{script}");
-    assert!(script.contains("linear_drag=0.12"), "{script}");
-    assert!(script.contains("friction=0.5"), "{script}");
+    assert!(script.contains("se3_lie_spline"), "{script}");
+    assert!(script.contains("medium"), "{script}");
+    assert!(script.contains("0.14"), "{script}");
+    assert!(script.contains("-0.1"), "{script}");
+    assert!(script.contains("bottom"), "{script}");
+    assert!(script.contains("stretch=15"), "{script}");
+    assert!(script.contains("-2.4"), "{script}");
+    assert!(script.contains("damping=0.12"), "{script}");
 
     // 3. `produce(op="handoff")` refuses retired `otio` and accepts `srt` on a pending proposal.
     let retired = error(
@@ -13063,8 +13096,19 @@ fn surface_contract_fixes_measure_handoff_and_3d_tx_ops() {
     assert_eq!(retired["code"], "INVALID_ARGUMENTS", "{retired}");
     let cap_staged = ok(
         &router,
-        "edit",
-        json!({"script": "track add S1 subtitle\ninsert caption=\"Stage\" at=0f dur=24f on=S1 as=cap1"}),
+        "tx",
+        json!({
+            "baseRevision": rev,
+            "mode": "stage",
+            "ops": [{
+                "op": "output-overlay-set",
+                "id": "cap1",
+                "kind": "subtitle",
+                "start": 0.0,
+                "duration": 1.0,
+                "text": "Stage"
+            }]
+        }),
     );
     let cap_proposal_id = cap_staged["proposal"].as_str().unwrap().to_owned();
     let handoff = ok(

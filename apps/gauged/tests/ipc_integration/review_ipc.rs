@@ -325,22 +325,19 @@ fn titles_go_in_as_generators_once_the_empty_sequences_rate_is_set() {
             "ui",
             "title",
             ops(json!([
-                {"op": "add-track", "kind": "video", "id": "V2"},
-                {"op": "overwrite", "generator": {"fx": "title", "params": {"text": "Atlas"}},
-                 "at": 0, "frames": 50, "tracks": ["V2"], "mode": "overwrite"},
-                {"op": "overwrite", "generator": {"fx": "solid", "params": {"color": "#ff0000"}},
-                 "at": 0, "frames": 25, "tracks": ["V2"], "mode": "insert"}
+                {"op": "output-cut-set", "id": "cut1", "observerId": "cam0", "outStart": 0.0, "duration": 3.0, "worldStart": 0.0},
+                {"op": "output-overlay-set", "id": "ov1", "kind": "title", "stage": "post_grade", "start": 0.0, "duration": 2.0, "text": "Atlas"}
             ])),
             spot.revision,
         )
         .unwrap();
     assert!(
-        titled.document.contains("gen=title@1") && titled.document.contains("gen=solid@1"),
+        titled.document.contains("cut cut1") && titled.document.contains("overlay ov1"),
         "{}",
         titled.document
     );
     assert!((titled.duration - 3.0).abs() < 1e-9, "{}", titled.duration);
-    // With clips in it, the rate stays, and nothing changes.
+    // With world/output content in it, the rate stays, and nothing changes.
     let refused = client
         .apply_ops_request(
             "ui",

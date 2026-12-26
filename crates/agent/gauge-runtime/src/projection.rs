@@ -5,12 +5,8 @@
 //! that needs the engine's canonical document view, frame-by-frame pose keyframe
 //! projections, diagnostic auto-fix scripts, or catalog descriptions.
 
-use gauge_model::{
-    Catalog, Diagnostic, FxDef, Interp, Keyframe, Param, ParamDef, ParamType, Project, Rate, Time,
-};
-use gauge_protocol::{ViewClip, ViewKey};
+use gauge_model::{Catalog, Diagnostic, FxDef, ParamDef, ParamType, Project};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Built-in edit-script macro reference rows `(name, syntax, doc)`.
 pub const CATALOG_MACROS: [(&str, &str, &str); 4] = [
@@ -90,211 +86,20 @@ pub fn extract_suggested_scripts(diags: &[Diagnostic]) -> Vec<Value> {
     fixes
 }
 
-/// The parameters that place a clip, in the order a clip that moves along one path
-/// (`geodesic=true`) looks to them for how it eases from a key, and then those keyed on the
-/// same frames with them.
-pub fn pose_names(clip: &ViewClip) -> (&'static [&'static str], &'static [&'static str]) {
-    if clip.kind == "generator" && clip.fx.as_deref() == Some("camera") {
-        (&["pan", "tilt", "roll", "x", "y", "z"], &["fov"])
-    } else {
-        (&["rotate_x", "rotate_y", "rotation", "x", "y", "z"], &[])
-    }
-}
-
-/// A clip's keyed pose numbers, each with a key on every frame where any of them has one, as
-/// `{parameter: [[frame, value, easing], …]}`: for a program that keeps a pose per frame (a
-/// world) and writes each back as it read it. A key a parameter did not have is where its
-/// curve was at that frame, and the curve is cut there in two that draw it as before
-/// ([`gauge_model::Param::keyed_at`]). A clip on one path eases every number alike, as the
-/// first of `lead` with a key on the frame says, and that is the easing told for all of
-/// them. None for a clip with no keyed pose number.
-///
-/// Frames are the sequence's, or with `fps` those of that rate: a key is then on the frame
-/// nearest it (a half going to the later one), where two keys meet the first's value and
-/// the last's easing stand, and a frame is `frame / fps` seconds. A number that is not
-/// part of the one path (a camera's `fov`) keeps its own easing on it. A clip that is not
-/// a camera with a key before its first frame or past its last has one on that frame too.
-pub fn pose_keys(clip: &ViewClip, rate: Rate, fps: Option<f64>) -> Option<Value> {
-    let (lead, others) = pose_names(clip);
-    let frame_of = |key: &ViewKey| match fps {
-        Some(fps) => (key.at * fps + 0.5).floor() as i64,
-        None => key.frame,
-    };
-    let time_of = |frame: i64| match fps {
-        Some(fps) => Time::from_seconds(frame as f64 / fps),
-        None => Some(rate.time_of(frame)),
-    };
-    let keyed: Vec<(&str, &[ViewKey])> = lead
-        .iter()
-        .chain(others)
-        .filter_map(|name| Some((*name, clip.props.get(*name)?.keys())))
-        .filter(|(_, keys)| !keys.is_empty() && keys.iter().all(|key| key.value.is_number()))
-        .collect();
-    if keyed.is_empty() {
-        return None;
-    }
-    let mut frames: BTreeSet<i64> = keyed
-        .iter()
-        .flat_map(|(_, keys)| keys.iter().map(frame_of))
-        .collect();
-    // A world keeps an object's keys within its clip: one past either end is told on the
-    // clip's first or last frame too, where its curve is then.
-    if others.is_empty() {
-        let last = match fps {
-            Some(fps) => (clip.duration * fps).round() as i64 - 1,
-            None => clip.duration_frames - 1,
-        };
-        if last >= 0 && frames.iter().any(|frame| *frame > last) {
-            frames.insert(last);
-        }
-        if frames.iter().any(|frame| *frame < 0) {
-            frames.insert(0);
-        }
-    }
-    let one_path = matches!(
-        clip.props.get("geodesic").and_then(|param| param.value()),
-        Some(Value::Bool(true))
-    );
-    // Keys one to a frame, told on every frame of the clip's pose: the value the keys come
-    // to there, and the easing from there once their curves are cut at the frames they had
-    // no key on. The value is the uncut curve's, which a cut only draws to four places.
-    let on_frames = |own: &BTreeMap<i64, (f64, Interp)>| {
-        let placed: Vec<Keyframe> = own
-            .iter()
-            .map(|(frame, (value, interp))| {
-                Some(Keyframe {
-                    at: time_of(*frame)?,
-                    value: gauge_model::Value::Number(*value),
-                    interp: *interp,
-                })
-            })
-            .collect::<Option<_>>()?;
-        let times: Vec<Time> = frames
-            .iter()
-            .map(|frame| time_of(*frame))
-            .collect::<Option<_>>()?;
-        let uncut = Param::Animated(placed);
-        let Param::Animated(cut) = uncut.keyed_at(&times) else {
-            return None;
-        };
-        let cut_interp: HashMap<Time, Interp> =
-            cut.iter().map(|key| (key.at, key.interp)).collect();
-        times
-            .iter()
-            .map(|at| {
-                let easing = *cut_interp.get(at)?;
-                Some((uncut.value_at(*at).as_number()?, easing))
-            })
-            .collect::<Option<Vec<(f64, Interp)>>>()
-    };
-    let keys_by_frame = |keys: &[ViewKey]| {
-        let mut own: BTreeMap<i64, (f64, Interp)> = BTreeMap::new();
-        for key in keys {
-            // Where two keys meet on a frame the first's value and the last's easing stand.
-            own.entry(frame_of(key))
-                .and_modify(|(_, interp)| *interp = key.interp)
-                .or_insert((key.value.as_f64().unwrap_or_default(), key.interp));
-        }
-        own
-    };
-    // A clip on one path eases all of `lead` alike from a key: as the first of them with a
-    // key on that frame says. Those easings are a curve of their own, cut like any other
-    // where only another parameter has a key.
-    let leading = one_path
-        .then(|| {
-            let mut own: BTreeMap<i64, (f64, Interp)> = BTreeMap::new();
-            for name in lead.iter().rev() {
-                if let Some((_, keys)) = keyed.iter().find(|(keyed, _)| keyed == name) {
-                    for (frame, (_, interp)) in keys_by_frame(keys) {
-                        own.insert(frame, (0.0, interp));
-                    }
-                }
-            }
-            (!own.is_empty()).then(|| on_frames(&own)).flatten()
-        })
-        .flatten();
-    let mut said = serde_json::Map::new();
-    for (name, keys) in &keyed {
-        let told = on_frames(&keys_by_frame(keys))?;
-        let listed: Vec<Value> = frames
-            .iter()
-            .zip(told.iter().enumerate())
-            .map(|(frame, (index, (value, interp)))| {
-                let interp = match &leading {
-                    Some(leading) if lead.contains(name) => leading[index].1,
-                    _ => *interp,
-                };
-                json!([frame, value, interp.name()])
-            })
-            .collect();
-        said.insert((*name).to_owned(), Value::Array(listed));
-    }
-    Some(Value::Object(said))
-}
-
 /// `project` as the engine reads it, for a program that would otherwise read the text
-/// itself: each sequence's timeline view (the one the editor draws from), the media as
-/// written and the retired ids. A clip's keyed parameters are also there as `text` writes
-/// them (`written`), for a program that writes the document back, and its pose numbers
-/// keyed frame by frame (`poseKeys`, [`pose_keys`]): on the sequence's frames, or on those
-/// of `pose_fps` in a sequence of another rate, which then says so (`poseFps`).
+/// itself: each sequence's timing/canvas metadata, media, retired ids, and lexed lines.
 pub fn document_view(
     project: &Project,
     catalog: &Catalog,
     text: &str,
-    pose_fps: Option<f64>,
+    _pose_fps: Option<f64>,
 ) -> Value {
-    let written = gauge_lang::keyed_as_written(text);
-    let mut written_by_clip: HashMap<(&str, &str), Vec<(&str, &str)>> = HashMap::new();
-    for w in &written {
-        written_by_clip
-            .entry((w.sequence.as_str(), w.clip.as_str()))
-            .or_default()
-            .push((w.param.as_str(), w.text.as_str()));
-    }
     let sequences: Vec<Value> = project
         .sequences
         .iter()
         .map(|sequence| {
             let view =
                 crate::timeline_view_for_with_catalog(project, catalog, Some(sequence.id.as_str()));
-            // A rate a program holds as a number is the sequence's where the document's own
-            // words for that number come to it: `29.97` is 30000/1001.
-            let pose_fps = pose_fps.filter(|fps| {
-                // Up to the fastest rate a sequence may have, where two frames are two times.
-                Rate::from_fps(*fps).is_ok()
-                    && Rate::parse(&fps.to_string()).ok() != Some(sequence.rate)
-            });
-            let pose: HashMap<&str, Value> = view
-                .tracks
-                .iter()
-                .flat_map(|track| &track.clips)
-                .filter_map(|clip| {
-                    Some((clip.id.as_str(), pose_keys(clip, sequence.rate, pose_fps)?))
-                })
-                .collect();
-            let mut tracks = json!(view.tracks);
-            for clip in tracks
-                .as_array_mut()
-                .into_iter()
-                .flatten()
-                .filter_map(|track| track.get_mut("clips")?.as_array_mut())
-                .flatten()
-            {
-                let id = clip["id"].as_str().unwrap_or_default().to_owned();
-                if let Some(pose) = pose.get(id.as_str()) {
-                    clip["poseKeys"] = pose.clone();
-                }
-                if let Some(entries) = written_by_clip.get(&(sequence.id.as_str(), id.as_str())) {
-                    let as_written: serde_json::Map<String, Value> = entries
-                        .iter()
-                        .map(|&(param, val)| (param.to_owned(), json!(val)))
-                        .collect();
-                    if !as_written.is_empty() {
-                        clip["written"] = Value::Object(as_written);
-                    }
-                }
-            }
             let mut said = json!({
                 "id": sequence.id.as_str(),
                 "rate": view.rate,
@@ -304,12 +109,7 @@ pub fn document_view(
                 "height": sequence.height,
                 "start": view.start,
                 "duration": view.duration,
-                "tracks": tracks,
             });
-            if let Some(fps) = pose_fps {
-                said["poseFps"] = json!(fps);
-            }
-            // How many metres a frame height is, where the sequence says.
             if let Some(metres) = sequence.metres {
                 said["metres"] = json!(metres);
             }
@@ -462,20 +262,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn document_view_projects_sequences_and_pose_keys() {
+    fn document_view_projects_world_sequences_and_lines() {
         let catalog = Catalog::builtin();
-        let text = "gauge 1\nproject name=\"Demo\"\nsequence s1 name=\"Main\" rate=24 size=1920x1080 audio=48000 start=00:00:00:00\n  track V1 video\n    clip c1 gen=solid@1 at=00:00:00:00 dur=00:00:02:00\n      set x={0f:0:linear 24f:0.5:ease} y={12f:0.25:linear}\n";
+        let text = "gauge 1\nproject name=\"Demo\"\nsequence s1 name=\"Main\" rate=24 size=1920x1080 audio=48000 start=00:00:00:00\n  world frame=metric_y_up seconds=2\n    output\n      cut main observer=cam0 out=0 dur=1411200000 world=0\n";
         let parsed = gauge_lang::parse_document(text, catalog).expect("valid document");
         let view = document_view(&parsed.project, catalog, text, None);
-        let clip = &view["sequences"][0]["tracks"][0]["clips"][0];
-        assert_eq!(clip["id"], "c1");
-        // Both x and y must be projected onto the union of frames [0, 12, 24].
-        let x_keys = clip["poseKeys"]["x"].as_array().expect("x poseKeys");
-        let y_keys = clip["poseKeys"]["y"].as_array().expect("y poseKeys");
-        assert_eq!(x_keys.len(), 3);
-        assert_eq!(y_keys.len(), 3);
-        assert_eq!(x_keys[1][0], 12);
-        assert!((x_keys[1][1].as_f64().unwrap() - 0.25).abs() < 1e-6);
+        let seq = &view["sequences"][0];
+        assert_eq!(seq["id"], "s1");
+        assert_eq!(seq["width"], 1920);
+        assert_eq!(seq["height"], 1080);
+        assert_eq!(seq["fps"], 24.0);
+        assert!(seq.get("tracks").is_none());
+        assert!(!view["lines"].as_array().unwrap().is_empty());
     }
 
     #[test]

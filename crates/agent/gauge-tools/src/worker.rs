@@ -1536,9 +1536,9 @@ fn document_view_in(
         return view;
     };
     for (index, said) in said.iter_mut().enumerate() {
-        let Some(sequence) = project.sequences.get(index) else {
+        if project.sequences.get(index).is_none() {
             continue;
-        };
+        }
         said["world"] = worlds.sequences[index]
             .world
             .as_ref()
@@ -1557,32 +1557,6 @@ fn document_view_in(
         };
         if let Some(anchor) = anchor {
             said["legacyAnchor"] = anchor;
-        }
-        let roles: HashMap<&str, &str> = sequence
-            .tracks
-            .iter()
-            .flat_map(|track| &track.clips)
-            .filter(|clip| clip.role != gauge_model::EntityRole::Foreground)
-            .map(|clip| (clip.id.as_str(), clip.role.id()))
-            .collect();
-        if roles.is_empty() {
-            continue;
-        }
-        for clip in said
-            .get_mut("tracks")
-            .and_then(Value::as_array_mut)
-            .into_iter()
-            .flatten()
-            .filter_map(|track| track.get_mut("clips")?.as_array_mut())
-            .flatten()
-        {
-            let role = clip
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|id| roles.get(id));
-            if let Some(role) = role {
-                clip["role"] = json!(role);
-            }
         }
     }
     view

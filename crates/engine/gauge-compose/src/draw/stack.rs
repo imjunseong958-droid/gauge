@@ -229,6 +229,7 @@ impl Drawing {
                 pass: self.current_pass(),
                 gpu,
                 draw_sky,
+                pictures: &self.pictures,
                 id_color: &id_color,
             },
         ))

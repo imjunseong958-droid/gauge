@@ -348,6 +348,7 @@ impl Drawing {
                 pass,
                 gpu: None,
                 draw_sky: pass == Pass::Picture,
+                pictures: &self.pictures,
                 id_color: &id_color,
             })
             .into_flat_image(),
@@ -393,6 +394,7 @@ impl Drawing {
                 pass,
                 gpu: None,
                 draw_sky: pass == Pass::Picture,
+                pictures: &self.pictures,
                 id_color: &id_color,
             })
             .into_flat_image();
@@ -419,6 +421,7 @@ impl Drawing {
                             pass: p,
                             gpu: None,
                             draw_sky: false,
+                            pictures: &self.pictures,
                             id_color: &id_color,
                         },
                     )
@@ -579,6 +582,7 @@ impl Drawing {
                 pass: Pass::Picture,
                 gpu: None,
                 draw_sky: true,
+                pictures: &self.pictures,
                 id_color: &id_color,
             })
             .into_flat_image(),

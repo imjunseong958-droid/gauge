@@ -271,6 +271,17 @@ pub fn plan_track_camera_resolved(
                         matches!(&clip.content, Content::Media { media, .. }
                             if resolved.media(media.as_str()).is_some_and(|m| m.video.is_some()))
                     })
+            }) || seq.world.as_ref().is_some_and(|w| {
+                w.physics.as_deref().is_some_and(|p| {
+                    p.media_sources.iter().any(|ms| {
+                        ms.enabled
+                            && matches!(
+                                ms.kind,
+                                gauge_model::world::MediaSourceKind::BackdropPlate
+                                    | gauge_model::world::MediaSourceKind::VideoScreen
+                            )
+                    })
+                })
             });
             (has_video_media, has_video_media, has_video_media)
         }
@@ -289,6 +300,32 @@ pub fn plan_track_camera_resolved(
                     !matches!(&c.content, Content::Generator { fx, .. }
                         if (strip_camera && fx == "camera") || (strip_meshes && fx == "mesh"))
                 });
+            }
+            if let Some(phys) = s.world.as_mut().and_then(|w| w.physics.as_deref_mut()) {
+                if strip_meshes {
+                    phys.domains.retain(|d| {
+                        !matches!(
+                            d,
+                            gauge_model::world::PhysicsDomainSpec::VisualMesh { .. }
+                                | gauge_model::world::PhysicsDomainSpec::VisualText { .. }
+                        )
+                    });
+                }
+                if strip_camera {
+                    let cam_ids: std::collections::HashSet<String> = phys
+                        .sensors
+                        .iter()
+                        .filter(|sn| sn.kind == gauge_model::world::SensorKind::Camera)
+                        .map(|sn| sn.id.clone())
+                        .collect();
+                    for sn in &mut phys.sensors {
+                        if sn.kind == gauge_model::world::SensorKind::Camera {
+                            sn.pose = gauge_geom::lie::Se3::IDENTITY;
+                            sn.toric = None;
+                        }
+                    }
+                    phys.annotations.retain(|a| !cam_ids.contains(&a.domain));
+                }
             }
         }
         Cow::Owned(stripped)

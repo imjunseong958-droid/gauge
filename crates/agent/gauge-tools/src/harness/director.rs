@@ -102,7 +102,7 @@ impl GaugeMcpRouter {
                     "use `cameraPath` alone (with optional `degrees`, `rise`, `focusDepth`, `camera`, `fov`, `every`)",
                 ));
             }
-            return plan_camera_path(seq, revision, kind, req);
+            return plan_camera_path(project, seq, revision, kind, req);
         }
 
         if !req.separate.is_empty() {
@@ -116,28 +116,48 @@ impl GaugeMcpRouter {
                     "use `separate` alone (with optional `radius`, `margin`, `gamma`, `every`)",
                 ));
             }
-            return separate_actors(seq, revision, req);
+            return separate_actors(project, seq, revision, req);
         }
 
         // A cloth has no launch to solve: its `clip` alone reads it as it is simulated.
-        let cloth = req.clip.as_deref().and_then(|id| {
+        let cloth_span = req.clip.as_deref().and_then(|id| {
             seq.tracks
                 .iter()
                 .flat_map(|track| &track.clips)
-                .find(|clip| clip.id.as_str() == id)
-                .filter(|clip| clip.physics() == Physics::Cloth)
+                .find(|clip| clip.id.as_str() == id && clip.physics() == Physics::Cloth)
+                .map(|clip| (clip.id.as_str().to_owned(), clip.start, clip.end()))
+                .or_else(|| {
+                    seq.world
+                        .as_ref()
+                        .and_then(|w| w.physics.as_deref())
+                        .and_then(|p| {
+                            p.domains.iter().find(|d| {
+                                matches!(
+                                    d,
+                                    gauge_model::world::PhysicsDomainSpec::Cloth { id: did, .. }
+                                        if did == id
+                                )
+                            })
+                        })
+                        .map(|_| (id.to_owned(), Time::ZERO, seq.duration()))
+                })
         });
-        if let Some(cloth) = cloth {
+        if let Some((cloth_id, cloth_start, cloth_end)) = cloth_span {
             if req.target.is_some() || req.follow.is_some() || req.stl.is_some() {
                 return Err(McpError::new(
                     McpCode::InvalidArguments,
                     format!(
-                        "clip `{}` is `physics=cloth`: give `clip` alone (with optional `at`, `every`) to read its drape",
-                        cloth.id
+                        "clip `{cloth_id}` is `physics=cloth`: give `clip` alone (with optional `at`, `every`) to read its drape"
                     ),
                 ));
             }
-            return self.drape_cloth(project, seq, revision, cloth, req);
+            return self.drape_cloth(
+                project,
+                seq,
+                revision,
+                (&cloth_id, cloth_start, cloth_end),
+                req,
+            );
         }
 
         let catalog = self.catalog();
@@ -167,7 +187,7 @@ impl GaugeMcpRouter {
                     "pass either `clip`+`target`+`at` (launch solve) or `follow` (tracking camera), not both",
                 ));
             }
-            return plan_camera(seq, &world, revision, follow_id, req);
+            return plan_camera(project, seq, &world, revision, follow_id, req);
         }
 
         let Some(clip_id) = &req.clip else {
@@ -228,7 +248,7 @@ impl GaugeMcpRouter {
         let vx = round4(sol.initial_velocity[0]);
         let vy = round4(sol.initial_velocity[1]);
         let vz = round4(sol.initial_velocity[2]);
-        let script = format!("set {clip_id} physics=dynamic vel_x={vx} vel_y={vy} vel_z={vz}");
+        let script = rigid_vel_script(project, seq, clip_id, [vx, vy, vz]);
         Ok(json!({
             "sequence": seq.id.to_string(),
             "revision": revision,
@@ -247,6 +267,48 @@ impl GaugeMcpRouter {
     }
 }
 
+fn rigid_vel_script(project: &Project, seq: &Sequence, clip_id: &str, vel: [f64; 3]) -> String {
+    let in_tracks = seq
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .any(|c| c.id.as_str() == clip_id);
+    if !in_tracks
+        && let Some(mut world) = seq.world.clone()
+        && let Some(phys) = world.physics.as_deref_mut()
+    {
+        let m = seq.metres_per_frame_height();
+        let metric = world.frame == gauge_model::world::SpatialFrame::MetricYUp;
+        let wvel = if metric {
+            [vel[0] * m, -vel[1] * m, -vel[2] * m]
+        } else {
+            vel
+        };
+        for d in &mut phys.domains {
+            if let gauge_model::world::PhysicsDomainSpec::RigidBody {
+                id,
+                linear_vel,
+                is_static,
+                ..
+            } = d
+                && id == clip_id
+            {
+                *linear_vel = wvel;
+                *is_static = false;
+                let op = gauge_model::Op::SetWorld {
+                    sequence: seq.id.clone(),
+                    world: Some(world),
+                };
+                return gauge_lang::print_op(project, gauge_model::Catalog::builtin(), &op);
+            }
+        }
+    }
+    format!(
+        "set {clip_id} physics=dynamic vel_x={} vel_y={} vel_z={}",
+        vel[0], vel[1], vel[2]
+    )
+}
+
 /// Samples of a cloth one answer holds at most.
 const MAX_DRAPE_SAMPLES: i64 = 16;
 
@@ -262,17 +324,16 @@ impl GaugeMcpRouter {
         project: &Project,
         seq: &Sequence,
         revision: u64,
-        clip: &Clip,
+        (cloth, cloth_start, cloth_end): (&str, Time, Time),
         req: &DirectInput,
     ) -> Result<Value, McpError> {
-        let cloth = clip.id.as_str();
         let frame_of = |time: Time| (time.seconds() * seq.rate.fps()).round() as i64;
-        let first = frame_of(clip.start).max(0);
+        let first = frame_of(cloth_start).max(0);
         let until = match &req.at {
             Some(at) => program_position(project, seq, at)?,
-            None => clip.end(),
+            None => cloth_end,
         };
-        let last = frame_of(until).min(frame_of(clip.end()));
+        let last = frame_of(until).min(frame_of(cloth_end));
         if last <= first {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
@@ -353,6 +414,7 @@ impl GaugeMcpRouter {
 }
 
 fn plan_camera(
+    project: &Project,
     seq: &Sequence,
     world: &gauge_compose::SequenceWorldSpec,
     revision: u64,
@@ -439,28 +501,49 @@ fn plan_camera(
         .iter()
         .flat_map(|t| &t.clips)
         .any(|c| c.id.as_str() == cam_id);
-    let spline_flags = if frames.len() >= 3 {
-        "geodesic=true cubic=true"
-    } else {
-        "geodesic=true"
-    };
-    let set_line = format!(
-        "set {cam_id} {spline_flags} x={} y={} z={} pan={} tilt={} roll={} fov={}",
-        format_keys(&xs),
-        format_keys(&ys),
-        format_keys(&zs),
-        format_keys(&pans),
-        format_keys(&tilts),
-        format_keys(&rolls),
-        round4(fov),
-    );
-    let script = if has_cam {
-        set_line
-    } else {
-        let on = fresh_video_track(seq);
-        format!(
-            "track add {on} video\noverwrite gen=camera@1 at=0f dur={total_frames}f on={on} as={cam_id}\n{set_line}"
+    let script = if !has_cam && super::tx::world::is_trackless_world(seq) {
+        let keys: Vec<super::tx::world::WorldCameraKey> = (0..xs.len())
+            .map(|i| super::tx::world::WorldCameraKey {
+                frame: xs[i].0,
+                at: [xs[i].1, ys[i].1, zs[i].1],
+                pan: pans[i].1,
+                tilt: tilts[i].1,
+                roll: rolls[i].1,
+                fov: None,
+            })
+            .collect();
+        super::tx::world::write_world_camera_script(
+            project,
+            seq,
+            cam_id,
+            &keys,
+            fov,
+            frames.len() >= 3,
         )
+    } else {
+        let spline_flags = if frames.len() >= 3 {
+            "geodesic=true cubic=true"
+        } else {
+            "geodesic=true"
+        };
+        let set_line = format!(
+            "set {cam_id} {spline_flags} x={} y={} z={} pan={} tilt={} roll={} fov={}",
+            format_keys(&xs),
+            format_keys(&ys),
+            format_keys(&zs),
+            format_keys(&pans),
+            format_keys(&tilts),
+            format_keys(&rolls),
+            round4(fov),
+        );
+        if has_cam {
+            set_line
+        } else {
+            let on = fresh_video_track(seq);
+            format!(
+                "track add {on} video\noverwrite gen=camera@1 at=0f dur={total_frames}f on={on} as={cam_id}\n{set_line}"
+            )
+        }
     };
 
     Ok(json!({
@@ -519,6 +602,7 @@ fn fresh_camera_id(seq: &Sequence) -> String {
 /// whose Frame 0 pose matches the sequence's Frame-0 camera identically so appearance conditioning
 /// from `first=footage.mp4@0f` holds with zero first-frame jump.
 fn plan_camera_path(
+    project: &Project,
     seq: &Sequence,
     revision: u64,
     kind: &str,
@@ -546,9 +630,13 @@ fn plan_camera_path(
     });
     let target_start = named_cam.map_or(Time::ZERO, |c| c.start);
     let existing_cam = named_cam.or_else(|| active_camera_at(seq, target_start));
+    let world_cam = existing_cam
+        .is_none()
+        .then(|| super::tx::world::world_camera_lens_at(seq, Time::ZERO))
+        .flatten();
 
-    let (bx, by, bz, bpan, btilt, broll, base_fov) = match existing_cam {
-        Some(cam) => {
+    let (bx, by, bz, bpan, btilt, broll, base_fov) = match (existing_cam, &world_cam) {
+        (Some(cam), _) => {
             let ct = cam.time_at(target_start);
             (
                 clip_num_at(cam, "x", ct, 0.0),
@@ -560,7 +648,10 @@ fn plan_camera_path(
                 clip_num_at(cam, "fov", ct, gauge_geom::place::Camera::RESTING_FOV),
             )
         }
-        None => (
+        (None, Some((_, at, pan, tilt, roll, fov))) => {
+            (at[0], at[1], at[2], *pan, *tilt, *roll, *fov)
+        }
+        (None, None) => (
             0.0,
             0.0,
             0.0,
@@ -574,6 +665,7 @@ fn plan_camera_path(
         .camera
         .clone()
         .or_else(|| existing_cam.map(|c| c.id.as_str().to_owned()))
+        .or_else(|| world_cam.as_ref().map(|(id, ..)| id.clone()))
         .unwrap_or_else(|| fresh_camera_id(seq));
     let target_clip_dur = seq
         .tracks
@@ -689,23 +781,37 @@ fn plan_camera_path(
         rolls.push((frame, roll));
     }
 
-    let set_line = format!(
-        "set {cam_id} geodesic=true x={} y={} z={} pan={} tilt={} roll={} fov={}",
-        format_keys(&xs),
-        format_keys(&ys),
-        format_keys(&zs),
-        format_keys(&pans),
-        format_keys(&tilts),
-        format_keys(&rolls),
-        round4(fov),
-    );
-    let script = if has_cam {
-        set_line
+    let script = if !has_cam && super::tx::world::is_trackless_world(seq) {
+        let keys: Vec<super::tx::world::WorldCameraKey> = (0..xs.len())
+            .map(|i| super::tx::world::WorldCameraKey {
+                frame: xs[i].0,
+                at: [xs[i].1, ys[i].1, zs[i].1],
+                pan: pans[i].1,
+                tilt: tilts[i].1,
+                roll: rolls[i].1,
+                fov: None,
+            })
+            .collect();
+        super::tx::world::write_world_camera_script(project, seq, &cam_id, &keys, fov, false)
     } else {
-        let on = fresh_video_track(seq);
-        format!(
-            "track add {on} video\noverwrite gen=camera@1 at=0f dur={total_frames}f on={on} as={cam_id}\n{set_line}"
-        )
+        let set_line = format!(
+            "set {cam_id} geodesic=true x={} y={} z={} pan={} tilt={} roll={} fov={}",
+            format_keys(&xs),
+            format_keys(&ys),
+            format_keys(&zs),
+            format_keys(&pans),
+            format_keys(&tilts),
+            format_keys(&rolls),
+            round4(fov),
+        );
+        if has_cam {
+            set_line
+        } else {
+            let on = fresh_video_track(seq);
+            format!(
+                "track add {on} video\noverwrite gen=camera@1 at=0f dur={total_frames}f on={on} as={cam_id}\n{set_line}"
+            )
+        }
     };
 
     Ok(json!({
@@ -730,8 +836,14 @@ fn plan_camera_path(
 }
 
 /// Solve Control Barrier Function (CBF) multi-actor collision avoidance on the ground plane
-/// `(x, z)` across all frames of `seq`, preserving Frame 0 and emitting `set <clip> x={...} z={...}`.
-fn separate_actors(seq: &Sequence, revision: u64, req: &DirectInput) -> Result<Value, McpError> {
+/// `(x, z)` across all frames of `seq`, preserving Frame 0 and emitting `set <clip> x={...} z={...}`
+/// (or `Op::SetWorld` on trackless Layer-P worlds).
+fn separate_actors(
+    project: &Project,
+    seq: &Sequence,
+    revision: u64,
+    req: &DirectInput,
+) -> Result<Value, McpError> {
     if req.separate.len() < 2 {
         return Err(McpError::new(
             McpCode::InvalidArguments,
@@ -744,41 +856,70 @@ fn separate_actors(seq: &Sequence, revision: u64, req: &DirectInput) -> Result<V
 
     let mut tracks = Vec::with_capacity(req.separate.len());
     let mut clip_ranges = Vec::with_capacity(req.separate.len());
+    let mut world_actors = Vec::with_capacity(req.separate.len());
     for id in &req.separate {
-        let Some(clip) = seq
+        if let Some(clip) = seq
             .tracks
             .iter()
             .flat_map(|t| &t.clips)
             .find(|c| c.id.as_str() == id.as_str())
-        else {
+        {
+            let start_frame = seq.rate.frames_round(clip.start).max(0);
+            let end_frame = seq.rate.frames_round(clip.end()).max(start_frame);
+            clip_ranges.push((start_frame, end_frame));
+            world_actors.push(false);
+            let mut positions = Vec::with_capacity(frame_count);
+            for f in 0..=total_frames {
+                let ct = clip.time_at(seq.rate.time_of(f));
+                let x = clip_num_at(clip, "x", ct, 0.0) * aspect;
+                let z = clip_num_at(clip, "z", ct, 2.0);
+                positions.push([x, z]);
+            }
+            let est_radius = req.radius.unwrap_or_else(|| {
+                let ct = clip.time_at(clip.start);
+                let scale = clip_num_at(clip, "scale", ct, 1.0).abs().max(0.1);
+                let w = clip_num_at(clip, "width", ct, 0.45);
+                let h = clip_num_at(clip, "height", ct, 0.5);
+                (0.5 * w.min(h) * scale).clamp(0.12, 0.8)
+            });
+            tracks.push(ActorTrack {
+                id: id.clone(),
+                positions,
+                radius: est_radius.max(0.02),
+                yield_weight: 1.0,
+            });
+        } else if super::tx::world::world_domain_pos_scale_at(seq, id, Time::ZERO).is_some() {
+            clip_ranges.push((0, total_frames));
+            world_actors.push(true);
+            let mut positions = Vec::with_capacity(frame_count);
+            let mut base_scale = 1.0f64;
+            for f in 0..=total_frames {
+                let (pos, sc) =
+                    super::tx::world::world_domain_pos_scale_at(seq, id, seq.rate.time_of(f))
+                        .unwrap_or(([0.0, 0.0, 2.0], 1.0));
+                if f == 0 {
+                    base_scale = sc.abs().max(0.1);
+                }
+                positions.push([pos[0] * aspect, pos[2]]);
+            }
+            let est_radius = req
+                .radius
+                .unwrap_or_else(|| (0.225 * base_scale).clamp(0.12, 0.8));
+            tracks.push(ActorTrack {
+                id: id.clone(),
+                positions,
+                radius: est_radius.max(0.02),
+                yield_weight: 1.0,
+            });
+        } else {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
-                format!("clip `{id}` not found in sequence `{}`", seq.id),
+                format!(
+                    "clip or world entity `{id}` not found in sequence `{}`",
+                    seq.id
+                ),
             ));
-        };
-        let start_frame = seq.rate.frames_round(clip.start).max(0);
-        let end_frame = seq.rate.frames_round(clip.end()).max(start_frame);
-        clip_ranges.push((start_frame, end_frame));
-        let mut positions = Vec::with_capacity(frame_count);
-        for f in 0..=total_frames {
-            let ct = clip.time_at(seq.rate.time_of(f));
-            let x = clip_num_at(clip, "x", ct, 0.0) * aspect;
-            let z = clip_num_at(clip, "z", ct, 2.0);
-            positions.push([x, z]);
         }
-        let est_radius = req.radius.unwrap_or_else(|| {
-            let ct = clip.time_at(clip.start);
-            let scale = clip_num_at(clip, "scale", ct, 1.0).abs().max(0.1);
-            let w = clip_num_at(clip, "width", ct, 0.45);
-            let h = clip_num_at(clip, "height", ct, 0.5);
-            (0.5 * w.min(h) * scale).clamp(0.12, 0.8)
-        });
-        tracks.push(ActorTrack {
-            id: id.clone(),
-            positions,
-            radius: est_radius.max(0.02),
-            yield_weight: 1.0,
-        });
     }
 
     let cfg = CbfConfig {
@@ -792,25 +933,84 @@ fn separate_actors(seq: &Sequence, revision: u64, req: &DirectInput) -> Result<V
     let default_every = if total_frames <= 120 { 1 } else { 2 };
     let every = i64::from(req.every.unwrap_or(default_every).max(1)) as usize;
     let mut lines = Vec::new();
-    for ((actor, traj), &(start_f, end_f)) in
-        tracks.iter().zip(&solved.trajectories).zip(&clip_ranges)
+    let mut updated_world = world_actors
+        .iter()
+        .any(|&w| w)
+        .then(|| seq.world.clone())
+        .flatten();
+    for (((actor, traj), &(start_f, end_f)), &is_world) in tracks
+        .iter()
+        .zip(&solved.trajectories)
+        .zip(&clip_ranges)
+        .zip(&world_actors)
     {
-        let mut xs = Vec::new();
-        let mut zs = Vec::new();
         let lo = (start_f as usize).min(traj.len().saturating_sub(1));
         let hi = (end_f as usize).min(traj.len().saturating_sub(1));
         let last_local = hi - lo;
-        for (local, &pos) in traj[lo..=hi].iter().enumerate() {
-            if local == 0 || local == last_local || local % every == 0 {
-                xs.push((local as i64, pos[0] / aspect));
-                zs.push((local as i64, pos[1]));
+        if is_world {
+            if let Some(world) = updated_world.as_mut() {
+                let mut pts = Vec::new();
+                for (local, &pos) in traj[lo..=hi].iter().enumerate() {
+                    if local == 0 || local == last_local || local % every == 0 {
+                        let f = start_f + local as i64;
+                        let at = seq.rate.time_of(f);
+                        let base_y =
+                            super::tx::world::world_domain_pos_scale_at(seq, &actor.id, at)
+                                .map_or(0.0, |(p, _)| p[1]);
+                        let se3 = super::tx::world::gauge_pos_rot_to_world_se3(
+                            seq,
+                            [pos[0] / aspect, base_y, pos[1]],
+                            [0.0; 3],
+                        );
+                        pts.push((at.flicks(), se3));
+                    }
+                }
+                if let Some((t0, _)) = pts.first().copied() {
+                    let t1 = pts.last().map_or(t0, |(t, _)| *t);
+                    let phys = world.physics_mut();
+                    phys.annotations.retain(|a| {
+                        !(a.domain == actor.id && matches!(a.port.as_str(), "se3_pose" | "pose"))
+                    });
+                    phys.annotations
+                        .push(gauge_model::world::ControlAnnotation {
+                            id: format!("{}_cbf", actor.id),
+                            domain: actor.id.clone(),
+                            port: "se3_pose".to_owned(),
+                            t_flicks: t0,
+                            duration_flicks: Some((t1 - t0).max(1)),
+                            value: gauge_model::world::AnnotationValue::Se3Spline(pts),
+                            interpolation: gauge_model::world::AnnotationInterpolation::Linear,
+                            origin: gauge_model::world::AnnotationOrigin::UserControl,
+                            tags: std::collections::BTreeMap::new(),
+                        });
+                }
             }
+        } else {
+            let mut xs = Vec::new();
+            let mut zs = Vec::new();
+            for (local, &pos) in traj[lo..=hi].iter().enumerate() {
+                if local == 0 || local == last_local || local % every == 0 {
+                    xs.push((local as i64, pos[0] / aspect));
+                    zs.push((local as i64, pos[1]));
+                }
+            }
+            lines.push(format!(
+                "set {} x={} z={}",
+                actor.id,
+                format_keys(&xs),
+                format_keys(&zs)
+            ));
         }
-        lines.push(format!(
-            "set {} x={} z={}",
-            actor.id,
-            format_keys(&xs),
-            format_keys(&zs)
+    }
+    if let Some(world) = updated_world {
+        let op = gauge_model::Op::SetWorld {
+            sequence: seq.id.clone(),
+            world: Some(world),
+        };
+        lines.push(gauge_lang::print_op(
+            project,
+            gauge_model::Catalog::builtin(),
+            &op,
         ));
     }
 
@@ -1059,10 +1259,7 @@ fn solve_stl_direct(
     let vx = round4(sol.initial_velocity[0]);
     let vy = round4(sol.initial_velocity[1]);
     let vz = round4(sol.initial_velocity[2]);
-    let script = format!(
-        "set {} physics=dynamic vel_x={vx} vel_y={vy} vel_z={vz}",
-        req.clip
-    );
+    let script = rigid_vel_script(project, seq, &req.clip, [vx, vy, vz]);
 
     Ok(json!({
         "sequence": seq.id.to_string(),
@@ -1104,7 +1301,7 @@ sequence s1 rate=24 size=1280x720 audio=48000
             "every": 12,
         }))
         .expect("DirectInput deserializes");
-        let out = separate_actors(seq, 1, &req).expect("separates actors");
+        let out = separate_actors(&project, seq, 1, &req).expect("separates actors");
         let script = out["script"].as_str().expect("script string");
         assert!(
             script.contains("set a x={0f:") && script.contains("24f:"),

@@ -413,6 +413,7 @@ fn made_media(pattern: &Project) -> Vec<InspectedMade> {
 
 /// Where a slot appears in the pattern, so a person can tell slots apart.
 fn slot_clips(pattern: &Project, slot: &Id) -> Vec<SlotClip> {
+    let slot_path = pattern.media(slot.as_str()).map(|m| m.path.as_str());
     let mut clips = Vec::new();
     for sequence in &pattern.sequences {
         let clock = Clock::of_sequence(sequence);
@@ -426,6 +427,41 @@ fn slot_clips(pattern: &Project, slot: &Id) -> Vec<SlotClip> {
                         track: track.id.as_str().to_owned(),
                         at: clock.print_position(clip.start),
                     });
+                }
+            }
+        }
+        if let Some(world) = sequence.world.as_ref() {
+            if let Some(phys) = world.physics.as_deref() {
+                for ms in &phys.media_sources {
+                    if ms.media_path == slot.as_str()
+                        || slot_path.is_some_and(|p| !p.is_empty() && ms.media_path == p)
+                    {
+                        clips.push(SlotClip {
+                            id: ms.id.clone(),
+                            name: None,
+                            sequence: sequence.id.as_str().to_owned(),
+                            track: "world".to_owned(),
+                            at: clock
+                                .print_position(gauge_model::Time::from_flicks(ms.start_flicks)),
+                        });
+                    }
+                }
+            }
+            if let Some(out) = world.output.as_deref() {
+                for ov in &out.overlays {
+                    if let Some(asset) = ov.asset_path.as_deref()
+                        && (asset == slot.as_str()
+                            || slot_path.is_some_and(|p| !p.is_empty() && asset == p))
+                    {
+                        clips.push(SlotClip {
+                            id: ov.id.clone(),
+                            name: None,
+                            sequence: sequence.id.as_str().to_owned(),
+                            track: "output".to_owned(),
+                            at: clock
+                                .print_position(gauge_model::Time::from_flicks(ov.start_flicks)),
+                        });
+                    }
                 }
             }
         }

@@ -525,11 +525,21 @@ impl GaugeMcpRouter {
                 })
                 .collect();
             for clip in &req.weigh {
-                if seq.tracks.iter().all(|t| t.clip(clip).is_none()) {
+                let in_world = seq
+                    .world
+                    .as_ref()
+                    .and_then(|w| w.physics.as_deref())
+                    .is_some_and(|p| {
+                        p.domains.iter().any(|d| d.id() == clip)
+                            || p.sensors.iter().any(|s| s.id == *clip)
+                            || p.lights.iter().any(|l| l.id == *clip)
+                            || p.media_sources.iter().any(|m| m.id == *clip)
+                    });
+                if !in_world && seq.tracks.iter().all(|t| t.clip(clip).is_none()) {
                     return Err(McpError::new(
                         McpCode::InvalidArguments,
                         format!(
-                            "`compare.weigh` names `{clip}`, which is no clip of `{}`",
+                            "`compare.weigh` names `{clip}`, which is no clip or world entity of `{}`",
                             seq.id
                         ),
                     ));

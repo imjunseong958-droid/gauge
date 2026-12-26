@@ -6,10 +6,10 @@
 use crate::event::{Preview, PreviewStatus};
 use crate::wake::Outbox;
 use crate::{emit, error, Event, MediaProject, Shared};
-use gauge_model::{
-    AudioInfo, Clip, Content, Id, Media, Project, Ratio, Sequence, Time, Track, TrackKind,
-    VideoInfo,
+use gauge_model::world::{
+    MediaSourceDecl, MediaSourceKind, ObserverCut, OutputGraph, SensorDecl, SensorKind, World,
 };
+use gauge_model::{AudioInfo, Id, Media, Project, Sequence, Time, VideoInfo};
 use gauge_runtime::{ErrorCode, RenderQuality, RuntimeClient};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -478,22 +478,40 @@ fn rendered_preview(
     };
     let id = |text: &str| Id::new(text).ok();
     let media = id("preview")?;
-    let clip = |name: &str| {
-        Some(Clip::new(
-            id(name)?,
-            Content::Media {
-                media: media.clone(),
-                source_in: Time::ZERO,
-                speed: Ratio::ONE.into(),
-            },
-            start,
-            duration,
-        ))
-    };
-    let mut picture = Track::new(id("V1")?, TrackKind::Video);
-    picture.clips.push(clip("preview-picture")?);
-    let mut sound = Track::new(id("A1")?, TrackKind::Audio);
-    sound.clips.push(clip("preview-sound")?);
+    let mut world = World::metric_y_up();
+    world.seconds = Some((start + duration).seconds().max(0.05));
+    let phys = world.physics_mut();
+    phys.media_sources.push(MediaSourceDecl {
+        id: "preview-picture".to_owned(),
+        kind: MediaSourceKind::BackdropPlate,
+        media_path: output.to_owned(),
+        start_flicks: start.flicks(),
+        duration_flicks: Some(duration.flicks().max(1)),
+        ..MediaSourceDecl::default()
+    });
+    phys.media_sources.push(MediaSourceDecl {
+        id: "preview-sound".to_owned(),
+        kind: MediaSourceKind::AudioBed,
+        media_path: output.to_owned(),
+        start_flicks: start.flicks(),
+        duration_flicks: Some(duration.flicks().max(1)),
+        ..MediaSourceDecl::default()
+    });
+    phys.sensors.push(SensorDecl {
+        id: "preview-cam".to_owned(),
+        kind: SensorKind::Camera,
+        ..SensorDecl::default()
+    });
+    let mut out = OutputGraph::default();
+    out.cuts.push(ObserverCut {
+        id: "preview-cut".to_owned(),
+        observer_id: "preview-cam".to_owned(),
+        out_start_flicks: start.flicks(),
+        duration_flicks: duration.flicks().max(1),
+        world_start_flicks: start.flicks(),
+        ..ObserverCut::default()
+    });
+    world.output = Some(Box::new(out));
     Some(Project {
         name: program.name.clone(),
         media: vec![Media {
@@ -521,9 +539,9 @@ fn rendered_preview(
         sequences: vec![Sequence {
             id: id("program")?,
             name: String::new(),
-            tracks: vec![picture, sound],
+            tracks: Vec::new(),
             markers: Vec::new(),
-            world: None,
+            world: Some(world),
             warp: None,
             start: Time::ZERO,
             ..sequence.clone()

@@ -296,6 +296,19 @@ pub fn prepare_preview_request(
                     && clip.start == Time::ZERO
                     && clip.duration > Time::ZERO
             })
+    }) || args.seq.world.as_ref().is_some_and(|w| {
+        w.physics.as_deref().is_some_and(|p| {
+            p.media_sources.iter().any(|ms| {
+                ms.enabled
+                    && matches!(
+                        ms.kind,
+                        gauge_model::world::MediaSourceKind::BackdropPlate
+                            | gauge_model::world::MediaSourceKind::VideoScreen
+                    )
+                    && ms.start_flicks <= 0
+                    && ms.duration_flicks.is_none_or(|d| d > 0)
+            })
+        })
     });
     let first = args.first_override.or_else(|| {
         args.spec

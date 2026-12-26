@@ -698,6 +698,70 @@ pub(crate) fn import_media(
     };
     let clip = ids.next("c");
     let mut ops = vec![Op::AddMedia(media.clone())];
+    if sequence.tracks.is_empty()
+        && let Some(mut world) = sequence.world.clone()
+    {
+        use gauge_model::world::{
+            MediaSourceDecl, MediaSourceKind, ObserverCut, OutputGraph, SensorDecl, SensorKind,
+        };
+        let end_flicks = (at + length).flicks();
+        world.seconds = Some(world.seconds.unwrap_or(0.0).max((at + length).seconds()));
+        let phys = world.physics_mut();
+        if media.video.is_some() {
+            phys.media_sources.push(MediaSourceDecl {
+                id: clip.as_str().to_owned(),
+                kind: MediaSourceKind::BackdropPlate,
+                media_path: media.path.clone(),
+                start_flicks: at.flicks(),
+                duration_flicks: Some(length.flicks()),
+                ..MediaSourceDecl::default()
+            });
+        }
+        if media.audio.is_some() {
+            let audio_id = if media.video.is_some() {
+                format!("{}_audio", clip.as_str())
+            } else {
+                clip.as_str().to_owned()
+            };
+            phys.media_sources.push(MediaSourceDecl {
+                id: audio_id,
+                kind: MediaSourceKind::AudioBed,
+                media_path: media.path.clone(),
+                start_flicks: at.flicks(),
+                duration_flicks: Some(length.flicks()),
+                ..MediaSourceDecl::default()
+            });
+        }
+        let cam_id = if let Some(cam) = phys.sensors.iter().find(|s| s.kind == SensorKind::Camera) {
+            cam.id.clone()
+        } else {
+            phys.sensors.push(SensorDecl {
+                id: "cam".to_owned(),
+                kind: SensorKind::Camera,
+                ..SensorDecl::default()
+            });
+            "cam".to_owned()
+        };
+        let out = world
+            .output
+            .get_or_insert_with(|| Box::new(OutputGraph::default()));
+        if out.duration_flicks() < end_flicks {
+            let cut_id = format!("cut_{}", out.cuts.len());
+            out.cuts.push(ObserverCut {
+                id: cut_id,
+                observer_id: cam_id,
+                out_start_flicks: at.flicks(),
+                duration_flicks: length.flicks(),
+                world_start_flicks: at.flicks(),
+                ..ObserverCut::default()
+            });
+        }
+        ops.push(Op::SetWorld {
+            sequence: sequence.id.clone(),
+            world: Some(world),
+        });
+        return Ok((ops, media.id, clip));
+    }
     let track_for = |kind: TrackKind, ops: &mut Vec<Op>| {
         let found = sequence.tracks.iter().find(|track| {
             track.kind == kind
@@ -853,6 +917,48 @@ pub(crate) fn replace_media(
                     )],
                 }),
         );
+        for seq in &project.sequences {
+            let Some(mut world) = seq.world.clone() else {
+                continue;
+            };
+            let mut changed = false;
+            if let Some(phys) = world.physics.as_deref_mut() {
+                for d in &mut phys.domains {
+                    if let gauge_model::world::PhysicsDomainSpec::VisualMesh { asset_path, .. } = d
+                        && asset_path.as_deref() == Some(before.as_str())
+                    {
+                        *asset_path = Some(path.clone());
+                        changed = true;
+                    }
+                }
+                for l in &mut phys.lights {
+                    if l.environment_path.as_deref() == Some(before.as_str()) {
+                        l.environment_path = Some(path.clone());
+                        changed = true;
+                    }
+                }
+                for m in &mut phys.media_sources {
+                    if m.media_path == before {
+                        m.media_path = path.clone();
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(out) = world.output.as_deref_mut() {
+                for ov in &mut out.overlays {
+                    if ov.asset_path.as_deref() == Some(before.as_str()) {
+                        ov.asset_path = Some(path.clone());
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                ops.push(Op::SetWorld {
+                    sequence: seq.id.clone(),
+                    world: Some(world),
+                });
+            }
+        }
     }
     let (next, _) = apply(project, catalog, &ops).map_err(|rejected| {
         let reasons: Vec<String> = rejected
@@ -1466,8 +1572,15 @@ fn lower_set_sequence(project: &Project, op: &EditOp) -> Result<Op, RuntimeError
         .map(spec_rate)
         .transpose()?
         .filter(|rate| *rate != target.rate);
-    let empty =
-        target.tracks.iter().all(|track| track.clips.is_empty()) && target.markers.is_empty();
+    let world_empty = target.world.as_ref().is_none_or(|w| {
+        w.physics
+            .as_deref()
+            .is_none_or(|p| p.domains.is_empty() && p.media_sources.is_empty())
+            && w.output.as_deref().is_none_or(|o| o.is_empty())
+    });
+    let empty = target.tracks.iter().all(|track| track.clips.is_empty())
+        && target.markers.is_empty()
+        && world_empty;
     if rate.is_some() && !empty {
         return Err(invalid(RATE_NEEDS_EMPTY));
     }

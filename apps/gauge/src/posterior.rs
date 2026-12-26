@@ -409,7 +409,10 @@ fn dataset(projects: &[PathBuf], each: i64, options: &PackOptions, out: &Path) -
             .filter(|sequence| {
                 sequence.tracks.iter().flat_map(|track| &track.clips).any(
                     |clip| matches!(&clip.content, Content::Generator { fx, .. } if fx == "mesh"),
-                )
+                ) || sequence
+                    .world
+                    .as_ref()
+                    .is_some_and(|w| w.physics.as_deref().is_some_and(|p| !p.domains.is_empty()))
             })
             .map(|sequence| sequence.id.as_str())
             .collect();

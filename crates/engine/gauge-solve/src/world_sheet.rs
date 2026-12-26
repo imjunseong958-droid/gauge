@@ -973,10 +973,31 @@ fn layer_p_sheet(sequence: &Sequence, folder: &Path, at: Time) -> Result<Value> 
     let span_flicks = sequence.rate.frame_duration().flicks().max(1);
 
     let fps = world.fps.unwrap_or_else(|| sequence.rate.fps());
+    let is_synthetic_default_cut = world.output.as_deref().is_some_and(|g| {
+        g.cuts.len() == 1
+            && g.cuts[0].id == "c0"
+            && g.cuts[0].out_start_flicks == 0
+            && g.cuts[0].world_start_flicks == 0
+            && (g.cuts[0].time_scale - 1.0).abs() < 1e-12
+            && g.optical_ops.is_empty()
+            && g.audio_ops.is_empty()
+            && g.overlays.is_empty()
+    });
     let duration_s = world
         .seconds
         .filter(|s| s.is_finite() && *s > 0.0)
-        .unwrap_or_else(|| sequence.duration().seconds());
+        .unwrap_or_else(|| {
+            let end = sequence.duration();
+            if is_synthetic_default_cut && end > Time::ZERO {
+                (sequence.rate.frames_round(end) - 1).max(1) as f64 / sequence.rate.fps()
+            } else {
+                end.seconds()
+            }
+        });
+
+    let aspect = f64::from(sequence.width) / f64::from(sequence.height.max(1));
+    let is_legacy_frame = world.frame == gauge_model::world::SpatialFrame::LegacyFrameHeightsYDown;
+    let rest_dist = 0.5 / (40.0_f64.to_radians() * 0.5).tan();
 
     // 1. Camera (t0 and optional at).
     let default_cam = phys
@@ -994,10 +1015,19 @@ fn layer_p_sheet(sequence: &Sequence, folder: &Path, at: Time) -> Result<Value> 
 
     let eval_cam = |cam: Option<&gauge_model::world::SensorDecl>, t_flicks: i64| -> (Se3, f64) {
         let Some(cam) = cam else {
-            return (Se3::IDENTITY, 50.0);
+            return (
+                if is_legacy_frame {
+                    Se3::from_translation([0.0, 0.0, -rest_dist])
+                } else {
+                    Se3::IDENTITY
+                },
+                if is_legacy_frame { 40.0 } else { 50.0 },
+            );
         };
         let mut pose = cam.pose;
-        let mut fov = cam.fov_y_deg.unwrap_or(50.0);
+        let mut fov = cam
+            .fov_y_deg
+            .unwrap_or(if is_legacy_frame { 40.0 } else { 50.0 });
         for ann in phys.annotations.iter().filter(|a| a.domain == cam.id) {
             let Some(ev) = evaluate_annotation_at_flicks(ann, t_flicks, span_flicks) else {
                 continue;
@@ -1019,37 +1049,71 @@ fn layer_p_sheet(sequence: &Sequence, folder: &Path, at: Time) -> Result<Value> 
         }
         (pose, fov)
     };
-    let cam_pose_obj = |(pose, fov): (Se3, f64)| {
+    let cam_lens = |(pose, fov): (Se3, f64)| -> [f64; 7] {
         let (tilt, pan, roll) = pose.rot.to_euler_yxz_deg();
+        let (x, y, z) = if is_legacy_frame {
+            (
+                pose.trans[0] / aspect.max(1e-9),
+                pose.trans[1],
+                pose.trans[2] + rest_dist,
+            )
+        } else {
+            (pose.trans[0], pose.trans[1], pose.trans[2])
+        };
+        [x, y, z, pan, tilt, roll, fov]
+    };
+    let cam_pose_obj = |sample: (Se3, f64)| {
+        let [x, y, z, pan, tilt, roll, fov] = cam_lens(sample);
         json!({
-            "x": rounded(pose.trans[0], 3),
-            "y": rounded(pose.trans[1], 3),
-            "z": rounded(pose.trans[2], 3),
+            "x": rounded(x, 3),
+            "y": rounded(y, 3),
+            "z": rounded(z, 3),
             "pan": rounded(pan, 2),
             "tilt": rounded(tilt, 2),
             "roll": rounded(roll, 2),
             "fov": rounded(fov, 2),
-            "eye": places(pose.trans),
+            "eye": places(sample.0.trans),
         })
     };
-    let key_count = default_cam
+    let mut cam_key_flicks: Vec<i64> = default_cam
         .map(|cam| {
             phys.annotations
                 .iter()
                 .filter(|a| a.domain == cam.id)
-                .map(|a| match &a.value {
-                    AnnotationValue::Se3Spline(pts) => pts.len(),
-                    AnnotationValue::Curve(pts) => pts.len(),
-                    AnnotationValue::BezierCurve(keys) => keys.len(),
-                    _ => 1,
+                .flat_map(|a| match &a.value {
+                    AnnotationValue::Se3Spline(pts) => {
+                        pts.iter().map(|(t, _)| *t).collect::<Vec<_>>()
+                    }
+                    AnnotationValue::Curve(pts) => pts.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+                    AnnotationValue::BezierCurve(keys) => {
+                        keys.iter().map(|k| k.t_flicks).collect::<Vec<_>>()
+                    }
+                    _ => vec![a.t_flicks],
                 })
-                .max()
-                .unwrap_or(1)
+                .collect()
         })
-        .unwrap_or(1);
+        .unwrap_or_default();
+    cam_key_flicks.sort_unstable();
+    cam_key_flicks.dedup();
+    if cam_key_flicks.is_empty() {
+        cam_key_flicks.push(0);
+    }
+    let cam_keys: Vec<LensKey> = cam_key_flicks
+        .iter()
+        .map(|&tf| {
+            (
+                Time::from_flicks(tf).seconds(),
+                cam_lens(eval_cam(default_cam, tf)),
+            )
+        })
+        .collect();
+    let delta_applied = !world.base_camera.is_empty() && {
+        let base: Vec<LensKey> = world.base_camera.iter().map(|k| (k.t, k.lens())).collect();
+        !same_keys(&base, &cam_keys)
+    };
     let mut cam_map = Map::new();
-    cam_map.insert("keys".into(), json!(key_count));
-    cam_map.insert("delta_applied".into(), json!(!world.base_camera.is_empty()));
+    cam_map.insert("keys".into(), json!(cam_keys.len()));
+    cam_map.insert("delta_applied".into(), json!(delta_applied));
     cam_map.insert("t0".into(), cam_pose_obj(eval_cam(default_cam, 0)));
     if at != Time::ZERO {
         let mut at_obj = cam_pose_obj(eval_cam(active_cam, world_at.flicks()));
@@ -1079,7 +1143,6 @@ fn layer_p_sheet(sequence: &Sequence, folder: &Path, at: Time) -> Result<Value> 
         id: &'a str,
         kind: &'static str,
         pose: Se3,
-        scale_y: f64,
         visible: bool,
         parent: Option<&'a str>,
         height: f64,
@@ -1095,7 +1158,6 @@ fn layer_p_sheet(sequence: &Sequence, folder: &Path, at: Time) -> Result<Value> 
                 id,
                 asset_path,
                 pose,
-                scale,
                 material_override,
                 props,
                 ..
@@ -1114,7 +1176,6 @@ fn layer_p_sheet(sequence: &Sequence, folder: &Path, at: Time) -> Result<Value> 
                         id: id.as_str(),
                         kind: "python_3d",
                         pose: *pose,
-                        scale_y: scale[1],
                         visible,
                         parent: p.and_then(|x| x.parent.as_deref()),
                         height,
@@ -1127,7 +1188,6 @@ fn layer_p_sheet(sequence: &Sequence, folder: &Path, at: Time) -> Result<Value> 
             D::VisualText {
                 id,
                 pose,
-                scale,
                 parent,
                 size_m,
                 enabled,
@@ -1140,7 +1200,6 @@ fn layer_p_sheet(sequence: &Sequence, folder: &Path, at: Time) -> Result<Value> 
                         id: id.as_str(),
                         kind: "title_3d",
                         pose: *pose,
-                        scale_y: scale[1],
                         visible: *enabled,
                         parent: parent.as_deref(),
                         height: *size_m,
@@ -1169,7 +1228,6 @@ fn layer_p_sheet(sequence: &Sequence, folder: &Path, at: Time) -> Result<Value> 
                     id: id.as_str(),
                     kind: "python_3d",
                     pose: *pose,
-                    scale_y: 1.0,
                     visible: true,
                     parent: None,
                     height: 1.0,
@@ -1181,40 +1239,54 @@ fn layer_p_sheet(sequence: &Sequence, folder: &Path, at: Time) -> Result<Value> 
         }
     }
 
-    let flicks = world_at.flicks();
-    for ann in &phys.annotations {
-        let Some(obj) = raw_objs.get_mut(ann.domain.as_str()) else {
-            continue;
-        };
-        let Some(ev) = evaluate_annotation_at_flicks(ann, flicks, span_flicks) else {
-            continue;
-        };
-        match ann.port.as_str() {
-            "se3_pose" | "pose" => {
-                if let EvaluatedAnnotation::Se3 { pose, .. } = ev {
-                    obj.pose = pose;
-                }
-            }
-            "scale" => match ev {
-                EvaluatedAnnotation::Scalar(s) if s.is_finite() && s > 0.0 => obj.scale_y = s,
-                EvaluatedAnnotation::Vec(v) if v.len() >= 2 && v[1].is_finite() && v[1] > 0.0 => {
-                    obj.scale_y = v[1];
-                }
-                _ => {}
-            },
-            "visible" | "enabled" => match ev {
-                EvaluatedAnnotation::Bool(b) => obj.visible = b,
-                other => {
-                    let v = other.as_scalar();
-                    if v.is_finite() {
-                        obj.visible = v > 0.5;
+    let eval_obj_local = |id: &str, t_flicks: i64| -> (Se3, bool) {
+        let obj = &raw_objs[id];
+        let mut pose = obj.pose;
+        let mut visible = obj.visible;
+        for ann in phys.annotations.iter().filter(|a| a.domain == id) {
+            let Some(ev) = evaluate_annotation_at_flicks(ann, t_flicks, span_flicks) else {
+                continue;
+            };
+            match ann.port.as_str() {
+                "se3_pose" | "pose" => {
+                    if let EvaluatedAnnotation::Se3 { pose: p, .. } = ev {
+                        pose = p;
                     }
                 }
-            },
-            _ => {}
+                "visible" | "enabled" => match ev {
+                    EvaluatedAnnotation::Bool(b) => visible = b,
+                    other => {
+                        let v = other.as_scalar();
+                        if v.is_finite() {
+                            visible = v > 0.5;
+                        }
+                    }
+                },
+                _ => {}
+            }
         }
-    }
+        (pose, visible)
+    };
+    let eval_obj_world = |id: &str, t_flicks: i64| -> (Se3, bool) {
+        let (mut pose, visible) = eval_obj_local(id, t_flicks);
+        let mut parent = raw_objs[id].parent;
+        let mut seen = std::collections::HashSet::from([id]);
+        for _ in 0..16 {
+            let Some(pid) = parent else { break };
+            if !seen.insert(pid) || !raw_objs.contains_key(pid) {
+                break;
+            }
+            let (p_pose, p_vis) = eval_obj_local(pid, t_flicks);
+            if !p_vis {
+                break;
+            }
+            pose = p_pose.compose(&pose);
+            parent = raw_objs[pid].parent;
+        }
+        (pose, visible)
+    };
 
+    let flicks = world_at.flicks();
     let mut objects = Vec::with_capacity(order.len());
     for id in &order {
         let obj = &raw_objs[id];
@@ -1241,31 +1313,18 @@ fn layer_p_sheet(sequence: &Sequence, folder: &Path, at: Time) -> Result<Value> 
                 }
             }
         };
-        let mut pose = obj.pose;
-        let mut parent = obj.parent;
-        let mut seen = std::collections::HashSet::from([obj.id]);
-        for _ in 0..16 {
-            let Some(pid) = parent else { break };
-            if !seen.insert(pid) {
-                break;
-            }
-            let Some(p_obj) = raw_objs.get(pid) else {
-                break;
-            };
-            pose = p_obj.pose.compose(&pose);
-            parent = p_obj.parent;
-        }
+        let (pose, visible) = eval_obj_world(id, flicks);
         let (rx, ry, rz) = pose.rot.to_euler_yxz_deg();
         let mut entry = Map::new();
         entry.insert("id".into(), json!(obj.id));
         entry.insert("kind".into(), json!(obj.kind));
-        entry.insert("visible".into(), json!(obj.visible));
+        entry.insert("visible".into(), json!(visible));
         entry.insert("origin".into(), places(pose.trans));
         entry.insert(
             "rot_deg".into(),
             json!([rounded(rx, 2), rounded(ry, 2), rounded(rz, 2)]),
         );
-        entry.insert("height".into(), json!(rounded(obj.height * obj.scale_y, 3)));
+        entry.insert("height".into(), json!(rounded(obj.height, 3)));
         entry.insert(
             "material".into(),
             json!(if obj.unlit {
@@ -1275,7 +1334,46 @@ fn layer_p_sheet(sequence: &Sequence, folder: &Path, at: Time) -> Result<Value> 
             }),
         );
         entry.insert("physics".into(), json!(obj.physics));
-        if let Some(p) = obj.parent {
+        let record = world.entity(obj.id);
+        let base: Track = record
+            .map(|rec| rec.base.iter().map(|k| (k.t, pose_of(k))).collect())
+            .unwrap_or_default();
+        if !base.is_empty() {
+            let clock = retimed(record.and_then(|rec| rec.retime));
+            let mut key_fs: Vec<i64> = phys
+                .annotations
+                .iter()
+                .filter(|a| a.domain == obj.id && matches!(a.port.as_str(), "se3_pose" | "pose"))
+                .flat_map(|a| match &a.value {
+                    AnnotationValue::Se3Spline(pts) => {
+                        pts.iter().map(|(t, _)| *t).collect::<Vec<_>>()
+                    }
+                    _ => vec![a.t_flicks],
+                })
+                .collect();
+            key_fs.sort_unstable();
+            key_fs.dedup();
+            if key_fs.is_empty() {
+                key_fs.push(0);
+            }
+            if let Some(delta) = key_fs.into_iter().find_map(|tf| {
+                let on_track =
+                    track_at(&base, clock.apply_seconds(Time::from_flicks(tf).seconds()))?;
+                let (w_pose, _) = eval_obj_world(id, tf);
+                let turned = w_pose.rot * on_track.rot.inverse();
+                let moved = minus(w_pose.trans, on_track.trans);
+                (!is_nothing(turned, moved, SAME_PLACE, SAME_TURN)).then_some(moved)
+            }) {
+                entry.insert("se3_delta".into(), places(delta));
+            }
+        }
+        let parent_out = obj.parent.or_else(|| {
+            record
+                .and_then(|rec| rec.parent.as_ref())
+                .and_then(|p| p.as_ref())
+                .map(|p| p.as_str())
+        });
+        if let Some(p) = parent_out {
             entry.insert("parent".into(), json!(p));
         }
         if missing {
@@ -1284,8 +1382,8 @@ fn layer_p_sheet(sequence: &Sequence, folder: &Path, at: Time) -> Result<Value> 
         objects.push(Value::Object(entry));
     }
 
-    // 3. Lights.
-    let mut lights = Vec::with_capacity(phys.lights.len());
+    // 3. Lights (omitting untouched SDK-synthesized `auto_lights` to match `World.matrix_sheet()`).
+    let mut light_pairs: Vec<(Value, Value)> = Vec::with_capacity(phys.lights.len());
     for l in &phys.lights {
         let mut pose = l.pose;
         let mut rgb = l.color_rgb;
@@ -1328,18 +1426,46 @@ fn layer_p_sheet(sequence: &Sequence, folder: &Path, at: Time) -> Result<Value> 
             LightKind::EnvironmentIbl => "environment",
             other => other.id(),
         };
+        let color_hex = hex_color(rgb);
         let mut light = Map::new();
         light.insert("id".into(), json!(l.id));
         light.insert("pos".into(), places(pose.trans));
-        light.insert("color".into(), json!(hex_color(rgb)));
+        light.insert("color".into(), json!(color_hex));
         light.insert("intensity".into(), json!(rounded(intensity, 3)));
         light.insert("shadow".into(), json!(rounded(shadow, 2)));
         if l.kind == LightKind::Sh && l.sh_coeffs.is_some() {
             light.insert("sh_order".into(), json!(2));
         }
         light.insert("kind".into(), json!(kind_str));
-        lights.push(Value::Object(light));
+        let in_full = json!({
+            "id": l.id,
+            "kind": kind_str,
+            "pos": pose.trans,
+            "color": color_hex,
+            "intensity": intensity,
+            "shadow": shadow,
+            "size": l.radius_m,
+            "image": l.environment_path,
+            "sh_coeffs": l.sh_coeffs.map(|s| s.to_vec()),
+        });
+        light_pairs.push((Value::Object(light), in_full));
     }
+    let is_auto = !world.auto_lights.is_empty()
+        && light_pairs.len() == world.auto_lights.len()
+        && light_pairs
+            .iter()
+            .zip(&world.auto_lights)
+            .all(|((_, full), wrote)| {
+                full.get("id").and_then(Value::as_str) == Some(wrote.id.as_str())
+                    && wrote.said.as_ref().is_none_or(|said| {
+                        says_the_same(full, &said_in_full(wrote.id.as_str(), said), 5e-5)
+                    })
+            });
+    let lights: Vec<Value> = if is_auto {
+        Vec::new()
+    } else {
+        light_pairs.into_iter().map(|(l, _)| l).collect()
+    };
 
     let mut sheet = Map::new();
     sheet.insert("schema".into(), json!(SCHEMA));

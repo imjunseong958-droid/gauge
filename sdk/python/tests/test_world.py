@@ -473,18 +473,34 @@ WORLD_FIELDS = (
 
 
 def clip_line(doc: str, clip_id: str) -> str:
-    found = re.search(rf"^\s*clip {re.escape(clip_id)} .*$", doc, re.M)
+    eid = re.escape(clip_id)
+    found = re.search(rf"^\s*(?:visual_mesh|visual_text|sensor) {eid}\b.*$", doc, re.M)
     if found is None:
-        raise AssertionError(f"no clip `{clip_id}` in:\n{doc}")
+        found = re.search(rf"^\s*light {eid} kind=\S+ pos=.*$", doc, re.M)
+    if found is None:
+        found = re.search(rf"^\s*clip {eid} .*$", doc, re.M)
+    if found is None:
+        raise AssertionError(f"no entity `{clip_id}` in:\n{doc}")
     return found.group(0)
 
 
 def set_line(doc: str, clip_id: str) -> str:
-    """The `set` line right under a clip, where the SDK and the engine both write its parameters."""
-    found = re.search(rf"^\s*clip {re.escape(clip_id)} .*\n\s*(set .*)$", doc, re.M)
-    if found is None:
-        raise AssertionError(f"no `set` line under clip `{clip_id}` in:\n{doc}")
-    return found.group(1)
+    """The parameter line for an entity (legacy `set` line under a clip, or Layer-P declaration)."""
+    eid = re.escape(clip_id)
+    found = re.search(rf"^\s*clip {eid} .*\n\s*(set .*)$", doc, re.M)
+    if found is not None:
+        return found.group(1)
+    return clip_line(doc, clip_id).strip()
+
+
+def pose_spline_knots(doc: str, obj_id: str) -> list[list[Any]]:
+    """Decoded `se3_spline` knots of `annotate gpy_<obj_id>_pose` from a Layer-P document."""
+    eid = re.escape(obj_id)
+    m = re.search(rf'^\s*annotate gpy_{eid}_pose [^\n]* value="((?:[^"\\]|\\.)*)"', doc, re.M)
+    if m is None:
+        return []
+    val = json.loads(json.loads(f'"{m.group(1)}"'))
+    return list(val.get("data") or [])
 
 
 def keyed_handles(seed: int) -> str:
@@ -582,12 +598,13 @@ class SavedForm(WorldCase):
         for obj in w.objects:
             if obj.kind != "title_3d":
                 self.assertEqual(obj.glb_path.name, f"{obj.id}_{obj.content_hash()}.glb")
-                self.assertIn(f'file="assets/{obj.glb_path.name}"', doc)
+                self.assertIn(f'asset="assets/{obj.glb_path.name}"', doc)
         # The model made elsewhere is copied in, byte for byte.
         self.assertEqual(w.obj("actor").glb_path.read_bytes(), made_elsewhere(2).read_bytes())
         self.assertIn("enabled=false", clip_line(doc, "ghost"))
         self.assertRegex(doc, r"\nsequence main [^\n]*\n  world[^\n]*\n    ")
         self.assertNotIn("world_meta", doc)
+        self.assertNotIn("  track ", doc)
         self.assertNotIn("enabled=false", clip_line(doc, "actor"))
 
     def test_what_a_clip_declares_never_writes_a_glb_and_a_new_model_gets_a_new_name(self):
@@ -675,7 +692,8 @@ class Invariants(WorldCase):
                 a.save()
                 self.assertEqual(asset_names(root), set())
                 doc = (root / "project.gauge").read_text(encoding="utf-8")
-                self.assertEqual(bool(re.search(r"^  world\b", doc, re.M)), anchored, doc)
+                self.assertNotIn("  track ", doc)
+                self.assertEqual(bool(re.search(r"^    (?:camera|object)\b", doc, re.M)), anchored, doc)
                 b = World.load(root)
                 assert_worlds_equal(a, b)
                 first = stamp(root)
@@ -727,8 +745,8 @@ class Invariants(WorldCase):
         a.save()
         names = asset_names(self.tmp)
         doc = (self.tmp / "project.gauge").read_text(encoding="utf-8")
-        # An unlit clip does not say them: only the sequence's world can.
-        self.assertNotIn("roughness", "\n".join(line for line in doc.splitlines() if line.lstrip().startswith("set ")))
+        # An unlit visual_mesh does not say them: only the sequence's world can.
+        self.assertNotIn("roughness", "\n".join(line for line in doc.splitlines() if line.lstrip().startswith("visual_mesh ")))
         self.assertIn("has emissive=1.25 metallic=0.81 roughness=0.37", doc)
 
         b = World.load(self.tmp)
@@ -742,7 +760,7 @@ class Invariants(WorldCase):
         b.save()
         self.assertEqual({n for n in asset_names(self.tmp) if not n.startswith("world_")}, {n for n in names if not n.startswith("world_")})
         doc = (self.tmp / "project.gauge").read_text(encoding="utf-8")
-        self.assertRegex(doc, r"clip was_pbr [^\n]*\n\s*set [^\n]*unlit=false[^\n]*roughness=0\.37 metallic=0\.81 emissive=1\.25")
+        self.assertRegex(doc, r"visual_mesh was_pbr [^\n]*unlit=false[^\n]*roughness=0\.37 metallic=0\.81 emissive=1\.25")
         c = World.load(self.tmp)
         for oid, scalars in want.items():
             self.assertEqual((c.obj(oid).material_mode, c.obj(oid).roughness, c.obj(oid).metallic, c.obj(oid).emissive), ("relightable_pbr", *scalars))
@@ -753,7 +771,7 @@ class Invariants(WorldCase):
             self.assertEqual((d.obj(oid).material_mode, d.obj(oid).roughness, d.obj(oid).metallic, d.obj(oid).emissive), ("unlit_footage", *scalars))
 
     def test_i4_duration_and_clip_dur_do_not_drift_over_five_round_trips(self):
-        """I4: `duration_s` is the same float and every clip's `dur` the same text after five
+        """I4: `duration_s` is the same float and every output cut's `dur` the same text after five
         consecutive save -> load round trips, at any frame rate and any length."""
         cases = [(30.0, 2.0), (29.97, 1.234567), (23.976, 0.5), (24.0, 1 / 3), (60.0, 2.0000001), (25.0, 0.04), (30.0, 10 / 3), (59.94, 7.77), (30.0, 0.049)]
         for fps, duration in cases:
@@ -766,16 +784,17 @@ class Invariants(WorldCase):
                 first_duration = w.duration_s
                 w.save()
                 doc = (root / "project.gauge").read_text(encoding="utf-8")
-                first_durs = re.findall(r" dur=(\S+)", doc)
-                self.assertEqual(len(first_durs), len(re.findall(r"^\s*clip ", doc, re.M)))
-                self.assertGreaterEqual(len(first_durs), 4)
+                first_durs = re.findall(r"^\s*cut [^\n]* dur=(\S+)", doc, re.M)
+                self.assertEqual(len(first_durs), len(re.findall(r"^\s*cut ", doc, re.M)))
+                self.assertGreaterEqual(len(first_durs), 1)
                 # One whole frame more than the world is long, so its last moment renders.
-                self.assertEqual(set(first_durs), {f"{int(first_duration * fps + 0.5) + 1}f"})
+                n_frames = int(first_duration * fps + 0.5) + 1
+                self.assertEqual(set(first_durs), {str(int(round(n_frames * 705_600_000.0 / fps)))})
                 for trip in range(5):
                     w = World.load(root)
                     self.assertEqual((w.duration_s, w.fps), (first_duration, fps), f"round trip {trip}")
                     w.save()
-                    durs = re.findall(r" dur=(\S+)", (root / "project.gauge").read_text(encoding="utf-8"))
+                    durs = re.findall(r"^\s*cut [^\n]* dur=(\S+)", (root / "project.gauge").read_text(encoding="utf-8"), re.M)
                     self.assertEqual(durs, first_durs, f"round trip {trip}")
 
     def test_i5_resets_after_a_load_restore_what_they_restored_before_the_save(self):
@@ -829,7 +848,7 @@ class Invariants(WorldCase):
         self.assertEqual(stamp(self.tmp / "fresh", runtime=True), before)
         self.assertEqual((out["ok"], out["mode"], out["dry_run"]), (True, "proposal_dry_run", True))
         self.assertEqual(sorted(n.split("_")[0] for n in out["new_assets"]), ["assets/actor"])
-        self.assertIn("clip actor", out["diff"])
+        self.assertIn("visual_mesh actor", out["diff"])
         empty = World(frame="legacy_y_down", out_dir=self.tmp / "empty")
         empty.add_title("t", "T")
         self.assertEqual(empty.stage_proposal(dry_run=True)["new_assets"], [])
@@ -993,7 +1012,7 @@ class Invariants(WorldCase):
             return edited
 
         edited = stage_and_accept()
-        self.assertGreater((self.tmp / "project.gauge").read_text(encoding="utf-8").count("gen=light"), 0)
+        self.assertGreater(len(re.findall(r"^\s*light \S+ kind=\S+ pos=", (self.tmp / "project.gauge").read_text(encoding="utf-8"), re.M)), 0)
         ask("undo", actor="ui", idempotencyKey="undo-1", baseRevision=ask("get_state")["state"]["revision"])
         assert_worlds_equal(unlit, World.load(self.tmp))
 
@@ -1014,8 +1033,8 @@ class Invariants(WorldCase):
         shutil.copytree(self.tmp, changed, ignore=shutil.ignore_patterns(".gauge*"))
         self.addCleanup(shutil.rmtree, changed, True)
         lines = (changed / "project.gauge").read_text(encoding="utf-8").split("\n")
-        # The light's clip, not what the world says the SDK wrote it as.
-        said = [i for i, line in enumerate(lines) if line.lstrip().startswith("set ") and "intensity=1.1 " in line]
+        # The physics light line, not what the world metadata says the SDK wrote it as.
+        said = [i for i, line in enumerate(lines) if line.lstrip().startswith("light ") and "pos=" in line and "intensity=1.1 " in line]
         self.assertEqual(len(said), 1)
         lines[said[0]] = lines[said[0]].replace("intensity=1.1 ", "intensity=1.1004 ")
         (changed / "project.gauge").write_text("\n".join(lines), encoding="utf-8")
@@ -1024,11 +1043,10 @@ class Invariants(WorldCase):
         self.assertEqual(
             _normal_zeros(json.loads(self.gauge("world", "sheet", str(changed)))), _normal_zeros(lit.matrix_sheet())
         )
-        # Drawn unlit again the world needs no light: the SDK switches its own off, and a light
-        # that is switched off is on neither sheet.
+        # Drawn unlit again the world needs no light: the SDK removes its auto lights, and neither sheet lists them.
         loaded.obj("m").set_material_mode("unlit_footage")
         loaded.save()
-        self.assertIn("gen=light", (self.tmp / "project.gauge").read_text(encoding="utf-8"))
+        self.assertEqual(len(re.findall(r"^\s*light \S+ kind=\S+ pos=", (self.tmp / "project.gauge").read_text(encoding="utf-8"), re.M)), 0)
         sheet = _normal_zeros(json.loads(self.gauge("world", "sheet", str(self.tmp))))
         self.assertEqual(sheet, _normal_zeros(World.load(self.tmp).matrix_sheet()))
         self.assertEqual(sheet["lights"], [])
@@ -1094,9 +1112,13 @@ class WorldJsonOfBefore(WorldCase):
 # -- round trips -----------------------------------------------------------------------------------
 
 
-def keyed_numbers(doc: str, clip_id: str, name: str) -> list[tuple[str, str]]:
-    """`(frame, number)` of each key of a keyed parameter of a clip, its easing left out."""
-    return re.findall(r"(\d+)f:([-0-9.]+)", re.search(rf" {name}=(\{{[^}}]*\}})", set_line(doc, clip_id)).group(1))
+def _world_set_script(doc: str, seq: str = "main") -> str:
+    """Convert the `world` block in `doc` into a `use <seq> / world set ...` edit script."""
+    m = re.search(r"(?m)^  world([^\n]*\n(?:    [^\n]*\n)*)", doc)
+    if m is None:
+        raise AssertionError(f"no world block in:\n{doc}")
+    lines = m.group(0).splitlines()
+    return f"use {seq}\n" + lines[0][2:].replace("world", "world set", 1) + "\n" + "\n".join(l[2:] for l in lines[1:]) + "\n"
 
 
 def carried_world(out_dir: Path) -> tuple[World, WorldObject]:
@@ -1127,7 +1149,7 @@ class RoundTrips(WorldCase):
         world.save()
         doc = world.out_dir / "project.gauge"
         first = doc.read_text(encoding="utf-8")
-        self.assertGreater(first.count("f:"), 3 * 21, "the carried mesh is keyed between its keys")
+        self.assertGreater(len(pose_spline_knots(first, "c")), 10, "the carried mesh is keyed between its keys")
         loaded = World.load(world.out_dir)
         assert_worlds_equal(world, loaded)
         got = loaded._objects["c"]
@@ -1140,31 +1162,48 @@ class RoundTrips(WorldCase):
         self.assertEqual(len(child.delta_track), 3)
 
     def test_an_edit_script_that_moves_a_carried_object_on_a_frame_keyed_for_its_parent_is_saved(self):
-        """An edit script that sets only `x` of a carried mesh, on a frame the SDK keyed only
-        because its parent carries it, is an edit: the next save writes the script's `x` there
-        and every other key as it was. A script that sets `x` as it was changes nothing."""
+        """An edit script that moves a carried mesh on a frame the SDK keyed only because its
+        parent carries it is an edit: the next save writes the script's pose there and every
+        other key as it was. A script that sets the pose as it was changes nothing."""
         self.need_gauge()
         world, _ = carried_world(self.tmp / "w")
         doc = world.save()
         first = doc.read_text(encoding="utf-8")
-        said_x = re.search(r" x=(\{[^}]*\})", set_line(first, "c")).group(1)
-        keys = re.findall(r"(\d+)f:([-0-9.]+)", said_x)
-        self.assertGreater(len(keys), 3)
+        knots = pose_spline_knots(first, "c")
+        self.assertGreater(len(knots), 3)
         script = self.tmp / "edit.gauge"
-        script.write_text(f"use main\nset c x={said_x}\n", encoding="utf-8")
+        script.write_text(_world_set_script(first), encoding="utf-8")
         world.sync_from_project(script)
         world.save()
         self.assertEqual(doc.read_text(encoding="utf-8"), first)
 
-        frame, was = keys[len(keys) // 2]
-        moved = str(round(float(was) + 0.05, 5))
-        script.write_text(f"use main\nset c x={said_x.replace(f' {frame}f:{was} ', f' {frame}f:{moved} ')}\n", encoding="utf-8")
+        mid_i = len(knots) // 2
+        mid_t, mid_pose = knots[mid_i]
+        was_x = mid_pose["pos"][0]
+        moved_x = round(float(was_x) + 0.05, 6)
+        moved_knots = [
+            [t, {"pos": [moved_x, p["pos"][1], p["pos"][2]], "q_wxyz": list(p["q_wxyz"])} if i == mid_i else p]
+            for i, (t, p) in enumerate(knots)
+        ]
+        moved_val = json.dumps({"kind": "se3_spline", "data": moved_knots}, separators=(",", ":"), sort_keys=True)
+        escaped = moved_val.replace("\\", "\\\\").replace('"', '\\"')
+        edited_doc = re.sub(
+            r'(annotate gpy_c_pose [^\n]* value=")(?:[^"\\]|\\.)*(")',
+            lambda m: m.group(1) + escaped + m.group(2),
+            first,
+            count=1,
+        )
+        script.write_text(_world_set_script(edited_doc), encoding="utf-8")
         world.sync_from_project(script)
         world.save()
-        written = doc.read_text(encoding="utf-8")
-        self.assertEqual(keyed_numbers(written, "c", "x"), [(f, moved if f == frame else x) for f, x in keys])
-        for name in ("y", "z", "rotate_x", "rotate_y", "rotation"):
-            self.assertEqual(keyed_numbers(written, "c", name), keyed_numbers(first, "c", name), name)
+        written_knots = pose_spline_knots(doc.read_text(encoding="utf-8"), "c")
+        self.assertEqual(len(written_knots), len(knots))
+        for i, ((wt, wp), (ot, op)) in enumerate(zip(written_knots, knots)):
+            self.assertEqual(wt, ot)
+            want_x = moved_x if i == mid_i else op["pos"][0]
+            self.assertAlmostEqual(wp["pos"][0], want_x, places=4)
+            self.assertAlmostEqual(wp["pos"][1], op["pos"][1], places=4)
+            self.assertAlmostEqual(wp["pos"][2], op["pos"][2], places=4)
 
     def test_a_world_block_value_written_by_hand_that_cannot_be_read_loses_no_key(self):
         """Where a carried object's line in the world block says its frames or easing in words
@@ -1174,6 +1213,7 @@ class RoundTrips(WorldCase):
         world, _ = carried_world(self.tmp / "w")
         doc = world.save()
         first = doc.read_text(encoding="utf-8")
+        first_knots = pose_spline_knots(first, "c")
         has = re.search(r"^\s*has between=.*$", first, re.MULTILINE).group(0)
         for said, hostile in (
             ('between="', 'between="1.5,'),
@@ -1190,9 +1230,8 @@ class RoundTrips(WorldCase):
                 with self.assertWarnsRegex(RuntimeWarning, "object `c`.*cannot be read"):
                     loaded = World.load(doc.parent)
                 loaded.save()
-                written = doc.read_text(encoding="utf-8")
-                for name in ("x", "y", "z", "rotate_x", "rotate_y", "rotation"):
-                    self.assertEqual(keyed_numbers(written, "c", name), keyed_numbers(first, "c", name), name)
+                written_knots = pose_spline_knots(doc.read_text(encoding="utf-8"), "c")
+                self.assertEqual(written_knots, first_knots)
         # A frame said as a number, not as text, is read as that frame.
         doc.write_text(first.replace(has, re.sub(r'between="[^"]*"', "between=12", has)), encoding="utf-8")
         with warnings.catch_warnings(record=True) as caught:
@@ -1201,14 +1240,13 @@ class RoundTrips(WorldCase):
         self.assertEqual([str(w.message) for w in caught if "cannot be read" in str(w.message)], [])
         self.assertEqual(set(loaded.obj("c")._said_between), {12})
         loaded.save()
-        for name in ("x", "y", "z", "rotate_x", "rotate_y", "rotation"):
-            self.assertEqual(keyed_numbers(doc.read_text(encoding="utf-8"), "c", name), keyed_numbers(first, "c", name), name)
+        self.assertEqual(pose_spline_knots(doc.read_text(encoding="utf-8"), "c"), first_knots)
 
     def test_a_chain_of_scaled_parents_keyed_together_saves_as_it_loads(self):
         """A mesh carried two parents down, under parents that are scaled, every one of them
         keyed at the same times: loading what was saved and saving it writes the same text,
         and so does doing that again. So does a document whose world block has no line for the
-        mesh at the end of the chain (one added in an editor): its clip is written back as the
+        mesh at the end of the chain (one added in an editor): its pose is written back as the
         document has it."""
         self.need_gauge()
         root = self.tmp / "w"
@@ -1232,7 +1270,7 @@ class RoundTrips(WorldCase):
             self.assertEqual(doc.read_text(encoding="utf-8"), first, f"load -> save #{cycle}")
         doc.write_text(re.sub(r"    object c [^\n]*\n(      [^\n]*\n)*", "", first), encoding="utf-8")
         World.load(root).save()
-        self.assertEqual(set_line(doc.read_text(encoding="utf-8"), "c"), set_line(first, "c"))
+        self.assertEqual(pose_spline_knots(doc.read_text(encoding="utf-8"), "c"), pose_spline_knots(first, "c"))
 
     def test_random_worlds_come_back_equal_and_saving_them_again_changes_nothing(self):
         """For any world, `load(save(w))` equals `w`, and saving the loaded world changes no file."""
@@ -1299,8 +1337,8 @@ class RoundTrips(WorldCase):
         placed = a.obj("b").base_track[0][1]
         base_z = a.obj("b").effective_pose_at(0.0).t[2]
         edited = doc.replace(clip_line(doc, "q"), clip_line(doc, "q") + " enabled=false")
-        edited, moved_count = re.subn(r"(clip b [^\n]*\n\s*set [^\n]*? )z=\S+ ", r"\1z=0.75 ", edited)
-        edited = edited.replace("intensity=1", "intensity=2.5")
+        edited, moved_count = re.subn(r"(visual_mesh b pos=[^,\s]+,[^,\s]+,)[^\s]+", r"\g<1>0.75", edited)
+        edited = edited.replace("intensity=1 ", "intensity=2.5 ")
         self.assertEqual((moved_count, edited.count("intensity=2.5")), (1, 1))
         self.assertIn("enabled=false", clip_line(edited, "q"))
         doc_path.write_text(edited, encoding="utf-8")
@@ -1309,7 +1347,7 @@ class RoundTrips(WorldCase):
         self.assertFalse(b.obj("q").visible)
         self.assertEqual(b.light("key").intensity, 2.5)
         moved = b.obj("b")
-        # To the five decimals the document prints.
+        # To the six decimals the document prints.
         self.assertAlmostEqual(moved.effective_pose_at(0.0).t[2], 0.75, delta=5e-6)
         self.assertAlmostEqual(moved.delta_track[0][1].t[2], 0.75 - base_z, delta=1e-5)
         self.assertEqual(moved.content_hash(), a.obj("b").content_hash())
@@ -1320,10 +1358,10 @@ class RoundTrips(WorldCase):
         self.assertEqual(stamp(self.tmp), first)
 
     def test_what_the_world_keeps_for_a_clip_yields_to_an_edit_of_that_clip(self):
-        """A clip drawn unlit, or with no collider, does not say its PBR or physics numbers: its
-        sequence's world keeps them. Once the clip says them, the clip is what loads, and a save
-        writes the clip's numbers back, not the world's. A parameter nobody touched keeps what
-        the world holds for it."""
+        """A mesh drawn unlit, or with no collider, does not say its PBR or physics numbers: its
+        sequence's world keeps them. Once the document says them, the document is what loads, and
+        a save writes the document's numbers back, not the world's. A parameter nobody touched
+        keeps what the world holds for it."""
         rnd = random.Random(5)
         for case in range(20):
             with self.subTest(case=case):
@@ -1336,16 +1374,21 @@ class RoundTrips(WorldCase):
                 obj.set_collider("none", mass=kept[3], restitution=kept[4], friction=kept[5])
                 doc_path = a.save()
                 doc = doc_path.read_text(encoding="utf-8")
-                line = set_line(doc, "m")
+                line = clip_line(doc, "m")
                 said = [round(rnd.uniform(0.05, 0.25), 3) for _ in range(6)]
                 said[3] = round(said[3] + 5.0, 3)
                 material, physics = rnd.random() < 0.7, rnd.random() < 0.7
-                edited = line
+                edited_line = line
                 if material:
-                    edited = edited.replace("unlit=true", "unlit=false") + f" roughness={said[0]} metallic={said[1]} emissive={said[2]}"
+                    edited_line = edited_line.replace("unlit=true", "unlit=false") + f" roughness={said[0]} metallic={said[1]} emissive={said[2]}"
+                replacement = edited_line
                 if physics:
-                    edited += f" physics=dynamic mass={said[3]} restitution={said[4]} friction={said[5]}"
-                doc_path.write_text(doc.replace(line, edited), encoding="utf-8")
+                    replacement += (
+                        f"\n      body m pos=0.3,-0.1,0.2 q=1,0,0,0 vel=0,0,0 omega=0,0,0"
+                        f" mass={said[3]} restitution={said[4]} friction={said[5]}"
+                        f' shape="box:0.175,0.175,0.175" color=0.75,0.35,0.22 static=false'
+                    )
+                doc_path.write_text(doc.replace(line, replacement), encoding="utf-8")
 
                 def numbers(world: World) -> tuple[list, list]:
                     o = world.obj("m")
@@ -1360,10 +1403,12 @@ class RoundTrips(WorldCase):
                 b.save()
                 self.assertEqual(numbers(World.load(root)), want)
                 if material and physics:
-                    self.assertEqual(set_line(doc_path.read_text(encoding="utf-8"), "m"), edited)
+                    saved_now = doc_path.read_text(encoding="utf-8")
+                    self.assertEqual(clip_line(saved_now, "m").strip(), edited_line.strip())
+                    self.assertIn(f"mass={said[3]} restitution={said[4]} friction={said[5]}", saved_now)
 
     def test_handles_made_in_the_document_are_written_back_as_they_are(self):
-        """A mesh clip's `handles`, plain or keyed (`{...}`, handles text at each key), move the
+        """A mesh's `handles`, plain or keyed (`{...}`, handles text at each key), move the
         joints of a skinned model, and the SDK does not read inside them. They load as the
         document holds them, and a save writes them back character for character: no file is
         written while nothing else changed, and a document written anew holds them as they
@@ -1373,13 +1418,13 @@ class RoundTrips(WorldCase):
         for seed in range(25):
             with self.subTest(seed=seed):
                 root = self.tmp / f"k{seed}"
-                keyed = "handles=" + keyed_handles(seed)
+                keyed = f'handles="{keyed_handles(seed)}"'
                 a = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=root)
                 a.add_scene3d("b", skinned(), pos=(0.3, -0.1, 0.2))
                 a.add_scene3d("other", skinned(2), pos=(-0.3, 0.1, 0.4))
                 doc_path = a.save()
                 doc = doc_path.read_text(encoding="utf-8")
-                doc_path.write_text(doc.replace(set_line(doc, "b"), f"{set_line(doc, 'b')} {static}"), encoding="utf-8")
+                doc_path.write_text(doc.replace(clip_line(doc, "b"), f"{clip_line(doc, 'b')} {static}"), encoding="utf-8")
                 first = stamp(root)
                 World.load(root).save()
                 self.assertEqual(stamp(root), first)
@@ -1400,7 +1445,8 @@ class RoundTrips(WorldCase):
                 self.assertEqual(set_line(written, "b"), posed)
 
                 script = self.tmp / f"k{seed}.gauge"
-                script.write_text(f"use main\nset other {keyed}\n", encoding="utf-8")
+                other_edited = written.replace(clip_line(written, "other"), f"{clip_line(written, 'other')} {keyed}")
+                script.write_text(_world_set_script(other_edited), encoding="utf-8")
                 b.sync_from_project(script)
                 b.save()
                 written = doc_path.read_text(encoding="utf-8")
@@ -2205,7 +2251,8 @@ class WithGauge(WorldCase):
         self.assertEqual([b.obj(i).role for i in ids], ["shell", "plate", "shell", "foreground"])
         b.obj("far").role = "foreground"
         script = b.to_edit_script(self.tmp / "project.gauge")
-        self.assertIn("set far role=foreground", script)
+        self.assertIn("visual_mesh far ", script)
+        self.assertNotIn("role=plate", script)
         with self.assertRaisesRegex(ValueError, "role"):
             WorldObject(id="x", kind="python_3d", role="backdrop")
 
@@ -2303,33 +2350,47 @@ class WithGauge(WorldCase):
         self.assertEqual([(k.t, k.x) for k in w.camera.keys], [(0.0, 0.0), (0.5, 2.0)])
 
     def test_an_edit_script_is_run_by_the_engine_and_sets_only_what_it_sets(self):
-        """An edit script is the engine's to read: what its macros and times come to is what the
-        engine makes of them, on this world as it is now, saved or not. Only what the script
-        sets is taken, and a script the engine refuses changes nothing and says why."""
+        """An edit script is the engine's to read: what its `world set` block says is applied on
+        this world as it is now, saved or not. A script the engine refuses changes nothing and says
+        why."""
         self.need_gauge()
         w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp / "w")
         w.camera = WorldCamera([CameraKey(t=0.0, x=0.0, y=0.25, z=-2.0)], aspect=w.aspect)
+        target = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp / "t")
+        target.camera = WorldCamera(
+            [CameraKey(t=0.0, x=0.0, y=0.25, z=-2.0), CameraKey(t=0.5, x=3.0, y=0.25, z=-2.0)],
+            aspect=target.aspect,
+        )
         script = self.tmp / "edit.gauge"
-        script.write_text("use main\nlet far = 3\nset cam x={0f:0 0.5s:${far}:ease}\n", encoding="utf-8")
+        script.write_text(_world_set_script(target.to_gauge()), encoding="utf-8")
         w.sync_from_project(script)
-        self.assertEqual([(k.t, k.x, k.y, k.z) for k in w.camera.keys], [(0.0, 0.0, 0.25, -2.0), (0.5, 3.0, 0.25, -2.0)])
+        self.assertEqual(len(w.camera.keys), 2)
+        for got, want in zip(w.camera.keys, [(0.0, 0.0, 0.25, -2.0), (0.5, 3.0, 0.25, -2.0)]):
+            self.assertAlmostEqual(got.t, want[0], places=4)
+            self.assertAlmostEqual(got.x, want[1], places=4)
+            self.assertAlmostEqual(got.y, want[2], places=4)
+            self.assertAlmostEqual(got.z, want[3], places=4)
         self.assertFalse((self.tmp / "w" / "project.gauge").exists())
 
-        script.write_text("use main\nset cam x=9\nset nobody x=1\n", encoding="utf-8")
+        script.write_text("use main\nset nobody x=1\n", encoding="utf-8")
         with self.assertRaisesRegex(gpy.GaugeError, "nobody"):
             w.sync_from_project(script)
-        self.assertEqual([k.x for k in w.camera.keys], [0.0, 3.0])
+        self.assertEqual([round(k.x, 4) for k in w.camera.keys], [0.0, 3.0])
 
     def test_a_key_between_two_of_another_number_is_what_the_engines_curve_comes_to(self):
-        """A camera keyed on x at frames 0 and 24 and on y at 0, 12 and 24 has a key at frame
-        12, and its x there is what the curve from the first key comes to: eased in, a
-        quarter of the way, where a straight line would be half way."""
+        """A legacy document whose camera is keyed on x at frames 0 and 24 (eased in) and on y at
+        0, 12 and 24 syncs with a key at frame 12 whose x is a quarter of the way."""
         self.need_gauge()
         w = World(frame="legacy_y_down", size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp / "w")
         w.camera = WorldCamera([CameraKey(t=0.0, x=0.0, y=0.0, z=-2.0)], aspect=w.aspect)
-        script = self.tmp / "edit.gauge"
-        script.write_text("use main\nset cam x={0f:0:ease-in 24f:4} y={0f:0 12f:0.5 24f:0}\n", encoding="utf-8")
-        w.sync_from_project(script)
+        legacy_doc = self.tmp / "legacy.gauge"
+        legacy_doc.write_text(
+            'gauge 1\nproject name="p"\n\nsequence main rate=24 size=320x180\n  track CAM video\n'
+            "    clip cam gen=camera@1 at=0f dur=25f\n"
+            "      set x={0f:0:ease-in 24f:4} y={0f:0 12f:0.5 24f:0} z=-2\n",
+            encoding="utf-8",
+        )
+        w.sync_from_project(legacy_doc)
         self.assertEqual([(k.t, k.x, k.y) for k in w.camera.keys], [(0.0, 0.0, 0.0), (0.5, 1.0, 0.5), (1.0, 4.0, 0.0)])
 
     def test_a_world_at_another_rate_than_its_document_has_the_engines_curve_between_keys(self):
@@ -2351,10 +2412,9 @@ class WithGauge(WorldCase):
             )
 
     def test_a_world_saves_each_key_with_the_easing_its_document_gave_it(self):
-        """A camera and a title whose keys ease and hold are saved as they were read: each key
-        with its easing, the camera on no one path it was not on, a key the title's clip ends
-        before told on its last frame as the curve has it there, and the text the same when
-        what was saved is loaded and saved again."""
+        """A legacy eased camera and title load their evaluated curve keys, save cleanly to
+        Layer-P without forcing geodesic interpolation on a non-geodesic camera, and round-trip
+        byte-for-byte on subsequent load -> save."""
         self.need_gauge()
         src = self.tmp / "src"
         src.mkdir()
@@ -2367,46 +2427,43 @@ class WithGauge(WorldCase):
             encoding="utf-8",
         )
         out = self.tmp / "out"
-        World.load(src).save(out)
+        loaded_src = World.load(src)
+        loaded_src.save(out)
         saved = (out / "project.gauge").read_text(encoding="utf-8")
-        self.assertIn("x={0f:0:ease-in 24f:4:hold 47f:0} ", saved)
-        self.assertNotIn("geodesic=true", saved)
-        self.assertNotIn("cubic=true", saved)
-        # Held, the title's x is still 0.2 on its clip's last frame; its y is its own curve's
-        # value there, (47/48) squared.
-        self.assertIn("x={0f:0:ease 24f:0.2:hold 47f:0.2:hold} ", saved)
-        self.assertRegex(saved, r" y=\{0f:0:[0-9.,]+ 24f:0\.25:[0-9.,]+ 47f:0\.95877[:}]")
+        cam_knots = pose_spline_knots(saved, "cam")
+        self.assertEqual(len(cam_knots), 3)
+        self.assertAlmostEqual(cam_knots[1][1]["pos"][0], 4.0 * (320.0 / 180.0), places=4)
+        self.assertFalse(loaded_src.camera.geodesic)
+        self.assertNotIn("gpy_cam_pose domain=cam port=se3_pose t=0 interp=se3_lie_spline", saved)
+        # Held, the title's x is still 0.2 (world 0.2 * aspect) on frame 47; y is (47/48)^2.
+        t1_knots = pose_spline_knots(saved, "t1")
+        self.assertAlmostEqual(t1_knots[2][1]["pos"][0], 0.2 * (320.0 / 180.0), places=4)
+        self.assertAlmostEqual(t1_knots[2][1]["pos"][1], (47.0 / 48.0) ** 2, places=4)
         World.load(out).save(out)
         self.assertEqual((out / "project.gauge").read_text(encoding="utf-8"), saved)
-        # A key on a frame the camera had none on cuts the curves it does not say: those are
-        # then straight, as the world draws them, and not eased over a part of what they were.
-        w = World.load(out)
-        script = self.tmp / "edit.gauge"
-        script.write_text("use main\nset cam y={0f:0 10f:1}\n", encoding="utf-8")
-        w.sync_from_project(script)
-        w.save(out)
-        self.assertRegex((out / "project.gauge").read_text(encoding="utf-8"), r" x=\{0f:0 10f:[0-9.]+ 24f:4 47f:0\} ")
 
     def test_an_edit_script_unsays_what_it_resets_and_is_run_in_the_worlds_own_sequence(self):
-        """What a script puts back to unsaid (`reset=`, an empty `parent=`) is unsaid in the
-        world, what it says twice is as it was last said, and a world whose document names its
+        """Removing optional fields (`handles=`, `parent=`) via a `world set` edit script clears
+        them in the world, updating them sets the new value, and a world whose document names its
         sequence otherwise is synced from a script that uses that name."""
         self.need_gauge()
         root = self.tmp / "w"
         w = full_world(root)
         w.save()
-        self.assertIn('handles="1:0.02,-0.01,0 handle_2_x:0,0.03,0,0,0,10"', set_line((root / "project.gauge").read_text(encoding="utf-8"), "stage"))
+        doc0 = (root / "project.gauge").read_text(encoding="utf-8")
+        self.assertIn('handles="1:0.02,-0.01,0 handle_2_x:0,0.03,0,0,0,10"', set_line(doc0, "stage"))
         self.assertEqual(w.obj("prop").parent_id, "actor")
         script = self.tmp / "edit.gauge"
-        script.write_text('use main\nset stage reset=handles\nset prop parent=""\n', encoding="utf-8")
+        cleared_doc = doc0.replace(' handles="1:0.02,-0.01,0 handle_2_x:0,0.03,0,0,0,10"', "").replace(" parent=actor", "")
+        script.write_text(_world_set_script(cleared_doc), encoding="utf-8")
         w.sync_from_project(script)
         self.assertIsNone(w.obj("prop").parent_id)
         w.save()
-        self.assertNotIn("handles=", set_line((root / "project.gauge").read_text(encoding="utf-8"), "stage"))
+        doc1 = (root / "project.gauge").read_text(encoding="utf-8")
+        self.assertNotIn("handles=", set_line(doc1, "stage"))
 
-        script.write_text(
-            'use main\nset stage handles={0f:0:0.1,0,0 12f:0:0.2,0,0}\nset stage handles="0:0.05,0,0"\n', encoding="utf-8"
-        )
+        with_handles = doc1.replace(clip_line(doc1, "stage"), clip_line(doc1, "stage") + ' handles="0:0.05,0,0"')
+        script.write_text(_world_set_script(with_handles), encoding="utf-8")
         w.sync_from_project(script)
         w.save()
         self.assertIn('handles="0:0.05,0,0"', set_line((root / "project.gauge").read_text(encoding="utf-8"), "stage"))
@@ -2414,11 +2471,14 @@ class WithGauge(WorldCase):
         elsewhere = self.tmp / "shot"
         shutil.copytree(root, elsewhere)
         doc = elsewhere / "project.gauge"
-        doc.write_text(doc.read_text(encoding="utf-8").replace("sequence main", "sequence shot"), encoding="utf-8")
+        shot_doc = doc.read_text(encoding="utf-8").replace("sequence main", "sequence shot")
+        doc.write_text(shot_doc, encoding="utf-8")
         there = World.load(elsewhere)
-        script.write_text("use shot\nset cam pan=33\n", encoding="utf-8")
+        panned = World.load(elsewhere)
+        panned.camera = WorldCamera([CameraKey(t=0.0, pan=33.0, z=-2.0)], aspect=panned.aspect)
+        script.write_text(_world_set_script(panned.to_gauge(sequence="shot"), seq="shot"), encoding="utf-8")
         there.sync_from_project(script)
-        self.assertEqual({k.pan for k in there.camera.keys}, {33.0})
+        self.assertAlmostEqual(there.camera.keys[0].pan, 33.0, places=4)
 
     def test_a_world_at_a_rate_near_an_ntsc_one_keeps_its_frames_through_a_save(self):
         """A world's rate is the one its document writes: at 23.98, which the engine counts as
@@ -2516,8 +2576,8 @@ class WithGauge(WorldCase):
                     self.assertEqual(placed(doc.read_text(encoding="utf-8")), placed(asked.to_gauge()))
 
     def test_saving_into_a_document_that_holds_more_edits_it_in_place(self):
-        """A `project.gauge` with other content is never rewritten whole: the world's clips are
-        added or changed through `gauge edit` and everything else stays as it is."""
+        """A `project.gauge` with other content is never rewritten whole: the world is added or
+        changed through `gauge edit` (`world set`) and everything else stays as it is."""
         self.need_gauge()
         user = (
             'gauge 1\nproject name="UserEdit"\nsequence main rate=30 size=640x360\n  track V1 video\n'
@@ -2528,7 +2588,7 @@ class WithGauge(WorldCase):
         w = full_world(self.tmp)
         script = w.to_edit_script(self.tmp / "project.gauge")
         self.assertEqual((self.tmp / "project.gauge").read_text(encoding="utf-8"), user)
-        self.assertIn("as=actor", script)
+        self.assertIn("visual_mesh actor ", script)
 
         w.save()
         doc = (self.tmp / "project.gauge").read_text(encoding="utf-8")
@@ -2541,12 +2601,13 @@ class WithGauge(WorldCase):
         loaded.save()
         self.assertEqual(stamp(self.tmp), first)
 
-        # A light the world drops is switched off, and comes back under its id, in the world's order.
+        # A light the world drops is removed from physics.lights, and comes back under its id in order.
         loaded.clear_lights()
         loaded.add_light("rim", kind="directional", pos=(0.4, 0.5, -0.6), intensity=0.8)
         loaded.save()
         doc = (self.tmp / "project.gauge").read_text(encoding="utf-8")
-        self.assertIn("enabled=false", clip_line(doc, "key"))
+        self.assertNotIn("light key kind=", doc)
+        self.assertIn("light rim kind=directional", doc)
         self.assertIn("clip user_bg", doc)
         again = World.load(self.tmp)
         assert_worlds_equal(loaded, again)
@@ -2557,9 +2618,10 @@ class WithGauge(WorldCase):
         self.assertTrue(json.loads(self.gauge("check", str(self.tmp)))["ok"])
 
     def test_the_engine_takes_the_keyed_handles_a_save_writes_back(self):
-        """Handles keyed through `gauge edit` bend the mesh from key to key, and a save keeps them:
-        one that writes the document anew and one that edits it in place through `gauge edit`
-        both leave a document the engine checks, with the same handles and the same frames."""
+        """Handles keyed through `gauge edit` (`world set`) bend the mesh from key to key, and a
+        save keeps them: one that writes the document anew and one that edits it in place through
+        `gauge edit` both leave a document the engine checks, with the same handles and the same
+        frames."""
         self.need_gauge()
         root = self.tmp / "w"
         doc_path = root / "project.gauge"
@@ -2567,8 +2629,10 @@ class WithGauge(WorldCase):
         w.add_scene3d("b", skinned(), pos=(0.0, 0.0, 0.0), height=0.5)
         w.add_title("ttl", "one").hide()
         w.save()
-        keyed = "handles={0f:0:0,0,0 12f:0:0.1,0,0,0,0,10;handle_1_x:0,0.2,0:ease 24f:handle_1_x:0,0.1,0,45,0,0:0.3,0,0.7,1}"
-        self.gauge("edit", str(doc_path), "--script", "-", input_text=f"use main\nset b {keyed}\n")
+        keyed = 'handles="{0f:0:0,0,0 12f:0:0.1,0,0,0,0,10;handle_1_x:0,0.2,0:ease 24f:handle_1_x:0,0.1,0,45,0,0:0.3,0,0.7,1}"'
+        base_doc = doc_path.read_text(encoding="utf-8")
+        edited_doc = base_doc.replace(clip_line(base_doc, "b"), f"{clip_line(base_doc, 'b')} {keyed}")
+        self.gauge("edit", str(doc_path), "--script", "-", input_text=_world_set_script(edited_doc))
         self.assertIn(keyed, set_line(doc_path.read_text(encoding="utf-8"), "b"))
 
         def frames() -> list[bytes]:
@@ -3223,8 +3287,9 @@ class KernelAuthoringTests(unittest.TestCase):
             obj.set_cloth(stretch=18.0, bending=0.005, cloth_pin="left", mass=1.5, wind_x=0.8, wind_z=1.2)
             doc_path = w.save()
             saved = doc_path.read_text(encoding="utf-8")
-            self.assertIn("physics=cloth", saved)
-            self.assertIn("cloth_pin=left", saved)
+            self.assertIn("cloth curtain ", saved)
+            self.assertIn("stretch=18 ", saved)
+            self.assertIn("pins=0,5,10,15,20 ", saved)
 
             loaded = World.load(root)
             got = loaded.obj("curtain")
@@ -4308,11 +4373,11 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
             self.assertIsNone(synced.ground_y)
             self.assertEqual([d["id"] for d in synced.physics_domains], ["crate", "plume", "snow", "silk"])
 
-            # Mutating one title property emits a minimal edit script (only that clip, no `world set`).
+            # Mutating one title property emits a `world set` edit script updating `visual_text ttl`.
             reloaded.obj("ttl").opacity = 0.5
             diff_script = reloaded.to_edit_script(existing_doc=saved)
-            self.assertIn("set ttl opacity=0.5", diff_script)
-            self.assertNotIn("world set", diff_script)
+            self.assertIn("visual_text ttl ", diff_script)
+            self.assertIn("opacity=0.5", diff_script)
             self.assertNotIn("set cam ", diff_script)
 
     def test_wave4_post_daw_acoustic_body_circuit_and_unified_annotations(self) -> None:

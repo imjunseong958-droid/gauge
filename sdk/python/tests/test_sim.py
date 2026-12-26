@@ -46,7 +46,9 @@ class TestUnifiedWorldPhysicsIR(unittest.TestCase):
 
         w_legacy = World(frame="legacy_frame_heights_y_down", fps=30.0, duration_s=1.0)
         self.assertEqual(w_legacy.frame, "legacy_y_down")
-        self.assertNotIn("  world", w_legacy.to_gauge())
+        legacy_doc = w_legacy.to_gauge()
+        self.assertIn("frame=legacy_y_down", legacy_doc)
+        self.assertNotIn("  track ", legacy_doc)
         w_legacy_anchored = World(frame="legacy_frame_heights_y_down", fps=24.0, duration_s=1.3)
         self.assertIn("frame=legacy_y_down", w_legacy_anchored.to_gauge())
 

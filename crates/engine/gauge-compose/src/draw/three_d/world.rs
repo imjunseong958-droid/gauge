@@ -335,21 +335,53 @@ pub(super) fn resolve_domain_states(
     out
 }
 
-/// Apply declarative projective Toric camera framing (`SensorDecl.toric`) to `cam` when the
-/// active Layer-P `SensorKind::Camera` specifies `look_at`, returning the adjusted [`MetricCam`].
+/// Apply exact Flicks-indexed camera annotations (`se3_pose`/`pose`, `fov`) at `world_at` (and
+/// `world_at - span_flicks` for `prev_pose`) followed by declarative projective Toric camera
+/// framing (`SensorDecl.toric`), returning the adjusted [`MetricCam`].
 pub(super) fn apply_toric_camera(
     plan: &SequencePlan,
-    cam: physics::env_cache::MetricCam,
+    mut cam: physics::env_cache::MetricCam,
+    (world_at, span_flicks): (Time, i64),
     size: (usize, usize),
     domain_states: &HashMap<String, DomainState>,
     prop_poses: Option<&HashMap<String, (gauge_geom::lie::Se3, gauge_geom::lie::Se3)>>,
     evaluated: &[world_scene::EvaluatedVisualMesh],
 ) -> physics::env_cache::MetricCam {
+    use gauge_model::world::{evaluate_annotation_at_flicks, EvaluatedAnnotation};
+
     let sensor = plan
         .world_sensors
         .iter()
         .filter(|s| s.kind == gauge_model::world::SensorKind::Camera)
         .nth(cam.camera_index);
+    if let Some(s) = sensor {
+        let flicks = world_at.flicks();
+        let prev_flicks = (flicks - span_flicks.max(1)).max(0);
+        for ann in plan.world_annotations.iter().filter(|a| a.domain == s.id) {
+            if let Some(ev) = evaluate_annotation_at_flicks(ann, flicks, span_flicks) {
+                match ann.port.as_str() {
+                    "se3_pose" | "pose" => {
+                        if let EvaluatedAnnotation::Se3 { pose, .. } = ev {
+                            cam.pose = gauge_world::env::gl_pose_to_opencv_cam(pose);
+                        }
+                    }
+                    "fov" | "fov_y" | "fov_y_deg" => {
+                        let v = ev.as_scalar();
+                        if v.is_finite() && v > 1.0 && v < 175.0 {
+                            cam.fov_y_deg = v;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(ann.port.as_str(), "se3_pose" | "pose")
+                && let Some(EvaluatedAnnotation::Se3 { pose, .. }) =
+                    evaluate_annotation_at_flicks(ann, prev_flicks, span_flicks)
+            {
+                cam.prev_pose = gauge_world::env::gl_pose_to_opencv_cam(pose);
+            }
+        }
+    }
     let Some(toric) = sensor.and_then(|s| s.toric.as_ref()) else {
         return cam;
     };
@@ -544,11 +576,88 @@ pub(super) fn rasterize_visual_text(
     Some((img, size_m))
 }
 
+/// Evaluate a static or keyframed `{0f:... 12f:...:ease}` handles string at `time_s`.
+fn eval_handles_text(text: &str, time_s: f64, fps: f64) -> String {
+    let trimmed = text.trim();
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+        return trimmed.to_owned();
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    if inner.is_empty() {
+        return String::new();
+    }
+    let parse_time = |tok: &str| -> Option<f64> {
+        if let Some(f) = tok.strip_suffix('f') {
+            f.parse::<f64>().ok().map(|v| v / fps.max(1e-6))
+        } else if let Some(s) = tok.strip_suffix('s') {
+            s.parse::<f64>().ok()
+        } else {
+            tok.parse::<f64>().ok()
+        }
+    };
+    let mut keys: Vec<(f64, String, &str)> = Vec::new();
+    for entry in inner.split_whitespace() {
+        let Some((t_tok, rest)) = entry.split_once(':') else {
+            continue;
+        };
+        let Some(t) = parse_time(t_tok) else {
+            continue;
+        };
+        let (body, ease) = match rest.rsplit_once(':') {
+            Some((lhs, rhs))
+                if matches!(rhs, "linear" | "hold" | "ease" | "ease-in" | "ease-out")
+                    || (rhs.split(',').count() == 4
+                        && rhs.split(',').all(|n| n.parse::<f64>().is_ok())) =>
+            {
+                (lhs, rhs)
+            }
+            _ => (rest, "linear"),
+        };
+        keys.push((t, body.to_owned(), ease));
+    }
+    if keys.is_empty() {
+        return String::new();
+    }
+    keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if keys.len() == 1 || time_s <= keys[0].0 {
+        return keys[0].1.clone();
+    }
+    if time_s >= keys[keys.len() - 1].0 {
+        return keys[keys.len() - 1].1.clone();
+    }
+    let k = keys
+        .partition_point(|(kt, _, _)| *kt <= time_s)
+        .saturating_sub(1)
+        .min(keys.len() - 2);
+    let (t0, ref a, _) = keys[k];
+    let (t1, ref b, ease) = keys[k + 1];
+    if ease == "hold" || t1 <= t0 {
+        return a.clone();
+    }
+    let u = ((time_s - t0) / (t1 - t0)).clamp(0.0, 1.0);
+    let w = match ease {
+        "linear" => u,
+        "ease" => gauge_model::world::solve_cubic_bezier_easing(0.25, 0.1, 0.25, 1.0, u),
+        "ease-in" => gauge_model::world::solve_cubic_bezier_easing(0.42, 0.0, 1.0, 1.0, u),
+        "ease-out" => gauge_model::world::solve_cubic_bezier_easing(0.0, 0.0, 0.58, 1.0, u),
+        cubic => {
+            let nums: Vec<f64> = cubic.split(',').filter_map(|s| s.parse().ok()).collect();
+            if nums.len() == 4 {
+                gauge_model::world::solve_cubic_bezier_easing(nums[0], nums[1], nums[2], nums[3], u)
+            } else {
+                u
+            }
+        }
+    };
+    gauge_model::handles::blend_keys(a, b, w).unwrap_or_else(|| a.clone())
+}
+
 /// Build a metric glTF [`mesh::Mesh`] with optional animation evaluation, `handles` rig overrides,
 /// and `fit_height` centering/normalization.
 pub(super) fn gltf_metric_mesh(
     read: &Arc<super::gltf::Read>,
     time_s: Option<f64>,
+    fps: f64,
     color: [f32; 3],
     unlit_override: Option<bool>,
     fit_height: Option<f64>,
@@ -557,9 +666,10 @@ pub(super) fn gltf_metric_mesh(
     let handles = handles_text
         .filter(|s| !s.trim().is_empty())
         .map(|s| {
+            let eval_s = eval_handles_text(s, time_s.unwrap_or(0.0), fps);
             let (_, _, tall) = mesh::fit(read);
             let inv = fit_height.filter(|&h| h > 1e-12).map_or(1.0, |h| tall / h);
-            mesh::parse_handles(s, inv)
+            mesh::parse_handles(&eval_s, inv)
         })
         .unwrap_or_default();
     let animation = time_s

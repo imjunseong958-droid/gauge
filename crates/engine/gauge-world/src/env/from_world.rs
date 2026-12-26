@@ -123,24 +123,16 @@ pub(super) fn init_multiphysics_world(env: &mut SimEnv) -> Result<()> {
 
 /// Declarative articulated robot specification participating in [`EnvSpec::articulations`].
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EnvArticulationSpec {
-    #[serde(default)]
     pub skeleton: Option<Skeleton>,
-    #[serde(default)]
     pub urdf_xml: Option<String>,
-    #[serde(default)]
     pub mesh_graph: Option<GeoGraphSpec>,
-    #[serde(default)]
     pub base_pose: Se3,
-    #[serde(default)]
     pub initial_q: Vec<f64>,
-    #[serde(default)]
     pub use_hydroelastic: bool,
-    #[serde(default)]
     pub enable_self_collision: bool,
-    #[serde(default)]
     pub hydroelastic_modulus: Option<f64>,
-    #[serde(default)]
     pub loop_constraints: Vec<LoopConstraintSpec>,
 }
 
@@ -168,14 +160,9 @@ fn default_plane_restitution() -> f64 {
 /// along local `+Z`, or hollow `Cup` along local `+Y`).
 pub fn prop_shape_mesh(shape: PropShapeSpec) -> Result<GeoTable> {
     match shape {
-        PropShapeSpec::Box { half_extents } => seed_box(
-            [
-                (2.0 * half_extents[0]).max(1e-4),
-                (2.0 * half_extents[1]).max(1e-4),
-                (2.0 * half_extents[2]).max(1e-4),
-            ],
-            [1, 1, 1],
-        ),
+        PropShapeSpec::Box { half_extents } => {
+            seed_box(half_extents.map(|h| (2.0 * h).max(1e-4)), [1, 1, 1])
+        }
         PropShapeSpec::Sphere { radius } => seed_sphere(radius.max(1e-4), 2),
         PropShapeSpec::Capsule { radius, length } => seed_capsule_mesh(radius, length),
         PropShapeSpec::Cup {
@@ -781,46 +768,46 @@ fn lower_mpm_material(mat: MpmMaterialDecl) -> MpmMaterialSpec {
             viscosity,
         },
         D::NeoHookean {
-            youngs_modulus: y,
-            poisson_ratio: p,
+            youngs_modulus,
+            poisson_ratio,
         } => S::NeoHookean {
-            youngs_modulus: y,
-            poisson_ratio: p,
+            youngs_modulus,
+            poisson_ratio,
         },
         D::Snow {
-            youngs_modulus: y,
-            poisson_ratio: p,
-            critical_compression: cc,
-            critical_stretch: cs,
-            hardening: h,
+            youngs_modulus,
+            poisson_ratio,
+            critical_compression,
+            critical_stretch,
+            hardening,
         } => S::Snow {
-            youngs_modulus: y,
-            poisson_ratio: p,
-            critical_compression: cc,
-            critical_stretch: cs,
-            hardening: h,
+            youngs_modulus,
+            poisson_ratio,
+            critical_compression,
+            critical_stretch,
+            hardening,
         },
         D::Sand {
-            youngs_modulus: y,
-            poisson_ratio: p,
-            friction_angle_deg: f,
-            cohesion: c,
+            youngs_modulus,
+            poisson_ratio,
+            friction_angle_deg,
+            cohesion,
         } => S::Sand {
-            youngs_modulus: y,
-            poisson_ratio: p,
-            friction_angle_deg: f,
-            cohesion: c,
+            youngs_modulus,
+            poisson_ratio,
+            friction_angle_deg,
+            cohesion,
         },
         D::Metal {
-            youngs_modulus: y,
-            poisson_ratio: p,
-            yield_stress: ys,
-            hardening: h,
+            youngs_modulus,
+            poisson_ratio,
+            yield_stress,
+            hardening: hardening_modulus,
         } => S::Metal {
-            youngs_modulus: y,
-            poisson_ratio: p,
-            yield_stress: ys,
-            hardening_modulus: h,
+            youngs_modulus,
+            poisson_ratio,
+            yield_stress,
+            hardening_modulus,
         },
     }
 }
@@ -850,18 +837,18 @@ fn lower_fluid_turbulence(turb: FluidTurbulenceDecl) -> FluidTurbulenceSpec {
             energy_budget_eta: e as f32,
         },
         D::SymplecticReservoirSgs {
-            gamma_helical: gh,
-            gamma_curl: gc,
-            eddy_viscosity: ev,
-            t_sgs_scale: ts,
-            vorticity_mode: vm,
+            gamma_helical,
+            gamma_curl,
+            eddy_viscosity,
+            t_sgs_scale,
+            vorticity_mode,
             seed,
         } => S::SymplecticReservoirSgs {
-            gamma_helical: gh,
-            gamma_curl: gc,
-            eddy_viscosity: ev,
-            t_sgs_scale: ts,
-            vorticity_mode: vm,
+            gamma_helical,
+            gamma_curl,
+            eddy_viscosity,
+            t_sgs_scale,
+            vorticity_mode,
             seed,
         },
     }
@@ -987,6 +974,13 @@ impl EnvSpec {
             }
             spec.dirac_ports = phys.ports.clone();
             spec.annotations = phys.annotations.clone();
+            if !is_metric {
+                for ann in &mut spec.annotations {
+                    if let gauge_model::world::AnnotationValue::Se3Spline(pts) = &mut ann.value {
+                        pts.iter_mut().for_each(|(_, p)| *p = lift_se3(*p));
+                    }
+                }
+            }
 
             let mut set_primary_light = false;
             use gauge_model::world::LightKind as LK;
@@ -995,7 +989,10 @@ impl EnvSpec {
                     spec.ambient = light.color_rgb.map(|c| (c * light.intensity).max(0.0));
                 } else if !set_primary_light {
                     set_primary_light = true;
-                    let pos = lift_pt(light.pose.trans);
+                    let mut pos = lift_pt(light.pose.trans);
+                    if !is_metric && light.kind == LK::Directional {
+                        pos = pos.map(|v| -v);
+                    }
                     let fwd = lift_se3(light.pose).rot.rotate_vec([0.0, 0.0, 1.0]);
                     spec.light_dir =
                         super::normalize_or(pos, super::normalize_or(fwd, spec.light_dir));

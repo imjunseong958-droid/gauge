@@ -1313,9 +1313,52 @@ def _normalize_physics_dict(phys: dict[str, Any]) -> dict[str, Any]:
             mat_ov = _first_present(raw, "material_override", "material")
             if mat_ov is not None:
                 entry["material_override"] = str(mat_ov)
+            if raw.get("parent") is not None:
+                entry["parent"] = str(raw["parent"])
+            if raw.get("fit_height") is not None:
+                entry["fit_height"] = float(raw["fit_height"])
+            if raw.get("unlit") is not None:
+                entry["unlit"] = bool(raw["unlit"])
+            col_rgb = _first_present(raw, "color_rgb", "color")
+            if col_rgb is not None:
+                entry["color_rgb"] = [float(c) for c in col_rgb]
+            for fk in ("roughness", "metallic", "emissive", "opacity"):
+                if raw.get(fk) is not None:
+                    entry[fk] = float(raw[fk])
+            if raw.get("enabled") is not None:
+                entry["enabled"] = bool(raw["enabled"])
+            if raw.get("role") is not None:
+                entry["role"] = str(raw["role"])
+            if raw.get("handles") is not None:
+                entry["handles"] = str(raw["handles"])
+            surf = _first_present(raw, "surface_shader", "surface")
+            if surf is not None:
+                entry["surface_shader"] = str(surf)
             graph_raw = _first_present(raw, "graph", "geo_graph")
             if graph_raw is not None:
                 entry["graph"] = _normalize_graph_value(graph_raw)
+            domains.append(entry)
+        elif kind == "visual_text":
+            pos = _first_present(raw, "pos", "trans", default=(0.0, 0.0, 0.0))
+            q = _first_present(raw, "q_wxyz", "quat_wxyz", "q", default=(1.0, 0.0, 0.0, 0.0))
+            scale = raw.get("scale") or (1.0, 1.0, 1.0)
+            col_rgb = _first_present(raw, "color_rgb", "color", default=(1.0, 1.0, 1.0))
+            entry = {
+                "kind": "visual_text",
+                "id": did,
+                "text": str(raw.get("text", "")),
+                "pos": [float(c) for c in pos],
+                "q_wxyz": [float(c) for c in q],
+                "scale": [float(c) for c in scale],
+                "size_m": float(_first_present(raw, "size_m", "size", default=0.075)),
+                "color_rgb": [float(c) for c in col_rgb],
+                "opacity": float(raw.get("opacity", 1.0)),
+                "enabled": bool(raw.get("enabled", True)),
+            }
+            if raw.get("parent") is not None:
+                entry["parent"] = str(raw["parent"])
+            if raw.get("font") is not None:
+                entry["font"] = str(raw["font"])
             domains.append(entry)
         else:
             domains.append(copy.deepcopy(raw))
@@ -1357,6 +1400,21 @@ def _normalize_physics_dict(phys: dict[str, Any]) -> dict[str, Any]:
         fov = _first_present(s, "fov", "fov_y_deg")
         if fov is not None:
             sentry["fov"] = float(fov)
+        toric_raw = s.get("toric")
+        toric_src = toric_raw if isinstance(toric_raw, dict) else s
+        tentry: dict[str, Any] = {}
+        if toric_src.get("look_at"):
+            tentry["look_at"] = str(toric_src["look_at"])
+        if toric_src.get("framing") is not None:
+            tentry["framing"] = str(toric_src["framing"])
+        if toric_src.get("headroom") is not None:
+            tentry["headroom"] = float(toric_src["headroom"])
+        if toric_src.get("frame_x") is not None:
+            tentry["frame_x"] = float(toric_src["frame_x"])
+        if toric_src.get("avoid") is not None:
+            tentry["avoid"] = str(toric_src["avoid"])
+        if tentry:
+            sentry["toric"] = tentry
         sensors.append(sentry)
 
     emitters: list[dict[str, Any]] = []
@@ -1395,6 +1453,8 @@ def _normalize_physics_dict(phys: dict[str, Any]) -> dict[str, Any]:
             "intensity": float(lt.get("intensity", 1.0)),
             "shadow": bool(lt.get("shadow", True)),
         }
+        if lt.get("shadow_strength") is not None:
+            lentry["shadow_strength"] = float(lt["shadow_strength"])
         radius = _first_present(lt, "radius_m", "radius")
         if radius is not None:
             lentry["radius_m"] = float(radius)
@@ -1404,6 +1464,9 @@ def _normalize_physics_dict(phys: dict[str, Any]) -> dict[str, Any]:
         env_p = _first_present(lt, "environment_path", "env")
         if env_p is not None:
             lentry["environment_path"] = str(env_p)
+        sh_raw = _first_present(lt, "sh_coeffs", "sh")
+        if sh_raw is not None:
+            lentry["sh_coeffs"] = [float(v) for v in sh_raw]
         lights.append(lentry)
 
     media_sources: list[dict[str, Any]] = []
@@ -2019,10 +2082,57 @@ def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[
                 ventry["asset_path"] = kv["asset"]
             if "material" in kv:
                 ventry["material_override"] = kv["material"]
+            if "parent" in kv:
+                ventry["parent"] = kv["parent"]
+            if "fit_height" in kv:
+                ventry["fit_height"] = float(kv["fit_height"])
+            if "unlit" in kv:
+                ventry["unlit"] = kv["unlit"] == "true"
+            if "color" in kv:
+                ventry["color_rgb"] = _fcsv(kv["color"])
+            for fk in ("roughness", "metallic", "emissive", "opacity"):
+                if fk in kv:
+                    ventry[fk] = float(kv[fk])
+            if "enabled" in kv:
+                ventry["enabled"] = kv["enabled"] != "false"
+            if "role" in kv:
+                ventry["role"] = kv["role"]
+            if "handles" in kv:
+                ventry["handles"] = kv["handles"]
+            if "surface" in kv:
+                ventry["surface_shader"] = kv["surface"]
             if "graph" in kv:
                 ventry["graph"] = _normalize_graph_value(kv["graph"])
             phys["domains"].append(ventry)
+        elif head == "visual_text":
+            vtentry: dict[str, Any] = {
+                "kind": "visual_text",
+                "id": eid,
+                "text": kv.get("text", ""),
+                "pos": _fcsv(kv.get("pos", "0,0,0")),
+                "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
+                "scale": _fcsv(kv.get("scale", "1,1,1")),
+                "size_m": float(kv.get("size", 0.075)),
+                "color_rgb": _fcsv(kv.get("color", "1,1,1")),
+                "opacity": float(kv.get("opacity", 1.0)),
+                "enabled": kv.get("enabled", "true") != "false",
+            }
+            if "parent" in kv:
+                vtentry["parent"] = kv["parent"]
+            if "font" in kv:
+                vtentry["font"] = kv["font"]
+            phys["domains"].append(vtentry)
         elif head == "light":
+            sh_raw_val = kv.get("shadow")
+            if sh_raw_val is None:
+                l_shadow, l_shadow_strength = True, None
+            elif sh_raw_val == "true":
+                l_shadow, l_shadow_strength = True, None
+            elif sh_raw_val == "false":
+                l_shadow, l_shadow_strength = False, None
+            else:
+                st = float(sh_raw_val)
+                l_shadow, l_shadow_strength = st > 0.0, st
             lentry: dict[str, Any] = {
                 "id": eid,
                 "kind": kv.get("kind", "point"),
@@ -2030,14 +2140,18 @@ def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[
                 "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
                 "color_rgb": _fcsv(kv.get("color", "1,1,1")),
                 "intensity": float(kv.get("intensity", 1.0)),
-                "shadow": kv.get("shadow", "true") != "false",
+                "shadow": l_shadow,
             }
+            if l_shadow_strength is not None:
+                lentry["shadow_strength"] = l_shadow_strength
             if "radius" in kv:
                 lentry["radius_m"] = float(kv["radius"])
             if "cone" in kv:
                 lentry["spot_cone_deg"] = float(kv["cone"])
             if "env" in kv:
                 lentry["environment_path"] = kv["env"]
+            if "sh" in kv:
+                lentry["sh_coeffs"] = _fcsv(kv["sh"])
             phys.setdefault("lights", []).append(lentry)
         elif head == "media_source":
             ms_e: dict[str, Any] = {
@@ -2103,6 +2217,19 @@ def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[
                     entry["width"], entry["height"] = wh[0], wh[1]
             if "fov" in kv:
                 entry["fov"] = float(kv["fov"])
+            if any(k in kv for k in ("look_at", "framing", "headroom", "frame_x", "avoid")):
+                tentry: dict[str, Any] = {}
+                if "look_at" in kv:
+                    tentry["look_at"] = kv["look_at"]
+                if "framing" in kv:
+                    tentry["framing"] = kv["framing"]
+                if "headroom" in kv:
+                    tentry["headroom"] = float(kv["headroom"])
+                if "frame_x" in kv:
+                    tentry["frame_x"] = float(kv["frame_x"])
+                if "avoid" in kv:
+                    tentry["avoid"] = kv["avoid"]
+                entry["toric"] = tentry
             phys["sensors"].append(entry)
         elif head == "emitter":
             entry = {
@@ -2368,9 +2495,51 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
             mat_ov = _first_present(d, "material_override", "material")
             if mat_ov is not None:
                 line += f" material={_quote(str(mat_ov))}"
+            if d.get("parent") is not None:
+                line += f" parent={_world_name(str(d['parent']))}"
+            if d.get("fit_height") is not None:
+                line += f" fit_height={_world_num(d['fit_height'])}"
+            if d.get("unlit") is not None:
+                line += f" unlit={'true' if d['unlit'] else 'false'}"
+            col_rgb = _first_present(d, "color_rgb", "color")
+            if col_rgb is not None:
+                line += f" color={_world_nums(col_rgb)}"
+            for fk in ("roughness", "metallic", "emissive", "opacity"):
+                if d.get(fk) is not None:
+                    line += f" {fk}={_world_num(d[fk])}"
+            if d.get("enabled") is not None:
+                line += f" enabled={'true' if d['enabled'] else 'false'}"
+            if d.get("role") is not None:
+                line += f" role={_world_name(str(d['role']))}"
+            if d.get("handles") is not None:
+                line += f" handles={_quote(str(d['handles']))}"
+            surf = _first_present(d, "surface_shader", "surface")
+            if surf is not None:
+                line += f" surface={_quote(str(surf))}"
             graph_val = _first_present(d, "graph", "geo_graph")
             if graph_val is not None:
                 line += f" graph={_gj(graph_val)}"
+            lines.append(line)
+        elif kind == "visual_text":
+            text = str(d.get("text", ""))
+            size_m = float(_first_present(d, "size_m", "size", default=0.075))
+            col_rgb = _first_present(d, "color_rgb", "color", default=(1.0, 1.0, 1.0))
+            line = (
+                f"{p2}visual_text {did} {_physics_pose_fields(d)}"
+                f" text={_quote(text)} size={_world_num(size_m)} color={_world_nums(col_rgb)}"
+            )
+            scale = [float(c) for c in (d.get("scale") or (1.0, 1.0, 1.0))]
+            if scale != [1.0, 1.0, 1.0]:
+                line += f" scale={_world_nums(scale)}"
+            if d.get("parent") is not None:
+                line += f" parent={_world_name(str(d['parent']))}"
+            if d.get("font") is not None:
+                line += f" font={_quote(str(d['font']))}"
+            opac = float(d.get("opacity", 1.0))
+            if abs(opac - 1.0) > 0.0:
+                line += f" opacity={_world_num(opac)}"
+            if not bool(d.get("enabled", True)):
+                line += " enabled=false"
             lines.append(line)
 
     for p in phys.get("ports") or []:
@@ -2396,6 +2565,18 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
         fov = _first_present(s, "fov", "fov_y_deg")
         if fov is not None:
             line += f" fov={_world_num(fov)}"
+        toric = s.get("toric")
+        if isinstance(toric, dict) and any(toric.get(k) is not None for k in ("look_at", "framing", "headroom", "frame_x", "avoid")):
+            if toric.get("look_at"):
+                line += f" look_at={_world_name(str(toric['look_at']))}"
+            if toric.get("framing") is not None:
+                line += f" framing={_world_name(str(toric['framing']))}"
+            if toric.get("headroom") is not None:
+                line += f" headroom={_world_num(toric['headroom'])}"
+            if toric.get("frame_x") is not None:
+                line += f" frame_x={_world_num(toric['frame_x'])}"
+            if toric.get("avoid") is not None:
+                line += f" avoid={_quote(str(toric['avoid']))}"
         lines.append(line)
 
     for e in phys.get("emitters") or []:
@@ -2426,11 +2607,16 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
         cone = _first_present(lt, "spot_cone_deg", "cone")
         if cone is not None:
             line += f" cone={_world_num(cone)}"
-        if not bool(lt.get("shadow", True)):
+        if lt.get("shadow_strength") is not None:
+            line += f" shadow={_world_num(lt['shadow_strength'])}"
+        elif not bool(lt.get("shadow", True)):
             line += " shadow=false"
         env_p = _first_present(lt, "environment_path", "env")
         if env_p is not None:
             line += f" env={_quote(str(env_p))}"
+        sh_coeffs = _first_present(lt, "sh_coeffs", "sh")
+        if sh_coeffs is not None and len(sh_coeffs) == 27:
+            line += f" sh={_world_nums(sh_coeffs)}"
         lines.append(line)
 
     for ms in phys.get("media_sources") or []:

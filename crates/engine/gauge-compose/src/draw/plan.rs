@@ -76,6 +76,7 @@ pub(super) struct VisualMeshPlan {
     pub(super) is_environment_shell: bool,
     pub(super) material_override: Option<String>,
     pub(super) props: Option<gauge_model::world::VisualMeshProps>,
+    pub(super) fps: f64,
 }
 
 /// Planned Layer-P `PhysicsDomainSpec::VisualText` 3D text card (pose/size in Metric Y-Up SI m).

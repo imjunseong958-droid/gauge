@@ -37,6 +37,7 @@ convert between frames in one place:
 from __future__ import annotations
 
 import bisect
+import copy
 import functools
 import hashlib
 import json
@@ -439,7 +440,14 @@ def _so3_log(R: Sequence[Sequence[float]]) -> Vec3:
     near half a turn. `gauge-geom`'s `Quat::log` reads it the same way.
     """
     qx, qy, qz, qw = _mat3_to_quat_xyzw(R)
-    if qw < 0.0:
+    if abs(qw) < 1e-12:
+        qw = 0.0
+        for c in (qx, qy, qz):
+            if abs(c) > 1e-9:
+                if c < 0.0:
+                    qx, qy, qz = -qx, -qy, -qz
+                break
+    elif qw < 0.0:
         qx, qy, qz, qw = -qx, -qy, -qz, -qw
     vlen = math.sqrt(qx * qx + qy * qy + qz * qz)
     if vlen < 1e-10:
@@ -4201,43 +4209,35 @@ class World:
             cur = self._objects.get(cur.parent_id) if cur.parent_id else None
         return parent
 
-    def _carry_scale(self, obj: WorldObject | None) -> float:
-        """How many times larger the engine draws what `obj` carries, and how much farther
-        across the frame it moves its place: the product of the `scale`s its clip and the clips
-        it is composed with say. A mesh says its own size over its parents' (so this is its
-        `scale` in the world); a title says `scale` one over its parents' (so this is one). A
-        world's object is as large as its `scale` says whatever carries it; a parent's is not
-        handed down."""
+    def _legacy_carry_scale(self, obj: WorldObject | None) -> float:
+        """Legacy NLE clip parent-scale inheritance factor (read-only import path until Wave 4)."""
         if obj is None or obj.kind == "title_3d":
             return 1.0
         return obj.scale
 
+    def _carry_scale(self, obj: WorldObject | None) -> float:
+        """In Layer-P, a parent's scale is purely its own visual size and never scales children."""
+        return 1.0
+
     def _said_scale(self, obj: WorldObject) -> float:
-        """The `scale` `obj`'s clip says: its own over what carries it ([`_carry_scale`])."""
-        return self._carry_scale(obj) / self._carry_scale(self._composed_parent(obj))
+        """In Layer-P, each `VisualMesh` declares its own world scale directly."""
+        return obj.scale
 
     def _drawn_local(self, obj: WorldObject, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> SE3:
-        """The pose `obj`'s clip says at `frame`, in its composed parent's frame, as the engine
-        draws it and so carries its children: a mesh on its one path ([`_clip_pose_at`]), a
-        title each number on its own, eased as its key says."""
+        """The pose `obj`'s Layer-P domain says at `frame`, in its composed parent's frame, as the
+        engine draws it and carries its children: pure rigid SE(3) spline (`_on_one_path`)."""
         rec = self._emit(obj, cache)
         drawn = rec.setdefault("drawn", {})
         if frame not in drawn:
-            if obj.kind != "title_3d":
-                drawn[frame] = self._clip_pose_at(obj, frame, cache)
-            else:
-                if "eased" not in rec:
-                    rec["eased"] = [rec["easing"].get(int(f), {}) for f in rec["frames"]]
-                drawn[frame] = self._said_pose(_each_number(rec["frames"], rec["local"], rec["eased"], frame))
+            drawn[frame] = self._clip_pose_at(obj, frame, cache)
         return drawn[frame]
 
     def _said_pose(self, nums: Sequence[float]) -> SE3:
         """The pose six numbers a clip says (`x y z rotate_x rotate_y rotation`) put it at."""
         return SE3.from_gauge_euler_deg(nums[3], nums[4], nums[5], place_in_world(nums[:3], self.aspect))
 
-    def _carry_roll(self, obj: WorldObject | None, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> float:
-        """How far, in degrees, the engine turns what `obj` carries on the frame at `frame`: the
-        `rotation` its clip and the clips it is composed with say there, as each is drawn, added."""
+    def _legacy_carry_roll(self, obj: WorldObject | None, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> float:
+        """Legacy NLE clip cumulative parent roll for 3D titles (read-only import path until Wave 4)."""
         roll = 0.0
         seen: set[str] = set()
         while obj is not None and obj.id not in seen:
@@ -4246,14 +4246,18 @@ class World:
             obj = self._composed_parent(obj)
         return roll
 
+    def _carry_roll(self, obj: WorldObject | None, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> float:
+        """In Layer-P, `VisualText` composes pure rigid SE(3) without legacy roll double-counting."""
+        return 0.0
+
     def _carry_frame(
         self, obj: WorldObject, parent: WorldObject | None, parent_w: SE3 | None, frame: float, cache: dict[str, dict[str, Any]] | None = None
     ) -> tuple[SE3 | None, list[list[float]]]:
-        """[`_carry_frame_of`], kept with the parent's clip for each frame it is asked for."""
+        """[`_carry_frame_of`], kept with the parent's record for each frame it is asked for."""
         if parent is None:
             return self._carry_frame_of(obj, parent, parent_w, frame, cache)
         held = self._emit(parent, cache).setdefault("carries", {})
-        key = (obj.kind == "title_3d", frame)
+        key = (False, frame)
         if key not in held:
             held[key] = self._carry_frame_of(obj, parent, parent_w, frame, cache)
         return held[key]
@@ -4261,26 +4265,21 @@ class World:
     def _carry_frame_of(
         self, obj: WorldObject, parent: WorldObject | None, parent_w: SE3 | None, frame: float, cache: dict[str, dict[str, Any]] | None = None
     ) -> tuple[SE3 | None, list[list[float]]]:
-        """The frame the engine takes the pose `obj`'s clip says at `frame` from, and how it
-        takes its place there (`across`): `obj` is at `frame_pose @ _local_of_said(said, across,
-        roll)` ([`_local_of_said`]); `parent_w` is its parent's world pose.
+        """Layer-P pure rigid SE(3) parent world frame (`parent_world * child_local`, `across = I`)."""
+        eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        if parent is None:
+            return parent_w, eye
+        return self._drawn_world(parent, frame, cache), eye
 
-        A parent's `scale` moves what it carries farther across the frame but not in depth:
-        `S = diag(s, s, 1)` of the `scale` its clip says. A title is taken across the frame by all
-        of its parents at once, from its parent's world pose: the product of their scales. A
-        mesh, held on one path, is taken through each parent in turn as one rigid thing
-        (`gauge_geom::place::Rigid`), each by the numbers its clip says as it is drawn there: a
-        place `x` goes to `A x + b`, `A = R_n S_n ... R_1 S_1` and `b` where those parents put
-        the innermost one's place, and a turn `R` to `Q R`, `Q = R_n ... R_1`; the one it names
-        first last. That is the frame `(Q, b)` and `across = Q^T A`. Under meshes alone `(Q, b)`
-        is the parent's world pose; a title among them is not where its numbers say in SE(3),
-        and what it carries goes by its numbers. A title is taken from where its parent is drawn
-        ([`_drawn_world`]), on its keys its world pose and between them on its path."""
+    def _legacy_carry_frame(
+        self, obj: WorldObject, parent: WorldObject | None, parent_w: SE3 | None, frame: float, cache: dict[str, dict[str, Any]] | None = None
+    ) -> tuple[SE3 | None, list[list[float]]]:
+        """Legacy NLE clip parent frame with `S = diag(s, s, 1)` scale distortion (read-only import)."""
         eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
         if parent is None:
             return parent_w, eye
         if obj.kind == "title_3d":
-            by = self._carry_scale(parent)
+            by = self._legacy_carry_scale(parent)
             return self._drawn_world(parent, frame, cache), [[by, 0.0, 0.0], [0.0, by, 0.0], [0.0, 0.0, 1.0]]
         chain: list[WorldObject] = []
         cur: WorldObject | None = parent
@@ -4290,7 +4289,7 @@ class World:
         Q, A, b = eye, eye, (0.0, 0.0, 0.0)
         for anc in reversed(chain):
             drawn = self._drawn_local(anc, frame, cache)
-            s = self._said_scale(anc)
+            s = self._legacy_carry_scale(anc) / self._legacy_carry_scale(self._composed_parent(anc))
             moved = _mat3_vec(A, drawn.t)
             b = (b[0] + moved[0], b[1] + moved[1], b[2] + moved[2])
             Q = _mat3_mul(Q, drawn.R)
@@ -4314,22 +4313,11 @@ class World:
         return [(float(f), out[f]) for f in sorted(out)]
 
     def _emit(self, obj: WorldObject, cache: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
-        """What `obj`'s clip says of its pose, and where that puts it.
-
-        `frames` are the frames the clip keys: those of the base keys, the edit keys and the
-        composed parent's keys. `local` holds, per frame, the six numbers exactly as the document
-        carries them (`x y z rotate_x rotate_y rotation` at its five decimals, in the composed
-        parent's frame when there is one, as the engine reads them there: `_said_of_local`) and
-        `world` the world pose those written numbers give. A child is placed against where its
-        parent's written numbers put the parent, which is what the engine composes; that is also
-        what makes save -> load -> save print one text.
-        """
+        """What `obj`'s Layer-P domain says of its pose (`local_se3`, `world`, `frames`, `local`)."""
         if cache is None:
             cache = {}
         if obj.id in cache:
             return cache[obj.id]
-        # Worked out before for the world as it is: the many asks of one save, load or
-        # `to_world` write each clip once.
         state = self._emit_state(obj)
         known = self._emit_memo.get(obj.id)
         if known is not None and known[0] == state:
@@ -4340,13 +4328,12 @@ class World:
         return rec
 
     def _emit_fresh(self, obj: WorldObject, cache: dict[str, dict[str, Any]]) -> dict[str, Any]:
-        """[`_emit`], worked out."""
+        """[`_emit`], worked out on pure rigid SE(3) matching Layer-P `resolve_domain_states`."""
         end = _frame_of(self.duration_s, self.fps)
         base = self._snapped_base(obj)
         delta = self._snapped_delta(obj)
         keyed = [int(f) for f, _ in base] + [int(f) for f, _ in delta]
         frames = {f for f in keyed if 0 <= f <= end}
-        # A key off the timeline still shapes the motion up to the timeline's edge.
         if any(f < 0 for f in keyed):
             frames.add(0)
         if any(f > end for f in keyed):
@@ -4358,74 +4345,59 @@ class World:
             return _compose_direct(WorldObject._eval_track(delta, frame), WorldObject._eval_track(base, frame))
 
         if parent is None:
-            # Alone, the clip says where the world has it on its own keys, and the engine takes
-            # it between them as it takes any clip.
-            local, world = self._said_on(obj, own, raw_at, None, cache)
-            rec = {"frames": own, "local": local, "world": world, "easing": self._own_easing(obj, own, set())}
+            local, local_se3, world = self._said_on(obj, own, raw_at, None, cache)
+            rec = {
+                "frames": own,
+                "local": local,
+                "local_se3": local_se3,
+                "world": world,
+                "easing": self._own_easing(obj, own, set()),
+            }
             if len(own) == 1:
-                # One key is a still pose: the clip writes plain numbers, on no frame in particular.
                 rec["frames"], rec["world"] = [0], [(0.0, world[0][1])]
             cache[obj.id] = rec
             return rec
 
-        # On a parent, the clip is drawn where the engine takes it there; what the world has is
-        # where the same object is drawn on no parent: on its own keys where they put it, and
-        # between them as the engine takes a clip keyed so (its path, eased as each key says).
-        alone_local, _ = self._said_on(obj, own, raw_at, None, cache)
+        _, alone_se3, _ = self._said_on(obj, own, raw_at, None, cache)
         alone_eased = [obj._pose_easing.get(f, {}) for f in own]
-        if obj.kind == "title_3d":
+        alone_keys = [(float(f), p) for f, p in zip(own, alone_se3)]
+        alone_times = [float(f) for f in own]
 
-            def alone_at(frame: float) -> SE3:
-                return self._said_pose(_each_number(own, alone_local, alone_eased, frame))
+        def alone_at(frame: float) -> SE3:
+            return _on_one_path(alone_keys, alone_eased, frame, alone_times)
 
-        else:
-            alone_keys = [(float(f), self._said_pose(nums)) for f, nums in zip(own, alone_local)]
-
-            alone_times = [float(f) for f in own]
-
-            def alone_at(frame: float) -> SE3:
-                return _on_one_path(alone_keys, alone_eased, frame, alone_times)
+        own_set = set(own)
 
         def wanted(frame: float) -> SE3:
             return raw_at(frame) if frame in own_set else alone_at(frame)
 
-        own_set = set(own)
         parent_world = self._emit(parent, cache)["world"]
         keyed_at = set(own) | ({int(f) for f, _ in parent_world} if len(parent_world) > 1 else set())
-        # Frames its document keyed for it between its own keys stay keyed while it is carried.
         keyed_at |= {f for f in obj._said_between if own[0] <= f <= own[-1] or f in keyed_at}
-        # Its own keys its document said straight because the stretch on from them was keyed on
-        # every frame stay straight while it is.
         plain: set[int] = {f for f in obj._said_straight if f in own_set} if obj._said_between else set()
         carry: dict[int, tuple[SE3, list[list[float]], float]] = {}
 
         def carried(frame: int) -> tuple[SE3, list[list[float]], float]:
             if frame not in carry:
-                roll = self._carry_roll(parent, float(frame), cache) if obj.kind == "title_3d" else 0.0
                 took_w, across = self._carry_frame(obj, parent, None, float(frame), cache)
                 assert took_w is not None
-                carry[frame] = (took_w, across, roll)
+                carry[frame] = (took_w, across, 0.0)
             return carry[frame]
 
         for _ in range(8):
             ordered = sorted(keyed_at)
-            local, world = self._said_on(obj, ordered, wanted, carried, cache, own_set)
+            local, local_se3, world = self._said_on(obj, ordered, wanted, carried, cache, own_set)
             easing = self._own_easing(obj, ordered, plain | (keyed_at - own_set))
             eased = [easing.get(f, {}) for f in ordered]
-            keys = [(float(f), self._said_pose(nums)) for f, nums in zip(ordered, local)]
+            keys = [(float(f), p) for f, p in zip(ordered, local_se3)]
             times = [float(f) for f in ordered]
-            # Each whole frame between two keys is drawn where the world has it, or the frames
-            # of that stretch are all keyed.
             missed: set[int] = set()
             for i in range(len(ordered) - 1):
                 a, b = ordered[i], ordered[i + 1]
                 for frame in range(a + 1, b):
-                    took_w, across, roll = carried(frame)
-                    if obj.kind == "title_3d":
-                        said = self._said_pose(_each_number(ordered, local, eased, float(frame)))
-                    else:
-                        said = _on_one_path(keys, eased, float(frame), times)
-                    if not _poses_close(took_w @ _local_of_said(said, across, roll), wanted(float(frame)), 1e-4):
+                    took_w, _across, _roll = carried(frame)
+                    said = _on_one_path(keys, eased, float(frame), times)
+                    if not _poses_close(took_w @ said, wanted(float(frame)), 1e-4):
                         missed |= set(range(a, b))
                         break
             if not missed:
@@ -4435,9 +4407,9 @@ class World:
         else:
             ordered = list(range(min(keyed_at), max(keyed_at) + 1))
             plain |= set(ordered)
-            local, world = self._said_on(obj, ordered, wanted, carried, cache, own_set)
+            local, local_se3, world = self._said_on(obj, ordered, wanted, carried, cache, own_set)
             easing = self._own_easing(obj, ordered, plain)
-        rec = {"frames": ordered, "local": local, "world": world, "easing": easing}
+        rec = {"frames": ordered, "local": local, "local_se3": local_se3, "world": world, "easing": easing}
         rec["between"] = [f for f in ordered if f not in own_set]
         rec["straight"] = sorted(f for f in own_set & plain if obj._pose_easing.get(f))
         if len(ordered) == 1:
@@ -4446,9 +4418,9 @@ class World:
         return rec
 
     def _emit_state(self, obj: WorldObject) -> tuple[Any, ...]:
-        """All `_emit` reads to write `obj`'s clip: the world's frame rate, length and shape, and
+        """All `_emit` reads to write `obj`'s domain: the world's frame rate, length and shape, and
         of `obj` and each parent it names in turn its tracks, easing, parent, scale, retime and
-        showing. While these are as they were, so is its clip."""
+        showing. While these are as they were, so is its domain."""
         chain: list[tuple[Any, ...]] = []
         seen: set[str] = set()
         cur: WorldObject | None = obj
@@ -4483,9 +4455,7 @@ class World:
         return held[1]
 
     def _own_easing(self, obj: WorldObject, frames: Sequence[int], plain: set[int]) -> dict[int, dict[str, Any]]:
-        """How the clip `_emit` writes for `obj` eases on from each of its `frames`: as `obj`'s
-        own key there says, but straight on from a frame in `plain` (a key the world does not
-        have, or one of a stretch keyed on every frame)."""
+        """How `_emit` eases on from each of `frames`: straight on from a frame in `plain`."""
         return {f: obj._pose_easing[f] for f in frames if f not in plain and obj._pose_easing.get(f)}
 
     def _said_on(
@@ -4496,52 +4466,66 @@ class World:
         carried: Any,
         cache: dict[str, dict[str, Any]],
         own: set[int] | None = None,
-    ) -> tuple[list[tuple[float, float, float, float, float, float]], list[tuple[float, SE3]]]:
-        """The six numbers `obj`'s clip says on each of `frames` for it to be drawn at
-        `wanted(frame)` in the world, as the document carries them (at its five decimals, turns
-        kept continuous from key to key), and where those written numbers put it. `carried`
-        gives the frame its parents take it from on a frame, how they take its place there and
-        their roll ([`_carry_frame`], [`_said_of_local`]), or is None for a clip on no parent.
-        On a frame that is not one of its `own` keys, the numbers its document said there
-        (`_said_between`) are said again while they put it within 1e-4 of where it is wanted."""
+    ) -> tuple[list[tuple[float, float, float, float, float, float]], list[SE3], list[tuple[float, SE3]]]:
+        """Canonical Layer-P local poses `(local_euler_6, local_se3, world_se3)` on each of `frames`."""
         local: list[tuple[float, float, float, float, float, float]] = []
+        local_se3: list[SE3] = []
         world: list[tuple[float, SE3]] = []
         prev: tuple[float, float, float] | None = None
         for frame in frames:
             raw = wanted(float(frame))
             if carried is not None:
-                took_w, across, roll = carried(frame)
-                loc = _said_of_local(took_w.inverse() @ raw, across, roll)
+                took_w, _across, _roll = carried(frame)
+                loc = took_w.inverse() @ raw
             else:
+                took_w = None
                 loc = raw
-            e = _canon_euler(loc)
+            p_c, q_c = _se3_to_pos_qwxyz(loc)
+            written = _se3_from_pos_qwxyz(p_c, q_c)
+            e = _canon_euler(written)
             if prev is not None:
                 e = (_continue_deg(prev[0], e[0]), _continue_deg(prev[1], e[1]), _continue_deg(prev[2], e[2]))
             nums = (
-                _text_num(_document_x(loc.t[0], self.aspect)),
-                _text_num(loc.t[1]),
-                _text_num(loc.t[2]),
+                _text_num(_document_x(written.t[0], self.aspect)),
+                _text_num(written.t[1]),
+                _text_num(written.t[2]),
                 _text_num(e[0]),
                 _text_num(e[1]),
                 _text_num(e[2]),
             )
-            written = self._said_pose(nums)
             kept = obj._said_between.get(frame) if carried is not None and own is not None and frame not in own else None
             if kept is not None:
-                was = self._said_pose(kept)
-                if _poses_close(took_w @ _local_of_said(was, across, roll), raw, 1e-4) and all(
-                    abs(a - b) < 1.0 for a, b in zip(nums[3:], kept[3:])
-                ):
-                    nums, written = tuple(kept), was  # type: ignore[assignment]
+                if len(kept) == 7:
+                    was_c = _se3_from_pos_qwxyz(kept[:3], kept[3:])
+                    if took_w is not None and _poses_close(took_w @ was_c, raw, 1e-4):
+                        written = was_c
+                        e = _canon_euler(written)
+                        if prev is not None:
+                            e = (_continue_deg(prev[0], e[0]), _continue_deg(prev[1], e[1]), _continue_deg(prev[2], e[2]))
+                        nums = (
+                            _text_num(_document_x(written.t[0], self.aspect)),
+                            _text_num(written.t[1]),
+                            _text_num(written.t[2]),
+                            _text_num(e[0]),
+                            _text_num(e[1]),
+                            _text_num(e[2]),
+                        )
+                else:
+                    was = self._said_pose(kept)
+                    wp, wq = _se3_to_pos_qwxyz(was)
+                    was_c = _se3_from_pos_qwxyz(wp, wq)
+                    if took_w is not None and _poses_close(took_w @ was_c, raw, 1e-4) and all(
+                        abs(a - b) < 1.0 for a, b in zip(nums[3:], kept[3:])
+                    ):
+                        nums, written = tuple(kept), was_c  # type: ignore[assignment]
             prev = (nums[3], nums[4], nums[5])
             local.append(nums)
-            world.append((float(frame), took_w @ _local_of_said(written, across, roll) if carried is not None else written))
-        return local, world
+            local_se3.append(written)
+            world.append((float(frame), took_w @ written if took_w is not None else written))
+        return local, local_se3, world
 
     def _keyed_at(self, obj: WorldObject, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> tuple[int, float, Any] | None:
-        """`(key, how far on, easing)` of the stretch between two of the keys `_emit` writes for
-        `obj` that `frame` falls in: the index of the key it leaves, how far across in time it
-        is, and the easing that key says. None before the first key or from the last on."""
+        """`(key, how far on, easing)` of the stretch between two of the keys `_emit` writes for `obj`."""
         rec = self._emit(obj, cache)
         frames = rec["frames"]
         if len(frames) < 2 or frame <= frames[0] or frame >= frames[-1]:
@@ -4551,23 +4535,15 @@ class World:
         return i, across, rec["easing"].get(int(frames[i]), {})
 
     def _clip_pose_at(self, obj: WorldObject, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> SE3:
-        """Where `obj`'s mesh clip puts it at `frame` (fractional between frames), in its
-        composed parent's frame, as the engine reads the numbers `_emit` writes: a still pose,
-        or the geodesic between the keys on either side, or, with three keys or more, the
-        cubic path through them all (`geodesic=true`, `cubic=true`), eased as the key it leaves
-        says (`geodesic_mesh_plane`)."""
+        """Where `obj`'s Layer-P domain puts it at `frame`, in its composed parent's frame."""
         rec = self._emit(obj, cache)
         if "keys" not in rec:
-            rec["keys"] = [(float(f), self._said_pose(nums)) for f, nums in zip(rec["frames"], rec["local"])]
+            rec["keys"] = [(float(f), p) for f, p in zip(rec["frames"], rec["local_se3"])]
             rec["eased"] = [rec["easing"].get(int(f), {}) for f in rec["frames"]]
         return _on_one_path(rec["keys"], rec["eased"], frame, rec["frames"])
 
     def _pose_at(self, obj: WorldObject, t: float) -> SE3:
-        """Where the engine has the mesh `obj` in the world at `t` seconds: its clip's pose as
-        the engine reads what this world writes ([`_clip_pose_at`]), and on a parent, carried
-        as the engine carries it through each parent in turn, each as it is drawn there
-        ([`_carry_frame`]). A mesh says no turn of its parents' roll of its own: it is turned
-        with them as one rigid thing."""
+        """Where the engine has `obj` in the world at `t` seconds."""
         if obj.physics in ("dynamic", "cloth"):
             raise ValueError(
                 f"object `{obj.id}` is moved by its physics, which the engine works out as it draws: "
@@ -4576,27 +4552,20 @@ class World:
         return self._drawn_world(obj, float(t) * self.fps)
 
     def _drawn_world(self, obj: WorldObject, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> SE3:
-        """Where the engine draws `obj` in the world at `frame` (fractional between frames): the
-        pose its clip says there as the engine reads it ([`_drawn_local`]), taken by its parents
-        as the engine takes it ([`_carry_frame`], a title turned by their roll as well)."""
+        """Where the engine draws `obj` in the world at `frame`: pure rigid SE(3) composition."""
         said = self._drawn_local(obj, frame, cache)
         parent = self._composed_parent(obj)
         if parent is None:
             return said
-        roll = self._carry_roll(parent, frame, cache) if obj.kind == "title_3d" else 0.0
-        took_w, across = self._carry_frame(obj, parent, None, frame, cache)
+        took_w, _across = self._carry_frame(obj, parent, None, frame, cache)
         assert took_w is not None
-        return took_w @ _local_of_said(said, across, roll)
+        return took_w @ said
 
     def _pose_props(self, obj: WorldObject, cache: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
-        """The six pose parameters of `obj`'s clip: numbers for a still object, `{frame: number}`
-        maps for a moving one."""
+        """The six pose parameters of `obj` (retained for legacy helper compatibility)."""
         rec = self._emit(obj, cache)
         if len(rec["frames"]) == 1:
             return dict(zip(_POSE_KEYS, rec["local"][0]))
-        # A moving mesh is written on one path (`geodesic`), where the engine eases the pose
-        # as the first of its numbers says: all of them say what any of them was read to. A
-        # title's numbers each keep their own.
         one_path = obj.kind != "title_3d"
 
         def keyed(key: str, frame: int, number: float) -> Any:
@@ -4646,12 +4615,12 @@ class World:
         live: dict[str, Any] | None = None,
         size_override: tuple[int, int] | None = None,
     ) -> tuple[Project, dict[str, Any]]:
-        """Build the `Project` of this world and report `{"new_assets", "clips"}`.
+        """Build the trackless Layer-P/Layer-E `Project` of this world and report `{"new_assets", "clips", "legacy"}`.
 
-        `write_assets=False` writes no file: every `.glb` is only named. `live` describes the
-        document the result will be applied to (`{"clips": {id: {"track": ...}}, "tracks": ids,
-        "retired": ids}`): a clip already in it stays on its track, a new clip takes a track
-        nothing else uses, and a light the SDK names itself takes an id the document can take.
+        Every camera (`SensorKind::Camera`), light (`LightDecl`), 3D mesh (`VisualMesh`), 3D title
+        (`VisualText`), paired physics domain (`body`/`cloth`), animated trajectory (`ControlAnnotation`
+        `Se3Spline`/`Curve`), and observer cut (`OutputGraph::cuts`) is emitted natively inside
+        `sequence.world` with zero legacy NLE tracks or clips.
         """
         for oid in self._objects:
             if _is_anchor_id(oid):
@@ -4664,255 +4633,310 @@ class World:
         seq = proj.sequence(sequence, rate=self.fps, size=out_size)
         n_frames = self._dur_frames()
         live_clips: dict[str, Any] = (live or {}).get("clips", {})
-        taken: set[str] = set((live or {}).get("tracks", ()))
         new_assets: list[str] = []
         owned: dict[str, str] = {}
 
-        def track_for(cid: str, default: str) -> str:
-            if cid in live_clips and live_clips[cid].get("track"):
-                return str(live_clips[cid]["track"])
-            cand, k = default, 1
-            while cand in taken:
-                k += 1
-                cand = f"{default}_{k}"
-            taken.add(cand)
-            return cand
+        base_phys = self.physics
+        if base_phys is not None:
+            phys = copy.deepcopy(base_phys)
+        else:
+            phys = {
+                "gravity": [float(c) for c in self.gravity],
+                "ground_y": None if self.ground_y is None else float(self.ground_y),
+                "substeps": max(1, int(self.substeps)),
+                "domains": [],
+                "ports": [],
+                "sensors": [],
+                "emitters": [],
+                "annotations": [],
+            }
+        phys_domains: list[dict[str, Any]] = list(phys.get("domains") or ())
+        phys_sensors: list[dict[str, Any]] = list(phys.get("sensors") or ())
+        phys_lights: list[dict[str, Any]] = list(phys.get("lights") or ())
+        phys_annotations: list[dict[str, Any]] = list(phys.get("annotations") or ())
 
-        # 1. Camera clip (`gen=camera@1`): geodesic SE(3) keys on whole frames + optional Toric framing.
+        # 1. Camera (`SensorKind::Camera` + optional `se3_pose` / `fov` `ControlAnnotation`s).
         by_frame: dict[int, CameraKey] = {}
         for ck in self.camera.keys:
             by_frame[max(0, _frame_of(ck.t, self.fps))] = ck
         cam_frames = sorted(by_frame)
         cam_keys = [by_frame[f] for f in cam_frames]
-        toric_props: dict[str, Any] = {}
-        if self.camera.toric_target:
-            toric_props["look_at"] = self.camera.toric_target
-        if self.camera.toric_framing:
-            toric_props["framing"] = self.camera.toric_framing
-        if self.camera.toric_headroom is not None:
-            toric_props["headroom"] = self.camera.toric_headroom
-        if self.camera.toric_screen_x is not None:
-            toric_props["frame_x"] = self.camera.toric_screen_x
-        if self.camera.toric_avoid:
-            toric_props["avoid"] = self.camera.toric_avoid
-        cam_track = track_for("cam", "CAM")
-        if len(cam_keys) == 1 and cam_frames[0] == 0:
-            ck = cam_keys[0]
-            seq.camera(
-                "cam",
-                at="0f",
-                dur=n_frames,
-                track=cam_track,
-                x=ck.x,
-                y=ck.y,
-                z=ck.z,
-                pan=ck.pan,
-                tilt=ck.tilt,
-                roll=ck.roll,
-                fov=ck.fov,
-                geodesic=self.camera.geodesic,
-                **toric_props,
-            )
+        has_explicit_cam = any(s.get("kind") == "camera" for s in phys_sensors)
+        if has_explicit_cam and _is_default_world_camera(self.camera, self.fps) and not self.objects and not self.lights:
+            default_observer = next(str(s["id"]) for s in phys_sensors if s.get("kind") == "camera")
+        elif (
+            (self._output_cuts or (base_phys is not None and self.frame == "metric_y_up"))
+            and _is_default_world_camera(self.camera, self.fps)
+            and not self.objects
+            and not self.lights
+        ):
+            default_observer = str(self._output_cuts[0].get("observer_id") or "cam") if self._output_cuts else "cam"
         else:
-            pans = [cam_keys[0].pan]
-            tilts = [cam_keys[0].tilt]
-            rolls = [cam_keys[0].roll]
-            for ck in cam_keys[1:]:
-                pans.append(_continue_deg(pans[-1], ck.pan))
-                tilts.append(_continue_deg(tilts[-1], ck.tilt))
-                rolls.append(_continue_deg(rolls[-1], ck.roll))
-            cam_cubic = True if (self.camera.geodesic and len(cam_keys) >= 3) else None
+            default_observer = "cam"
+            ck0 = cam_keys[0]
+            cam_p0, cam_q0 = _se3_to_pos_qwxyz(ck0.to_se3(self.aspect))
+            cam_sensor: dict[str, Any] = {
+                "id": "cam",
+                "kind": "camera",
+                "pos": cam_p0,
+                "q_wxyz": cam_q0,
+                "fov": float(ck0.fov),
+            }
+            toric: dict[str, Any] = {}
+            if self.camera.toric_target:
+                toric["look_at"] = str(self.camera.toric_target)
+            if self.camera.toric_framing:
+                toric["framing"] = str(self.camera.toric_framing)
+            if self.camera.toric_headroom is not None:
+                toric["headroom"] = float(self.camera.toric_headroom)
+            if self.camera.toric_screen_x is not None:
+                toric["frame_x"] = float(self.camera.toric_screen_x)
+            if self.camera.toric_avoid:
+                toric["avoid"] = str(self.camera.toric_avoid)
+            if toric:
+                cam_sensor["toric"] = toric
+            phys_sensors = [s for s in phys_sensors if s.get("id") != "cam"]
+            phys_sensors.insert(0, cam_sensor)
+            if len(cam_keys) > 1 or cam_frames[0] != 0 or not self.camera.geodesic:
+                spline_pts = []
+                for f, ck in zip(cam_frames, cam_keys):
+                    cp, cq = _se3_to_pos_qwxyz(ck.to_se3(self.aspect))
+                    spline_pts.append([_frame_to_flicks(f, self.fps), {"pos": cp, "q_wxyz": cq}])
+                cam_interp = "se3_lie_spline" if self.camera.geodesic else "linear"
+                phys_annotations.append(
+                    {
+                        "id": "gpy_cam_pose",
+                        "domain": "cam",
+                        "port": "se3_pose",
+                        "t_flicks": 0,
+                        "interpolation": cam_interp,
+                        "origin": "user_control",
+                        "tags": {"_gpy": "world_camera"},
+                        "value": {"kind": "se3_spline", "data": spline_pts},
+                    }
+                )
+                if len(cam_keys) > 1 and any(abs(k.fov - ck0.fov) > 1e-6 for k in cam_keys[1:]):
+                    phys_annotations.append(
+                        {
+                            "id": "gpy_cam_fov",
+                            "domain": "cam",
+                            "port": "fov",
+                            "t_flicks": 0,
+                            "interpolation": "linear",
+                            "origin": "user_control",
+                            "tags": {"_gpy": "world_camera"},
+                            "value": {
+                                "kind": "curve",
+                                "data": [
+                                    [_frame_to_flicks(f, self.fps), [float(ck.fov)]]
+                                    for f, ck in zip(cam_frames, cam_keys)
+                                ],
+                            },
+                        }
+                    )
 
-            def keyed(name: str, numbers: Sequence[float]) -> dict[int, Any]:
-                """A camera number's keys, each with the easing its document gave it. On one
-                path (`geodesic`) the engine eases the pose as the first of its numbers
-                says, so all of them say what any of them was read to."""
-                out: dict[int, Any] = {}
-                for f, k, number in zip(cam_frames, cam_keys, numbers):
-                    eased = k.easing or {}
-                    easing = eased.get(name)
-                    if self.camera.geodesic and name != "fov":
-                        easing = next((eased[n] for n in _CAMERA_PATH_KEYS if n in eased), None)
-                    out[f] = number if easing is None else (number, easing)
-                return out
-
-            seq.camera(
-                "cam",
-                at="0f",
-                dur=n_frames,
-                track=cam_track,
-                x=keyed("x", [k.x for k in cam_keys]),
-                y=keyed("y", [k.y for k in cam_keys]),
-                z=keyed("z", [k.z for k in cam_keys]),
-                pan=keyed("pan", pans),
-                tilt=keyed("tilt", tilts),
-                roll=keyed("roll", rolls),
-                fov=keyed("fov", [k.fov for k in cam_keys]),
-                geodesic=self.camera.geodesic,
-                cubic=cam_cubic,
-                **toric_props,
-            )
-        owned["cam"] = "camera"
-
-        # 2. Lights. If a visible object is `relightable_pbr` and the world has no light, a key
-        # and an ambient light are added so a relightable surface is never dark.
+        # 2. Lights (`LightDecl`). If a visible object is `relightable_pbr` and the world has no
+        # light, a default key + ambient rig is emitted so relightable surfaces are never dark.
         emit_lights, auto_ids = self._lights_to_emit()
-        if auto_ids:
-            # These ids are the SDK's choice, so finding one the document can take is its job
-            # too: an id a document has deleted (an undone proposal's clip, say) is never free
-            # again, and one that a clip of another kind or an object of this world holds is
-            # not a light's. A light clip already there under the id is the one to write again.
-            barred = (
-                set((live or {}).get("retired", ()))
-                | {cid for cid, clip in live_clips.items() if clip.get("gen") != "light"}
-                | set(self._objects)
-            )
-            fresh: list[WorldLight] = []
-            for lt in emit_lights:
-                cand, k = lt.id, 1
-                while cand in barred:
-                    k += 1
-                    cand = f"{lt.id}_{k}"
-                barred.add(cand)
-                fresh.append(lt if cand == lt.id else replace(lt, id=cand))
-            emit_lights, auto_ids = fresh, [lt.id for lt in fresh]
-        for idx, lt in enumerate(emit_lights):
-            light_props: dict[str, Any] = {"kind": lt.kind, "color": lt.color, "intensity": lt.intensity}
-            # The engine does not use where an ambient or SH light is, or its shadow. The clip
-            # still says them when they are set, so a light is whole in the document.
-            placed = lt.kind not in ("ambient", "sh", "bounce")
-            if placed or any(v != 0.0 for v in lt.pos):
-                x, y, z = place_in_document(lt.pos, self.aspect)
-                light_props.update(x=x, y=y, z=z)
-            if lt.shadow != 0.0:
-                light_props["shadow"] = lt.shadow
+        existing_light_ids = {str(lt.get("id")) for lt in phys_lights}
+        for lt in emit_lights:
+            if lt.id in existing_light_ids:
+                phys_lights = [x for x in phys_lights if x.get("id") != lt.id]
+            lkind = "environment" if lt.kind in ("environment", "environment_ibl") else str(lt.kind)
+            lentry: dict[str, Any] = {
+                "id": lt.id,
+                "kind": lkind,
+                "pos": [round(float(c), 6) + 0.0 for c in lt.pos],
+                "q_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "color_rgb": _hex_to_rgb01(lt.color),
+                "intensity": float(lt.intensity),
+                "shadow": bool(lt.shadow > 0.0),
+            }
+            if lt.shadow > 0.0:
+                lentry["shadow_strength"] = float(lt.shadow)
             if lt.size is not None:
-                light_props["size"] = lt.size
+                lentry["radius_m"] = float(lt.size)
             if lt.image is not None:
-                light_props["image"] = lt.image
+                lentry["environment_path"] = str(lt.image)
             if lt.sh_coeffs is not None and len(lt.sh_coeffs) == 27:
-                light_props["sh_coeffs"] = ",".join(_fmt_compact_float(v, 6) for v in lt.sh_coeffs)
-            seq._place(lt.id, "gen=light@1", "0f", n_frames, track_for(lt.id, f"L{idx + 1}"), props=light_props)
-            owned[lt.id] = "light"
+                lentry["sh_coeffs"] = [float(v) for v in lt.sh_coeffs]
+            phys_lights.append(lentry)
 
-        # 3. Objects (`python_3d`, `title_3d`). A hidden object keeps its clip, switched off with
-        # `enabled=false`.
-        cache: dict[str, list[tuple[float, SE3]]] = {}
-        for idx, obj in enumerate(self.objects):
-            track_name = track_for(obj.id, f"{track_prefix}{idx + 1}")
+        # 3. Objects (`VisualMesh`, `VisualText`, optional `Se3Spline` pose annotations, and paired
+        # rigid/cloth physics domains when `obj.physics != "none"`).
+        emit_cache: dict[str, dict[str, Any]] = {}
+        existing_phys_dom_keys = {(str(d.get("kind")), str(d.get("id"))) for d in phys_domains}
+        for obj in self.objects:
             parent_obj = self._composed_parent(obj)
-            pose = self._pose_props(obj, cache)
-            moving = isinstance(pose["x"], dict)
-            owned[obj.id] = "object"
+            rec = self._emit(obj, emit_cache)
+            frames: list[int] = rec["frames"]
+            local_se3s: list[SE3] = rec["local_se3"]
+            p0, q0 = _se3_to_pos_qwxyz(local_se3s[0])
 
             if obj.kind == "title_3d":
-                # Laid out at its own size, its text lands on the pixels of one with no parent,
-                # and says what carries it undone (`_carry_scale`): its size in the world.
-                by = self._carry_scale(parent_obj)
-                undone = {"scale": 1.0 / by} if by != 1.0 else {}
-                title_clip = seq.title(
-                    obj.title_text or obj.id,
-                    id=obj.id,
-                    at="0f",
-                    dur=n_frames,
-                    track=track_name,
-                    three_d=True,
-                    x=pose["x"],
-                    y=pose["y"],
-                    z=pose["z"],
-                    rotate_x=pose["rotate_x"],
-                    rotate_y=pose["rotate_y"],
-                    rotation=pose["rotation"],
-                    size=obj.title_size,
-                    **undone,
-                    color=obj.title_color,
-                    opacity=obj.opacity,
-                    enabled=obj.visible,
-                )
+                vt: dict[str, Any] = {
+                    "kind": "visual_text",
+                    "id": obj.id,
+                    "text": obj.title_text or obj.id,
+                    "pos": p0,
+                    "q_wxyz": q0,
+                    "scale": [1.0, 1.0, 1.0],
+                    "size_m": float(obj.title_size),
+                    "color_rgb": _hex_to_rgb01(obj.title_color),
+                    "opacity": float(obj.opacity),
+                    "enabled": bool(obj.visible),
+                }
                 if parent_obj is not None:
-                    title_clip.parent_to(parent_obj.id)
-                continue
+                    vt["parent"] = parent_obj.id
+                phys_domains.append(vt)
+            else:
+                glb_name = obj.glb_name()
+                existed = (assets_dir / glb_name).is_file()
+                if write_assets:
+                    obj.ensure_glb(assets_dir)
+                file_rel = f"assets/{glb_name}"
+                if not existed:
+                    new_assets.append(file_rel)
 
-            glb_name = obj.glb_name()
-            existed = (assets_dir / glb_name).is_file()
-            if write_assets:
-                obj.ensure_glb(assets_dir)
-            file_rel = f"assets/{glb_name}"
-            if not existed:
-                new_assets.append(file_rel)
+                vm: dict[str, Any] = {
+                    "kind": "visual_mesh",
+                    "id": obj.id,
+                    "pos": p0,
+                    "q_wxyz": q0,
+                    "scale": [float(obj.scale), float(obj.scale), float(obj.scale)],
+                    "is_environment_shell": obj.role == "shell",
+                    "asset_path": file_rel,
+                    "fit_height": float(obj.tall_world),
+                    "unlit": obj.material_mode == "unlit_footage",
+                }
+                if parent_obj is not None:
+                    vm["parent"] = parent_obj.id
+                if obj.material_mode == "relightable_pbr":
+                    if obj.roughness is not None:
+                        vm["roughness"] = float(obj.roughness)
+                    if obj.metallic is not None:
+                        vm["metallic"] = float(obj.metallic)
+                    if obj.emissive > 0.0:
+                        vm["emissive"] = float(obj.emissive)
+                if abs(float(obj.opacity) - 1.0) > 1e-9:
+                    vm["opacity"] = float(obj.opacity)
+                if not obj.visible:
+                    vm["enabled"] = False
+                if obj.role != "foreground" or obj.id.startswith("bg_shell"):
+                    vm["role"] = str(obj.role)
+                if obj._handles is not None:
+                    vm["handles"] = _format_layer_p_handles(obj._handles, self.fps)
+                phys_domains.append(vm)
 
-            props: dict[str, Any] = {
-                "file": file_rel,
-                "height": obj.tall_world,
-                "x": pose["x"],
-                "y": pose["y"],
-                "z": pose["z"],
-                "rotate_x": pose["rotate_x"],
-                "rotate_y": pose["rotate_y"],
-                "rotation": pose["rotation"],
-                # Its own size in the world: the engine draws it as large again as what carries it.
-                "scale": self._said_scale(obj),
-                "opacity": obj.opacity,
-                "three_d": True,
-                "unlit": "true" if obj.material_mode == "unlit_footage" else "false",
-            }
-            # A mesh with a parent holds its pose as one rigid thing (`geodesic`), still or not:
-            # the engine then takes it with its parents as the world composes it,
-            # `parent_world * child_local`, where a clip that holds none is turned in depth
-            # before its parent's `rotation` turns it on the frame.
-            if moving or parent_obj is not None:
-                props["geodesic"] = True
-            if moving and len(pose["x"]) >= 3:
-                props["cubic"] = True
-            if obj.material_mode == "relightable_pbr":
-                if obj.roughness is not None:
-                    props["roughness"] = obj.roughness
-                if obj.metallic is not None:
-                    props["metallic"] = obj.metallic
-                if obj.emissive > 0.0:
-                    props["emissive"] = obj.emissive
-            if obj._handles is not None:
-                props["handles"] = obj._handles
-            if obj.physics != "none":
-                props["physics"] = obj.physics
-                props["mass"] = obj.mass
-                if obj.physics == "cloth":
-                    props["stretch"] = obj.stretch
-                    props["bending"] = obj.bending
-                    props["cloth_pin"] = obj.cloth_pin
-                    if abs(obj.wind_x) > 1e-12:
-                        props["wind_x"] = obj.wind_x
-                    if abs(obj.wind_z) > 1e-12:
-                        props["wind_z"] = obj.wind_z
-                else:
-                    props["restitution"] = obj.restitution
-                    props["friction"] = obj.friction
-            props["enabled"] = obj.visible
-            props["role"] = obj.role
-            seq._place(
-                obj.id,
-                "gen=mesh@1",
-                "0f",
-                n_frames,
-                track_name,
-                parent=parent_obj.id if parent_obj is not None else None,
-                props=props,
-            )
+                # Ensure paired rigid/cloth physics domain exists if `obj.physics` was set directly.
+                if obj.physics in ("static", "dynamic") and ("body", obj.id) not in existing_phys_dom_keys:
+                    hx, hy, hz = obj._infer_half_extents()
+                    mpfh = float(getattr(self, "meters_per_frame_height", 1.0) or 1.0)
+                    if self.frame == "legacy_y_down":
+                        hx, hy, hz = hx * mpfh, hy * mpfh, hz * mpfh
+                    wp, wq = _se3_to_pos_qwxyz(obj.effective_pose_at(0.0))
+                    phys_domains.append(
+                        {
+                            "kind": "body",
+                            "id": obj.id,
+                            "pos": wp,
+                            "q_wxyz": wq,
+                            "vel": [0.0, 0.0, 0.0],
+                            "omega": [0.0, 0.0, 0.0],
+                            "mass": float(obj.mass),
+                            "restitution": float(obj.restitution),
+                            "friction": float(obj.friction),
+                            "shape": Collider.box((hx, hy, hz)).format_spec(),
+                            "color": [0.75, 0.35, 0.22],
+                            "is_static": obj.physics == "static",
+                        }
+                    )
+                    existing_phys_dom_keys.add(("body", obj.id))
+                elif obj.physics == "cloth" and ("cloth", obj.id) not in existing_phys_dom_keys:
+                    from .geo import Geo
 
-        # 4. The sequence's world: what neither the clips above nor the object `.glb`s can
-        # say. A clip that is already in the document keeps its place there, so the document's
-        # order can differ from the world's: the world then holds the world's.
-        order: dict[str, list[str]] = {}
-        for key, ids in (
-            ("light_order", [lt.id for lt in emit_lights]),
-            ("object_order", [obj.id for obj in self.objects]),
-        ):
-            in_doc = [cid for cid in live_clips if cid in ids] + [cid for cid in ids if cid not in live_clips]
-            if in_doc != ids:
-                order[key] = ids
-        meta = self._anchor_meta(proj.to_gauge(), sequence, emit_lights if auto_ids else [], order)
+                    hx, hy, hz = obj._infer_half_extents()
+                    mpfh = float(getattr(self, "meters_per_frame_height", 1.0) or 1.0)
+                    if self.frame == "legacy_y_down":
+                        hx, hy, hz = hx * mpfh, hy * mpfh, hz * mpfh
+                    width = max(0.05, 2.0 * hx)
+                    depth = max(0.05, 2.0 * max(hy, hz))
+                    cpose = obj.effective_pose_at(0.0)
+                    if self.frame == "legacy_y_down":
+                        tx, ty, tz = cpose.t
+                        r0, r1, r2 = cpose.R
+                        cpose = SE3(
+                            R=((r0[0], -r0[1], -r0[2]), (-r1[0], r1[1], r1[2]), (-r2[0], r2[1], r2[2])),
+                            t=(tx * mpfh, -ty * mpfh, -tz * mpfh),
+                        )
+                    rx, ry, rz = cpose.to_gauge_euler_deg()
+                    graph_spec = Geo.grid(width, depth, 4, 4).transform(translate=cpose.t, rotate_deg=(rx, ry, rz)).to_graph_spec()
+                    phys_domains.append(
+                        {
+                            "kind": "cloth",
+                            "id": obj.id,
+                            "stretch": float(obj.stretch),
+                            "bend": float(obj.bending),
+                            "damping": 0.02,
+                            "ipc": False,
+                            "pins": obj._cloth_pin_indices(obj.cloth_pin, 4, 4),
+                            "graph": graph_spec,
+                        }
+                    )
+                    existing_phys_dom_keys.add(("cloth", obj.id))
+
+            if len(frames) > 1 or frames[0] != 0:
+                spline_pts = []
+                for f, se3 in zip(frames, local_se3s):
+                    sp, sq = _se3_to_pos_qwxyz(se3)
+                    spline_pts.append([_frame_to_flicks(f, self.fps), {"pos": sp, "q_wxyz": sq}])
+                phys_annotations.append(
+                    {
+                        "id": f"gpy_{obj.id}_pose",
+                        "domain": obj.id,
+                        "port": "se3_pose",
+                        "t_flicks": 0,
+                        "interpolation": "se3_lie_spline" if len(frames) >= 3 else "linear",
+                        "origin": "user_control",
+                        "tags": {"_gpy": "world_object"},
+                        "value": {"kind": "se3_spline", "data": spline_pts},
+                    }
+                )
+
+        phys["domains"] = phys_domains
+        phys["sensors"] = phys_sensors
+        phys["annotations"] = phys_annotations
+        if phys_lights:
+            phys["lights"] = phys_lights
+        elif "lights" in phys:
+            del phys["lights"]
+
+        # 4. OutputGraph (`world -> output`): preserve explicit user cuts/ops/overlays, or emit
+        # one canonical default cut `c0` referencing the active observer for the world's duration.
+        base_out = self.output
+        compiled_output: dict[str, Any] = copy.deepcopy(base_out) if base_out is not None else {}
+        if not compiled_output.get("cuts"):
+            compiled_output["cuts"] = [
+                {
+                    "id": "c0",
+                    "observer_id": default_observer,
+                    "out_start_flicks": 0,
+                    "duration_flicks": _frame_to_flicks(n_frames, self.fps),
+                    "world_start_flicks": 0,
+                }
+            ]
+
+        # 5. Sequence world block (Layer-P physics + Layer-E output + minimal non-scene metadata).
+        meta = self._anchor_meta(
+            proj.to_gauge(),
+            sequence,
+            emit_lights if auto_ids else [],
+            None,
+            compiled_physics=phys,
+            compiled_output=compiled_output,
+        )
         seq.world = _world_of_meta(meta)
-        # A world of before kept this in an anchor clip: the clip goes, as the world says it now.
+        # Clean up any legacy anchor or legacy world clips if migrating an older document in place.
         legacy = [cid for cid in live_clips if _is_anchor_id(cid)]
 
         return proj, {"new_assets": new_assets, "clips": owned, "legacy": legacy}
@@ -5246,27 +5270,25 @@ class World:
         sequence: str,
         auto_lights: Sequence[WorldLight],
         order: dict[str, list[str]] | None = None,
+        *,
+        compiled_physics: dict[str, Any] | None = None,
+        compiled_output: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """What the sequence's `world` block must hold: exactly what loading `doc_text` and
-        the object `.glb`s without it would get wrong. An empty dict means no world block.
-
-        It is said in the form a world anchor `.glb` held it in before (`gauge.world.v2`),
-        which [`_world_of_meta`] writes as the block and [`_meta_of_world`] reads back.
-
-        Two kinds of entry. What a load needs before it reads the clips (the exact frame rate
-        and length, camera base keys, retimes, spatial frame, clock strata, physics system) is
-        decided here directly. The rest is found by loading the document with only those and
-        comparing: whatever differs is stored, and a load applies it last, on top of that same result.
+        """What the sequence's `world` block must hold: Layer-P `physics`, Layer-E `output`,
+        spatial `frame`, `clock_strata`, and any non-scene metadata (`base_camera`, `auto_lights`,
+        object `base_track`/stashes/retimes) that loading `doc_text` without it would get wrong.
         """
         pre: dict[str, Any] = {}
         if self.frame == "metric_y_up":
             pre["frame"] = "metric_y_up"
+        else:
+            pre["frame"] = "legacy_y_down"
         if self.clock_strata is not None:
             pre["clock_strata"] = self.clock_strata.to_dict()
-        phys = self.physics
+        phys = compiled_physics if compiled_physics is not None else self.physics
         if phys is not None:
             pre["physics"] = phys
-        out = self.output
+        out = compiled_output if compiled_output is not None else self.output
         if out is not None:
             pre["output"] = out
         if self.camera.delta_applied:
@@ -5888,14 +5910,23 @@ class World:
         if meta is None:
             _warn_of_anchor(parsed.get("legacy_anchor"), base_dir)
             meta = _meta_of_world(parsed.get("world"))
+        phys = meta.get("physics")
+        if isinstance(phys, dict):
+            _refuse_footage_visual_meshes(phys.get("domains") or (), base_dir)
         doc_rate = float(parsed["rate"] or 30.0)
         fps = float(meta["fps"]) if "fps" in meta else doc_rate
-        # Every world clip is one frame longer than the world, so its last moment renders.
+        # Every world clip / default observer cut is one frame longer than the world, so its last moment renders.
         ends = [
             _frame_of(c.get("at_s", 0.0) + c.get("dur_s", 0.0), doc_rate)
             for c in clips.values()
             if _is_world_clip(c)
         ]
+        if not ends and isinstance(meta.get("output"), dict):
+            cuts = meta["output"].get("cuts") or ()
+            if cuts:
+                max_fl = max(int(c.get("out_start_flicks", 0)) + int(c.get("duration_flicks", 0)) for c in cuts)
+                if max_fl > 0:
+                    ends = [_flicks_to_frame(max_fl, doc_rate)]
         duration = 2.0
         if ends:
             duration = max(1, max(ends) - 1) / fps
@@ -5903,7 +5934,7 @@ class World:
             duration = float(meta["duration_s"])
         default_frame = "metric_y_up" if parsed.get("world") is not None else "legacy_y_down"
         frame = meta.get("frame") or default_frame
-        phys = meta.get("physics")
+        user_phys = _strip_scene_from_physics(phys) if isinstance(phys, dict) else None
         world = cls(
             size=parsed["size"] or (1280, 720),
             fps=fps,
@@ -5911,14 +5942,15 @@ class World:
             out_dir=out_dir,
             frame=frame,
             clock_strata=meta.get("clock_strata"),
-            gravity=tuple(phys["gravity"]) if isinstance(phys, dict) and "gravity" in phys else None,
-            ground_y=phys.get("ground_y") if isinstance(phys, dict) else 0.0,
-            substeps=phys.get("substeps") if isinstance(phys, dict) else None,
+            gravity=tuple(user_phys["gravity"]) if isinstance(user_phys, dict) and "gravity" in user_phys else None,
+            ground_y=user_phys.get("ground_y") if isinstance(user_phys, dict) else 0.0,
+            substeps=user_phys.get("substeps") if isinstance(user_phys, dict) else None,
         )
-        if isinstance(phys, dict):
-            world._apply_physics_dict(phys)
-        if isinstance(meta.get("output"), dict):
-            world._apply_output_dict(meta["output"])
+        if isinstance(user_phys, dict):
+            world._apply_physics_dict(user_phys)
+        raw_out = meta.get("output")
+        if isinstance(raw_out, dict) and not _is_implicit_default_cut(raw_out):
+            world._apply_output_dict(raw_out)
         base_keys = meta.get("camera_base_keys")
         if base_keys:
             world.camera = WorldCamera([CameraKey.from_dict(k) for k in base_keys], aspect=world.aspect)
@@ -5931,18 +5963,7 @@ class World:
         *,
         sequence: str | None = None,
     ) -> World:
-        """Reverse-sync Editor/MCP edits from a `.gauge` document (or edit script) back into this `World`.
-
-        The engine reads the document, or runs the script on this world's document, and what
-        its `clip ... gen=camera|mesh|light|title` blocks or `set <id> ...` lines say updates
-        camera keys, lights, object poses (handling parent-local inverse conversion), visibility
-        (`enabled=false`), material mode (`unlit`), PBR scalars (`roughness`/`metallic`/
-        `emissive`), a mesh clip's `role` and `handles`, none of which writes a `.glb`. On a
-        full-document sync (or an edit script containing `world set`), the sequence's `world`
-        spatial `frame`, `clock_strata`, `physics` system, and `output` graph are synced too;
-        when a document has no `world` block, this world's `frame`, `clock_strata`, `physics`,
-        and `output` stay intact.
-        """
+        """Reverse-sync Editor/MCP edits from a `.gauge` document (or edit script) back into this `World`."""
         p = Path(project_path).resolve()
         if p.is_dir():
             p = p / "project.gauge"
@@ -5958,17 +5979,13 @@ class World:
         else:
             parsed = self._sets_of_script(text, sequence)
             sync_world = any(
-                ln.lstrip().startswith(("world set", "world remove")) for ln in text.splitlines()
+                ln.lstrip().startswith(("world set", "world remove", "output ")) for ln in text.splitlines()
             )
         self._sync_parsed(parsed, base_dir=p.parent, fresh=False, sync_world=sync_world)
         return self
 
     def _sets_of_script(self, script_text: str, sequence: str | None) -> dict[str, Any]:
-        """What an edit script sets of this world's clips ([`_sets_of_script`]). The engine
-        runs it on the document this world is saved in where that holds more than the world,
-        whose other clips the script may name, and else on the document the world would be
-        saved as now, which has every clip of it whether or not it was saved yet. Either
-        way the sequence is the one the world is in, unless `sequence` names another."""
+        """What an edit script sets of this world ([`_sets_of_script`])."""
         saved = self.out_dir / "project.gauge" if self.out_dir is not None else None
         saved_text = saved.read_text(encoding="utf-8") if saved is not None and saved.is_file() else None
         own = sequence or (_world_sequence(saved_text, saved.parent) if saved_text is not None else None) or "main"
@@ -5997,24 +6014,44 @@ class World:
         meta: dict[str, Any] | None = None,
         sync_world: bool = False,
     ) -> None:
-        """Apply a parsed `.gauge` document or edit script to this world.
-
-        `fresh` is a load: the world was just made from the document's header, every clip is the
-        whole truth, and `meta` (the sequence's world) supplies what the clips cannot say.
-        """
+        """Apply a parsed `.gauge` document or edit script to this world."""
         meta = meta or {}
+        world_meta: dict[str, Any] = meta
         if not fresh and sync_world and parsed.get("world") is not None:
             world_meta = _meta_of_world(parsed.get("world"))
             self.frame = world_meta.get("frame") or "metric_y_up"
             self.clock_strata = ClockStrata.coerce(world_meta.get("clock_strata"))
-            self._apply_physics_dict(world_meta.get("physics"))
-            self._apply_output_dict(world_meta.get("output"))
+            raw_phys = world_meta.get("physics")
+            self._apply_physics_dict(_strip_scene_from_physics(raw_phys) if isinstance(raw_phys, dict) else None)
+            raw_out = world_meta.get("output")
+            self._apply_output_dict(None if _is_implicit_default_cut(raw_out) else raw_out)
         meta_objs: dict[str, Any] = (meta.get("objects") or {}) if fresh else {}
         fps = self.fps
         doc_size = parsed["size"]
         doc_aspect = (doc_size[0] / max(1, doc_size[1])) if doc_size is not None else self.aspect
         clips: dict[str, dict[str, Any]] = parsed["clips"]
         clip_order: list[str] = parsed["clip_order"]
+        has_legacy_world_clips = any(
+            not _is_anchor_id(cid)
+            and (
+                _is_world_clip(c)
+                or cid == "cam"
+                or cid in self._objects
+                or cid in self._lights
+            )
+            for cid, c in clips.items()
+        )
+        raw_phys_scene = world_meta.get("physics") if (fresh or sync_world) else None
+        if isinstance(raw_phys_scene, dict) and not has_legacy_world_clips and _physics_has_scene_entities(raw_phys_scene):
+            self._sync_layer_p_scene(
+                raw_phys_scene,
+                meta=world_meta,
+                meta_objs=meta_objs,
+                base_dir=base_dir,
+                fresh=fresh,
+                doc_aspect=doc_aspect,
+            )
+            return
 
         def enabled_in_doc(cid: str, current: bool) -> bool:
             centry = clips.get(cid)
@@ -6312,7 +6349,7 @@ class World:
                 obj.emissive = _keep_exact(obj.emissive, max(0.0, _eval_kf_float(oprops["emissive"], 0.0, 0.0)))
             # What carries it draws it as large again: a size the clip says is over that.
             pid = composed.get(cid)
-            by = self._carry_scale(self._objects.get(pid) if pid else None)
+            by = self._legacy_carry_scale(self._objects.get(pid) if pid else None)
             if obj.kind != "title_3d" and ("scale" in oprops or (is_full_clip and centry.get("gen") == "mesh")):
                 # A whole clip that says no `scale` is at its parents' size.
                 said_scale = max(1e-4, _eval_kf_float(oprops.get("scale", 1.0), 0.0, obj.scale / by))
@@ -6426,8 +6463,8 @@ class World:
                             obj._pose_easing.pop(frame, None)
                     cur_w = WorldObject._eval_track(cur_track, float(frame))
                     # What the clip says, and so what it does not say keeps (`_said_of_local`).
-                    roll = self._carry_roll(parent_obj, float(frame), carried) if obj.kind == "title_3d" else 0.0
-                    took_w, across = self._carry_frame(obj, parent_obj, None, float(frame), carried)
+                    roll = self._legacy_carry_roll(parent_obj, float(frame), carried) if obj.kind == "title_3d" else 0.0
+                    took_w, across = self._legacy_carry_frame(obj, parent_obj, None, float(frame), carried)
                     cur_local = _said_of_local(took_w.inverse() @ cur_w, across, roll) if took_w is not None else cur_w
                     cur_rx, cur_ry, cur_rz = cur_local.to_gauge_euler_deg()
 
@@ -6573,6 +6610,514 @@ class World:
                 self._lights.clear()
                 self._light_order.clear()
 
+    def _sync_layer_p_scene(
+        self,
+        phys: dict[str, Any],
+        *,
+        meta: dict[str, Any],
+        meta_objs: dict[str, Any],
+        base_dir: Path,
+        fresh: bool,
+        doc_aspect: float,
+    ) -> None:
+        """Load or reverse-sync camera, lights, and 3D objects from a Layer-P `PhysicsSystem`."""
+        fps = self.fps
+        annotations: list[dict[str, Any]] = list(phys.get("annotations") or ())
+        ann_by_dom_port: dict[tuple[str, str], dict[str, Any]] = {}
+        for a in annotations:
+            dom = str(a.get("domain", ""))
+            port = str(a.get("port", ""))
+            if dom and port:
+                ann_by_dom_port[(dom, port)] = a
+
+        # 1. Camera (`SensorKind::Camera` without sensor-rig `width`/`height`/`mount`).
+        sensors: list[dict[str, Any]] = list(phys.get("sensors") or ())
+        cam_sensor = next(
+            (s for s in sensors if s.get("kind") == "camera" and s.get("id") == "cam" and _is_scene_camera_sensor(s)),
+            None,
+        )
+        if cam_sensor is None:
+            cam_sensor = next(
+                (s for s in sensors if s.get("kind") == "camera" and _is_scene_camera_sensor(s)),
+                None,
+            )
+        if cam_sensor is not None:
+            cam_id = str(cam_sensor["id"])
+            toric = cam_sensor.get("toric")
+            if isinstance(toric, dict):
+                la = toric.get("look_at")
+                self.camera.toric_target = str(la).strip() or None if la else None
+                fr = toric.get("framing")
+                self.camera.toric_framing = None if (not fr or str(fr) == "none") else str(fr)
+                self.camera.toric_headroom = float(toric["headroom"]) if toric.get("headroom") is not None else None
+                self.camera.toric_screen_x = float(toric["frame_x"]) if toric.get("frame_x") is not None else None
+                av = toric.get("avoid")
+                self.camera.toric_avoid = str(av).strip() if av else None
+            else:
+                self.camera.toric_target = None
+                self.camera.toric_framing = None
+                self.camera.toric_headroom = None
+                self.camera.toric_screen_x = None
+                self.camera.toric_avoid = None
+
+            base_fov = float(cam_sensor.get("fov", GAUGE_RESTING_FOV_DEG))
+            pose_ann = ann_by_dom_port.get((cam_id, "se3_pose")) or ann_by_dom_port.get((cam_id, "pose"))
+            fov_ann = (
+                ann_by_dom_port.get((cam_id, "fov"))
+                or ann_by_dom_port.get((cam_id, "fov_y"))
+                or ann_by_dom_port.get((cam_id, "fov_y_deg"))
+            )
+            fov_by_flicks: dict[int, float] = {}
+            if isinstance(fov_ann, dict):
+                fval = fov_ann.get("value")
+                if isinstance(fval, dict) and fval.get("kind") == "curve":
+                    for pt in fval.get("data") or ():
+                        if isinstance(pt, (list, tuple)) and len(pt) == 2 and pt[1]:
+                            fov_by_flicks[int(pt[0])] = float(pt[1][0])
+                elif isinstance(fval, dict) and fval.get("kind") == "scalar":
+                    base_fov = float(fval.get("data", base_fov))
+
+            new_cam_keys: list[CameraKey] = []
+            if (
+                isinstance(pose_ann, dict)
+                and isinstance(pose_ann.get("value"), dict)
+                and pose_ann["value"].get("kind") == "se3_spline"
+                and pose_ann["value"].get("data")
+            ):
+                interp = str(pose_ann.get("interpolation", "linear"))
+                self.camera.geodesic = interp in ("se3_lie_spline", "pchip")
+                for pt in pose_ann["value"]["data"]:
+                    t_fl = int(pt[0])
+                    pd = pt[1]
+                    frame = _flicks_to_frame(t_fl, fps)
+                    pose = _se3_from_pos_qwxyz(pd["pos"], pd["q_wxyz"])
+                    kf_fov = fov_by_flicks.get(t_fl, base_fov)
+                    new_cam_keys.append(CameraKey.from_se3(pose, doc_aspect, fov=kf_fov, t=frame / fps))
+            else:
+                self.camera.geodesic = True
+                pose = _se3_from_pos_qwxyz(cam_sensor.get("pos", (0.0, 0.0, 0.0)), cam_sensor.get("q_wxyz", (1.0, 0.0, 0.0, 0.0)))
+                new_cam_keys.append(CameraKey.from_se3(pose, doc_aspect, fov=base_fov, t=0.0))
+
+            if new_cam_keys:
+                self.camera._effective_keys = new_cam_keys
+                if fresh:
+                    if meta.get("camera_base_keys"):
+                        self.camera._delta_applied = True
+                    else:
+                        self.camera._base_keys = [CameraKey(**k.__dict__) for k in new_cam_keys]
+                        self.camera._delta_applied = False
+                else:
+                    base_k = self.camera._base_keys
+                    same_as_base = len(base_k) == len(new_cam_keys) and all(
+                        abs(a.t - b.t) < 1e-4
+                        and abs(a.x - b.x) < 1e-5
+                        and abs(a.y - b.y) < 1e-5
+                        and abs(a.z - b.z) < 1e-5
+                        and abs(a.pan - b.pan) < 1e-4
+                        and abs(a.tilt - b.tilt) < 1e-4
+                        and abs(a.roll - b.roll) < 1e-4
+                        and abs(a.fov - b.fov) < 1e-4
+                        for a, b in zip(base_k, new_cam_keys)
+                    )
+                    self.camera._delta_applied = not same_as_base
+
+        # 2. Lights (`LightDecl`).
+        phys_lights: list[dict[str, Any]] = list(phys.get("lights") or ())
+        self._lights.clear()
+        self._light_order.clear()
+        for lt in phys_lights:
+            lid = str(lt["id"])
+            lkind = "environment" if lt.get("kind") in ("environment", "environment_ibl") else str(lt.get("kind", "point"))
+            lpos = tuple(float(c) for c in (lt.get("pos") or (0.0, 0.0, 0.0)))
+            lcolor = _rgb01_to_hex(lt.get("color_rgb") or (1.0, 1.0, 1.0))
+            lint = float(lt.get("intensity", 1.0))
+            if lt.get("shadow_strength") is not None:
+                lshadow = float(lt["shadow_strength"])
+            else:
+                lshadow = 1.0 if bool(lt.get("shadow", True)) else 0.0
+            lsize = float(lt["radius_m"]) if lt.get("radius_m") is not None else None
+            limg = str(lt["environment_path"]) if lt.get("environment_path") is not None else None
+            sh_raw = lt.get("sh_coeffs")
+            lsh = tuple(float(v) for v in sh_raw) if isinstance(sh_raw, (list, tuple)) and len(sh_raw) == 27 else None
+            self._light_order.append(lid)
+            self._lights[lid] = WorldLight(
+                id=lid,
+                kind=lkind,
+                pos=lpos,  # type: ignore[arg-type]
+                color=lcolor,
+                intensity=lint,
+                shadow=lshadow,
+                size=lsize,
+                image=limg,
+                sh_coeffs=lsh,
+            )
+
+        # 3. Objects (`VisualMesh` + `VisualText`, paired `body`/`cloth`, and `se3_pose` splines).
+        domains: list[dict[str, Any]] = list(phys.get("domains") or ())
+        paired_bodies = {str(d["id"]): d for d in domains if d.get("kind") == "body"}
+        paired_cloths = {str(d["id"]): d for d in domains if d.get("kind") == "cloth"}
+        scene_doms: list[dict[str, Any]] = [
+            d for d in domains if d.get("kind") == "visual_text" or _is_scene_visual_mesh(d, self._objects)
+        ]
+        dom_by_id: dict[str, dict[str, Any]] = {}
+        obj_cids: list[str] = []
+        new_obj_ids: set[str] = set()
+        for d in scene_doms:
+            cid = str(d["id"])
+            if not _SAFE_OBJ_ID_RE.match(cid) or ".." in cid:
+                continue
+            dom_by_id[cid] = d
+            obj_cids.append(cid)
+            if cid not in self._objects:
+                if d["kind"] == "visual_text":
+                    size = max(1e-4, float(d.get("size_m", 0.075)))
+                    obj = WorldObject(
+                        id=cid,
+                        kind="title_3d",
+                        tall_world=size,
+                        title_text=str(d.get("text", cid)),
+                        title_color=_rgb01_to_hex(d.get("color_rgb") or (1.0, 1.0, 1.0)),
+                        title_size=size,
+                    )
+                else:
+                    tall = max(1e-4, float(d.get("fit_height", 0.25)))
+                    half = 0.5 * tall
+                    obj = WorldObject(
+                        id=cid,
+                        kind="python_3d",
+                        tall_world=tall,
+                        bbox_min=(-half, -half, -half),
+                        bbox_max=(half, half, half),
+                        glb_path=_resolve_doc_file(d.get("asset_path"), base_dir),
+                        material_mode="unlit_footage" if d.get("unlit") else "relightable_pbr",
+                        roughness=None,
+                        metallic=None,
+                    )
+                new_obj_ids.add(cid)
+                retime = (meta_objs.get(cid) or {}).get("retime")
+                if retime:
+                    obj.time_scale, obj.time_offset = float(retime[0]), float(retime[1])
+                self._register_obj(obj)
+            obj = self._objects[cid]
+            parent_val = d.get("parent")
+            if parent_val is not None:
+                p_str = str(parent_val).strip()
+                obj.parent_id = None if (not p_str or p_str == "none") else p_str
+            else:
+                par = self._objects.get(obj.parent_id) if obj.parent_id else None
+                par_dom = dom_by_id.get(par.id) if par is not None else None
+                par_vis = bool(par_dom.get("enabled", True)) if par_dom is not None else (par.visible if par is not None else False)
+                if par is not None and par_vis:
+                    obj.parent_id = None
+            obj.visible = bool(d.get("enabled", True))
+            if d["kind"] == "visual_text":
+                obj.title_text = str(d.get("text", obj.title_text))
+                obj.title_color = _rgb01_to_hex(d.get("color_rgb") or (1.0, 1.0, 1.0))
+                obj.title_size = _keep_exact(obj.title_size, max(1e-4, float(d.get("size_m", obj.title_size))))
+                obj.opacity = _keep_exact(obj.opacity, float(d.get("opacity", 1.0)))
+            else:
+                scale_v = d.get("scale") or (1.0, 1.0, 1.0)
+                obj.scale = _keep_exact(obj.scale, max(1e-4, float(scale_v[0])))
+                if d.get("fit_height") is not None:
+                    obj.tall_world = _keep_exact(obj.tall_world, max(1e-4, float(d["fit_height"])))
+                obj.opacity = _keep_exact(obj.opacity, float(d.get("opacity", 1.0)))
+                if d.get("unlit") is not None:
+                    obj.material_mode = "unlit_footage" if bool(d["unlit"]) else "relightable_pbr"
+                if d.get("roughness") is not None:
+                    obj.roughness = _keep_exact(obj.roughness, max(0.045, min(1.0, float(d["roughness"]))))
+                if d.get("metallic") is not None:
+                    obj.metallic = _keep_exact(obj.metallic, max(0.0, min(1.0, float(d["metallic"]))))
+                if d.get("emissive") is not None:
+                    obj.emissive = _keep_exact(obj.emissive, max(0.0, float(d["emissive"])))
+                obj.role = "shell" if d.get("is_environment_shell") else str(d.get("role") or "foreground")
+                if d.get("handles") is not None:
+                    obj._handles = _parse_layer_p_handles(str(d["handles"]), fps)
+                else:
+                    obj._handles = None
+                if d.get("asset_path"):
+                    resolved_fp = _resolve_doc_file(d["asset_path"], base_dir)
+                    if resolved_fp is not None and (resolved_fp.is_file() or obj.glb_path is None):
+                        obj.glb_path = resolved_fp
+                if cid in paired_bodies:
+                    bd = paired_bodies[cid]
+                    obj.physics = "static" if bd.get("is_static") else "dynamic"
+                    obj.mass = _keep_exact(obj.mass, max(0.01, float(bd.get("mass", obj.mass))))
+                    obj.restitution = _keep_exact(obj.restitution, max(0.0, min(1.0, float(bd.get("restitution", obj.restitution)))))
+                    obj.friction = _keep_exact(obj.friction, max(0.0, min(2.0, float(bd.get("friction", obj.friction)))))
+                elif cid in paired_cloths:
+                    cd = paired_cloths[cid]
+                    obj.physics = "cloth"
+                    obj.stretch = _keep_exact(obj.stretch, max(0.0, float(cd.get("stretch", obj.stretch))))
+                    obj.bending = _keep_exact(obj.bending, max(0.0, float(cd.get("bend", obj.bending))))
+                    pins = [int(i) for i in (cd.get("pins") or ())]
+                    rows, cols = 4, 4
+                    cg = cd.get("graph")
+                    if isinstance(cg, dict):
+                        for node in cg.get("nodes") or ():
+                            if isinstance(node, dict) and node.get("op") == "seed_grid":
+                                rows = int(node.get("rows", 4))
+                                cols = int(node.get("cols", 4))
+                                break
+                    for cand in ("none", "top", "corners", "left", "right"):
+                        if WorldObject._cloth_pin_indices(cand, rows, cols) == pins:
+                            obj.cloth_pin = cand
+                            break
+                else:
+                    obj.physics = "none"
+
+        composed: dict[str, str | None] = {}
+        for cid in obj_cids:
+            if cid in self._objects:
+                par = self._composed_parent(self._objects[cid])
+                composed[cid] = par.id if par is not None else None
+
+        ordered_cids: list[str] = []
+        visited: set[str] = set()
+        visiting: set[str] = set()
+        cid_set = set(obj_cids)
+
+        def _visit_lp(cid: str) -> None:
+            if cid in visited or cid in visiting or cid not in self._objects:
+                return
+            visiting.add(cid)
+            pid = composed.get(cid)
+            if pid and pid in cid_set and pid not in visited:
+                _visit_lp(pid)
+            visiting.remove(cid)
+            visited.add(cid)
+            ordered_cids.append(cid)
+
+        for cid in obj_cids:
+            _visit_lp(cid)
+
+        poses_by_cid: dict[str, list[tuple[int, SE3]]] = {}
+        local_by_cid: dict[str, list[tuple[int, SE3]]] = {}
+        placed_by_cid: dict[str, tuple[set[int], set[int]]] = {}
+        for cid in ordered_cids:
+            obj = self._objects[cid]
+            d = dom_by_id[cid]
+            pose_ann = ann_by_dom_port.get((cid, "se3_pose")) or ann_by_dom_port.get((cid, "pose"))
+            local_keys: list[tuple[int, SE3]] = []
+            if (
+                isinstance(pose_ann, dict)
+                and isinstance(pose_ann.get("value"), dict)
+                and pose_ann["value"].get("kind") == "se3_spline"
+                and pose_ann["value"].get("data")
+            ):
+                for pt in pose_ann["value"]["data"]:
+                    fr = _flicks_to_frame(int(pt[0]), fps)
+                    pd = pt[1]
+                    local_keys.append((fr, _se3_from_pos_qwxyz(pd["pos"], pd["q_wxyz"])))
+            else:
+                local_keys.append((0, _se3_from_pos_qwxyz(d.get("pos", (0.0, 0.0, 0.0)), d.get("q_wxyz", (1.0, 0.0, 0.0, 0.0)))))
+
+            pid = composed.get(cid)
+            parent_obj = self._objects.get(pid) if pid else None
+            carried: dict[str, dict[str, Any]] = {}
+            world_poses: list[tuple[int, SE3]] = []
+            for frame, local_pose in local_keys:
+                if parent_obj is not None:
+                    took_w = self._drawn_world(parent_obj, float(frame), carried)
+                    world_poses.append((frame, took_w @ local_pose))
+                else:
+                    world_poses.append((frame, local_pose))
+            poses_by_cid[cid] = world_poses
+            local_by_cid[cid] = local_keys
+
+            if cid in new_obj_ids:
+                self._place_where_said(obj, world_poses, fps)
+                p0 = world_poses[0][1].t
+                obj.mid_world = p0
+                if obj.kind == "title_3d":
+                    obj.tall_world = obj.title_size
+                    obj.bbox_min = (p0[0] - 0.25, p0[1] - obj.title_size * 0.6, p0[2] - 0.01)
+                    obj.bbox_max = (p0[0] + 0.25, p0[1] + obj.title_size * 0.6, p0[2] + 0.01)
+                else:
+                    half = 0.5 * obj.tall_world
+                    obj.bbox_min = (p0[0] - half, p0[1] - half, p0[2] - half)
+                    obj.bbox_max = (p0[0] + half, p0[1] + half, p0[2] + half)
+            anchored = cid in new_obj_ids and isinstance(meta_objs.get(cid), dict) and "base_track" in meta_objs[cid]
+            if not anchored:
+                between: set[int] = set()
+                straight: set[int] = set()
+                if not fresh:
+                    rec_m = meta_objs.get(cid)
+                    if isinstance(rec_m, dict) and ("between" in rec_m or "straight" in rec_m):
+                        between = {int(f) for f in rec_m.get("between") or []}
+                        straight = {int(f) for f in rec_m.get("straight") or []}
+                    elif parent_obj is not None:
+                        em = self._emit(obj)
+                        between = {int(f) for f in em.get("between") or []}
+                        straight = {int(f) for f in em.get("straight") or []}
+                self._settle_carried_layer_p(obj, world_poses, between, straight, local_keys)
+                placed_by_cid[cid] = (between, straight)
+
+        if not fresh:
+            auto_ids = [str(v) for v in (meta.get("auto_lights") or [])]
+            if auto_ids and auto_ids == self._light_order:
+                expect = self._auto_lights()
+                if len(expect) == len(auto_ids) and all(
+                    _lights_close(self._lights[cid], a) for cid, a in zip(auto_ids, expect)
+                ):
+                    self._lights.clear()
+                    self._light_order.clear()
+            return
+
+        # Apply non-scene metadata diffs on top (stashes, disabled parents, bounds, fields, base_track).
+        for cid, rec in meta_objs.items():
+            obj = self._objects.get(cid)
+            if obj is None or not isinstance(rec, dict):
+                continue
+            trusted = "doc" not in rec
+            doc = rec.get("doc")
+            doc = doc if isinstance(doc, dict) else {}
+            says = {key: getattr(obj, key) for key in {*_META_FIELDS, *_ANCHOR_SAID_BY["material"], *_ANCHOR_SAID_BY["physics"]}}
+
+            def unchanged(was: Any) -> bool:
+                return trusted or (
+                    isinstance(was, dict) and all(_same_said(says.get(key), value) for key, value in was.items())
+                )
+
+            stash = rec.get("material")
+            if isinstance(stash, dict) and unchanged(doc.get("material")):
+                obj.roughness = None if stash.get("roughness") is None else float(stash["roughness"])
+                obj.metallic = None if stash.get("metallic") is None else float(stash["metallic"])
+                obj.emissive = float(stash.get("emissive", 0.0))
+            stash = rec.get("physics")
+            if isinstance(stash, dict) and unchanged(doc.get("physics")):
+                obj.mass = float(stash.get("mass", obj.mass))
+                obj.restitution = float(stash.get("restitution", obj.restitution))
+                obj.friction = float(stash.get("friction", obj.friction))
+            if "parent_id" in rec and (trusted or ("parent_id" in doc and obj.parent_id == doc["parent_id"])):
+                obj.parent_id = rec["parent_id"]
+            for key in ("mid_world", "bbox_min", "bbox_max"):
+                if key in rec:
+                    setattr(obj, key, tuple(float(v) for v in rec[key]))
+            was_fields = doc.get("fields")
+            for key, value in (rec.get("fields") or {}).items():
+                if key in _META_FIELDS and (
+                    trusted
+                    or (isinstance(was_fields, dict) and key in was_fields and _same_said(says[key], was_fields[key]))
+                ):
+                    setattr(obj, key, value)
+
+        for cid in ordered_cids:
+            rec = meta_objs.get(cid)
+            obj = self._objects[cid]
+            said_easing = rec.get("easing") if isinstance(rec, dict) and cid in new_obj_ids else None
+            if isinstance(said_easing, dict):
+                was = rec.get("doc", {}).get("easing") if isinstance(rec.get("doc"), dict) else None
+                now = {str(f): dict(e) for f, e in sorted(obj._pose_easing.items())}
+                if "doc" not in rec or was == now:
+                    obj._pose_easing = {int(f): dict(e) for f, e in said_easing.items() if isinstance(e, dict)}
+            if cid not in new_obj_ids or cid not in poses_by_cid:
+                continue
+            pid = composed.get(cid)
+            parent_obj = self._objects.get(pid) if pid else None
+            if parent_obj is not None:
+                carried_now: dict[str, dict[str, Any]] = {}
+                poses = [
+                    (fr, self._drawn_world(parent_obj, float(fr), carried_now) @ lp)
+                    for fr, lp in local_by_cid[cid]
+                ]
+            else:
+                poses = poses_by_cid[cid]
+            if isinstance(rec, dict) and "base_track" in rec:
+                obj.base_track = _track_from_canon(rec["base_track"])
+                between = {int(f) for f in rec.get("between") or []}
+                straight = {int(f) for f in rec.get("straight") or []}
+                self._settle_carried_layer_p(obj, poses, between, straight, local_by_cid[cid])
+            elif cid in placed_by_cid and poses != poses_by_cid[cid]:
+                self._place_where_said(obj, poses, fps)
+                self._settle_carried_layer_p(obj, poses, *placed_by_cid[cid], local_by_cid[cid])
+
+        in_doc = [cid for cid in obj_cids if cid in self._objects]
+        self._object_order = in_doc + [oid for oid in self._object_order if oid not in in_doc]
+        for key, ids in (("light_order", self._light_order), ("object_order", self._object_order)):
+            rank = {str(cid): i for i, cid in enumerate(meta.get(key) or [])}
+            ids.sort(key=lambda cid: rank.get(cid, len(rank)))
+        auto_ids = [str(v) for v in (meta.get("auto_lights") or [])]
+        if auto_ids and auto_ids == self._light_order:
+            expect = self._auto_lights()
+            if len(expect) == len(auto_ids) and all(
+                _lights_close(self._lights[cid], a) for cid, a in zip(auto_ids, expect)
+            ):
+                self._lights.clear()
+                self._light_order.clear()
+
+    def _settle_carried_layer_p(
+        self,
+        obj: WorldObject,
+        world_poses: Sequence[tuple[int, SE3]],
+        between: set[int],
+        straight: set[int],
+        doc_local: Sequence[tuple[int, SE3]],
+    ) -> None:
+        """Settle `obj.delta_track` against Layer-P local SE(3) poses, preserving exact between keys."""
+        said_7: dict[int, tuple[float, ...]] = {}
+        for f, lp in doc_local:
+            if f in between:
+                p, q = _se3_to_pos_qwxyz(lp)
+                said_7[f] = (*p, *q)
+        obj._said_between = said_7
+        obj._said_straight = set(straight)
+        own = [(f, w) for f, w in world_poses if f not in between] or list(world_poses)
+        obj.delta_track = self._settle_delta_layer_p(obj, self._deltas_to(obj, own), doc_local)
+        if not between:
+            return
+        for _ in range(len(between)):
+            written = {int(f): w for f, w in self._emit(obj)["world"]}
+            moved = [
+                (f, w)
+                for f, w in world_poses
+                if f in obj._said_between and not (f in written and _poses_close(written[f], w, 1e-4))
+            ]
+            if not moved:
+                break
+            moved_fs = {m for m, _ in moved}
+            obj._said_between = {f: n for f, n in obj._said_between.items() if f not in moved_fs}
+            own = sorted(own + moved)
+            obj.delta_track = self._settle_delta_layer_p(obj, self._deltas_to(obj, own), doc_local)
+
+    def _settle_delta_layer_p(
+        self,
+        obj: WorldObject,
+        per_key: list[tuple[float, SE3]],
+        doc_local: Sequence[tuple[int, SE3]],
+    ) -> list[tuple[float, SE3]]:
+        if not per_key:
+            return [(0.0, SE3.identity())]
+        first = per_key[0][1]
+        candidates: list[SE3] = [SE3.identity()]
+        if all(_poses_close(d, first, 1e-4) for _, d in per_key):
+            mean_t = [sum(d.t[i] for _, d in per_key) / len(per_key) for i in range(3)]
+            e = _canon_euler(first)
+            for t_digits, e_digits in ((6, 4), (5, 4), (4, 3)):
+                candidates.append(
+                    SE3.from_gauge_euler_deg(
+                        round(e[0], e_digits) + 0.0,
+                        round(e[1], e_digits) + 0.0,
+                        round(e[2], e_digits) + 0.0,
+                        tuple(round(v, t_digits) + 0.0 for v in mean_t),  # type: ignore[arg-type]
+                    )
+                )
+            candidates.append(first)
+        for cand in candidates:
+            obj.delta_track = [(0.0, cand)]
+            if self._reemits_layer_p(obj, doc_local):
+                return [(0.0, cand)]
+        return per_key
+
+    def _reemits_layer_p(self, obj: WorldObject, doc_local: Sequence[tuple[int, SE3]]) -> bool:
+        rec = self._emit(obj)
+        doc_frames = [int(f) for f, _ in doc_local]
+        if rec["frames"] != doc_frames:
+            return False
+        for lp_out, (_f, lp_doc) in zip(rec["local_se3"], doc_local):
+            if _se3_to_pos_qwxyz(lp_out) != _se3_to_pos_qwxyz(lp_doc):
+                return False
+        return True
+
     @staticmethod
     def _place_where_said(obj: WorldObject, world_poses: Sequence[tuple[int, SE3]], fps: float) -> None:
         """Make where the document puts `obj` (`(frame, pose)`) its base, with no edit."""
@@ -6582,13 +7127,12 @@ class World:
     def _said_in_world(
         self, obj: WorldObject, parent: WorldObject | None, said: Sequence[tuple[int, SE3]]
     ) -> list[tuple[int, SE3]]:
-        """Where the poses `obj`'s clip says (`(frame, pose)`, in its composed parent's frame)
-        put it in the world, carried by `parent` as it is now ([`_carry_frame`])."""
+        """Legacy clip parent-frame helper (read-only import path until Wave 4)."""
         carried: dict[str, dict[str, Any]] = {}
         out: list[tuple[int, SE3]] = []
         for frame, local_pose in said:
-            roll = self._carry_roll(parent, float(frame), carried) if obj.kind == "title_3d" else 0.0
-            took_w, across = self._carry_frame(obj, parent, None, float(frame), carried)
+            roll = self._legacy_carry_roll(parent, float(frame), carried) if obj.kind == "title_3d" else 0.0
+            took_w, across = self._legacy_carry_frame(obj, parent, None, float(frame), carried)
             out.append((frame, (took_w @ _local_of_said(local_pose, across, roll)) if took_w is not None else local_pose))
         return out
 
@@ -6750,7 +7294,7 @@ _POSE_KEYS = ("x", "y", "z", "rotate_x", "rotate_y", "rotation")
 # Object fields the anchor's per-object `fields` record may carry (those no clip parameter shows).
 _META_FIELDS = (
     "kind", "tall_world", "scale", "opacity", "visible", "material_mode", "physics",
-    "title_text", "title_color", "title_size",
+    "title_text", "title_color", "title_size", "wind_x", "wind_z",
 )
 
 # What in the document decides a stash the anchor keeps: the values themselves, and the switch
@@ -7143,11 +7687,277 @@ _WORLD_BLOCK_HEADS = (
     "chip",
     "acoustic_body",
     "circuit",
+    "visual_mesh",
+    "visual_text",
+    "media_source",
     "port",
     "sensor",
     "emitter",
     "annotate",
+    "output",
+    "cut",
+    "optical_op",
+    "audio_op",
+    "overlay",
 )
+
+
+def _hex_to_rgb01(color: str) -> list[float]:
+    """Convert `#rrggbb` (or `#rgb`) to normalized `[r, g, b]` in `[0, 1]`."""
+    s = str(color or "#ffffff").strip()
+    if s.startswith("#"):
+        s = s[1:]
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    if len(s) >= 6:
+        try:
+            r = int(s[0:2], 16) / 255.0
+            g = int(s[2:4], 16) / 255.0
+            b = int(s[4:6], 16) / 255.0
+            return [round(r, 6) + 0.0, round(g, 6) + 0.0, round(b, 6) + 0.0]
+        except ValueError:
+            pass
+    return [1.0, 1.0, 1.0]
+
+
+def _rgb01_to_hex(rgb: Sequence[float]) -> str:
+    """Convert normalized `[r, g, b]` in `[0, 1]` to `#rrggbb` matching `world_sheet.rs::hex_color`."""
+    ch = [max(0, min(255, int(round(float(c) * 255.0)))) for c in list(rgb)[:3]]
+    while len(ch) < 3:
+        ch.append(255)
+    return f"#{ch[0]:02x}{ch[1]:02x}{ch[2]:02x}"
+
+
+def _se3_to_pos_qwxyz(pose: SE3) -> tuple[list[float], list[float]]:
+    """Canonical idempotent `(pos, q_wxyz)` projection on `SE(3)` with unit norm `|q| = 1`."""
+    pos = [round(float(c), 6) + 0.0 for c in pose.t]
+    qx, qy, qz, qw = pose.to_quat_xyzw()
+    q = [float(qw), float(qx), float(qy), float(qz)]
+    cos_rx = math.hypot(pose.R[1][0], pose.R[1][1])
+    if cos_rx <= 2e-7:
+        # Exact gimbal-pole submanifold `tilt = ±90°` (`q_w = s*q_x, q_y = -s*q_z, a^2 + b^2 = 1/2`)
+        # so `to_gauge_euler_deg()` recovers exact `±90.0°` and `from_se3 -> to_se3` is bit-identical.
+        s = 1.0 if pose.R[1][2] < 0.0 else -1.0
+        a = 0.5 * (q[0] + s * q[1])
+        b = 0.5 * (q[2] - s * q[3])
+        if abs(a) >= abs(b):
+            if a < 0.0:
+                a, b = -a, -b
+            bm = round(b, 8) + 0.0
+            if abs(bm) < 1e-12:
+                bm = 0.0
+            while True:
+                am = math.sqrt(max(0.0, 0.5 - bm * bm))
+                if abs(bm) >= am - 5e-9:
+                    bm = round(bm + (-1e-8 if bm > 0.0 else 1e-8), 8) + 0.0
+                else:
+                    break
+            return pos, [am, s * am, bm, -s * bm]
+        if b < 0.0:
+            a, b = -a, -b
+        am = round(a, 8) + 0.0
+        if abs(am) < 1e-12:
+            am = 0.0
+        while True:
+            bm = math.sqrt(max(0.0, 0.5 - am * am))
+            if abs(am) >= bm - 5e-9:
+                am = round(am + (-1e-8 if am > 0.0 else 1e-8), 8) + 0.0
+            else:
+                break
+        return pos, [am, s * am, bm, -s * bm]
+    best_i = max(range(4), key=lambda i: (abs(q[i]), -i))
+    if q[best_i] < 0.0:
+        q = [-v for v in q]
+    out_q = [0.0, 0.0, 0.0, 0.0]
+    for i in range(4):
+        if i != best_i:
+            v = round(q[i], 8) + 0.0
+            out_q[i] = 0.0 if abs(v) < 1e-12 else v
+    # Guarantee a strict >= 5e-9 gap between the dominant component and every rounded minor
+    # component so `SE3 -> q -> R -> Euler -> R -> q` never flips `best_i` or hemisphere sign.
+    while True:
+        sq_other = sum(out_q[i] * out_q[i] for i in range(4) if i != best_i)
+        dom = math.sqrt(max(0.0, 1.0 - sq_other))
+        nudged = False
+        for i in range(4):
+            if i != best_i and abs(out_q[i]) >= dom - 5e-9:
+                step = -1e-8 if out_q[i] > 0.0 else 1e-8
+                out_q[i] = round(out_q[i] + step, 8) + 0.0
+                nudged = True
+        if not nudged:
+            break
+    if abs(dom - 1.0) < 1e-12:
+        dom = 1.0
+    elif abs(dom) < 1e-12:
+        dom = 0.0
+    out_q[best_i] = dom
+    return pos, out_q
+
+
+def _se3_from_pos_qwxyz(pos: Sequence[float], q_wxyz: Sequence[float]) -> SE3:
+    """Reconstruct an `SE3` from Layer-P `pos=[x,y,z]` and `q_wxyz=[w,x,y,z]`."""
+    qw, qx, qy, qz = (float(c) for c in q_wxyz)
+    return SE3.from_quat_xyzw((qx, qy, qz, qw), (float(pos[0]), float(pos[1]), float(pos[2])))
+
+
+def _frame_to_flicks(frame: int, fps: float) -> int:
+    """Convert an integer frame index at `fps` into exact integer Flicks (`705_600_000 / s`)."""
+    rf = round(fps)
+    if abs(fps - rf) < 1e-9 and rf >= 1 and 705_600_000 % int(rf) == 0:
+        return int(frame) * (705_600_000 // int(rf))
+    return int(round(int(frame) * 705_600_000.0 / float(fps)))
+
+
+def _flicks_to_frame(flicks: int, fps: float) -> int:
+    """Inverse of [`_frame_to_flicks`] on integer frames."""
+    return int(round(int(flicks) * float(fps) / 705_600_000.0))
+
+
+def _format_layer_p_handles(handles: Any, fps: float) -> str:
+    return str(handles)
+
+
+def _parse_layer_p_handles(text: str, fps: float) -> str | _KeyedText:
+    s = str(text)
+    if s.startswith("{") and s.endswith("}"):
+        return _KeyedText(s)
+    return s
+
+
+def _is_default_world_camera(cam: WorldCamera, fps: float) -> bool:
+    keys = cam.keys
+    if len(keys) != 1 or max(0, _frame_of(keys[0].t, fps)) != 0:
+        return False
+    if cam.delta_applied or cam.toric_target or cam.toric_framing or cam.toric_headroom is not None or cam.toric_screen_x is not None or cam.toric_avoid:
+        return False
+    k0 = keys[0]
+    return (
+        abs(k0.x) < 1e-9
+        and abs(k0.y) < 1e-9
+        and abs(k0.z) < 1e-9
+        and abs(k0.pan) < 1e-9
+        and abs(k0.tilt) < 1e-9
+        and abs(k0.roll) < 1e-9
+        and abs(k0.fov - GAUGE_RESTING_FOV_DEG) < 1e-9
+    )
+
+
+def _is_implicit_default_cut(output: dict[str, Any] | None) -> bool:
+    """True when `output` holds only the single SDK-synthesized default cut `c0`."""
+    if not isinstance(output, dict):
+        return False
+    if output.get("optical_ops") or output.get("audio_ops") or output.get("overlays") or output.get("annotations"):
+        return False
+    cuts = output.get("cuts") or ()
+    if len(cuts) != 1:
+        return False
+    c = cuts[0]
+    if str(c.get("id")) != "c0":
+        return False
+    if int(c.get("out_start_flicks", 0)) != 0 or int(c.get("world_start_flicks", 0)) != 0 or int(c.get("layer", 0)) != 0:
+        return False
+    if abs(float(c.get("time_scale", 1.0)) - 1.0) > 1e-9 or abs(float(c.get("opacity", 1.0)) - 1.0) > 1e-9:
+        return False
+    if any(
+        c.get(k) is not None
+        for k in ("audio_observer_id", "transition", "transition_code", "transition_aux", "audio_crossfade", "blend")
+    ):
+        return False
+    if int(c.get("audio_offset_flicks", 0)) != 0 or int(c.get("transition_flicks", 0)) != 0:
+        return False
+    rn = c.get("rect_norm")
+    if rn is not None and [float(x) for x in rn] != [0.0, 0.0, 1.0, 1.0]:
+        return False
+    return True
+
+
+def _is_scene_camera_sensor(s: dict[str, Any]) -> bool:
+    """True when a Layer-P `SensorDecl` is a scene `WorldCamera` (not a sensor-rig camera with `size=`/`mount=`)."""
+    return (
+        s.get("kind") == "camera"
+        and s.get("width") is None
+        and s.get("height") is None
+        and s.get("mount") is None
+    )
+
+
+def _is_scene_visual_mesh(d: dict[str, Any], known_objects: dict[str, Any] | None = None) -> bool:
+    """True when a Layer-P `VisualMesh` domain belongs to `World.objects` (authored asset/fitted mesh)."""
+    if d.get("kind") != "visual_mesh":
+        return False
+    if known_objects and str(d.get("id", "")) in known_objects:
+        return True
+    return d.get("asset_path") is not None or d.get("fit_height") is not None
+
+
+def _physics_has_scene_entities(phys: dict[str, Any]) -> bool:
+    if any(_is_scene_camera_sensor(s) for s in (phys.get("sensors") or ())):
+        return True
+    if phys.get("lights"):
+        return True
+    for d in phys.get("domains") or ():
+        if d.get("kind") == "visual_text" or _is_scene_visual_mesh(d):
+            return True
+    return False
+
+
+def _strip_scene_from_physics(phys: dict[str, Any]) -> dict[str, Any] | None:
+    """Return only explicitly authored physics domains/sensors/annotations, or `None` if all default/empty."""
+    domains = [
+        d for d in (phys.get("domains") or ())
+        if d.get("kind") != "visual_text" and not _is_scene_visual_mesh(d)
+    ]
+    sensors = [s for s in (phys.get("sensors") or ()) if not _is_scene_camera_sensor(s)]
+    ports = list(phys.get("ports") or ())
+    emitters = list(phys.get("emitters") or ())
+    media_sources = list(phys.get("media_sources") or ())
+    annotations = [
+        a for a in (phys.get("annotations") or ())
+        if not (isinstance(a.get("tags"), dict) and a["tags"].get("_gpy") in ("world_camera", "world_object"))
+    ]
+    gravity = [float(c) for c in (phys.get("gravity") or (0.0, -9.81, 0.0))]
+    ground_y = phys.get("ground_y")
+    substeps = max(1, int(phys.get("substeps", 4)))
+    if (
+        not domains
+        and not sensors
+        and not ports
+        and not emitters
+        and not media_sources
+        and not annotations
+        and gravity == [0.0, -9.81, 0.0]
+        and ground_y == 0.0
+        and substeps == 4
+    ):
+        return None
+    out: dict[str, Any] = {
+        "gravity": gravity,
+        "ground_y": ground_y,
+        "substeps": substeps,
+        "domains": domains,
+        "ports": ports,
+        "sensors": sensors,
+        "emitters": emitters,
+        "annotations": annotations,
+    }
+    if media_sources:
+        out["media_sources"] = media_sources
+    return out
+
+
+def _refuse_footage_visual_meshes(domains: Sequence[dict[str, Any]], base_dir: Path) -> None:
+    """Refuse a Layer-P `visual_mesh` holding an object an earlier Gauge made from footage."""
+    for d in domains:
+        if d.get("kind") != "visual_mesh":
+            continue
+        cid = str(d.get("id", ""))
+        file = _resolve_doc_file(d.get("asset_path"), base_dir)
+        if file is not None and file.suffix.lower() == ".glb" and file.is_file() and _glb_schema(file) == _FOOTAGE_OBJECT_SCHEMA:
+            raise ValueError(
+                f"`{cid}` is an object an earlier Gauge made from footage (`{file.name}`, "
+                f"`{_FOOTAGE_OBJECT_SCHEMA}`). Gauge now authors worlds and no longer reads those: "
+                "author it again with `add_scene3d`, or open this world with the Gauge that saved it"
+            )
 
 # What an anchor kept of an object, by its stash: the numbers of a material and of physics.
 _STASHED = {"material": ("roughness", "metallic", "emissive"), "physics": ("mass", "restitution", "friction")}

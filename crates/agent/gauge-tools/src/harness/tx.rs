@@ -24,50 +24,27 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The ops a transaction takes as gauged's typed edits ([`EditOp`]), by their `op`: the
-/// editor's own vocabulary of timeline, effect, mask, bus, track and sequence edits.
+/// The ops a transaction takes as gauged's typed edits ([`EditOp`]), by their `op`: World /
+/// Sequence / Layer-E OutputGraph edits plus the retained internal harness operations.
 pub(crate) const EDIT_OPS: &[&str] = &[
-    "trim",
-    "roll",
-    "slip",
-    "slide",
-    "move",
     "split",
-    "blade",
     "delete",
-    "ripple-delete",
-    "extract",
-    "lift",
     "set",
-    "speed",
     "fx-add",
     "fx-set",
-    "fx-remove",
-    "fx-move",
-    "transition-add",
     "transition-set",
-    "transition-remove",
-    "track-fx-add",
-    "track-fx-set",
-    "track-fx-remove",
-    "mask-add",
-    "mask-set",
-    "mask-remove",
-    "insert",
     "overwrite",
-    "add-marker",
-    "set-marker",
-    "remove-marker",
-    "link",
-    "unlink",
-    "attach",
-    "detach",
-    "set-track",
     "add-track",
-    "remove-track",
     "add-sequence",
     "set-sequence",
     "remove-sequence",
+    "output-cut-set",
+    "output-cut-remove",
+    "output-op-set",
+    "output-op-toggle",
+    "output-op-remove",
+    "output-overlay-set",
+    "output-overlay-remove",
 ];
 
 /// The ops a transaction has of its own, beside [`EDIT_OPS`].
@@ -114,28 +91,22 @@ pub(crate) fn tx_op_for(op: &Op) -> &'static str {
         Op::RemoveSequence { .. } => "remove-sequence",
         Op::SetWorld { world: Some(_), .. } => "world-set",
         Op::SetWorld { world: None, .. } => "world-remove",
-        Op::Output { .. } => "world-set",
-        Op::TrackFx { change, .. } => match change {
-            gauge_model::ChannelFx::Add { .. } => "track-fx-add",
-            gauge_model::ChannelFx::Set { .. } => "track-fx-set",
-            gauge_model::ChannelFx::Remove { .. } => "track-fx-remove",
+        Op::Output { edit, .. } => match edit {
+            gauge_model::OutputEdit::UpsertCut(_) => "output-cut-set",
+            gauge_model::OutputEdit::RemoveCut { .. } => "output-cut-remove",
+            gauge_model::OutputEdit::UpsertOpticalOp(_)
+            | gauge_model::OutputEdit::UpsertAudioOp(_) => "output-op-set",
+            gauge_model::OutputEdit::SetOpticalOpEnabled { .. }
+            | gauge_model::OutputEdit::SetAudioOpEnabled { .. } => "output-op-toggle",
+            gauge_model::OutputEdit::RemoveOpticalOp { .. }
+            | gauge_model::OutputEdit::RemoveAudioOp { .. } => "output-op-remove",
+            gauge_model::OutputEdit::UpsertOverlay(_) => "output-overlay-set",
+            gauge_model::OutputEdit::RemoveOverlay { .. } => "output-overlay-remove",
         },
         Op::AddTrack { .. } => "add-track",
-        Op::SetTrack { .. } | Op::SetTrackRole { .. } => "set-track",
-        Op::RemoveTrack { .. } => "remove-track",
-        Op::Insert { .. } => "insert",
         Op::Overwrite { .. } => "overwrite",
         Op::Delete { .. } => "delete",
-        Op::RippleDelete { .. } => "ripple-delete",
-        Op::Lift { .. } => "lift",
-        Op::Extract { .. } => "extract",
-        Op::Trim { .. } => "trim",
-        Op::Roll { .. } => "roll",
-        Op::Slip { .. } => "slip",
-        Op::Slide { .. } => "slide",
         Op::Split { .. } => "split",
-        Op::Blade { .. } => "blade",
-        Op::Move { .. } => "move",
         Op::Set { changes, .. }
             if changes
                 .iter()
@@ -144,24 +115,39 @@ pub(crate) fn tx_op_for(op: &Op) -> &'static str {
             "set-role"
         }
         Op::Set { .. } => "set",
-        Op::Speed { .. } => "speed",
         Op::FxAdd { .. } => "fx-add",
         Op::FxSet { .. } => "fx-set",
-        Op::FxRemove { .. } => "fx-remove",
-        Op::FxMove { .. } => "fx-move",
-        Op::MaskAdd { .. } => "mask-add",
-        Op::MaskSet { .. } => "mask-set",
-        Op::MaskRemove { .. } => "mask-remove",
-        Op::AddTransition { .. } => "transition-add",
         Op::SetTransition { .. } => "transition-set",
-        Op::RemoveTransition { .. } => "transition-remove",
-        Op::AddMarker { .. } => "add-marker",
-        Op::SetMarker { .. } => "set-marker",
-        Op::RemoveMarker { .. } => "remove-marker",
-        Op::Link { .. } => "link",
-        Op::Unlink { .. } => "unlink",
-        Op::Attach { .. } => "attach",
-        Op::Detach { .. } => "detach",
+        // Legacy NLE/DAW model ops remain script-reachable without dedicated wire EditOps.
+        Op::TrackFx { .. }
+        | Op::SetTrack { .. }
+        | Op::SetTrackRole { .. }
+        | Op::RemoveTrack { .. }
+        | Op::Insert { .. }
+        | Op::RippleDelete { .. }
+        | Op::Lift { .. }
+        | Op::Extract { .. }
+        | Op::Trim { .. }
+        | Op::Roll { .. }
+        | Op::Slip { .. }
+        | Op::Slide { .. }
+        | Op::Blade { .. }
+        | Op::Move { .. }
+        | Op::Speed { .. }
+        | Op::FxRemove { .. }
+        | Op::FxMove { .. }
+        | Op::MaskAdd { .. }
+        | Op::MaskSet { .. }
+        | Op::MaskRemove { .. }
+        | Op::AddTransition { .. }
+        | Op::RemoveTransition { .. }
+        | Op::AddMarker { .. }
+        | Op::SetMarker { .. }
+        | Op::RemoveMarker { .. }
+        | Op::Link { .. }
+        | Op::Unlink { .. }
+        | Op::Attach { .. }
+        | Op::Detach { .. } => "script",
     }
 }
 
@@ -1784,7 +1770,7 @@ mod tests {
             .skip(1)
             .filter_map(|rest| rest.split('"').next())
             .collect();
-        assert!(names.len() > 40, "{names:?}");
+        assert!(names.len() >= 25, "{names:?}");
         for name in names {
             let read = serde_json::from_value::<TxOp>(json!({"op": name}));
             if let Err(error) = read {

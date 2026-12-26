@@ -1295,8 +1295,8 @@ fn the_bridge_is_served_to_another_program_as_lines_of_json() {
 #[test]
 fn a_program_of_another_wire_version_is_told_so_and_the_bridge_ends() {
     let project = Project::new();
-    assert_eq!(gauge_bridge::WIRE_VERSION, 2);
-    for theirs in [1, gauge_bridge::WIRE_VERSION + 1] {
+    assert_eq!(gauge_bridge::WIRE_VERSION, 3);
+    for theirs in [1, 2, gauge_bridge::WIRE_VERSION + 1] {
         let mut served = Served::on(&project);
         served.say(&format!(r#"{{"id":1,"hello":{{"wire":{theirs}}}}}"#));
         let (mismatch, _) = served.next(|line| line.get("error").is_some());

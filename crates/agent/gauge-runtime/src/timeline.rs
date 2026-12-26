@@ -1,16 +1,13 @@
-//! Building the timeline view ([`TimelineView`]) editor snapshots carry:
-//! parameter definitions as [`ViewParamDef`]s (their defaults JSON), and
-//! values as [`ViewParam`]s.
+//! Building the project snapshot view ([`TimelineView`]) carried on `WIRE_VERSION = 3`:
+//! 4D World + Layer-E OutputGraph summaries, sequences, media, and minimal clip projections.
 
 use crate::{
-    TimelineView, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewOutline, ViewOutlineKey,
-    ViewParam, ViewParamDef, ViewSequence, ViewSource, ViewSpeedKey, ViewTake, ViewTrack,
-    ViewTrackKind, ViewTransition, ViewWarp, ViewWarpKnot,
+    TimelineView, ViewClip, ViewEffect, ViewKey, ViewParam, ViewSequence, ViewSource, ViewTake,
+    ViewTrack, ViewTrackKind, ViewTransition, ViewWarp, ViewWarpKnot,
 };
 use gauge_model::{
-    Catalog, Clip, Content, Domain, Effect, FxKind, Mask, MaskMode, MaskShape, Media, Param,
-    ParamDef, ParamType, Params, Project, Rate, Sequence, Speed, Time, TimeWarp, Track, TrackKind,
-    Value, WarpInterp,
+    Catalog, Clip, Content, Media, Param, Params, Project, Rate, Sequence, Time, TimeWarp, Track,
+    TrackKind, Value, WarpInterp,
 };
 use serde_json::{json, Value as Json};
 use std::collections::BTreeMap;
@@ -64,17 +61,6 @@ pub fn timeline_view_for_with_catalog(
         name: project.name.clone(),
         sources: project.media.iter().map(source_view).collect(),
         sequences: project.sequences.iter().map(sequence_view).collect(),
-        properties: clip_properties(),
-        mask_properties: catalog.mask_props().iter().map(param_def_view).collect(),
-        mask_modes: MaskMode::ALL.map(|mode| mode.name().to_owned()).into(),
-        generators: catalog
-            .all()
-            .filter(|def| def.kind == FxKind::Generator)
-            .map(|def| {
-                let params = def.params.iter().map(param_def_view).collect();
-                (def.id.to_string(), params)
-            })
-            .collect(),
         fps: 30.0,
         ..TimelineView::default()
     };
@@ -99,19 +85,6 @@ pub fn timeline_view_for_with_catalog(
         .tracks
         .iter()
         .map(|track| track_view(project, catalog, sequence, track))
-        .collect();
-    view.markers = sequence
-        .markers
-        .iter()
-        .map(|marker| ViewMarker {
-            id: marker.id.as_str().to_owned(),
-            time: marker.at.seconds(),
-            frame: frames(rate, marker.at),
-            duration: marker.duration.seconds(),
-            label: marker.name.clone(),
-            color: marker.color.map(|color| color.name().to_owned()),
-            note: marker.note.clone(),
-        })
         .collect();
     view
 }
@@ -207,16 +180,6 @@ fn source_view(media: &Media) -> ViewSource {
     }
 }
 
-fn effect_view(catalog: &Catalog, rate: Rate, effect: &Effect) -> ViewEffect {
-    ViewEffect {
-        fx: effect.fx.as_str().to_owned(),
-        version: effect.version,
-        enabled: effect.enabled,
-        doc: catalog.fx(effect.fx.as_str()).map(|def| def.doc.clone()),
-        params: params_json(&effect.params, rate),
-    }
-}
-
 fn warp_view(warp: &TimeWarp) -> Option<ViewWarp> {
     fn flatten(warp: &TimeWarp, out: &mut Vec<ViewWarpKnot>, before: &mut f64, after: &mut f64) {
         match warp {
@@ -278,18 +241,6 @@ fn sequence_view(sequence: &Sequence) -> ViewSequence {
     }
 }
 
-/// The properties a clip has by its track's type, `video` and `audio`, as a timeline's
-/// `properties` carries them.
-fn clip_properties() -> BTreeMap<String, Vec<ViewParamDef>> {
-    [Domain::Video, Domain::Audio]
-        .into_iter()
-        .map(|domain| {
-            let defs = Catalog::builtin().props(domain).iter();
-            (domain.name().to_owned(), defs.map(param_def_view).collect())
-        })
-        .collect()
-}
-
 fn frames(rate: Rate, time: Time) -> i64 {
     rate.frames_round(time)
 }
@@ -309,11 +260,6 @@ fn track_view(
             TrackKind::Subtitle => ViewTrackKind::Subtitle,
         },
         enabled: track.enabled,
-        locked: track.locked,
-        muted: track.muted,
-        role: track.role_or_default().map(str::to_owned),
-        role_assigned: track.role.is_some(),
-        sync_locked: track.sync_locked,
         clips: track
             .clips
             .iter()
@@ -341,13 +287,6 @@ fn track_view(
             })
             .collect(),
         name: track.name.clone(),
-        solo: track.solo,
-        params: params_json(&track.params, rate),
-        effects: track
-            .effects
-            .iter()
-            .map(|effect| effect_view(catalog, rate, effect))
-            .collect(),
     }
 }
 
@@ -377,17 +316,6 @@ fn clip_view(project: &Project, catalog: &Catalog, rate: Rate, clip: &Clip) -> V
         view.source_out = Some(source_out.seconds());
         view.speed = Some(speed.average(clip.duration));
         view.speed_ratio = Some(speed.to_string());
-        if let Speed::Ramp(ramp) = speed {
-            view.speed_keys = ramp
-                .keys()
-                .iter()
-                .map(|key| ViewSpeedKey {
-                    at: key.at.seconds(),
-                    speed: key.speed.to_string(),
-                    interp: key.interp,
-                })
-                .collect();
-        }
         view.reverse = speed.is_reverse();
     }
     let mut params = None;
@@ -402,7 +330,6 @@ fn clip_view(project: &Project, catalog: &Catalog, rate: Rate, clip: &Clip) -> V
         Content::Sequence { sequence, .. } => {
             view.kind = "sequence".into();
             view.sequence_id = Some(sequence.as_str().to_owned());
-            // By the name it goes by, or its id with none.
             view.name = view.name.take().or_else(|| {
                 let nested = project
                     .sequences
@@ -426,8 +353,6 @@ fn clip_view(project: &Project, catalog: &Catalog, rate: Rate, clip: &Clip) -> V
                 Some(Param::Static(Value::Text(text))) => Some(text.clone()),
                 _ => Some(fx.to_string()),
             });
-            // A signal draws nothing, so what there is to show of it is its number: what
-            // it comes to along the clip, for an editor to draw as a curve.
             if fx.as_str() == gauge_model::SIGNAL {
                 view.signal = signal(generator, rate, clip);
             }
@@ -456,11 +381,6 @@ fn clip_view(project: &Project, catalog: &Catalog, rate: Rate, clip: &Clip) -> V
             params: params_json(&effect.params, rate),
         })
         .collect();
-    view.masks = clip
-        .masks
-        .iter()
-        .map(|mask| mask_view(mask, rate))
-        .collect();
     view
 }
 
@@ -478,64 +398,10 @@ fn signal(params: &Params, rate: Rate, clip: &Clip) -> Vec<f64> {
         _ => 0.0,
     };
     let mut values: Vec<f64> = (0..length).step_by(step).map(read).collect();
-    // Its last frame too, so that the curve ends where the clip does.
     if (length - 1) % step as i64 != 0 {
         values.push(read(length - 1));
     }
     values
-}
-
-fn mask_view(mask: &Mask, rate: Rate) -> ViewMask {
-    let (outline, keys) = match &mask.shape {
-        // Where it starts, as a still outline reads, and its keyframes.
-        MaskShape::Moving(keys) => (
-            keys.first()
-                .map_or_else(ViewOutline::default, |first| outline_view(&first.shape)),
-            Some(
-                keys.iter()
-                    .map(|key| ViewOutlineKey {
-                        at: key.at.seconds(),
-                        frame: frames(rate, key.at),
-                        interp: key.interp.name().into_owned(),
-                        outline: outline_view(&key.shape),
-                    })
-                    .collect(),
-            ),
-        ),
-        still => (outline_view(still), None),
-    };
-    ViewMask {
-        name: mask.name.as_str().to_owned(),
-        mode: mask.mode.name().to_owned(),
-        inverted: mask.inverted,
-        params: params_json(&mask.params, rate),
-        outline,
-        keys,
-    }
-}
-
-fn outline_view(shape: &MaskShape) -> ViewOutline {
-    match shape {
-        MaskShape::Rect(rect) => ViewOutline {
-            rect: Some(*rect),
-            ..ViewOutline::default()
-        },
-        MaskShape::Ellipse(ellipse) => ViewOutline {
-            ellipse: Some(*ellipse),
-            ..ViewOutline::default()
-        },
-        MaskShape::Polygon {
-            points,
-            closed,
-            soft,
-        } => ViewOutline {
-            points: Some(points.clone()),
-            closed: Some(*closed),
-            soft: soft.clone(),
-            ..ViewOutline::default()
-        },
-        MaskShape::Moving(_) => ViewOutline::default(),
-    }
 }
 
 fn params_json(params: &Params, rate: Rate) -> BTreeMap<String, ViewParam> {
@@ -545,31 +411,9 @@ fn params_json(params: &Params, rate: Rate) -> BTreeMap<String, ViewParam> {
         .collect()
 }
 
-fn param_def_view(def: &ParamDef) -> ViewParamDef {
-    let (options, extensions) = match &def.ty {
-        ParamType::Enum(options) => (Some(options.clone()), None),
-        ParamType::File(extensions) => (None, Some(extensions.clone())),
-        _ => (None, None),
-    };
-    ViewParamDef {
-        name: def.name.clone(),
-        kind: def.ty.name().to_owned(),
-        default: value_json(&def.default),
-        animatable: def.animatable,
-        doc: def.doc.clone(),
-        min: def.min,
-        max: def.max,
-        unit: def.unit.clone(),
-        options,
-        extensions,
-    }
-}
-
 fn param_json(param: &Param, rate: Rate) -> ViewParam {
     match param {
         Param::Static(value) => ViewParam::Value(value_json(value)),
-        // The editor has numbers and keyframes: an expression shows as what it gives at the
-        // clip's first frame, and setting it there replaces it.
         Param::Expr(_) => ViewParam::Value(value_json(&param.value_at(Time::ZERO))),
         Param::Animated(keys) => ViewParam::Keyed(
             keys.iter()
@@ -598,18 +442,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn timeline_view_exposes_sequence_warp_and_track_mixer_state() {
+    fn timeline_view_exposes_sequence_warp_and_world_output_graph() {
         let src = r#"gauge 1
 
 sequence main rate=24 size=320x180 audio=48000
   warp knots={0s->0s 1s->0.5s@smoothstep}
-  track a1 audio solo=true gain=-3
-    fx audio.eq3 low=1.5
-    clip fol1 gen=audio.foley@1 at=0s dur=1s
-      set material=metal
+  world frame=metric_y_up seconds=2
+    output
+      cut main observer=cam0 out=0 dur=1411200000 world=0
+      optical_op filmic kind=grade.filmic mix=1
+      audio_op lim kind=audio.limiter mix=1
+      overlay title1 kind=title start=0 dur=705600000 text="Hello"
 "#;
         let project = gauge_lang::parse_document(src, Catalog::builtin())
-            .expect("parse audio/warp doc")
+            .expect("parse world/output/warp doc")
             .project;
         let view = timeline_view_for_with_catalog(&project, Catalog::builtin(), Some("main"));
 
@@ -618,18 +464,20 @@ sequence main rate=24 size=320x180 audio=48000
             .as_ref()
             .expect("sequence warp exposed in ViewSequence");
         assert_eq!(warp.knots.len(), 2);
+        assert!(view.has_world_program());
+        assert!(view.has_clips());
+        assert!(view.tracks.is_empty());
 
-        assert_eq!(view.tracks.len(), 1);
-        let a1 = &view.tracks[0];
-        assert!(a1.solo);
-        assert_eq!(
-            a1.params.get("gain").and_then(|p| p.number_at(0.0)),
-            Some(-3.0)
-        );
-        assert_eq!(a1.effects.len(), 1);
-        assert_eq!(a1.effects[0].fx, "audio.eq3");
+        let out = view
+            .world
+            .as_ref()
+            .and_then(|w| w.output.as_ref())
+            .expect("world.output exposed in TimelineView");
+        assert_eq!(out.cuts.len(), 1);
+        assert_eq!(out.optical_ops.len(), 1);
+        assert_eq!(out.audio_ops.len(), 1);
+        assert_eq!(out.overlays.len(), 1);
 
-        // JSON round-trip preserves every field cleanly.
         let encoded = serde_json::to_string(&view).expect("serialize TimelineView");
         let decoded: TimelineView =
             serde_json::from_str(&encoded).expect("deserialize TimelineView");

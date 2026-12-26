@@ -1,0 +1,44 @@
+{"type":"refresh"}
+{"type":"reconnect"}
+{"duration":4.0,"proposalId":"proposal-18eae86a5c33e398-0","start":1.5,"type":"preview"}
+{"proposalId":"proposal-18eae86a5c33e398-0","type":"preview_live"}
+{"side":"committed","type":"preview_side"}
+{"type":"preview_stop"}
+{"type":"preview_exit"}
+{"mediaOnly":true,"path":"/work/footage/street.mp4","type":"import"}
+{"revision":7,"type":"undo"}
+{"revision":7,"type":"redo"}
+{"proposalId":"proposal-18eae86a5c33e398-0","revision":7,"type":"accept"}
+{"proposalId":"proposal-18eae86a5c33e398-0","revision":7,"type":"reject"}
+{"proposalId":"proposal-18eae86a5c33e398-0","revision":7,"type":"forward"}
+{"apiKey":"sk-example-0000","apiMode":"responses","at":2.5,"baseUrl":"https://models.example.com/v1","conversation":"c-2026-11-24-064904","focus":{"clip":"footage","fromFrame":48,"scope":"clip","toFrame":120},"mcpConfigVersion":3,"mcpEnabled":true,"model":"example-large","permissions":"accept-edits","provider":"openai","text":"Tighten the first cut by half a second","type":"agent"}
+{"apiKey":"sk-example-0000","apiMode":"chat","at":2.5,"conversation":"c-2026-11-24-064904","focus":{"clip":null,"fromFrame":48,"scope":"range","toFrame":120},"mcpConfigVersion":0,"mcpEnabled":false,"model":"example-small","permissions":"ask","provider":"anthropic","text":"Cut the pause out of this range","type":"agent"}
+{"focus":{"clip":"footage","fromFrame":0,"scope":"sequence","toFrame":96},"mcpConfigVersion":3,"mcpEnabled":true,"permissions":"auto","provider":"claude-code","text":"Make the whole cut land on the beat","type":"agent"}
+{"mcpConfigVersion":0,"mcpEnabled":false,"provider":"codex","text":"Add a title card","type":"agent"}
+{"at":2.5,"focus":{"clip":"footage","fromFrame":48,"scope":"clip","toFrame":120},"text":"Keep the music as it is","type":"agent_steer"}
+{"type":"abort"}
+{"type":"play"}
+{"type":"pause"}
+{"position":2.5,"scrub":true,"type":"seek"}
+{"type":"volume","value":0.5}
+{"codec":"prores_hq","name":"Final cut","output":"deliveries/","quality":"master","sequence":"s1","type":"export"}
+{"codec":"h264","quality":"preview","type":"export"}
+{"codec":"hevc","output":"deliveries/full.mp4","quality":"full","type":"export"}
+{"codec":"hevc_hdr","name":"Review copy","quality":"review","sequence":"s1","type":"export"}
+{"jobId":"render-18eae86a5c33e398-1","type":"export_cancel"}
+{"type":"render_queue"}
+{"format":"srt","path":"deliveries/final.srt","sequence":"s1","track":"S1","type":"export_captions"}
+{"format":"vtt","path":"deliveries/final.vtt","sequence":"s1","track":"S1","type":"export_captions"}
+{"type":"models"}
+{"type":"projection_import"}
+{"type":"projection_repair"}
+{"at":1.5,"clip":"footage","effects":["kernel.fx",{"fx":"kernel.fx","key":"blur-12","params":{"op":"blur","p0":12.0}}],"key":"browser","type":"effect_previews","width":320}
+{"action":"archive","archived":false,"id":"c-2026-11-24-064904","type":"conversations"}
+{"action":"list","type":"conversations"}
+{"action":"open","id":"c-2026-11-24-064904","type":"conversations"}
+{"action":"rename","id":"c-2026-11-24-064904","title":"Tighten the opening","type":"conversations"}
+{"action":"delete","id":"c-2026-11-24-064904","type":"conversations"}
+{"pass":"cue","type":"viewer_pass"}
+{"type":"interactions"}
+{"ops":[{"channel":"optical","enabled":false,"id":"blur1","op":"output-op-toggle"}],"revision":4,"type":"apply_ops"}
+{"atFlicks":0,"clip":"hero","maxRows":16,"sequence":"s1","type":"geo_spreadsheet"}

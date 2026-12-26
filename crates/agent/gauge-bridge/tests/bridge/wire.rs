@@ -7,7 +7,8 @@ use gauge_bridge::event::{
     AgentState, AgentUpdate, CaptionsExport, ConnectionStatus, ConversationSummary, ErrorCode,
     ErrorEvent, Export, ExportStatus, InteractionKind, InteractionMarker, ListedModel,
     MeterReading, Preview, PreviewSide, PreviewStatus, QueuedRender, RenderCodec, RenderExport,
-    RenderQuality, RenderStatus, Snapshot, TimelineView, ToolState, ViewParamDef,
+    RenderQuality, RenderStatus, Snapshot, TimelineView, ToolState, ViewObserverCut,
+    ViewOutputGraph, ViewOutputKernelOp, ViewOutputOverlay, ViewWorld,
 };
 use gauge_bridge::{AgentSettings, Command, Event, Mode};
 use gauge_model::{Content, Interp, Param, Rgba, Time, Value};
@@ -21,15 +22,7 @@ use std::collections::BTreeSet;
 
 /// One event of each kind (and of each status the session gave) the editor was sent in a
 /// recorded session, as it got them, with the recording machine's paths and names made
-/// neutral, less the kinds this version of the wire no longer has. The two
-/// after the session's own were written by the bridge when they were JSON it passed on
-/// unread, so that the types they now are write the same text: the person's models as `look` lists them (one with
-/// what its file says under names of its own), and a signed-in Gauge account out of requests.
-/// The recorded `state`'s timeline carries the catalog's definitions as gauged writes
-/// them (`properties`, `maskProperties`, `generators`), which were JSON passed on unread too
-/// and are `ViewParamDef`s now. The last is a `state` with a proposal open, its
-/// timeline and the proposal's (which the bridge makes itself) as the bridge wrote them while
-/// those definitions were JSON.
+/// neutral, less the kinds and fields this version of the wire no longer has.
 const SAMPLES: &str = include_str!("wire_samples.jsonl");
 
 #[test]
@@ -70,29 +63,35 @@ fn a_snapshot_reads_past_what_an_older_gauged_wrote_that_nothing_here_reads() {
 }
 
 #[test]
-fn a_definition_this_build_cannot_read_is_left_out_and_the_timeline_still_reads() {
-    let number =
-        json!({"name": "x", "type": "number", "default": 0.0, "animatable": true, "doc": ""});
-    // Choices with labels, as a newer gauged might write them.
-    let newer = json!({"name": "mode", "type": "enum", "default": "a", "animatable": false,
-        "doc": "", "options": [{"value": "a", "label": "A"}]});
+fn a_world_output_graph_and_unknown_legacy_fields_read_cleanly() {
     let event = json!({"type": "state", "snapshot": {"timeline": {
-        "tracks": [{"id": "V1", "type": "video"}],
-        "properties": {"video": [number, newer]},
-        "maskProperties": [newer, number],
-        "generators": {"title": [newer], "solid": [number], "light": {"x": number}},
+        "duration": 2.0,
+        "properties": {"video": []},
+        "maskProperties": [],
+        "markers": [{"id": "m1", "time": 0.5}],
+        "world": {
+            "frame": "metric_y_up",
+            "seconds": 2.0,
+            "sensors": ["cam0"],
+            "output": {
+                "cuts": [{"id": "c1", "observerId": "cam0", "outStart": 0.0, "duration": 2.0, "worldStart": 0.0, "timeScale": 1.0, "opacity": 1.0}],
+                "opticalOps": [{"id": "f1", "kind": "grade.filmic", "mix": 1.0, "opacity": 1.0, "enabled": true}],
+                "audioOps": [{"id": "a1", "kind": "audio.limiter", "mix": 1.0, "opacity": 1.0, "enabled": true}],
+                "overlays": [{"id": "t1", "kind": "title", "stage": "post_grade", "start": 0.0, "duration": 1.0, "text": "Hi", "rectNorm": [0.0, 0.0, 1.0, 1.0], "opacity": 1.0, "enabled": true}]
+            }
+        }
     }}});
     let Event::State { snapshot } = serde_json::from_value(event).unwrap() else {
         panic!("not a state");
     };
     let timeline = snapshot.timeline;
-    let names = |defs: &[ViewParamDef]| defs.iter().map(|def| def.name.clone()).collect::<Vec<_>>();
-    assert_eq!(timeline.tracks.len(), 1);
-    assert_eq!(names(&timeline.properties["video"]), ["x"]);
-    assert_eq!(names(&timeline.mask_properties), ["x"]);
-    assert_eq!(names(&timeline.generators["solid"]), ["x"]);
-    assert!(timeline.generators["title"].is_empty());
-    assert!(timeline.generators["light"].is_empty());
+    assert!(timeline.has_world_program());
+    assert!(timeline.has_clips());
+    let output = timeline.world.as_ref().unwrap().output.as_ref().unwrap();
+    assert_eq!(output.cuts.len(), 1);
+    assert_eq!(output.optical_ops.len(), 1);
+    assert_eq!(output.audio_ops.len(), 1);
+    assert_eq!(output.overlays.len(), 1);
 }
 
 proptest! {
@@ -332,59 +331,82 @@ fn interactions() -> impl Strategy<Value = Event> {
         .prop_map(|(revision, markers)| Event::Interactions { revision, markers })
 }
 
-/// A parameter's definition: a type this build may not know, a default of each kind a
-/// parameter value is, and each limit, the unit, the choices and the extensions there or
-/// left out (a list of none being there).
-fn param_def() -> impl Strategy<Value = ViewParamDef> {
-    let default = prop_oneof![
-        number().prop_map(serde_json::Value::from),
-        any::<bool>().prop_map(serde_json::Value::from),
-        text().prop_map(serde_json::Value::from),
-    ];
-    let names = || option::of(vec(text(), 0..3));
-    (
-        (text(), text(), default, any::<bool>(), text()),
-        (
-            option::of(number()),
-            option::of(number()),
-            some_text(),
-            names(),
-            names(),
-        ),
-    )
-        .prop_map(
-            |((name, kind, default, animatable, doc), (min, max, unit, options, extensions))| {
-                ViewParamDef {
-                    name,
-                    kind,
-                    default,
-                    animatable,
-                    doc,
-                    min,
-                    max,
-                    unit,
-                    options,
-                    extensions,
-                }
-            },
-        )
-}
-
-/// A snapshot whose timeline carries the catalog's definitions: the clip properties and the
-/// generators' parameters by name, and the mask properties.
+/// A snapshot whose timeline carries a Layer-P World + Layer-E OutputGraph summary.
 fn state() -> impl Strategy<Value = Event> {
-    let defs = || vec(param_def(), 0..3);
     (
-        btree_map(text(), defs(), 0..3),
-        defs(),
-        btree_map(text(), defs(), 0..3),
+        text(),
+        option::of(number()),
+        vec(text(), 0..3),
+        any::<bool>(),
     )
-        .prop_map(|(properties, mask_properties, generators)| Event::State {
+        .prop_map(|(frame, seconds, sensors, enabled)| Event::State {
             snapshot: Box::new(Snapshot {
                 timeline: TimelineView {
-                    properties,
-                    mask_properties,
-                    generators,
+                    world: Some(ViewWorld {
+                        frame,
+                        seconds,
+                        domains: 1,
+                        sensors,
+                        lights: 1,
+                        media_sources: 0,
+                        annotations: 0,
+                        output: Some(ViewOutputGraph {
+                            cuts: vec![ViewObserverCut {
+                                id: "c1".into(),
+                                observer_id: "cam0".into(),
+                                layer: 0,
+                                out_start: 0.0,
+                                duration: 2.0,
+                                world_start: 0.0,
+                                time_scale: 1.0,
+                                audio_observer_id: None,
+                                audio_offset: 0.0,
+                                transition: None,
+                                transition_duration: 0.0,
+                                blend: None,
+                                opacity: 1.0,
+                            }],
+                            optical_ops: vec![ViewOutputKernelOp {
+                                id: "op1".into(),
+                                kind: "grade.filmic".into(),
+                                op: None,
+                                code: None,
+                                asset_path: None,
+                                params: Default::default(),
+                                mix: 1.0,
+                                opacity: 1.0,
+                                blend: None,
+                                enabled,
+                            }],
+                            audio_ops: vec![ViewOutputKernelOp {
+                                id: "a1".into(),
+                                kind: "audio.limiter".into(),
+                                op: None,
+                                code: None,
+                                asset_path: None,
+                                params: Default::default(),
+                                mix: 1.0,
+                                opacity: 1.0,
+                                blend: None,
+                                enabled,
+                            }],
+                            overlays: vec![ViewOutputOverlay {
+                                id: "t1".into(),
+                                kind: "title".into(),
+                                stage: "post_grade".into(),
+                                z_order: 0,
+                                start: 0.0,
+                                duration: 1.0,
+                                text: Some("Title".into()),
+                                asset_path: None,
+                                rect_norm: [0.0, 0.0, 1.0, 1.0],
+                                opacity: 1.0,
+                                blend: None,
+                                enabled,
+                            }],
+                            annotations: 0,
+                        }),
+                    }),
                     ..TimelineView::default()
                 },
                 ..Snapshot::default()
@@ -793,11 +815,11 @@ fn param_json() -> impl Strategy<Value = Json> {
 /// conversation's `action`, who answers a request), so that each way is in a line. A wire that
 /// is no longer read as these files say is another version, whose files go in a `bridge-vN`
 /// folder of their own beside this one.
-const COMMANDS: &str = include_str!("../../../../../fixtures/protocol/bridge-v2/commands.jsonl");
+const COMMANDS: &str = include_str!("../../../../../fixtures/protocol/bridge-v3/commands.jsonl");
 
 /// One event of each kind as the bridge writes it, and then more of a kind for each status,
 /// stage or shape it comes in, beside [`COMMANDS`] and kept as they are.
-const EVENTS: &str = include_str!("../../../../../fixtures/protocol/bridge-v2/events.jsonl");
+const EVENTS: &str = include_str!("../../../../../fixtures/protocol/bridge-v3/events.jsonl");
 
 /// What an `error` may say it is about that is no command: nothing sends one.
 const NOT_COMMANDS: [&str; 2] = ["conversation", "media_make"];
@@ -834,8 +856,8 @@ fn repeated(lines: &str) -> Vec<&str> {
 /// reads as or writes back, and a command added or renamed is one the file has no line for.
 #[test]
 fn each_command_of_the_wire_as_filed_reads_as_its_kind_and_writes_the_same_text() {
-    // A bump means a new `bridge-vN` folder: these files stay as version 2 was.
-    assert_eq!(gauge_bridge::WIRE_VERSION, 2);
+    // A bump means a new `bridge-vN` folder: these files stay as version 3 was.
+    assert_eq!(gauge_bridge::WIRE_VERSION, 3);
     let mut kinds = Vec::new();
     let mut differ = Vec::new();
     for line in COMMANDS.lines() {
@@ -879,8 +901,8 @@ fn each_command_of_the_wire_as_filed_reads_as_its_kind_and_writes_the_same_text(
 /// reads as or writes back, and an event added or renamed is one the file has no line for.
 #[test]
 fn each_event_of_the_wire_as_filed_reads_as_its_kind_and_writes_the_same_text() {
-    // A bump means a new `bridge-vN` folder: these files stay as version 2 was.
-    assert_eq!(gauge_bridge::WIRE_VERSION, 2);
+    // A bump means a new `bridge-vN` folder: these files stay as version 3 was.
+    assert_eq!(gauge_bridge::WIRE_VERSION, 3);
     let mut kinds = Vec::new();
     let mut differ = Vec::new();
     for line in EVENTS.lines() {
@@ -1497,7 +1519,6 @@ fn each_value_an_event_of_the_wire_holds_is_filed() {
         &[
             ("state", "snapshot.**.clips.*.props.*"),
             ("state", "snapshot.**.effects.*.params.*"),
-            ("state", "snapshot.**.masks.*.params.*"),
         ],
         Said::Shape,
         as_read,

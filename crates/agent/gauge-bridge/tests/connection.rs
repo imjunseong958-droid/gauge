@@ -105,8 +105,8 @@ impl Editor {
     }
 }
 
-fn markers(snapshot: &Value) -> Vec<Value> {
-    snapshot["timeline"]["markers"]
+fn output_optical_ops(snapshot: &Value) -> Vec<Value> {
+    snapshot["timeline"]["world"]["output"]["opticalOps"]
         .as_array()
         .cloned()
         .unwrap_or_default()
@@ -162,22 +162,27 @@ fn the_editor_starts_gauged_and_shares_the_project_with_another_client() {
     editor.expect("gauged to be ready", |event| {
         event["type"] == "connection" && event["status"] == "ready"
     });
-    assert!(markers(&editor.state(0)).is_empty());
+    assert!(output_optical_ops(&editor.state(0)).is_empty());
 
     // Another client, as the CLI or the agent's MCP server would be, edits
     // through the same daemon, and the editor follows.
     let client = RuntimeClient::new(&project.0).unwrap();
     let edited = client
-        .apply_script_request("mcp", "external", "marker add at=1s name=\"external\"", 0)
+        .apply_script_request(
+            "mcp",
+            "external",
+            "output optical_op external kind=grade.filmic",
+            0,
+        )
         .unwrap();
     assert_eq!(edited.revision, 1);
     let followed = editor.state(1);
-    assert_eq!(markers(&followed).len(), 1, "{followed}");
+    assert_eq!(output_optical_ops(&followed).len(), 1, "{followed}");
 
     // The editor's own edit reaches the other client.
     editor.send(json!({"type": "undo", "revision": 1}));
     let undone = editor.state(2);
-    assert!(markers(&undone).is_empty(), "{undone}");
+    assert!(output_optical_ops(&undone).is_empty(), "{undone}");
     let seen = client.get_state().unwrap();
     assert_eq!(seen.revision, 2);
     assert!(!seen.document.contains("external"), "{}", seen.document);

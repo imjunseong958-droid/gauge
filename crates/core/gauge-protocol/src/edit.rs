@@ -1,4 +1,5 @@
-//! The typed edits an editor sends: what a gesture or a field changes, in frames and ids.
+//! Typed edits for `gauged` (`WIRE_VERSION = 3`): World/Sequence/OutputGraph edits plus
+//! the retained internal harness/tx operations.
 
 use gauge_model::Interp;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -6,81 +7,18 @@ use serde_json::{Map, Value as Json};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TrimSide {
-    In,
-    Out,
-}
-
-/// A typed edit for the editor. Amounts and positions count frames of the
-/// sequence: `frames` is a signed amount, `at` a frame offset from the
-/// sequence's first frame. `sourceIn` counts frames of the media. Generated
-/// ids follow the language's rules; `ids`/`tail` name new clips explicitly.
+/// A typed edit for `gauged` (`WIRE_VERSION = 3`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case", rename_all_fields = "camelCase")]
 pub enum EditOp {
-    Trim {
-        clip: String,
-        edge: TrimSide,
-        frames: i64,
-        #[serde(default)]
-        ripple: bool,
-    },
-    Roll {
-        clip: String,
-        frames: i64,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        alone: bool,
-    },
-    Slip {
-        clip: String,
-        frames: i64,
-    },
-    Slide {
-        clip: String,
-        frames: i64,
-    },
-    Move {
-        clip: String,
-        #[serde(default)]
-        frames: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        track: Option<String>,
-    },
     Split {
         clip: String,
         at: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tail: Option<String>,
     },
-    Blade {
-        at: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tracks: Option<Vec<String>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
     Delete {
         clips: Vec<String>,
-    },
-    RippleDelete {
-        clips: Vec<String>,
-    },
-    /// Cut the time the clips cover out of every unlocked track and close
-    /// it: what ripple-delete refuses when it would cut a clip on another
-    /// track.
-    Extract {
-        clips: Vec<String>,
-    },
-    /// Clear a frame range `[from, to)` on `tracks` (or every unlocked track), leaving a gap.
-    Lift {
-        from: i64,
-        to: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tracks: Option<Vec<String>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
     },
     /// Property or generator parameter values ([`EditParam`]): a static
     /// value, keyframes with `at` counted from the clip's first frame, or
@@ -104,14 +42,6 @@ pub enum EditOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caption: Option<String>,
     },
-    /// Constant speed (`speed`) or a keyframed speed ramp (`ramp`).
-    Speed {
-        clip: String,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        speed: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        ramp: Option<Vec<SpeedKeySpec>>,
-    },
     /// Add an effect to the end of the clip's stack, or at `index`, with
     /// parameter values, static or keyframed; the rest stay at their
     /// defaults.
@@ -133,29 +63,6 @@ pub enum EditOp {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         params: BTreeMap<String, EditParam>,
     },
-    FxRemove {
-        clip: String,
-        index: usize,
-    },
-    /// Reorder the effect at `index` in `clip`'s stack to position `to`.
-    FxMove {
-        clip: String,
-        index: usize,
-        to: usize,
-    },
-    /// Add a transition between two adjacent clips `from` and `to`.
-    TransitionAdd {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        from: String,
-        to: String,
-        fx: String,
-        frames: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        align: Option<String>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        params: BTreeMap<String, EditParam>,
-    },
     /// Change a transition's length, alignment, or parameters (`null` restores defaults).
     TransitionSet {
         id: String,
@@ -165,93 +72,6 @@ pub enum EditOp {
         align: Option<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         params: BTreeMap<String, EditParam>,
-    },
-    TransitionRemove {
-        id: String,
-    },
-    TrackFxAdd {
-        track: String,
-        fx: String,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        params: BTreeMap<String, EditParam>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        index: Option<usize>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-    TrackFxSet {
-        track: String,
-        index: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        enabled: Option<bool>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        params: BTreeMap<String, EditParam>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-    TrackFxRemove {
-        track: String,
-        index: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-    /// Add a mask to a picture clip, after its others or at `index`. Its
-    /// name is the first of `k1`, `k2`, … the clip does not use unless
-    /// `name` gives one; `params` sets feather, opacity, and expansion.
-    MaskAdd {
-        clip: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-        #[serde(flatten)]
-        outline: MaskOutline,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        mode: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        inverted: Option<bool>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        params: BTreeMap<String, EditParam>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        index: Option<usize>,
-    },
-    /// Replace a mask's outline, or change its mode, inversion, or
-    /// properties; `null` restores a property's default.
-    MaskSet {
-        clip: String,
-        name: String,
-        #[serde(flatten)]
-        outline: MaskOutline,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        mode: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        inverted: Option<bool>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        params: BTreeMap<String, EditParam>,
-    },
-    MaskRemove {
-        clip: String,
-        name: String,
-    },
-    /// Place media or a generator at `at` on each of `tracks`, pushing
-    /// what follows later by `frames`.
-    Insert {
-        /// The media to place, from `sourceIn` (frames of the media); or
-        /// else `generator`, a generated picture such as a title.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        media: Option<String>,
-        #[serde(default)]
-        source_in: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        generator: Option<GeneratorSpec>,
-        frames: i64,
-        at: i64,
-        tracks: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        ids: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-        /// `insert` or `overwrite` in place of the op's own.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        mode: Option<String>,
     },
     /// Place media or a generator at `at` on each of `tracks` over what
     /// is there.
@@ -275,84 +95,6 @@ pub enum EditOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<String>,
     },
-    AddMarker {
-        at: i64,
-        #[serde(default)]
-        frames: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        color: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        note: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-    /// Move, retime, rename, recolour, or annotate the marker `marker`:
-    /// `at` is a frame offset from the sequence's first frame and `frames`
-    /// its length, as `add-marker` counts them. An empty `name`, `note`, or
-    /// `color` clears it; what is absent stays as it is.
-    SetMarker {
-        marker: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        at: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        frames: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        note: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        color: Option<String>,
-    },
-    RemoveMarker {
-        id: String,
-    },
-    Link {
-        clips: Vec<String>,
-    },
-    Unlink {
-        clips: Vec<String>,
-    },
-    /// `attach`: have clips, and what is linked to them, follow `to`: they
-    /// stay where they are and from then on move when it does, and ripple
-    /// edits pass under them.
-    Attach {
-        clips: Vec<String>,
-        to: String,
-    },
-    /// `detach`: have clips follow nothing.
-    Detach {
-        clips: Vec<String>,
-    },
-    /// `set-track`: a track's switches, name, role, sync lock, solo, and audio params.
-    /// `role` is one of `video`, `titles`, `dialogue`, `music`, `effects` (any
-    /// case) or other one-line text, and an empty one gives back the
-    /// kind's own; `name` clears when empty; `syncLocked` false keeps
-    /// ripple edits on other tracks from moving the track.
-    SetTrack {
-        track: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        enabled: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        locked: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        muted: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        solo: Option<bool>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        params: BTreeMap<String, EditParam>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        role: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sync_locked: Option<bool>,
-    },
     /// An empty track after the others of its kind (`video`, `audio`, or
     /// `subtitle`), with a generated id unless `id` names it.
     AddTrack {
@@ -364,12 +106,7 @@ pub enum EditOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sequence: Option<String>,
     },
-    RemoveTrack {
-        track: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-    /// Add an empty sequence to the project; tracks follow with `AddTrack`.
+    /// Add an empty sequence to the project.
     AddSequence {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -389,11 +126,6 @@ pub enum EditOp {
     },
     /// A sequence's name, frame size, frame rate, sample rate, color space, start timecode,
     /// metres to a frame height, and time warp; what is absent stays as it is.
-    /// `width` and `height` go together.
-    /// `rate` (`{"num": 30, "den": 1}`, or text such as `"29.97"`) changes
-    /// only while the sequence has no clips or markers, and the start
-    /// keeps its timecode at the new rate. `start` is timecode text, with
-    /// `;` before the frames for drop-frame.
     SetSequence {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         width: Option<u32>,
@@ -534,18 +266,8 @@ impl EditOp {
             Self::Set { props, .. } => canonicalize_map(props),
             Self::FxAdd { params, .. }
             | Self::FxSet { params, .. }
-            | Self::TransitionAdd { params, .. }
-            | Self::TransitionSet { params, .. }
-            | Self::TrackFxAdd { params, .. }
-            | Self::TrackFxSet { params, .. }
-            | Self::SetTrack { params, .. }
-            | Self::MaskAdd { params, .. }
-            | Self::MaskSet { params, .. } => canonicalize_map(params),
-            Self::Insert {
-                generator: Some(generator),
-                ..
-            }
-            | Self::Overwrite {
+            | Self::TransitionSet { params, .. } => canonicalize_map(params),
+            Self::Overwrite {
                 generator: Some(generator),
                 ..
             } => canonicalize_map(&mut generator.params),
@@ -582,18 +304,6 @@ pub enum EditWarp {
         #[serde(default = "default_warp_rate", rename = "afterRate")]
         after_rate: f64,
     },
-}
-
-/// One keyframe of a speed ramp in [`EditOp::Speed`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SpeedKeySpec {
-    /// Whole frames of the clip's sequence from the clip's first frame.
-    pub at: i64,
-    /// Speed ratio text such as `"1"`, `"2"`, `"0.5"`, `"1/2"`, or `"-1"`.
-    pub speed: String,
-    /// Interpolation curve name (`"linear"`, `"ease"`, `"hold"`, or cubic handles); defaults to `"linear"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interp: Option<String>,
 }
 
 /// A property's or a parameter's value as a typed op gives it, the
@@ -830,23 +540,4 @@ pub enum RateSpec {
     Fraction { num: u32, den: u32 },
     Text(String),
     Fps(f64),
-}
-
-/// A mask's outline, as the language writes it: at most one of `rect`
-/// (left, top, right, bottom), `ellipse` (center x and y, then the radius
-/// across and down), or `points` (corners in order, closed unless `closed`
-/// is false, and `soft`, how soft the edge is at each, in pixels), in fractions of the clip's picture
-/// with 0, 0 at its top left.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct MaskOutline {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rect: Option<[f64; 4]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ellipse: Option<[f64; 4]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub points: Option<Vec<[f64; 2]>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub closed: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub soft: Option<Vec<f64>>,
 }

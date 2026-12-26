@@ -80,7 +80,7 @@
 #![forbid(unsafe_code)]
 
 /// The version of the bridge's wire: its commands and events as JSON
-/// (`fixtures/protocol/bridge-v2` holds each of them, and each value a field of theirs
+/// (`fixtures/protocol/bridge-v3` holds each of them, and each value a field of theirs
 /// takes from a closed list, as this version writes them).
 ///
 /// It goes up when what is already written changes its meaning: a command or event renamed
@@ -89,9 +89,9 @@
 /// read the event of. Adding a command, an event, a kind of agent update or a field does
 /// not move it: a reader passes over an event, an agent update or a field it does not know
 /// ([`Event::Unknown`]), and a new command is refused by an older bridge as any command it
-/// cannot read is. So a window written against version 2 goes on working with every bridge
-/// that still says 2, in this language or another.
-pub const WIRE_VERSION: u32 = 2;
+/// cannot read is. So a window written against version 3 goes on working with every bridge
+/// that still says 3, in this language or another.
+pub const WIRE_VERSION: u32 = 3;
 
 mod agent;
 mod collab;

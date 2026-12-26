@@ -78,7 +78,7 @@ cargo test -q -p gauge-layers
 
 The native GPUI desktop studio & coding app lives in the standalone
 `imjunseong958-droid/grain` repository and communicates with GAUGE over `gauge-bridge`
-(`WIRE_VERSION = 2` JSON-lines + atomic `GFM1` SHM RGBA8 frame slot).
+(`WIRE_VERSION = 3` JSON-lines + atomic `GFM1` SHM RGBA8 frame slot).
 
 ## Home folder
 

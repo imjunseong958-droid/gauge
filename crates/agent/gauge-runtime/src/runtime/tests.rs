@@ -903,7 +903,7 @@ fn typed_ops_apply_atomically_and_replay_by_key() {
     let ops: Vec<EditOp> = serde_json::from_value(json!([
         {"op": "split", "clip": "c1", "at": 48, "tail": "c2"},
         {"op": "set", "clip": "c2", "props": {"opacity": 0.25}},
-        {"op": "add-marker", "at": 12, "name": "look", "color": "green"}
+        {"op": "output-op-set", "channel": "optical", "id": "filmic", "kind": "grade.filmic"}
     ]))
     .unwrap();
     let first = runtime
@@ -913,14 +913,14 @@ fn typed_ops_apply_atomically_and_replay_by_key() {
     let replay = runtime.apply_ops_request("ui", "ops-1", ops, 0).unwrap();
     assert_eq!(replay.revision, 1);
     assert!(runtime.document(false).contains("set opacity=0.25"));
-    assert_eq!(
-        runtime.state.past[0].script,
-        "split c1 at=00:00:02:00 as=c2\nset c2 opacity=0.25\nmarker add at=00:00:00:12 name=\"look\" color=green\n"
-    );
+    assert!(runtime.document(false).contains("optical_op filmic"));
+    assert!(runtime.state.past[0]
+        .script
+        .starts_with("split c1 at=00:00:02:00 as=c2\nset c2 opacity=0.25\n"));
     // Any failing operation leaves the project unchanged.
     let failing: Vec<EditOp> = serde_json::from_value(json!([
-        {"op": "trim", "clip": "c1", "edge": "out", "frames": -6},
-        {"op": "slip", "clip": "missing", "frames": 1}
+        {"op": "set", "clip": "c1", "props": {"opacity": 0.5}},
+        {"op": "set", "clip": "missing", "props": {"opacity": 0.5}}
     ]))
     .unwrap();
     let before = runtime.document(false);
@@ -1104,12 +1104,7 @@ fn a_typed_attach_has_a_clip_follow_another_as_the_timeline_then_says() {
     };
     assert_eq!(followed(&runtime), (Value::Null, json!(24)));
     // Attached, it is where it was, and then goes where the shot goes.
-    let ops: Vec<EditOp> = serde_json::from_value(json!([
-        {"op": "attach", "clips": ["t1"], "to": "c1"},
-        {"op": "move", "clip": "c1", "frames": 12}
-    ]))
-    .unwrap();
-    runtime.apply_ops_request("ui", "attach-1", ops, 1).unwrap();
+    edit(&mut runtime, "attach t1 to=c1\nmove c1 by=+12f", 1).unwrap();
     assert_eq!(followed(&runtime), (json!("c1"), json!(36)));
     assert!(runtime
         .document(false)
@@ -1118,9 +1113,7 @@ fn a_typed_attach_has_a_clip_follow_another_as_the_timeline_then_says() {
         runtime.state.past[1].script,
         "attach t1 to=c1\nmove c1 by=+12f\n"
     );
-    let ops: Vec<EditOp> =
-        serde_json::from_value(json!([{"op": "detach", "clips": ["t1"]}])).unwrap();
-    runtime.apply_ops_request("ui", "attach-2", ops, 2).unwrap();
+    edit(&mut runtime, "detach t1", 2).unwrap();
     assert_eq!(followed(&runtime), (Value::Null, json!(36)));
     drop(runtime);
     let _ = fs::remove_dir_all(directory);
@@ -1496,13 +1489,11 @@ fn sound_takes_keyframes_except_where_they_would_click() {
     apply(
         &mut runtime,
         json!([
-            {"op": "set-track", "track": "A1", "sequence": "s1", "params": {"pan": keys(-1.0, 1.0)}},
             {"op": "set", "clip": "a1", "props": {"pan": keys(1.0, -1.0), "gain": keys(-12.0, 0.0)}}
         ]),
     )
     .expect("pan and gain take keyframes");
     let document = runtime.document(false);
-    assert!(document.contains("pan={0f:-1 48f:1:ease}"), "{document}");
     assert!(document.contains("pan={0f:1 48f:-1:ease}"), "{document}");
 
     let refused = [
@@ -1531,20 +1522,16 @@ fn sound_takes_keyframes_except_where_they_would_click() {
         };
         let on_clip = json!([{"op": "fx-add", "clip": "a1", "fx": fx,
             "params": {param.name.as_str(): keys(most, least)}}]);
-        let on_track = json!([{"op": "track-fx-add", "track": "A1", "sequence": "s1", "fx": fx,
-            "params": {param.name.as_str(): keys(most, least)}}]);
-        for ops in [on_clip, on_track] {
-            let before = runtime.snapshot().revision;
-            let made = apply(&mut runtime, ops);
-            if refused.contains(&(fx, param.name.as_str())) {
-                let error = made.unwrap_err();
-                assert_eq!(error.code.as_str(), "INVALID_EDIT", "{error:?}");
-                let said = format!("`{fx}` {} cannot be animated: ", param.name);
-                assert!(error.message.contains(&said), "{error:?}");
-                assert_eq!(runtime.snapshot().revision, before);
-            } else {
-                made.unwrap_or_else(|error| panic!("{fx} {}: {error:?}", param.name));
-            }
+        let before = runtime.snapshot().revision;
+        let made = apply(&mut runtime, on_clip);
+        if refused.contains(&(fx, param.name.as_str())) {
+            let error = made.unwrap_err();
+            assert_eq!(error.code.as_str(), "INVALID_EDIT", "{error:?}");
+            let said = format!("`{fx}` {} cannot be animated: ", param.name);
+            assert!(error.message.contains(&said), "{error:?}");
+            assert_eq!(runtime.snapshot().revision, before);
+        } else {
+            made.unwrap_or_else(|error| panic!("{fx} {}: {error:?}", param.name));
         }
         seen += 1;
     }
@@ -1587,7 +1574,7 @@ fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
         } if seq == "s2"
     ));
 
-    // 1. Add a second sequence (`s2`) with tracks and a clip, plus extended ops on `s1`.
+    // 1. Add a second sequence (`s2`) and Layer-E OutputGraph ops on `s1`.
     let ops: Vec<EditOp> = serde_json::from_value(json!([
         {
             "op": "add-sequence",
@@ -1602,21 +1589,14 @@ fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
         {"op": "add-track", "kind": "video", "id": "V1", "sequence": "s2"},
         {"op": "add-track", "kind": "audio", "id": "A1", "sequence": "s2"},
         {"op": "set-sequence", "sequence": "s2", "color": "rec709", "sampleRate": 48000},
-        {"op": "set-track", "track": "A1", "sequence": "s1", "name": "Dialogue", "params": {"gain": -3.0}},
-        {"op": "track-fx-add", "track": "A1", "sequence": "s1", "fx": "audio.eq"},
-        {"op": "track-fx-set", "track": "A1", "sequence": "s1", "index": 0, "enabled": false},
-        {"op": "fx-add", "clip": "c1", "fx": "kernel.fx", "params": {"stdlib": "grade.basic"}},
         {"op": "fx-add", "clip": "c1", "fx": "kernel.fx", "params": {"op": "blur", "p0": 4.0}},
-        {"op": "fx-move", "clip": "c1", "index": 1, "to": 0},
         {"op": "set", "clip": "c1", "enabled": false, "retime": "blend"},
         {"op": "split", "clip": "c1", "at": 48, "tail": "c2"},
-        {"op": "roll", "clip": "c1", "frames": 6, "alone": true},
-        {"op": "transition-add", "id": "t1", "from": "c1", "to": "c2", "fx": "kernel.transition", "frames": 12},
-        {"op": "transition-set", "id": "t1", "frames": 16},
-        {"op": "speed", "clip": "c2", "ramp": [
-            {"at": 0, "speed": "1", "interp": "linear"},
-            {"at": 24, "speed": "2", "interp": "ease"}
-        ]}
+        {"op": "output-cut-set", "id": "cut1", "observerId": "cam0", "outStart": 0.0, "duration": 2.0, "worldStart": 0.0, "sequence": "s1"},
+        {"op": "output-op-set", "channel": "optical", "id": "blur1", "kind": "blur", "kernelOp": "blur", "params": {"p0": 4.0}, "sequence": "s1"},
+        {"op": "output-op-toggle", "channel": "optical", "id": "blur1", "enabled": false, "sequence": "s1"},
+        {"op": "output-op-set", "channel": "audio", "id": "lim1", "kind": "audio.limiter", "sequence": "s1"},
+        {"op": "output-overlay-set", "id": "t1", "kind": "title", "stage": "post_grade", "start": 0.0, "duration": 1.5, "text": "Hello", "sequence": "s1"}
     ]))
     .unwrap();
     let state = runtime
@@ -1653,11 +1633,23 @@ fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
     );
     assert_eq!(s1.timeline["tracks"][0]["clips"][0]["enabled"], false);
     assert_eq!(
-        s1.timeline["tracks"][0]["transitions"]
+        s1.timeline["world"]["output"]["cuts"]
             .as_array()
             .unwrap()
             .len(),
         1
+    );
+    assert_eq!(
+        s1.timeline["world"]["output"]["opticalOps"][0]["enabled"],
+        false
+    );
+    assert_eq!(
+        s1.timeline["world"]["output"]["audioOps"][0]["kind"],
+        "audio.limiter"
+    );
+    assert_eq!(
+        s1.timeline["world"]["output"]["overlays"][0]["text"],
+        "Hello"
     );
     assert_eq!(s2.timeline["sequence"], "s2");
     assert_eq!(s2.timeline["width"], 1080);
@@ -1697,12 +1689,12 @@ fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
         .unwrap_err();
     assert_eq!(err.code.as_str(), "UNKNOWN_SEQUENCE");
 
-    // 2. Lift, cleanup transitions/track fx/tracks/sequence.
+    // 2. Clean up Layer-E OutputGraph ops and remove sequence `s2`.
     let cleanup: Vec<EditOp> = serde_json::from_value(json!([
-        {"op": "transition-remove", "id": "t1"},
-        {"op": "lift", "from": 10, "to": 20, "tracks": ["V1"], "sequence": "s1"},
-        {"op": "track-fx-remove", "track": "A1", "sequence": "s1", "index": 0},
-        {"op": "remove-track", "track": "A1", "sequence": "s2"},
+        {"op": "output-overlay-remove", "id": "t1", "sequence": "s1"},
+        {"op": "output-op-remove", "channel": "optical", "id": "blur1", "sequence": "s1"},
+        {"op": "output-op-remove", "channel": "audio", "id": "lim1", "sequence": "s1"},
+        {"op": "output-cut-remove", "id": "cut1", "sequence": "s1"},
         {"op": "remove-sequence", "sequence": "s2"}
     ]))
     .unwrap();
@@ -1710,17 +1702,17 @@ fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
         .apply_ops_request("ui", "ext-2", cleanup, 2)
         .expect("cleanup ops apply cleanly");
     assert_eq!(after.timeline["sequences"].as_array().unwrap().len(), 1);
+    assert!(after.timeline["world"]["output"].is_null());
 
     drop(runtime);
     let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
-fn phase4_typed_ops_lower_warp_and_track_fx_and_expose_view_warp() {
+fn phase4_typed_ops_lower_warp_and_output_audio_and_expose_view_warp() {
     let (mut runtime, directory) = kernel_runtime("phase4-ops");
     let ops: Vec<EditOp> = serde_json::from_value(json!([
-        {"op": "set-track", "track": "A1", "sequence": "s1", "solo": true, "params": {"gain": -3.0}},
-        {"op": "track-fx-add", "track": "A1", "sequence": "s1", "fx": "audio.kernel", "params": {"code": "vec2(left, right)"}},
+        {"op": "output-op-set", "channel": "audio", "id": "ak1", "kind": "audio.kernel", "code": "vec4(sample.x, sample.y, 0.0, 0.0)", "sequence": "s1"},
         {
             "op": "set-sequence",
             "sequence": "s1",
@@ -1744,7 +1736,11 @@ fn phase4_typed_ops_lower_warp_and_track_fx_and_expose_view_warp() {
         "{}",
         state.document
     );
-    assert!(state.document.contains("solo=true"), "{}", state.document);
+    assert!(
+        state.document.contains("audio_op ak1"),
+        "{}",
+        state.document
+    );
     let sequences = state.timeline["sequences"].as_array().unwrap();
     let warp_view = &sequences[0]["warp"];
     assert!(
@@ -1754,9 +1750,9 @@ fn phase4_typed_ops_lower_warp_and_track_fx_and_expose_view_warp() {
     assert_eq!(warp_view["knots"].as_array().unwrap().len(), 2);
     assert_eq!(warp_view["afterRate"], json!(0.5));
 
-    // Remove track fx and clear warp via typed ops.
+    // Remove Layer-E audio op and clear warp via typed ops.
     let cleanup: Vec<EditOp> = serde_json::from_value(json!([
-        {"op": "track-fx-remove", "track": "A1", "index": 0, "sequence": "s1"},
+        {"op": "output-op-remove", "channel": "audio", "id": "ak1", "sequence": "s1"},
         {"op": "set-sequence", "sequence": "s1", "warp": {"clear": true}}
     ]))
     .unwrap();
@@ -1764,6 +1760,7 @@ fn phase4_typed_ops_lower_warp_and_track_fx_and_expose_view_warp() {
         .apply_ops_request("ui", "phase4-2", cleanup, 1)
         .expect("cleanup typed ops apply cleanly");
     assert!(after.timeline["sequences"][0]["warp"].is_null());
+    assert!(after.timeline["world"]["output"].is_null());
 
     drop(runtime);
     let _ = fs::remove_dir_all(directory);

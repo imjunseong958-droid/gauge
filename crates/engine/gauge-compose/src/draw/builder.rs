@@ -234,7 +234,9 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        if sounds.is_empty() && (output.is_some() || env_cache.is_some()) {
+        if (output.is_some() || env_cache.is_some())
+            && !sounds.iter().any(|sound| sound.id == "__world_mix")
+        {
             sounds.push(SoundPlan {
                 id: "__world_mix".to_owned(),
                 stem: None,

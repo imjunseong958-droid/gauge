@@ -149,6 +149,42 @@ impl ObserverCut {
             .filter(|s| !s.is_empty())
             .unwrap_or(self.observer_id.as_str())
     }
+
+    /// Lower this cut's transition specification (`transition`, `transition_code`,
+    /// `transition_aux`, `transition_params`) into a canonical `kernel.transition` parameter map.
+    pub fn to_transition_params(&self) -> crate::Params {
+        let mut params = self.transition_params.clone();
+        if let Some(kind) = self
+            .transition
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "kernel.transition")
+        {
+            params
+                .entry("stdlib".to_owned())
+                .or_insert_with(|| Param::Static(Value::Text(kind.to_owned())));
+        }
+        if let Some(code) = self
+            .transition_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            params.insert(
+                "code".to_owned(),
+                Param::Static(Value::Text(code.to_owned())),
+            );
+        }
+        if let Some(aux) = self
+            .transition_aux
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            params.insert("aux".to_owned(), Param::Static(Value::Text(aux.to_owned())));
+        }
+        params
+    }
 }
 
 /// Pure functional post-observer optical or audio finishing kernel in a Layer-E [`OutputGraph`].

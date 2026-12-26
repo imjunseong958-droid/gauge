@@ -11,6 +11,15 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case", rename_all_fields = "camelCase")]
 pub enum EditOp {
+    Split {
+        clip: String,
+        at: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail: Option<String>,
+    },
+    Delete {
+        clips: Vec<String>,
+    },
     /// Property or generator parameter values ([`EditParam`]): a static
     /// value, keyframes with `at` counted from the clip's first frame, or
     /// `null` to restore the default. `name` renames the clip; an empty one
@@ -85,6 +94,17 @@ pub enum EditOp {
         /// `insert` or `overwrite` in place of the op's own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<String>,
+    },
+    /// An empty track after the others of its kind (`video`, `audio`, or
+    /// `subtitle`), with a generated id unless `id` names it.
+    AddTrack {
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<String>,
     },
     /// Add an empty sequence to the project.
     AddSequence {

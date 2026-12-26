@@ -15,8 +15,8 @@ use gauge_lang::{
 use gauge_model::{
     apply, Align, AudioInfo, Catalog, ClipChange, ColorSpace, Content, Diagnostic, Domain, Effect,
     FxDef, FxKind, Id, Interp, Keyframe, Media, NewClip, Op, Param, ParamDef, ParamType, Project,
-    Rate, Ratio, Rejected, Retime, Sequence, SequenceChange, Time, TimeWarp, TrackKind, Value,
-    WarpInterp, WarpKnot,
+    Rate, Ratio, Rejected, Retime, Sequence, SequenceChange, Time, TimeWarp, TrackChange,
+    TrackKind, Value, WarpInterp, WarpKnot,
 };
 use serde::Serialize;
 use serde_json::Value as Json;
@@ -968,6 +968,10 @@ fn edit_id(text: &str) -> Result<Id, RuntimeError> {
     Id::new(text).map_err(|error| invalid(error.to_string()))
 }
 
+fn edit_ids(texts: &[String]) -> Result<Vec<Id>, RuntimeError> {
+    texts.iter().map(|text| edit_id(text)).collect()
+}
+
 /// Lower typed operations to kernel operations. Each one is read against the
 /// project as the earlier ones leave it, so later operations may name clips
 /// that earlier ones created.
@@ -986,9 +990,18 @@ pub fn lower_ops(
     Ok(lowered)
 }
 
-/// Lower one typed operation, read against `project`.
+/// Lower one typed operation, read against `project`. Most lower to one
+/// kernel operation; `add-track` may lower to two.
 fn lower(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
     Ok(vec![match op {
+        EditOp::Split { clip, at, tail } => Op::Split {
+            clip: edit_id(clip)?,
+            at: clip_rate(project, clip)?.time_of(*at),
+            tail: tail.as_deref().map(edit_id).transpose()?,
+        },
+        EditOp::Delete { clips } => Op::Delete {
+            clips: edit_ids(clips)?,
+        },
         EditOp::Set { .. } => lower_set(project, catalog, op)?,
         EditOp::FxAdd {
             clip,
@@ -1034,6 +1047,12 @@ fn lower(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Vec<Op>, R
             let overwrite = overwrites(op, mode)?;
             lower_placement(sequence, overwrite, content, tracks, ids, *at, *frames)?
         }
+        EditOp::AddTrack {
+            kind,
+            id,
+            name,
+            sequence: sequence_id,
+        } => return lower_add_track(sequence_or_first(project, sequence_id)?, kind, id, name),
         EditOp::AddSequence { .. } => lower_add_sequence(project, op)?,
         EditOp::SetSequence { .. } => lower_set_sequence(project, op)?,
         EditOp::RemoveSequence { sequence } => Op::RemoveSequence {
@@ -1054,6 +1073,11 @@ fn rate_of(project: &Project, clip: &str) -> Option<Rate> {
     project
         .locate(clip)
         .map(|at| project.sequences[at.sequence].rate)
+}
+
+/// The rate of the sequence that holds `clip`, which must be there.
+fn clip_rate(project: &Project, clip: &str) -> Result<Rate, RuntimeError> {
+    rate_of(project, clip).ok_or_else(|| invalid(format!("no clip `{clip}`")))
 }
 
 /// The sequence `id` names, or the project's first.
@@ -1315,6 +1339,38 @@ fn lower_placement(
             targets,
         }
     })
+}
+
+/// Lower `EditOp::AddTrack` to `sequence`, and the name it gives the track.
+fn lower_add_track(
+    sequence: &Sequence,
+    kind: &str,
+    id: &Option<String>,
+    name: &Option<String>,
+) -> Result<Vec<Op>, RuntimeError> {
+    let kind =
+        TrackKind::parse(kind).ok_or_else(|| invalid(format!("`{kind}` is not a track kind")))?;
+    let id = match id {
+        Some(id) => edit_id(id)?,
+        None => new_track_id(sequence, kind),
+    };
+    let mut ops = vec![Op::AddTrack {
+        sequence: sequence.id.clone(),
+        id: id.clone(),
+        kind,
+        index: None,
+    }];
+    if let Some(name) = name {
+        ops.push(Op::SetTrack {
+            sequence: sequence.id.clone(),
+            track: id,
+            change: TrackChange {
+                name: Some(Some(name.clone())),
+                ..TrackChange::default()
+            },
+        });
+    }
+    Ok(ops)
 }
 
 /// Lower `EditOp::AddSequence`.

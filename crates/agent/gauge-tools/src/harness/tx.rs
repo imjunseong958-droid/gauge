@@ -27,11 +27,14 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The ops a transaction takes as gauged's typed edits ([`EditOp`]), by their `op`: World /
 /// Sequence / Layer-E OutputGraph edits plus the retained internal harness operations.
 pub(crate) const EDIT_OPS: &[&str] = &[
+    "split",
+    "delete",
     "set",
     "fx-add",
     "fx-set",
     "transition-set",
     "overwrite",
+    "add-track",
     "add-sequence",
     "set-sequence",
     "remove-sequence",
@@ -100,7 +103,10 @@ pub(crate) fn tx_op_for(op: &Op) -> &'static str {
             gauge_model::OutputEdit::UpsertOverlay(_) => "output-overlay-set",
             gauge_model::OutputEdit::RemoveOverlay { .. } => "output-overlay-remove",
         },
+        Op::AddTrack { .. } => "add-track",
         Op::Overwrite { .. } => "overwrite",
+        Op::Delete { .. } => "delete",
+        Op::Split { .. } => "split",
         Op::Set { changes, .. }
             if changes
                 .iter()
@@ -113,10 +119,7 @@ pub(crate) fn tx_op_for(op: &Op) -> &'static str {
         Op::FxSet { .. } => "fx-set",
         Op::SetTransition { .. } => "transition-set",
         // Legacy NLE/DAW model ops remain script-reachable without dedicated wire EditOps.
-        Op::AddTrack { .. }
-        | Op::Delete { .. }
-        | Op::Split { .. }
-        | Op::TrackFx { .. }
+        Op::TrackFx { .. }
         | Op::SetTrack { .. }
         | Op::SetTrackRole { .. }
         | Op::RemoveTrack { .. }

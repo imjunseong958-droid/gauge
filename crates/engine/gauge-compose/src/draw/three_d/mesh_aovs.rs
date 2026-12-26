@@ -125,6 +125,7 @@ impl Drawing {
             let cam = super::world::apply_toric_camera(
                 sequence,
                 *cam,
+                (world_at, span_flicks),
                 size,
                 &states,
                 Some(&sample.prop_poses),

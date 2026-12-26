@@ -2803,14 +2803,14 @@ assert doc_after_v2.count("mix=0.65") == 1
 assert "y=0.15" in doc_after_v2
 assert "clip user_bg" in doc_after_v2 and "Keep Me" in doc_after_v2
 
-# 6. 4D World.stage_proposal() onto existing sequence preserves user V1 via W* tracks.
+# 6. 4D World.stage_proposal() onto existing sequence preserves user V1 via Layer-P world block.
 world = gpy.World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=proj_dir)
 world.add_scene3d("wprop", scene, pos=(0.2, 0.0, 2.2), height=0.4)
 pw = world.stage_proposal(proj_dir, sequence="s1", author="python-world")
 assert pw["ok"] is True and pw["author"] == "python-world"
 proj._run_gauge(["--dir", str(proj_dir), "--gauged", os.environ["GAUGED_BIN"], "accept", "--yes"])
 final_doc = (proj_dir / "project.gauge").read_text(encoding="utf-8")
-assert "clip user_bg" in final_doc and "clip wprop" in final_doc
+assert "clip user_bg" in final_doc and "visual_mesh wprop" in final_doc
 chk = json.loads(proj._run_gauge(["check", str(proj_dir)]).stdout)
 assert chk["ok"] is True, chk
 print(json.dumps({"ok": True, "p1": p1["proposalId"], "p2_v2": p2_v2["proposalId"], "pw": pw["proposalId"]}))

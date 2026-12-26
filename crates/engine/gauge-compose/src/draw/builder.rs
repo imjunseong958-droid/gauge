@@ -308,6 +308,7 @@ impl<'a> Builder<'a> {
                             is_environment_shell: is_shell,
                             material_override: material_override.clone(),
                             props: lifted_props,
+                            fps: sequence.rate.fps(),
                         });
                     }
                     gauge_model::world::PhysicsDomainSpec::VisualText {
@@ -348,6 +349,13 @@ impl<'a> Builder<'a> {
                 .map(|light| {
                     let mut lifted = light.clone();
                     lifted.pose = lift_se3(light.pose);
+                    if !is_metric && lifted.kind == gauge_model::world::LightKind::Directional {
+                        lifted.pose.trans = [
+                            -lifted.pose.trans[0],
+                            -lifted.pose.trans[1],
+                            -lifted.pose.trans[2],
+                        ];
+                    }
                     lifted
                 })
                 .collect();

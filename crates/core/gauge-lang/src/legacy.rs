@@ -469,6 +469,25 @@ fn physics_json(phys: &PhysicsSystem) -> Json {
             if let Some(fov) = s.fov_y_deg {
                 m.insert("fov".into(), fov.into());
             }
+            if let Some(t) = &s.toric {
+                let mut tm = Map::new();
+                if !t.look_at.is_empty() {
+                    tm.insert("look_at".into(), t.look_at.as_str().into());
+                }
+                if let Some(f) = &t.framing {
+                    tm.insert("framing".into(), f.as_str().into());
+                }
+                if let Some(h) = t.headroom {
+                    tm.insert("headroom".into(), h.into());
+                }
+                if let Some(x) = t.frame_x {
+                    tm.insert("frame_x".into(), x.into());
+                }
+                if let Some(a) = &t.avoid {
+                    tm.insert("avoid".into(), a.as_str().into());
+                }
+                m.insert("toric".into(), Json::Object(tm));
+            }
             Json::Object(m)
         })
         .collect();
@@ -516,8 +535,14 @@ fn physics_json(phys: &PhysicsSystem) -> Json {
                 m.insert("spot_cone_deg".into(), deg.into());
             }
             m.insert("shadow".into(), l.shadow.into());
+            if let Some(ss) = l.shadow_strength {
+                m.insert("shadow_strength".into(), ss.into());
+            }
             if let Some(env_path) = &l.environment_path {
                 m.insert("environment_path".into(), env_path.as_str().into());
+            }
+            if let Some(sh) = &l.sh_coeffs {
+                m.insert("sh_coeffs".into(), json!(sh.as_slice()));
             }
             Json::Object(m)
         })
@@ -1121,11 +1146,32 @@ fn physics_domain_json(domain: &PhysicsDomainSpec) -> Json {
                 if let Some(u) = p.unlit {
                     m.insert("unlit".into(), u.into());
                 }
+                if let Some(rgb) = p.color_rgb {
+                    m.insert("color_rgb".into(), json!(rgb));
+                }
+                if let Some(r) = p.roughness {
+                    m.insert("roughness".into(), json!(r));
+                }
+                if let Some(met) = p.metallic {
+                    m.insert("metallic".into(), json!(met));
+                }
+                if let Some(em) = p.emissive {
+                    m.insert("emissive".into(), json!(em));
+                }
+                if let Some(op) = p.opacity {
+                    m.insert("opacity".into(), json!(op));
+                }
                 if let Some(role) = &p.role {
                     m.insert("role".into(), role.as_str().into());
                 }
                 if let Some(en) = p.enabled {
                     m.insert("enabled".into(), en.into());
+                }
+                if let Some(hd) = &p.handles {
+                    m.insert("handles".into(), hd.as_str().into());
+                }
+                if let Some(sh) = &p.surface_shader {
+                    m.insert("surface_shader".into(), sh.as_str().into());
                 }
             }
         }

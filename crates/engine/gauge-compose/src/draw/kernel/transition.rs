@@ -139,12 +139,38 @@ fn check_output_optical(
     if !matches!(kop, KernelOp::Map | KernelOp::Surface) {
         return;
     }
-    let Some(code) = op.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+    let code = op.code.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let stdlib_id = static_text(&effect.params, "stdlib")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let src = if let Some(c) = code {
+        c.to_owned()
+    } else if let Some(sid) = stdlib_id {
+        if gauge_kernel::stdlib::get(sid).is_none() {
+            // Non-stdlib declarative optical op kind (e.g. `color_grade`): skip DSL validation.
+            return;
+        }
+        let resolved = match kop {
+            KernelOp::Surface => three_d::surface::resolve_surface_source(&effect.params),
+            _ => resolve_fx_source(&effect.params),
+        };
+        match resolved {
+            Ok((s, _)) => s,
+            Err(err) => {
+                errors.push(KernelCompileError {
+                    sequence: seq_id.to_owned(),
+                    entity: op.id.clone(),
+                    message: format!("{owner} `{}` (`kernel.fx`): {err}", op.id),
+                });
+                return;
+            }
+        }
+    } else {
         return;
     };
     let compiled = match kop {
-        KernelOp::Surface => three_d::surface::compile_surface_cached(&[code.to_owned()]),
-        _ => compile_cached(&[code.to_owned()]),
+        KernelOp::Surface => three_d::surface::compile_surface_cached(&[src]),
+        _ => compile_cached(&[src]),
     };
     if let Err(err) = compiled {
         errors.push(KernelCompileError {
@@ -191,10 +217,43 @@ pub(super) fn validate_output_kernels(
     sequence: &gauge_model::Sequence,
     errors: &mut Vec<KernelCompileError>,
 ) {
+    let seq_id = sequence.id.as_str();
+    if let Some(phys) = sequence.world.as_ref().and_then(|w| w.physics.as_deref()) {
+        for domain in &phys.domains {
+            let gauge_model::world::PhysicsDomainSpec::VisualMesh { id, props, .. } = domain else {
+                continue;
+            };
+            let Some(shader) = props
+                .as_deref()
+                .and_then(|p| p.surface_shader.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if let Some(def) = gauge_kernel::stdlib::get(shader) {
+                if def.kind != gauge_kernel::stdlib::StdlibKind::Surface {
+                    errors.push(KernelCompileError {
+                        sequence: seq_id.to_owned(),
+                        entity: id.clone(),
+                        message: format!(
+                            "visual_mesh `{id}` (`surface`): stdlib `{shader}` is not a 3D surface shader"
+                        ),
+                    });
+                }
+            } else if let Err(err) = three_d::surface::compile_surface_cached(&[shader.to_owned()])
+            {
+                errors.push(KernelCompileError {
+                    sequence: seq_id.to_owned(),
+                    entity: id.clone(),
+                    message: format!("visual_mesh `{id}` (`surface`): {err}"),
+                });
+            }
+        }
+    }
     let Some(graph) = sequence.world.as_ref().and_then(|w| w.output.as_deref()) else {
         return;
     };
-    let seq_id = sequence.id.as_str();
 
     for op in &graph.optical_ops {
         check_output_optical(errors, seq_id, "output optical_op", op);
@@ -216,13 +275,44 @@ pub(super) fn validate_output_kernels(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            && let Err(err) = compile_transition_cached(code.to_owned())
         {
-            errors.push(KernelCompileError {
-                sequence: seq_id.to_owned(),
-                entity: cut.id.clone(),
-                message: format!("output cut `{}` (`kernel.transition`): {err}", cut.id),
-            });
+            if let Err(err) = compile_transition_cached(code.to_owned()) {
+                errors.push(KernelCompileError {
+                    sequence: seq_id.to_owned(),
+                    entity: cut.id.clone(),
+                    message: format!("output cut `{}` (`kernel.transition`): {err}", cut.id),
+                });
+            }
+        } else if let Some(tr_id) = cut
+            .transition
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.starts_with("transition."))
+        {
+            match gauge_kernel::stdlib::get(tr_id) {
+                Some(def) if def.kind == gauge_kernel::stdlib::StdlibKind::Transition => {
+                    if let Err(err) = compile_transition_cached(def.code.to_owned()) {
+                        errors.push(KernelCompileError {
+                            sequence: seq_id.to_owned(),
+                            entity: cut.id.clone(),
+                            message: format!(
+                                "output cut `{}` (`kernel.transition`): {err}",
+                                cut.id
+                            ),
+                        });
+                    }
+                }
+                _ => {
+                    errors.push(KernelCompileError {
+                        sequence: seq_id.to_owned(),
+                        entity: cut.id.clone(),
+                        message: format!(
+                            "output cut `{}` (`kernel.transition`): unknown transition stdlib `{tr_id}`",
+                            cut.id
+                        ),
+                    });
+                }
+            }
         }
     }
     for ov in &graph.overlays {

@@ -419,15 +419,15 @@ pub(super) fn eval_visual_mesh(
 ) -> Option<EvaluatedVisualMesh> {
     let p = vm.props.as_ref();
     let enabled = state.map_or_else(|| p.and_then(|x| x.enabled).unwrap_or(true), |s| s.enabled);
-    if !enabled {
-        return None;
-    }
-    let pose_metric = state.map_or(vm.pose_metric, |s| s.pose_metric);
-    let scale = state.map_or(vm.scale, |s| s.scale);
     let opacity = state.map_or_else(
         || p.and_then(|x| x.opacity).unwrap_or(1.0).clamp(0.0, 1.0) as f32,
         |s| s.opacity,
     );
+    if !enabled || opacity <= 0.0 {
+        return None;
+    }
+    let pose_metric = state.map_or(vm.pose_metric, |s| s.pose_metric);
+    let scale = state.map_or(vm.scale, |s| s.scale);
     let (mut material, mut color, mut unlit_override) =
         material_from_override(vm.material_override.as_deref());
     let mut fit_height = None;
@@ -464,7 +464,15 @@ pub(super) fn eval_visual_mesh(
             .map(str::trim)
             .filter(|s| !s.is_empty())?;
         let read = mesh::loaded(path).ok()?;
-        super::world::gltf_metric_mesh(&read, time_s, color, unlit_override, fit_height, handles)
+        super::world::gltf_metric_mesh(
+            &read,
+            time_s,
+            vm.fps,
+            color,
+            unlit_override,
+            fit_height,
+            handles,
+        )
     };
     if mesh.tris().is_empty() {
         return None;
@@ -847,6 +855,7 @@ pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvR
     let cam = super::world::apply_toric_camera(
         plan,
         cam,
+        (world_at, span_flicks),
         size,
         &states,
         Some(&sample.prop_poses),
@@ -1320,7 +1329,15 @@ pub(in crate::draw) fn resolve_world_scene_at(
     };
     let span_flicks = plan.rate.frame_duration().flicks().max(1);
     let states = super::world::resolve_domain_states(plan, None, world_at, span_flicks, false);
-    let cam = super::world::apply_toric_camera(plan, cam, size, &states, None, &[]);
+    let cam = super::world::apply_toric_camera(
+        plan,
+        cam,
+        (world_at, span_flicks),
+        size,
+        &states,
+        None,
+        &[],
+    );
     let mpfh = plan.metres_per_frame_height;
     let scene_cam = metric_camera_to_scene(cam, mpfh, size);
     let (mut lights, indirect) = super::world::lower_world_lights(
@@ -1443,7 +1460,15 @@ pub(in crate::draw) fn render_world_radiance_images(
         .iter()
         .filter_map(|vm| eval_visual_mesh(vm, states.get(&vm.raw_id), Some(time_s), mpfh, h))
         .collect();
-    let cam = super::world::apply_toric_camera(plan, raw_cam, size, &states, props_map, &evaluated);
+    let cam = super::world::apply_toric_camera(
+        plan,
+        raw_cam,
+        (world_at, span_flicks),
+        size,
+        &states,
+        props_map,
+        &evaluated,
+    );
     let env_layers = sampled_env.as_ref().map(|(sample, _)| {
         env_cache::render_sim_env_radiance_layers(
             sample,

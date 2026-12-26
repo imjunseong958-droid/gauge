@@ -617,62 +617,135 @@ def compile_check(
 ) -> dict[str, Any]:
     """Compile-check a [`Kernel`], [`Transition`], [`AudioKernel`], or raw DSL string against the real Rust `gauge` compiler.
 
-    Pipes a minimal in-memory `.gauge` document to `gauge check -` without writing any files: a
-    `Kernel` on a solid, or on a mesh where it is a surface shader (`op=surface`), a
-    `Transition` between two solids, or an `AudioKernel` on an audio track; a track an `aux`
-    names is made, hidden and empty. A DSL string is
-    checked as `kind` says: `fx`, `transition`, `surface`, or `audio`.
-    Raises [`gauge.DocumentError`] with the exact byte offset and error message when the DSL fails to
+    Pipes a minimal trackless in-memory `.gauge` document (`world -> physics` + `output`) to
+    `gauge check -` without writing any files: a `Kernel` as a Layer-E `optical_op`, or on a
+    Layer-P `visual_mesh` where it is a surface shader (`op=surface`), a `Transition` between two
+    Layer-E cuts, or an `AudioKernel` as a Layer-E `audio_op`; an `aux` observer is declared as a
+    second camera sensor. A DSL string is checked as `kind` says: `fx`, `transition`, `surface`, or
+    `audio`. Raises [`gauge.DocumentError`] with the exact error message when the DSL fails to
     compile, or returns the `gauge check` JSON dict (`{"ok": True, ...}`) when valid.
     """
     import json
 
     from .project import DocumentError, GaugeError, Project
 
-    proj = Project("_kernel_check")
-    seq = proj.sequence("s1", rate=24, size=(64, 64))
-
-    def read_track() -> None:
-        # The track a kernel's `aux` names has to be there to be read; hidden, it draws nothing.
-        aux_track = target.params.get("aux")
-        if isinstance(aux_track, str) and aux_track.strip() and aux_track.strip() != "V1":
-            seq.track(aux_track.strip(), kind="video", enabled=False)
-
-    if isinstance(target, Kernel) and target.params.get("op") == "surface":
-        c1 = seq.mesh("c1", track="V1", at="0f", dur="24f")
-        c1.fx(target)
-    elif isinstance(target, Kernel):
-        c1 = seq.solid("c1", track="V1", at="0f", dur="24f", color="#000000")
-        read_track()
-        c1.fx(target)
-    elif isinstance(target, AudioKernel):
-        seq.track("A1", kind="audio")
-        seq.track_fx("A1", target)
-    elif isinstance(target, Transition):
-        c1 = seq.solid("c1", track="V1", at="0f", dur="24f", color="#000000")
-        c2 = seq.solid("c2", track="V1", at="24f", dur="24f", color="#ffffff")
-        read_track()
-        seq.transition(c1, c2, fx=target, dur="12f")
-    elif isinstance(target, str):
+    if isinstance(target, str):
         if kind == "fx":
-            c1 = seq.solid("c1", track="V1", at="0f", dur="24f", color="#000000")
-            c1.fx(Kernel.dsl(target))
+            target = Kernel.dsl(target)
         elif kind == "transition":
-            c1 = seq.solid("c1", track="V1", at="0f", dur="24f", color="#000000")
-            c2 = seq.solid("c2", track="V1", at="24f", dur="24f", color="#ffffff")
-            seq.transition(c1, c2, fx=Transition.dsl(target), dur="12f")
+            target = Transition.dsl(target)
         elif kind == "surface":
-            c1 = seq.mesh("c1", track="V1", at="0f", dur="24f")
-            c1.fx(Kernel.surface(target))
+            target = Kernel.surface(target)
         elif kind == "audio":
-            seq.track("A1", kind="audio")
-            seq.track_fx("A1", AudioKernel.dsl(target))
+            target = AudioKernel.dsl(target)
         else:
             raise ValueError(
                 f"compile_check kind must be 'fx', 'transition', 'surface', or 'audio', got {kind!r}"
             )
-    else:
+    elif not isinstance(target, (Kernel, Transition, AudioKernel)):
         raise TypeError("compile_check expects a Kernel, Transition, AudioKernel, or DSL code string")
+
+    proj = Project("_kernel_check")
+    seq = proj.sequence("s1", rate=24, size=(64, 64))
+    dur_fl = 705_600_000
+    sensors: list[dict[str, Any]] = [
+        {"id": "cam", "kind": "camera", "pos": [0.0, 0.0, 2.0], "q_wxyz": [1.0, 0.0, 0.0, 0.0], "fov": 50.0}
+    ]
+    domains: list[dict[str, Any]] = []
+    cuts: list[dict[str, Any]] = [
+        {"id": "c0", "observer_id": "cam", "out_start_flicks": 0, "duration_flicks": dur_fl, "world_start_flicks": 0}
+    ]
+    optical_ops: list[dict[str, Any]] = []
+    audio_ops: list[dict[str, Any]] = []
+
+    def add_aux_sensor(params: dict[str, Any]) -> str | None:
+        aux = params.get("aux")
+        if isinstance(aux, str) and aux.strip():
+            aux_id = aux.strip()
+            if aux_id != "cam":
+                sensors.append(
+                    {
+                        "id": aux_id,
+                        "kind": "camera",
+                        "pos": [0.0, 0.0, 2.0],
+                        "q_wxyz": [1.0, 0.0, 0.0, 0.0],
+                        "fov": 50.0,
+                    }
+                )
+            return aux_id
+        return None
+
+    if isinstance(target, Kernel) and target.params.get("op") == "surface":
+        shader = target.params.get("code") or target.params.get("stdlib")
+        vm: dict[str, Any] = {
+            "kind": "visual_mesh",
+            "id": "m1",
+            "pos": [0.0, 0.0, 0.0],
+            "q_wxyz": [1.0, 0.0, 0.0, 0.0],
+            "scale": [1.0, 1.0, 1.0],
+            "asset_path": "m1.glb",
+        }
+        if shader is not None and str(shader).strip():
+            vm["surface_shader"] = str(shader).strip()
+        domains.append(vm)
+    elif isinstance(target, Kernel):
+        op_name = target.params.get("op")
+        stdlib_id = target.params.get("stdlib")
+        code = target.params.get("code")
+        aux_id = add_aux_sensor(target.params)
+        op_entry: dict[str, Any] = {
+            "id": "op0",
+            "kind": str(stdlib_id) if stdlib_id else (str(op_name) if op_name else "kernel.fx"),
+        }
+        if op_name is not None:
+            op_entry["op"] = str(op_name)
+        if code is not None:
+            op_entry["code"] = str(code)
+        if aux_id is not None:
+            op_entry["aux"] = aux_id
+        optical_ops.append(op_entry)
+    elif isinstance(target, AudioKernel):
+        code = target.params.get("code")
+        aud_entry: dict[str, Any] = {"id": "aud0", "kind": "audio.kernel"}
+        if code is not None:
+            aud_entry["code"] = str(code)
+        audio_ops.append(aud_entry)
+    elif isinstance(target, Transition):
+        code = target.params.get("code")
+        stdlib_id = target.params.get("stdlib")
+        aux_id = add_aux_sensor(target.params)
+        c1: dict[str, Any] = {
+            "id": "c1",
+            "observer_id": "cam",
+            "out_start_flicks": dur_fl,
+            "duration_flicks": dur_fl,
+            "world_start_flicks": dur_fl,
+            "transition": str(stdlib_id) if stdlib_id else "dissolve",
+            "transition_flicks": dur_fl // 2,
+        }
+        if code is not None:
+            c1["transition_code"] = str(code)
+        if aux_id is not None:
+            c1["transition_aux"] = aux_id
+        cuts.append(c1)
+
+    seq.world = {
+        "physics": {
+            "gravity": [0.0, -9.81, 0.0],
+            "ground_y": 0.0,
+            "substeps": 4,
+            "domains": domains,
+            "ports": [],
+            "sensors": sensors,
+            "emitters": [],
+            "annotations": [],
+        },
+        "output": {
+            "cuts": cuts,
+            **({"optical_ops": optical_ops} if optical_ops else {}),
+            **({"audio_ops": audio_ops} if audio_ops else {}),
+        },
+    }
 
     try:
         res = proj._run_gauge(["check", "-"], input_text=proj.to_gauge(), gauge_bin=gauge_bin)

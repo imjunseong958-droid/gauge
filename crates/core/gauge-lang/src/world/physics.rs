@@ -542,7 +542,9 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
             let _ = write!(out, " fov={}", number(fov));
         }
         if let Some(t) = &s.toric {
-            let _ = write!(out, " look_at={}", name(&t.look_at));
+            if !t.look_at.is_empty() {
+                let _ = write!(out, " look_at={}", name(&t.look_at));
+            }
             if let Some(fr) = &t.framing {
                 let _ = write!(out, " framing={}", name(fr));
             }
@@ -1200,13 +1202,22 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
             let headroom = f.take_with("headroom", read_number)?;
             let frame_x = f.take_with("frame_x", read_number)?;
             let avoid = f.take_text("avoid")?.map(str::to_owned);
-            let toric = look_at.map(|look_at| ToricFramingDecl {
-                look_at,
-                framing,
-                headroom,
-                frame_x,
-                avoid,
-            });
+            let toric = if look_at.is_some()
+                || framing.is_some()
+                || headroom.is_some()
+                || frame_x.is_some()
+                || avoid.is_some()
+            {
+                Some(ToricFramingDecl {
+                    look_at: look_at.unwrap_or_default(),
+                    framing,
+                    headroom,
+                    frame_x,
+                    avoid,
+                })
+            } else {
+                None
+            };
             f.finish(2)?;
             phys.sensors.push(SensorDecl {
                 id,

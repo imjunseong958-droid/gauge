@@ -127,6 +127,119 @@ impl<'a> Builder<'a> {
                 None => None,
             }
         };
+        let output = sequence
+            .world
+            .as_ref()
+            .and_then(|w| w.output.as_deref())
+            .filter(|o| !o.is_empty())
+            .cloned();
+        let output_digest = sequence
+            .world
+            .as_ref()
+            .map(gauge_model::World::output_digest)
+            .filter(|_| output.is_some());
+        let mut overlay_pictures = HashMap::new();
+        let mut overlay_sources = HashMap::new();
+        if let Some(graph) = output.as_ref() {
+            for op in &graph.optical_ops {
+                if op.enabled {
+                    self.effects.push(op.to_optical_effect());
+                }
+            }
+            for cut in &graph.cuts {
+                for op in &cut.optical_ops {
+                    if op.enabled {
+                        self.effects.push(op.to_optical_effect());
+                    }
+                }
+            }
+            for ov in &graph.overlays {
+                if !ov.enabled {
+                    continue;
+                }
+                for op in &ov.effects {
+                    if op.enabled {
+                        self.effects.push(op.to_optical_effect());
+                    }
+                }
+                if let Some(gen_id) = match ov.kind {
+                    gauge_model::world::OverlayKind::Shape => Some("shape"),
+                    gauge_model::world::OverlayKind::Particles => Some("particles"),
+                    _ => None,
+                } && let Some(src) = domains::source(gen_id)
+                {
+                    overlay_sources.insert(ov.id.clone(), src);
+                }
+                if matches!(
+                    ov.kind,
+                    gauge_model::world::OverlayKind::Graphic
+                        | gauge_model::world::OverlayKind::Vector
+                ) && let Some(asset_path) = ov
+                    .asset_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let (src_path, src_rate, src_frames, src_w, src_h, alpha, deep) =
+                        if let Some(media) = self.project.media(asset_path)
+                            && let Some(video) = media.video
+                        {
+                            let made = crate::packets::names_packets(&media.path);
+                            let alpha = video.alpha && !made;
+                            let deep = if made {
+                                Some(crate::footage::input_transform(
+                                    gauge_model::ColorSpace::Linear709,
+                                    self.hdr,
+                                ))
+                            } else {
+                                video
+                                    .is_deep()
+                                    .then(|| crate::footage::input_transform(video.color, self.hdr))
+                            };
+                            (
+                                media.path.clone(),
+                                media.rate,
+                                frame_count(media.rate, media.duration),
+                                video.width,
+                                video.height,
+                                alpha,
+                                deep,
+                            )
+                        } else {
+                            let dur = Time::from_flicks(ov.duration_flicks.max(1));
+                            (
+                                asset_path.to_owned(),
+                                sequence.rate,
+                                frame_count(sequence.rate, dur).max(1),
+                                width,
+                                height,
+                                true,
+                                None,
+                            )
+                        };
+                    let dur = Time::from_flicks(ov.duration_flicks.max(1));
+                    self.clips.push(ClipSource {
+                        path: src_path,
+                        rate: src_rate,
+                        frames: src_frames,
+                        width: src_w,
+                        height: src_h,
+                        alpha,
+                        deep,
+                        retime: gauge_model::Retime::Frames,
+                        map: TimeMap::new(Time::ZERO, dur, Time::ZERO, &gauge_model::Speed::ONE)
+                            .into_owned(),
+                    });
+                    overlay_pictures.insert(ov.id.clone(), self.clips.len() - 1);
+                }
+            }
+        }
+        if sounds.is_empty() && (output.is_some() || env_cache.is_some()) {
+            sounds.push(SoundPlan {
+                id: "__world_mix".to_owned(),
+                stem: None,
+            });
+        }
         Ok(SequencePlan {
             id: sequence.id.clone(),
             rigs,
@@ -138,6 +251,10 @@ impl<'a> Builder<'a> {
             audio_digest: None,
             audio_table: None,
             warp: sequence.warp.clone(),
+            output,
+            output_digest,
+            overlay_pictures,
+            overlay_sources,
             name: sequence.name.clone(),
             width,
             height,

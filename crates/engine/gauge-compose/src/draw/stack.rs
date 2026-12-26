@@ -5,6 +5,7 @@
 
 use super::*;
 
+mod output_graph;
 mod radiance;
 
 /// What a sequence is being drawn at: when, how large, and, with clips in depth, how they are seen.
@@ -228,6 +229,12 @@ impl Drawing {
     pub(super) fn draw_of(&self, index: usize, at: Time, scale: f64, angle: Option<&Id>) -> Image {
         let plan = &self.sequences[index];
         let (w, h) = output_size(plan.width, plan.height, scale);
+        if angle.is_none()
+            && plan.tracks.is_empty()
+            && let Some(graph) = plan.output.as_ref()
+        {
+            return self.draw_output_graph(plan, graph, at, scale, (w, h));
+        }
         let tracks = self.in_order(plan, at, scale, angle);
         let has_3d_tracks = tracks.iter().any(|track| track.in_depth(at));
         let (mut canvas, env_layer) =
@@ -286,6 +293,12 @@ impl Drawing {
                     ids_aov.as_ref(),
                 ),
             );
+        }
+        if pass == Pass::Picture
+            && angle.is_none()
+            && let Some(graph) = plan.output.as_ref()
+        {
+            self.apply_output_graph_post(&mut canvas, plan, graph, at, scale);
         }
         if self.captions && pass == Pass::Picture {
             for caption in plan.captions.iter().filter(|caption| caption.shows(at)) {

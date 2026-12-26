@@ -193,6 +193,11 @@ pub enum Op {
         sequence: Id,
         world: Option<crate::world::World>,
     },
+    /// Granular mutation on a sequence's Layer-E [`crate::world::OutputGraph`] (preserves Layer-P digest).
+    Output {
+        sequence: Id,
+        edit: crate::world::OutputEdit,
+    },
     /// Edit insert audio effects on a sound track.
     TrackFx {
         sequence: Id,
@@ -1265,6 +1270,7 @@ impl Editor<'_> {
             Op::SetSequence { sequence, change } => self.set_sequence(sequence, change),
             Op::RemoveSequence { sequence } => self.remove_sequence(sequence),
             Op::SetWorld { sequence, world } => self.set_world(sequence, world.as_ref()),
+            Op::Output { sequence, edit } => self.edit_output(sequence, edit),
             Op::AddTrack {
                 sequence,
                 id,

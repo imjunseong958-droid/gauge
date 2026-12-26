@@ -269,7 +269,7 @@ fn is_world(line: &Line) -> bool {
     matches!(line.args.first(), Some(Arg { key: None, value: Atom::Word(word), .. }) if word == "world")
 }
 
-const COMMANDS: &str = "use, media, step, sequence, world, warp, track, insert, overwrite, delete, ripple-delete, lift, extract, trim, roll, slip, slide, split, blade, move, set, speed, mask, fx, transition, marker, captions, link, unlink, attach, detach";
+const COMMANDS: &str = "use, media, step, sequence, world, output, warp, track, insert, overwrite, delete, ripple-delete, lift, extract, trim, roll, slip, slide, split, blade, move, set, speed, mask, fx, transition, marker, captions, link, unlink, attach, detach";
 
 struct Script<'a, 'c> {
     steps: Steps<'a>,
@@ -324,6 +324,11 @@ impl Script<'_, '_> {
             }
             "media" => self.media(fields),
             "sequence" => self.sequence_command(fields),
+            "output" => {
+                let edit = crate::world::read_output_command(fields)?;
+                let sequence = self.project().sequences[self.current(line)?].id.clone();
+                Ok(vec![Op::Output { sequence, edit }])
+            }
             "warp" => self.warp(fields),
             "track" => self.track(fields),
             "insert" => self.place(fields, true),

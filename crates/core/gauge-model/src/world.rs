@@ -16,18 +16,24 @@
 //! A camera key's numbers are a lens's own (`x y z pan tilt roll fov`), as a camera clip says
 //! them, not a place.
 
+mod output;
+
 pub use gauge_spacetime::physics;
+pub use output::{
+    ObserverCut, OutputEdit, OutputGraph, OutputKernelOp, OutputOverlay, OverlayKind, OverlayStage,
+};
 
 pub use physics::{
+    evaluate_annotation_at_flicks, minimum_jerk_ease, solve_cubic_bezier_easing,
     AnnotationInterpolation, AnnotationOrigin, AnnotationTable, AnnotationValue,
     BezierAnnotationKey, ColliderDecl, ControlAnnotation, DiracCouplingKind, DiracPortDecl,
-    EmitterDecl, EmitterKind, FluidAdvectionDecl, FluidMultiphaseDecl, FluidTurbulenceDecl,
-    LightDecl, LightKind, MediaSourceDecl, MediaSourceKind, MpmIntegratorDecl, MpmMaterialDecl,
-    MultirateClockStrata, PhysicsDomainSpec, PhysicsSystem, SensorDecl, SensorKind, SpatialFrame,
+    EmitterDecl, EmitterKind, EvaluatedAnnotation, FluidAdvectionDecl, FluidMultiphaseDecl,
+    FluidTurbulenceDecl, LightDecl, LightKind, MediaSourceDecl, MediaSourceKind, MpmIntegratorDecl,
+    MpmMaterialDecl, MultirateClockStrata, PhysicsDomainSpec, PhysicsSystem, SensorDecl,
+    SensorKind, SpatialFrame,
 };
 
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
 
 use crate::clock::ClockMorphism;
 use crate::id::Id;
@@ -349,6 +355,96 @@ impl World {
             overlays.push(overlay);
         }
         self
+    }
+
+    /// Total duration spanned by this world in exact integer Flicks: maximum of Layer-E
+    /// [`OutputGraph::duration_flicks`] and declared `seconds` (when positive and finite).
+    pub fn duration_flicks(&self) -> i64 {
+        let out_f = self
+            .output
+            .as_deref()
+            .map_or(0, OutputGraph::duration_flicks);
+        let sec_f = self
+            .seconds
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map_or(0, |s| {
+                (s * crate::time::FLICKS_PER_SECOND as f64).round() as i64
+            });
+        out_f.max(sec_f).max(0)
+    }
+
+    /// Resolve all relative asset file paths stored across Layer-P physics declarations, Layer-E
+    /// [`OutputGraph`], and legacy auto-lights.
+    pub fn resolve_paths(&mut self, resolve: &mut impl FnMut(&mut String)) {
+        for light in &mut self.auto_lights {
+            if let Some(said) = &mut light.said
+                && let Some(image) = &mut said.image
+            {
+                resolve(image);
+            }
+        }
+        if let Some(phys) = self.physics.as_deref_mut() {
+            for dom in &mut phys.domains {
+                if let PhysicsDomainSpec::VisualMesh {
+                    asset_path: Some(p),
+                    ..
+                } = dom
+                {
+                    resolve(p);
+                }
+            }
+            for light in &mut phys.lights {
+                if let Some(p) = &mut light.environment_path {
+                    resolve(p);
+                }
+            }
+            for ms in &mut phys.media_sources {
+                resolve(&mut ms.media_path);
+            }
+        }
+        if let Some(out) = self.output.as_deref_mut() {
+            out.resolve_paths(resolve);
+        }
+    }
+
+    /// Pure Layer-P deterministic SHA-256 digest over spatial frame, clock strata, timing, and
+    /// [`PhysicsSystem`]. Strictly invariant under any Layer-E [`OutputGraph`] mutation.
+    pub fn physics_digest(&self) -> [u8; 32] {
+        let mut h = WorldDigest::new(b"gauge.world.layer_p.v2");
+        h.str(self.frame.id());
+        match &self.clock_strata {
+            Some(s) => {
+                h.u8(1);
+                h.u32(s.optical_hz);
+                h.u32(s.macro_hz);
+                h.u32(s.acoustic_hz);
+                h.opt_u32(s.micro_hz);
+            }
+            None => h.u8(0),
+        }
+        h.opt_f64(self.fps);
+        h.opt_f64(self.seconds);
+        match &self.physics {
+            Some(p) => {
+                h.u8(1);
+                hash_physics_system(&mut h, p);
+            }
+            None => h.u8(0),
+        }
+        h.finish()
+    }
+
+    /// Pure Layer-E deterministic SHA-256 digest over [`OutputGraph`] only.
+    pub fn output_digest(&self) -> [u8; 32] {
+        let mut h = WorldDigest::new(b"gauge.world.layer_e.v2");
+        match &self.output {
+            Some(o) => {
+                h.u8(1);
+                hash_output_graph(&mut h, o);
+            }
+            None => h.u8(0),
+        }
+        h.finish()
     }
 
     /// Deterministic domain-separated SHA-256 structural digest over every Layer-P and Layer-E
@@ -685,253 +781,6 @@ pub fn place_in_document([x, y, z]: [f64; 3], aspect: f64) -> [f64; 3] {
     [x / aspect, y, z]
 }
 
-/// One Flicks-indexed observation cut in a Layer-E [`OutputGraph`].
-///
-/// Strictly read-only with respect to Layer P: selects a time window starting at
-/// `world_start_flicks` from an observer (`SensorDecl` camera/mic or world observer `observer_id`)
-/// and maps it into final deliverable output time `[out_start_flicks, out_start_flicks + duration_flicks)`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ObserverCut {
-    pub id: String,
-    pub observer_id: String,
-    pub out_start_flicks: i64,
-    pub duration_flicks: i64,
-    pub world_start_flicks: i64,
-    pub time_scale: f64,
-    pub transition: Option<String>,
-    pub transition_flicks: i64,
-}
-
-impl ObserverCut {
-    #[inline]
-    pub const fn out_end_flicks(&self) -> i64 {
-        self.out_start_flicks.saturating_add(self.duration_flicks)
-    }
-}
-
-/// Pure functional post-observer optical or audio finishing kernel in a Layer-E [`OutputGraph`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct OutputKernelOp {
-    pub id: String,
-    pub kind: String,
-    pub params: BTreeMap<String, f64>,
-    pub asset_path: Option<String>,
-    pub enabled: bool,
-}
-
-/// Screen-space 2D overlay category in a Layer-E [`OutputGraph`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum OverlayKind {
-    #[default]
-    Title,
-    Subtitle,
-    Hud,
-    Graphic,
-    Vector,
-}
-
-impl OverlayKind {
-    pub const ALL: [Self; 5] = [
-        Self::Title,
-        Self::Subtitle,
-        Self::Hud,
-        Self::Graphic,
-        Self::Vector,
-    ];
-
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::Title => "title",
-            Self::Subtitle => "subtitle",
-            Self::Hud => "hud",
-            Self::Graphic => "graphic",
-            Self::Vector => "vector",
-        }
-    }
-
-    pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|k| k.id() == id)
-    }
-}
-
-/// Screen-space 2D overlay (titles, subtitles, HUD, graphics) composited strictly in Layer E.
-#[derive(Clone, Debug, PartialEq)]
-pub struct OutputOverlay {
-    pub id: String,
-    pub kind: OverlayKind,
-    pub start_flicks: i64,
-    pub duration_flicks: i64,
-    pub text: Option<String>,
-    pub asset_path: Option<String>,
-    /// Normalized screen-space rectangle `[x, y, width, height]`.
-    pub rect_norm: [f64; 4],
-    pub opacity: f64,
-    pub style: BTreeMap<String, String>,
-}
-
-/// Thin Layer-E post-observer view and finishing DAG attached to a [`World`].
-///
-/// Consumes frozen Layer-P sensor observations (`cuts`) and applies pure functional optical/audio
-/// post-kernels (`optical_ops`, `audio_ops`) and screen-space overlays (`overlays`) with strictly
-/// zero feedback into Layer-P state or simulation.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct OutputGraph {
-    pub cuts: Vec<ObserverCut>,
-    pub optical_ops: Vec<OutputKernelOp>,
-    pub audio_ops: Vec<OutputKernelOp>,
-    pub overlays: Vec<OutputOverlay>,
-}
-
-impl OutputGraph {
-    pub fn is_empty(&self) -> bool {
-        self.cuts.is_empty()
-            && self.optical_ops.is_empty()
-            && self.audio_ops.is_empty()
-            && self.overlays.is_empty()
-    }
-
-    pub fn numbers(&self) -> Vec<f64> {
-        let mut out = Vec::new();
-        for c in &self.cuts {
-            out.push(c.time_scale);
-        }
-        for op in self.optical_ops.iter().chain(&self.audio_ops) {
-            out.extend(op.params.values().copied());
-        }
-        for ov in &self.overlays {
-            out.extend(ov.rect_norm);
-            out.push(ov.opacity);
-        }
-        out
-    }
-
-    pub fn referenced_files(&self) -> impl Iterator<Item = &str> {
-        self.optical_ops
-            .iter()
-            .chain(&self.audio_ops)
-            .filter_map(|op| op.asset_path.as_deref())
-            .chain(
-                self.overlays
-                    .iter()
-                    .filter_map(|ov| ov.asset_path.as_deref()),
-            )
-    }
-
-    /// Validate Layer-E structural invariants (unique IDs, positive durations, non-overlapping cuts).
-    pub fn validate_issues(&self, seq_id: &str) -> Vec<(&'static str, String)> {
-        let mut issues = Vec::new();
-        let mut seen = HashSet::<&str>::new();
-        let mut req = |ok: bool, code: &'static str, msg: String| {
-            if !ok {
-                issues.push((code, msg));
-            }
-        };
-        for c in &self.cuts {
-            req(
-                !c.id.trim().is_empty() && !c.observer_id.trim().is_empty(),
-                "world.output.cut",
-                format!(
-                    "sequence `{seq_id}` output cut `{}` requires non-empty id and observer_id",
-                    c.id
-                ),
-            );
-            req(
-                seen.insert(c.id.as_str()),
-                "world.output.duplicate",
-                format!("sequence `{seq_id}` output graph defines `{}` twice", c.id),
-            );
-            req(
-                c.out_start_flicks >= 0 && c.duration_flicks > 0 && c.world_start_flicks >= 0,
-                "world.output.cut",
-                format!(
-                    "sequence `{seq_id}` output cut `{}` requires non-negative starts and duration_flicks > 0",
-                    c.id
-                ),
-            );
-            req(
-                c.time_scale.is_finite() && c.time_scale != 0.0,
-                "world.output.cut",
-                format!(
-                    "sequence `{seq_id}` output cut `{}` requires finite non-zero time_scale",
-                    c.id
-                ),
-            );
-            req(
-                c.transition_flicks >= 0 && c.transition_flicks <= c.duration_flicks,
-                "world.output.cut",
-                format!(
-                    "sequence `{seq_id}` output cut `{}` transition_flicks must lie in [0, duration_flicks]",
-                    c.id
-                ),
-            );
-        }
-        let mut ordered: Vec<&ObserverCut> = self.cuts.iter().collect();
-        ordered.sort_by_key(|c| (c.out_start_flicks, c.out_end_flicks()));
-        for pair in ordered.windows(2) {
-            req(
-                pair[0].out_end_flicks() <= pair[1].out_start_flicks,
-                "world.output.cut_overlap",
-                format!(
-                    "sequence `{seq_id}` output cuts `{}` and `{}` overlap in output time",
-                    pair[0].id, pair[1].id
-                ),
-            );
-        }
-        for op in self.optical_ops.iter().chain(&self.audio_ops) {
-            req(
-                !op.id.trim().is_empty() && !op.kind.trim().is_empty(),
-                "world.output.op",
-                format!(
-                    "sequence `{seq_id}` output op `{}` requires non-empty id and kind",
-                    op.id
-                ),
-            );
-            req(
-                seen.insert(op.id.as_str()),
-                "world.output.duplicate",
-                format!("sequence `{seq_id}` output graph defines `{}` twice", op.id),
-            );
-        }
-        for ov in &self.overlays {
-            req(
-                !ov.id.trim().is_empty(),
-                "world.output.overlay",
-                format!("sequence `{seq_id}` output overlay requires non-empty id"),
-            );
-            req(
-                seen.insert(ov.id.as_str()),
-                "world.output.duplicate",
-                format!("sequence `{seq_id}` output graph defines `{}` twice", ov.id),
-            );
-            req(
-                ov.start_flicks >= 0 && ov.duration_flicks > 0,
-                "world.output.overlay",
-                format!(
-                    "sequence `{seq_id}` output overlay `{}` requires start_flicks >= 0 and duration_flicks > 0",
-                    ov.id
-                ),
-            );
-            req(
-                ov.opacity.is_finite() && (0.0..=1.0).contains(&ov.opacity),
-                "world.output.overlay",
-                format!(
-                    "sequence `{seq_id}` output overlay `{}` requires opacity in [0, 1]",
-                    ov.id
-                ),
-            );
-            req(
-                ov.rect_norm[2] >= 0.0 && ov.rect_norm[3] >= 0.0,
-                "world.output.overlay",
-                format!(
-                    "sequence `{seq_id}` output overlay `{}` requires non-negative width/height",
-                    ov.id
-                ),
-            );
-        }
-        issues
-    }
-}
-
 struct WorldDigest(Sha256);
 
 impl WorldDigest {
@@ -957,8 +806,14 @@ impl WorldDigest {
     fn u64(&mut self, v: u64) {
         self.0.update(v.to_le_bytes());
     }
+    fn i32(&mut self, v: i32) {
+        self.0.update(v.to_le_bytes());
+    }
     fn i64(&mut self, v: i64) {
         self.0.update(v.to_le_bytes());
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.0.update(b);
     }
     fn usize(&mut self, v: usize) {
         self.u64(v as u64);
@@ -1091,8 +946,12 @@ fn hash_physics_system(h: &mut WorldDigest, p: &PhysicsSystem) {
         h.se3(&ms.pose);
         h.f64_arr(&ms.size_m);
         h.i64(ms.start_flicks);
+        h.i64(ms.source_in_flicks);
+        h.opt_i64(ms.duration_flicks);
         h.f64(ms.rate_scale);
         h.f64(ms.gain_db);
+        h.bool(ms.loop_media);
+        h.bool(ms.enabled);
     }
     h.usize(p.annotations.len());
     for ann in &p.annotations {
@@ -1468,47 +1327,111 @@ fn hash_annotation(h: &mut WorldDigest, ann: &ControlAnnotation) {
     }
 }
 
+fn hash_output_op(h: &mut WorldDigest, op: &OutputKernelOp) {
+    h.str(&op.id);
+    h.str(&op.kind);
+    h.opt_str(op.op.as_deref());
+    h.opt_str(op.code.as_deref());
+    h.usize(op.params.len());
+    for (k, v) in &op.params {
+        h.str(k);
+        h.f64(*v);
+    }
+    h.bytes(&crate::merkle::digest_params(&op.typed_params).0);
+    h.opt_str(op.aux.as_deref());
+    h.opt_str(op.asset_path.as_deref());
+    h.opt_i64(op.start_flicks);
+    h.opt_i64(op.duration_flicks);
+    h.usize(op.masks.len());
+    for m in &op.masks {
+        h.bytes(&crate::merkle::digest_mask(m).0);
+    }
+    h.opt_str(op.blend.as_deref());
+    h.f64(op.opacity);
+    h.f64(op.mix);
+    h.bool(op.enabled);
+}
+
 fn hash_output_graph(h: &mut WorldDigest, o: &OutputGraph) {
     h.usize(o.cuts.len());
     for c in &o.cuts {
         h.str(&c.id);
         h.str(&c.observer_id);
+        h.i32(c.layer);
         h.i64(c.out_start_flicks);
         h.i64(c.duration_flicks);
         h.i64(c.world_start_flicks);
         h.f64(c.time_scale);
+        match &c.warp {
+            Some(w) => {
+                h.u8(1);
+                h.str(&format!("{w:?}"));
+            }
+            None => h.u8(0),
+        }
+        h.opt_str(c.audio_observer_id.as_deref());
+        h.i64(c.audio_offset_flicks);
         h.opt_str(c.transition.as_deref());
         h.i64(c.transition_flicks);
+        h.opt_str(c.transition_code.as_deref());
+        h.bytes(&crate::merkle::digest_params(&c.transition_params).0);
+        h.opt_str(c.transition_aux.as_deref());
+        h.str(c.transition_align.name());
+        h.opt_str(c.audio_crossfade.as_deref());
+        h.usize(c.optical_ops.len());
+        for op in &c.optical_ops {
+            hash_output_op(h, op);
+        }
+        h.usize(c.audio_ops.len());
+        for op in &c.audio_ops {
+            hash_output_op(h, op);
+        }
+        h.f64_arr(&c.rect_norm);
+        h.opt_str(c.blend.as_deref());
+        h.f64(c.opacity);
+        h.usize(c.masks.len());
+        for m in &c.masks {
+            h.bytes(&crate::merkle::digest_mask(m).0);
+        }
     }
     for ops in [&o.optical_ops, &o.audio_ops] {
         h.usize(ops.len());
         for op in ops {
-            h.str(&op.id);
-            h.str(&op.kind);
-            h.usize(op.params.len());
-            for (k, v) in &op.params {
-                h.str(k);
-                h.f64(*v);
-            }
-            h.opt_str(op.asset_path.as_deref());
-            h.bool(op.enabled);
+            hash_output_op(h, op);
         }
     }
     h.usize(o.overlays.len());
     for ov in &o.overlays {
         h.str(&ov.id);
         h.str(ov.kind.id());
+        h.str(ov.stage.id());
+        h.i32(ov.z_order);
         h.i64(ov.start_flicks);
         h.i64(ov.duration_flicks);
         h.opt_str(ov.text.as_deref());
         h.opt_str(ov.asset_path.as_deref());
         h.f64_arr(&ov.rect_norm);
         h.f64(ov.opacity);
+        h.opt_str(ov.blend.as_deref());
         h.usize(ov.style.len());
         for (k, v) in &ov.style {
             h.str(k);
             h.str(v);
         }
+        h.bytes(&crate::merkle::digest_params(&ov.params).0);
+        h.usize(ov.masks.len());
+        for m in &ov.masks {
+            h.bytes(&crate::merkle::digest_mask(m).0);
+        }
+        h.usize(ov.effects.len());
+        for op in &ov.effects {
+            hash_output_op(h, op);
+        }
+        h.bool(ov.enabled);
+    }
+    h.usize(o.annotations.len());
+    for ann in &o.annotations {
+        hash_annotation(h, ann);
     }
 }
 
@@ -1576,6 +1499,7 @@ pub(crate) fn numbers(world: &World) -> impl Iterator<Item = f64> + '_ {
 mod tests {
     use super::*;
     use crate::catalog::{Catalog, Domain, ParamType};
+    use std::collections::BTreeMap;
 
     #[test]
     fn the_words_the_catalog_takes_for_physics_are_the_ones_a_clip_is_read_by() {
@@ -1625,6 +1549,7 @@ mod tests {
                 start_flicks: 0,
                 rate_scale: 1.0,
                 gain_db: 0.0,
+                ..Default::default()
             })
             .annotate(ControlAnnotation {
                 id: "ann_bow_1".into(),
@@ -1667,8 +1592,7 @@ mod tests {
             duration_flicks: 705_600_000,
             world_start_flicks: 0,
             time_scale: 1.0,
-            transition: None,
-            transition_flicks: 0,
+            ..Default::default()
         })
         .add_observer_cut(ObserverCut {
             id: "cut_b".into(),
@@ -1679,54 +1603,97 @@ mod tests {
             time_scale: 1.0,
             transition: Some("dissolve".into()),
             transition_flicks: 11_760_000,
+            ..Default::default()
+        })
+        .add_observer_cut(ObserverCut {
+            id: "cut_pip".into(),
+            observer_id: "cam_pip".into(),
+            layer: 1,
+            out_start_flicks: 100_000_000,
+            duration_flicks: 500_000_000,
+            world_start_flicks: 0,
+            rect_norm: [0.65, 0.05, 0.3, 0.3],
+            ..Default::default()
         })
         .add_optical_op(OutputKernelOp {
             id: "grade".into(),
-            kind: "lut_3d".into(),
+            kind: "lut".into(),
             params: BTreeMap::from([("mix".into(), 0.85)]),
             asset_path: Some("luts/film.cube".into()),
             enabled: true,
+            ..Default::default()
         })
         .add_audio_op(OutputKernelOp {
             id: "master".into(),
-            kind: "lufs_norm".into(),
-            params: BTreeMap::from([("target_lufs".into(), -14.0)]),
-            asset_path: None,
+            kind: "audio.limiter".into(),
+            params: BTreeMap::from([("ceiling".into(), -1.0)]),
             enabled: true,
+            ..Default::default()
         })
         .add_overlay(OutputOverlay {
             id: "title_1".into(),
             kind: OverlayKind::Title,
+            stage: OverlayStage::PostGrade,
             start_flicks: 0,
             duration_flicks: 352_800_000,
             text: Some("GAUGE".into()),
-            asset_path: None,
             rect_norm: [0.1, 0.8, 0.8, 0.1],
             opacity: 1.0,
-            style: BTreeMap::new(),
+            ..Default::default()
         });
-        assert!(w1
-            .output
-            .as_deref()
-            .unwrap()
-            .validate_issues("main")
-            .is_empty());
+        let out = w1.output.as_deref().unwrap();
+        assert!(out.validate_issues("main").is_empty());
+        assert_eq!(w1.duration_flicks(), 1_411_200_000);
+        // Pullback chart & transition progress invariants.
+        assert_eq!(out.cuts[1].out_to_world_flicks(705_600_000), 352_800_000);
+        assert!(
+            (out.cuts[1]
+                .transition_progress_at(705_600_000)
+                .expect("transition midpoint")
+                - 0.5)
+                .abs()
+                < 1e-9
+        );
 
         let mut w2 = w1.clone();
         // Canonicalizes -0.0 vs +0.0 identically.
         w2.fps = Some(-0.0);
         w1.fps = Some(0.0);
         assert_eq!(w1.structural_digest(), w2.structural_digest());
+        assert_eq!(w1.physics_digest(), w2.physics_digest());
+        assert_eq!(w1.output_digest(), w2.output_digest());
 
-        // Perturbing any Layer-E field changes the structural digest.
+        // Skew-product causal isolation: mutating Layer-E optical_ops changes output_digest and
+        // structural_digest, while physics_digest remains strictly identical!
         w2.output_mut().optical_ops[0].enabled = false;
+        assert_eq!(w1.physics_digest(), w2.physics_digest());
+        assert_ne!(w1.output_digest(), w2.output_digest());
         assert_ne!(w1.structural_digest(), w2.structural_digest());
 
-        // Overlapping cuts are rejected.
+        // Overlapping cuts on the SAME layer are rejected (layer 1 PiP above was accepted).
         w2.output_mut().cuts[1].out_start_flicks = 500_000_000;
         let issues = w2.output.as_deref().unwrap().validate_issues("main");
         assert!(issues
             .iter()
             .any(|(code, _)| *code == "world.output.cut_overlap"));
+
+        // Trackless Sequence::duration derives cleanly from World::duration_flicks.
+        let seq = crate::Sequence {
+            id: Id::new("main").unwrap(),
+            name: "Main".into(),
+            rate: crate::Rate::FPS_24,
+            drop_frame: false,
+            width: 1920,
+            height: 1080,
+            sample_rate: 48_000,
+            color: crate::ColorSpace::Rec709,
+            start: crate::Time::ZERO,
+            metres: None,
+            tracks: Vec::new(),
+            markers: Vec::new(),
+            world: Some(w1),
+            warp: None,
+        };
+        assert_eq!(seq.duration().flicks(), 1_411_200_000);
     }
 }

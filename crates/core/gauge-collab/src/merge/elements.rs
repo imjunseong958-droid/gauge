@@ -409,22 +409,6 @@ pub(super) fn track_extra_reads(catalog: &Catalog, track: &Track) -> Vec<Id> {
     out
 }
 
-/// Optional clip id referenced by an `audio.world_mic` effect's `emitter` parameter.
-pub(super) fn world_mic_emitter(effect: &Effect) -> Option<Id> {
-    if effect.fx != "audio.world_mic" {
-        return None;
-    }
-    match effect.params.get("emitter") {
-        Some(Param::Static(Value::Text(text))) => {
-            let trimmed = text.trim();
-            (!trimmed.is_empty())
-                .then(|| Id::new(trimmed).ok())
-                .flatten()
-        }
-        _ => None,
-    }
-}
-
 /// The tracks an effect, generator, or transition reads.
 pub(super) fn track_reads<'a>(
     catalog: &'a Catalog,

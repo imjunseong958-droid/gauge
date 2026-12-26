@@ -865,6 +865,10 @@ impl Drawing {
         } else {
             0u8.hash(hash);
         }
+        if let Some(digest) = plan.output_digest {
+            digest.hash(hash);
+            at.flicks().hash(hash);
+        }
         if let Some(digest) = plan.audio_digest {
             digest.hash(hash);
             at.flicks().hash(hash);
@@ -926,6 +930,9 @@ impl Drawing {
     /// picture as decoded, which drawing it would give again.
     pub(super) fn plain_frame(&self, at: Time) -> Option<Frame> {
         let plan = &self.sequences[0];
+        if plan.output.is_some() {
+            return None;
+        }
         if self.captions && plan.captions.iter().any(|caption| caption.shows(at)) {
             return None;
         }

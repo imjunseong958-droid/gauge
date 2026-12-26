@@ -114,6 +114,7 @@ pub(crate) fn tx_op_for(op: &Op) -> &'static str {
         Op::RemoveSequence { .. } => "remove-sequence",
         Op::SetWorld { world: Some(_), .. } => "world-set",
         Op::SetWorld { world: None, .. } => "world-remove",
+        Op::Output { .. } => "world-set",
         Op::TrackFx { change, .. } => match change {
             gauge_model::ChannelFx::Add { .. } => "track-fx-add",
             gauge_model::ChannelFx::Set { .. } => "track-fx-set",

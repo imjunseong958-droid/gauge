@@ -1413,19 +1413,28 @@ def _normalize_physics_dict(phys: dict[str, Any]) -> dict[str, Any]:
         pos = _first_present(ms, "pos", "trans", default=(0.0, 0.0, 0.0))
         q = _first_present(ms, "q_wxyz", "quat_wxyz", "q", default=(1.0, 0.0, 0.0, 0.0))
         size_m = _first_present(ms, "size_m", "size", default=(1.6, 0.9))
-        media_sources.append(
-            {
-                "id": str(ms["id"]),
-                "kind": str(ms.get("kind", "video_screen")),
-                "media_path": str(_first_present(ms, "media_path", "media", default="")),
-                "pos": [float(c) for c in pos],
-                "q_wxyz": [float(c) for c in q],
-                "size_m": [float(c) for c in size_m],
-                "start_flicks": int(_first_present(ms, "start_flicks", "start", default=0)),
-                "rate_scale": float(_first_present(ms, "rate_scale", "rate", default=1.0)),
-                "gain_db": float(_first_present(ms, "gain_db", "gain", default=0.0)),
-            }
-        )
+        ms_entry: dict[str, Any] = {
+            "id": str(ms["id"]),
+            "kind": str(ms.get("kind", "video_screen")),
+            "media_path": str(_first_present(ms, "media_path", "media", default="")),
+            "pos": [float(c) for c in pos],
+            "q_wxyz": [float(c) for c in q],
+            "size_m": [float(c) for c in size_m],
+            "start_flicks": int(_first_present(ms, "start_flicks", "start", default=0)),
+            "rate_scale": float(_first_present(ms, "rate_scale", "rate", default=1.0)),
+            "gain_db": float(_first_present(ms, "gain_db", "gain", default=0.0)),
+        }
+        src_in = int(_first_present(ms, "source_in_flicks", "source_in", default=0))
+        if src_in != 0:
+            ms_entry["source_in_flicks"] = src_in
+        dur_fl = _first_present(ms, "duration_flicks", "dur")
+        if dur_fl is not None:
+            ms_entry["duration_flicks"] = int(dur_fl)
+        if bool(_first_present(ms, "loop_media", "loop", default=False)):
+            ms_entry["loop_media"] = True
+        if not bool(ms.get("enabled", True)):
+            ms_entry["enabled"] = False
+        media_sources.append(ms_entry)
 
     annotations: list[dict[str, Any]] = []
     for a in phys.get("annotations") or ():
@@ -1481,12 +1490,43 @@ def _normalize_output_dict(output: dict[str, Any]) -> dict[str, Any]:
             "world_start_flicks": int(_first_present(c, "world_start_flicks", "world", default=0)),
             "time_scale": float(_first_present(c, "time_scale", "scale", default=1.0)),
         }
+        layer = int(c.get("layer", 0))
+        if layer != 0:
+            centry["layer"] = layer
+        aobs = _first_present(c, "audio_observer_id", "audio_observer")
+        if aobs is not None:
+            centry["audio_observer_id"] = str(aobs)
+        aoff = int(_first_present(c, "audio_offset_flicks", "audio_offset", default=0))
+        if aoff != 0:
+            centry["audio_offset_flicks"] = aoff
         tr = c.get("transition")
         if tr is not None:
             centry["transition"] = str(tr)
         tr_d = int(_first_present(c, "transition_flicks", "trans_dur", default=0))
         if tr_d != 0:
             centry["transition_flicks"] = tr_d
+        tr_code = _first_present(c, "transition_code", "trans_code")
+        if tr_code is not None:
+            centry["transition_code"] = str(tr_code)
+        tr_aux = _first_present(c, "transition_aux", "trans_aux")
+        if tr_aux is not None:
+            centry["transition_aux"] = str(tr_aux)
+        tr_align = _first_present(c, "transition_align", "trans_align")
+        if tr_align is not None and str(tr_align) != "center":
+            centry["transition_align"] = str(tr_align)
+        ac = c.get("audio_crossfade")
+        if ac is not None:
+            centry["audio_crossfade"] = str(ac)
+        rn = _first_present(c, "rect_norm", "rect")
+        if rn is not None:
+            rnf = [float(x) for x in rn]
+            if rnf != [0.0, 0.0, 1.0, 1.0]:
+                centry["rect_norm"] = rnf
+        if c.get("blend") is not None:
+            centry["blend"] = str(c["blend"])
+        opac = float(c.get("opacity", 1.0))
+        if abs(opac - 1.0) > 0.0:
+            centry["opacity"] = opac
         cuts.append(centry)
 
     def _norm_ops(items: Any) -> list[dict[str, Any]]:
@@ -1499,9 +1539,29 @@ def _normalize_output_dict(output: dict[str, Any]) -> dict[str, Any]:
                 "kind": str(op["kind"]),
                 "enabled": bool(op.get("enabled", True)),
             }
+            if op.get("op") is not None:
+                oentry["op"] = str(op["op"])
+            if op.get("code") is not None:
+                oentry["code"] = str(op["code"])
+            if op.get("aux") is not None:
+                oentry["aux"] = str(op["aux"])
             asset = _first_present(op, "asset_path", "asset")
             if asset is not None:
                 oentry["asset_path"] = str(asset)
+            st = _first_present(op, "start_flicks", "start")
+            if st is not None:
+                oentry["start_flicks"] = int(st)
+            du = _first_present(op, "duration_flicks", "dur")
+            if du is not None:
+                oentry["duration_flicks"] = int(du)
+            if op.get("blend") is not None:
+                oentry["blend"] = str(op["blend"])
+            opac = float(op.get("opacity", 1.0))
+            if abs(opac - 1.0) > 0.0:
+                oentry["opacity"] = opac
+            mix = float(op.get("mix", 1.0))
+            if abs(mix - 1.0) > 0.0:
+                oentry["mix"] = mix
             params_raw = op.get("params")
             if isinstance(params_raw, str):
                 params_raw = json.loads(params_raw)
@@ -1526,6 +1586,16 @@ def _normalize_output_dict(output: dict[str, Any]) -> dict[str, Any]:
             "rect_norm": [float(c) for c in rect],
             "opacity": float(ov.get("opacity", 1.0)),
         }
+        stage = ov.get("stage")
+        if stage is not None and str(stage) != "post_grade":
+            oventry["stage"] = str(stage)
+        z = int(_first_present(ov, "z_order", "z", default=0))
+        if z != 0:
+            oventry["z_order"] = z
+        if ov.get("blend") is not None:
+            oventry["blend"] = str(ov["blend"])
+        if not bool(ov.get("enabled", True)):
+            oventry["enabled"] = False
         if ov.get("text") is not None:
             oventry["text"] = str(ov["text"])
         asset = _first_present(ov, "asset_path", "asset")
@@ -1645,10 +1715,30 @@ def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[
                     "world_start_flicks": int(kv.get("world", 0)),
                     "time_scale": float(kv.get("scale", 1.0)),
                 }
+                if "layer" in kv and int(kv["layer"]) != 0:
+                    centry["layer"] = int(kv["layer"])
+                if "audio_observer" in kv:
+                    centry["audio_observer_id"] = kv["audio_observer"]
+                if "audio_offset" in kv and int(kv["audio_offset"]) != 0:
+                    centry["audio_offset_flicks"] = int(kv["audio_offset"])
                 if "transition" in kv:
                     centry["transition"] = kv["transition"]
                 if "trans_dur" in kv:
                     centry["transition_flicks"] = int(kv["trans_dur"])
+                if "trans_code" in kv:
+                    centry["transition_code"] = kv["trans_code"]
+                if "trans_aux" in kv:
+                    centry["transition_aux"] = kv["trans_aux"]
+                if "trans_align" in kv and kv["trans_align"] != "center":
+                    centry["transition_align"] = kv["trans_align"]
+                if "audio_crossfade" in kv:
+                    centry["audio_crossfade"] = kv["audio_crossfade"]
+                if "rect" in kv:
+                    centry["rect_norm"] = _fcsv(kv["rect"])
+                if "blend" in kv:
+                    centry["blend"] = kv["blend"]
+                if "opacity" in kv:
+                    centry["opacity"] = float(kv["opacity"])
                 out_g.setdefault("cuts", []).append(centry)
             elif head in ("optical_op", "audio_op"):
                 oentry: dict[str, Any] = {
@@ -1656,8 +1746,24 @@ def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[
                     "kind": kv.get("kind", ""),
                     "enabled": kv.get("enabled", "true") != "false",
                 }
+                if "op" in kv:
+                    oentry["op"] = kv["op"]
+                if "code" in kv:
+                    oentry["code"] = kv["code"]
+                if "aux" in kv:
+                    oentry["aux"] = kv["aux"]
                 if "asset" in kv:
                     oentry["asset_path"] = kv["asset"]
+                if "start" in kv:
+                    oentry["start_flicks"] = int(kv["start"])
+                if "dur" in kv:
+                    oentry["duration_flicks"] = int(kv["dur"])
+                if "blend" in kv:
+                    oentry["blend"] = kv["blend"]
+                if "opacity" in kv:
+                    oentry["opacity"] = float(kv["opacity"])
+                if "mix" in kv:
+                    oentry["mix"] = float(kv["mix"])
                 if "params" in kv:
                     parsed_p = json.loads(kv["params"])
                     if isinstance(parsed_p, dict) and parsed_p:
@@ -1673,6 +1779,14 @@ def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[
                     "rect_norm": _fcsv(kv.get("rect", "0,0,1,1")),
                     "opacity": float(kv.get("opacity", 1.0)),
                 }
+                if "stage" in kv and kv["stage"] != "post_grade":
+                    oventry["stage"] = kv["stage"]
+                if "z" in kv and int(kv["z"]) != 0:
+                    oventry["z_order"] = int(kv["z"])
+                if "blend" in kv:
+                    oventry["blend"] = kv["blend"]
+                if kv.get("enabled", "true") == "false":
+                    oventry["enabled"] = False
                 if "text" in kv:
                     oventry["text"] = kv["text"]
                 if "asset" in kv:
@@ -1926,19 +2040,26 @@ def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[
                 lentry["environment_path"] = kv["env"]
             phys.setdefault("lights", []).append(lentry)
         elif head == "media_source":
-            phys.setdefault("media_sources", []).append(
-                {
-                    "id": eid,
-                    "kind": kv.get("kind", "video_screen"),
-                    "media_path": kv.get("media", ""),
-                    "pos": _fcsv(kv.get("pos", "0,0,0")),
-                    "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
-                    "size_m": _fcsv(kv.get("size", "1.6,0.9")),
-                    "start_flicks": int(kv.get("start", 0)),
-                    "rate_scale": float(kv.get("rate", 1.0)),
-                    "gain_db": float(kv.get("gain", 0.0)),
-                }
-            )
+            ms_e: dict[str, Any] = {
+                "id": eid,
+                "kind": kv.get("kind", "video_screen"),
+                "media_path": kv.get("media", ""),
+                "pos": _fcsv(kv.get("pos", "0,0,0")),
+                "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
+                "size_m": _fcsv(kv.get("size", "1.6,0.9")),
+                "start_flicks": int(kv.get("start", 0)),
+                "rate_scale": float(kv.get("rate", 1.0)),
+                "gain_db": float(kv.get("gain", 0.0)),
+            }
+            if "source_in" in kv and int(kv["source_in"]) != 0:
+                ms_e["source_in_flicks"] = int(kv["source_in"])
+            if "dur" in kv:
+                ms_e["duration_flicks"] = int(kv["dur"])
+            if kv.get("loop") == "true":
+                ms_e["loop_media"] = True
+            if kv.get("enabled") == "false":
+                ms_e["enabled"] = False
+            phys.setdefault("media_sources", []).append(ms_e)
         elif head == "annotate":
             aentry: dict[str, Any] = {
                 "id": eid,
@@ -2322,12 +2443,22 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
         start_fl = int(_first_present(ms, "start_flicks", "start", default=0))
         if start_fl != 0:
             line += f" start={start_fl}"
+        src_in = int(_first_present(ms, "source_in_flicks", "source_in", default=0))
+        if src_in != 0:
+            line += f" source_in={src_in}"
+        dur_fl = _first_present(ms, "duration_flicks", "dur")
+        if dur_fl is not None:
+            line += f" dur={int(dur_fl)}"
         rate_s = float(_first_present(ms, "rate_scale", "rate", default=1.0))
         if abs(rate_s - 1.0) > 0.0:
             line += f" rate={_world_num(rate_s)}"
         gain_db = float(_first_present(ms, "gain_db", "gain", default=0.0))
         if gain_db != 0.0:
             line += f" gain={_world_num(gain_db)}"
+        if bool(_first_present(ms, "loop_media", "loop", default=False)):
+            line += " loop=true"
+        if not bool(ms.get("enabled", True)):
+            line += " enabled=false"
         lines.append(line)
 
     for a in phys.get("annotations") or []:
@@ -2371,22 +2502,71 @@ def _output_lines(output: dict[str, Any], depth: int) -> list[str]:
         dur = int(_first_present(c, "duration_flicks", "dur", default=0))
         ws = int(_first_present(c, "world_start_flicks", "world", default=0))
         line = f"{p2}cut {cid} observer={obs} out={out_s} dur={dur} world={ws}"
+        layer = int(c.get("layer", 0))
+        if layer != 0:
+            line += f" layer={layer}"
         scale = float(_first_present(c, "time_scale", "scale", default=1.0))
         if abs(scale - 1.0) > 0.0:
             line += f" scale={_world_num(scale)}"
+        aobs = _first_present(c, "audio_observer_id", "audio_observer")
+        if aobs is not None:
+            line += f" audio_observer={_world_name(str(aobs))}"
+        aoff = int(_first_present(c, "audio_offset_flicks", "audio_offset", default=0))
+        if aoff != 0:
+            line += f" audio_offset={aoff}"
         tr = c.get("transition")
         if tr is not None:
             line += f" transition={_world_name(str(tr))}"
         tr_d = int(_first_present(c, "transition_flicks", "trans_dur", default=0))
         if tr_d != 0:
             line += f" trans_dur={tr_d}"
+        tr_code = _first_present(c, "transition_code", "trans_code")
+        if tr_code is not None:
+            line += f" trans_code={_quote(str(tr_code))}"
+        tr_aux = _first_present(c, "transition_aux", "trans_aux")
+        if tr_aux is not None:
+            line += f" trans_aux={_world_name(str(tr_aux))}"
+        tr_align = _first_present(c, "transition_align", "trans_align")
+        if tr_align is not None and str(tr_align) != "center":
+            line += f" trans_align={str(tr_align)}"
+        ac = c.get("audio_crossfade")
+        if ac is not None:
+            line += f" audio_crossfade={_world_name(str(ac))}"
+        rn = _first_present(c, "rect_norm", "rect")
+        if rn is not None and [float(x) for x in rn] != [0.0, 0.0, 1.0, 1.0]:
+            line += f" rect={_world_nums(rn)}"
+        if c.get("blend") is not None:
+            line += f" blend={_world_name(str(c['blend']))}"
+        opac = float(c.get("opacity", 1.0))
+        if abs(opac - 1.0) > 0.0:
+            line += f" opacity={_world_num(opac)}"
         lines.append(line)
     for kw, key in (("optical_op", "optical_ops"), ("audio_op", "audio_ops")):
         for op in output.get(key) or []:
             line = f"{p2}{kw} {_world_name(str(op['id']))} kind={_world_name(str(op['kind']))}"
+            if op.get("op") is not None:
+                line += f" op={_world_name(str(op['op']))}"
+            if op.get("code") is not None:
+                line += f" code={_quote(str(op['code']))}"
+            if op.get("aux") is not None:
+                line += f" aux={_world_name(str(op['aux']))}"
             asset = _first_present(op, "asset_path", "asset")
             if asset is not None:
                 line += f" asset={_quote(str(asset))}"
+            st = _first_present(op, "start_flicks", "start")
+            if st is not None:
+                line += f" start={int(st)}"
+            du = _first_present(op, "duration_flicks", "dur")
+            if du is not None:
+                line += f" dur={int(du)}"
+            if op.get("blend") is not None:
+                line += f" blend={_world_name(str(op['blend']))}"
+            opac = float(op.get("opacity", 1.0))
+            if abs(opac - 1.0) > 0.0:
+                line += f" opacity={_world_num(opac)}"
+            mix = float(op.get("mix", 1.0))
+            if abs(mix - 1.0) > 0.0:
+                line += f" mix={_world_num(mix)}"
             if not bool(op.get("enabled", True)):
                 line += " enabled=false"
             params = op.get("params") or {}
@@ -2405,9 +2585,19 @@ def _output_lines(output: dict[str, Any], depth: int) -> list[str]:
         dur = int(_first_present(ov, "duration_flicks", "dur", default=0))
         rect = _first_present(ov, "rect_norm", "rect", default=(0.0, 0.0, 1.0, 1.0))
         line = f"{p2}overlay {ovid} kind={kind} start={start} dur={dur} rect={_world_nums(rect)}"
+        stage = ov.get("stage")
+        if stage is not None and str(stage) != "post_grade":
+            line += f" stage={stage}"
+        z = int(_first_present(ov, "z_order", "z", default=0))
+        if z != 0:
+            line += f" z={z}"
         opac = float(ov.get("opacity", 1.0))
         if abs(opac - 1.0) > 0.0:
             line += f" opacity={_world_num(opac)}"
+        if ov.get("blend") is not None:
+            line += f" blend={_world_name(str(ov['blend']))}"
+        if not bool(ov.get("enabled", True)):
+            line += " enabled=false"
         if ov.get("text") is not None:
             line += f" text={_quote(str(ov['text']))}"
         asset = _first_present(ov, "asset_path", "asset")

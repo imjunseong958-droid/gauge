@@ -958,3 +958,217 @@ sequence main rate=24 size=160x90 audio=48000
         );
     }
 }
+
+#[test]
+fn trackless_world_output_graph_executes_cuts_transitions_filters_overlays_and_preserves_layer_p_digest(
+) {
+    use gauge_model::time::FLICKS_PER_SECOND;
+    use gauge_model::world::{
+        ObserverCut, OutputGraph, OutputKernelOp, OutputOverlay, OverlayKind, OverlayStage,
+    };
+    use std::collections::BTreeMap;
+
+    // Pure zero-track sequence: Layer-P World + two named cameras + Layer-E OutputGraph.
+    let doc = r#"gauge 1
+
+project name="TracklessOutputGraph"
+
+sequence main rate=24 size=160x90 audio=48000
+"#;
+    let mut proj = gauge_lang::parse_document(doc, Catalog::builtin())
+        .expect("parse empty sequence")
+        .project;
+    assert!(proj.sequences[0].tracks.is_empty());
+
+    let (_, mut world) = build_unified_metric_project();
+    world.seconds = Some(2.0);
+    // Add a second wide-angle camera from the opposite side (`cam_wide`).
+    if let Some(phys) = world.physics.as_mut() {
+        phys.sensors.push(SensorDecl {
+            id: "cam_wide".to_owned(),
+            kind: SensorKind::Camera,
+            pose: Se3::from_translation([-2.2, 1.4, 2.0]),
+            mount_domain: None,
+            width: Some(160),
+            height: Some(90),
+            fov_y_deg: Some(65.0),
+        });
+    }
+
+    let base_graph = OutputGraph {
+        cuts: vec![
+            ObserverCut {
+                id: "cut_a".to_owned(),
+                observer_id: "cam0".to_owned(),
+                out_start_flicks: 0,
+                duration_flicks: FLICKS_PER_SECOND,
+                world_start_flicks: 0,
+                ..ObserverCut::default()
+            },
+            ObserverCut {
+                id: "cut_b".to_owned(),
+                observer_id: "cam_wide".to_owned(),
+                out_start_flicks: FLICKS_PER_SECOND,
+                duration_flicks: FLICKS_PER_SECOND,
+                world_start_flicks: FLICKS_PER_SECOND / 2,
+                transition: Some("transition.dissolve".to_owned()),
+                transition_flicks: FLICKS_PER_SECOND / 4,
+                ..ObserverCut::default()
+            },
+        ],
+        ..OutputGraph::default()
+    };
+    world.output = Some(Box::new(base_graph));
+    let layer_p_before = world.physics_digest();
+    let layer_e_before = world.output_digest();
+    proj.sequences[0].world = Some(world);
+
+    assert_eq!(
+        proj.sequences[0].duration().flicks(),
+        2 * FLICKS_PER_SECOND,
+        "trackless World+OutputGraph sequence must report full 2s duration"
+    );
+
+    let ws_base = CompiledWorldsheet::compile(&proj, Catalog::builtin(), Some("main"))
+        .expect("compile trackless base");
+    let opts = ComposeOptions {
+        sequence: Some("main".to_owned()),
+        captions: true,
+        ..ComposeOptions::default()
+    };
+    let comp_base = Compositor::from_worldsheet(&ws_base, &opts).expect("compositor base");
+    let t_a = Time::from_seconds(0.25).unwrap();
+    let t_x = Time::from_seconds(1.0).unwrap();
+    let t_b = Time::from_seconds(1.5).unwrap();
+    let frame_a = comp_base.frame(t_a, 1.0);
+    let frame_x = comp_base.frame(t_x, 1.0);
+    let frame_b = comp_base.frame(t_b, 1.0);
+    assert_eq!((frame_a.width, frame_a.height), (160, 90));
+    assert!(
+        frame_a.rgba.iter().any(|&b| b > 0),
+        "trackless cut_a must render non-empty SimEnv pixels"
+    );
+    assert_ne!(
+        frame_a.rgba, frame_b.rgba,
+        "switching observer from cam0 to cam_wide must render distinct views"
+    );
+    assert_ne!(
+        frame_x.rgba, frame_b.rgba,
+        "transition.dissolve midpoint must blend cut_a and cut_b"
+    );
+    let key_base = comp_base.frame_key(t_a, 1.0);
+
+    // Mutate ONLY Layer-E OutputGraph: add optical ops (blur + custom tint DSL), overlays (Title +
+    // Subtitle burn-in + Solid), and Layer-E audio finishing (audio.kernel + audio.limiter).
+    let mut proj_graded = proj.clone();
+    {
+        let w = proj_graded.sequences[0].world.as_mut().unwrap();
+        let g = w.output.as_deref_mut().unwrap();
+        g.optical_ops.push(OutputKernelOp {
+            id: "soft_blur".to_owned(),
+            kind: "blur".to_owned(),
+            op: Some("blur".to_owned()),
+            params: BTreeMap::from([("p0".to_owned(), 2.0)]),
+            ..OutputKernelOp::default()
+        });
+        g.optical_ops.push(OutputKernelOp {
+            id: "warm_tint".to_owned(),
+            kind: "kernel.fx".to_owned(),
+            op: Some("map".to_owned()),
+            code: Some("vec4(color.x * 1.4, color.y * 0.7, color.z * 0.5, color.w)".to_owned()),
+            ..OutputKernelOp::default()
+        });
+        g.audio_ops.push(OutputKernelOp {
+            id: "gain_k".to_owned(),
+            kind: "audio.kernel".to_owned(),
+            code: Some("vec4(sample.x * 0.8, sample.y * 0.8, 0.0, 0.0)".to_owned()),
+            ..OutputKernelOp::default()
+        });
+        g.audio_ops.push(OutputKernelOp {
+            id: "master_lim".to_owned(),
+            kind: "audio.limiter".to_owned(),
+            params: BTreeMap::from([("ceiling".to_owned(), -1.0)]),
+            ..OutputKernelOp::default()
+        });
+        g.overlays.push(OutputOverlay {
+            id: "badge".to_owned(),
+            kind: OverlayKind::Solid,
+            stage: OverlayStage::PostGrade,
+            z_order: 1,
+            start_flicks: 0,
+            duration_flicks: FLICKS_PER_SECOND,
+            rect_norm: [0.0, 0.0, 0.2, 0.2],
+            style: BTreeMap::from([("color".to_owned(), "#10ff30ff".to_owned())]),
+            ..OutputOverlay::default()
+        });
+        g.overlays.push(OutputOverlay {
+            id: "title_main".to_owned(),
+            kind: OverlayKind::Title,
+            stage: OverlayStage::PostGrade,
+            z_order: 2,
+            start_flicks: 0,
+            duration_flicks: FLICKS_PER_SECOND,
+            text: Some("GAUGE".to_owned()),
+            ..OutputOverlay::default()
+        });
+        g.overlays.push(OutputOverlay {
+            id: "sub1".to_owned(),
+            kind: OverlayKind::Subtitle,
+            stage: OverlayStage::BurnIn,
+            z_order: 3,
+            start_flicks: 0,
+            duration_flicks: FLICKS_PER_SECOND,
+            text: Some("Trackless OutputGraph".to_owned()),
+            ..OutputOverlay::default()
+        });
+
+        // Skew-Product Causal Isolation: Layer-P digest MUST be bit-identical while Layer-E changes!
+        assert_eq!(
+            w.physics_digest(),
+            layer_p_before,
+            "Layer-E OutputGraph edits must NEVER change Layer-P physics_digest"
+        );
+        assert_ne!(
+            w.output_digest(),
+            layer_e_before,
+            "Layer-E OutputGraph edits must update output_digest"
+        );
+    }
+
+    assert!(
+        gauge_compose::validate_kernels(&proj_graded).is_empty(),
+        "valid OutputGraph optical and audio kernels must pass validate_kernels"
+    );
+
+    let ws_graded = CompiledWorldsheet::compile(&proj_graded, Catalog::builtin(), Some("main"))
+        .expect("compile graded trackless");
+    let comp_graded = Compositor::from_worldsheet(&ws_graded, &opts).expect("compositor graded");
+    assert_ne!(
+        comp_graded.frame_key(t_a, 1.0),
+        key_base,
+        "Layer-E output_digest must invalidate compositor frame_key"
+    );
+    let frame_graded = comp_graded.frame(t_a, 1.0);
+    assert_ne!(
+        frame_graded.rgba, frame_a.rgba,
+        "Layer-E optical_ops and overlays must visibly modify rendered output"
+    );
+    // Top-left green badge overlay (`rect_norm=[0, 0, 0.2, 0.2]`, `#10ff30`) must appear cleanly post-grade.
+    let badge_px = pixel_rgb(&frame_graded, 8, 4);
+    assert!(
+        badge_px[1] > 200 && badge_px[1] > badge_px[0].saturating_add(120),
+        "PostGrade Solid overlay must appear un-tinted in top-left corner, got {badge_px:?}"
+    );
+
+    // Unified Layer-P -> Layer-E audio graph compiles and mixes cleanly on the same trackless project.
+    let audio_prog = ws_graded
+        .sound()
+        .expect("compile trackless OutputGraph audio");
+    let mut mixer = Mixer::new(&audio_prog, Arc::new(SilentLibrary), 0);
+    let mut pcm = vec![0.0f32; 48_000 * 2];
+    mixer.pull(&mut pcm);
+    assert!(
+        pcm.iter().all(|s| s.is_finite()),
+        "trackless World+OutputGraph audio mix must be finite"
+    );
+}

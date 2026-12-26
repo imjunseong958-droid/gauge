@@ -2586,7 +2586,7 @@ fn phase4_validation_and_channel_ops() {
     );
     let _ = v1;
 
-    // 3. Invalid warp, unknown audio.world_mic emitter, empty audio.kernel code, and bad expr track ref.
+    // 3. Invalid warp, empty audio.kernel code, and bad expr track ref.
     let mut broken = after.clone();
     broken.sequences[0].warp = Some(gauge_model::TimeWarp::Piecewise {
         knots: vec![
@@ -2596,19 +2596,6 @@ fn phase4_validation_and_channel_ops() {
         before_rate: 1.0,
         after_rate: 1.0,
     });
-    let mut wm_params = Params::new();
-    wm_params.insert(
-        "emitter".into(),
-        Param::Static(Value::Text("ghost_clip".into())),
-    );
-    broken.sequences[0].tracks[1]
-        .effects
-        .push(gauge_model::Effect {
-            fx: id("audio.world_mic"),
-            version: 1,
-            enabled: true,
-            params: wm_params,
-        });
     let mut empty_ak = Params::new();
     empty_ak.insert("code".into(), Param::Static(Value::Text("   ".into())));
     broken.sequences[0].tracks[1]
@@ -2628,12 +2615,7 @@ fn phase4_validation_and_channel_ops() {
         .filter(|d| d.is_error())
         .map(|d| d.code)
         .collect();
-    for expected in [
-        "warp.invalid",
-        "audio.emitter_unknown",
-        "kernel.code_empty",
-        "track.read",
-    ] {
+    for expected in ["warp.invalid", "kernel.code_empty", "track.read"] {
         assert!(
             codes.contains(&expected),
             "missing `{expected}` in {codes:?}"

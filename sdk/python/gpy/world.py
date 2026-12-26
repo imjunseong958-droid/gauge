@@ -3443,10 +3443,14 @@ class World:
         pose: SE3 | None = None,
         size_m: tuple[float, float] = (1.6, 0.9),
         start_flicks: int = 0,
+        source_in_flicks: int = 0,
+        duration_flicks: int | None = None,
         rate_scale: float = 1.0,
         gain_db: float = 0.0,
+        loop_media: bool = False,
+        enabled: bool = True,
     ) -> World:
-        """Add a Layer-P `MediaSourceDecl` (`video_screen`, `acoustic_transducer`, `image_plate`)."""
+        """Add a Layer-P `MediaSourceDecl` (`video_screen`, `acoustic_transducer`, `image_plate`, `audio_bed`)."""
         mid = str(id).strip()
         if not mid:
             raise ValueError("media_source requires a non-empty `id`")
@@ -3462,6 +3466,14 @@ class World:
             "rate_scale": float(rate_scale),
             "gain_db": float(gain_db),
         }
+        if int(source_in_flicks) != 0:
+            entry["source_in_flicks"] = int(source_in_flicks)
+        if duration_flicks is not None:
+            entry["duration_flicks"] = int(duration_flicks)
+        if loop_media:
+            entry["loop_media"] = True
+        if not enabled:
+            entry["enabled"] = False
         self._replace_or_append_entry(self._physics_media_sources, entry)
         return self
 
@@ -3470,12 +3482,22 @@ class World:
         id: str,
         observer_id: str,
         *,
+        layer: int = 0,
         out_start_flicks: int = 0,
         duration_flicks: int,
         world_start_flicks: int = 0,
         time_scale: float = 1.0,
+        audio_observer_id: str | None = None,
+        audio_offset_flicks: int = 0,
         transition: str | None = None,
         transition_flicks: int = 0,
+        transition_code: str | None = None,
+        transition_aux: str | None = None,
+        transition_align: str = "center",
+        audio_crossfade: str | None = None,
+        rect_norm: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
+        blend: str | None = None,
+        opacity: float = 1.0,
     ) -> World:
         """Add a Layer-E `ObserverCut` selecting an observer over an exact Flicks window."""
         entry: dict[str, Any] = {
@@ -3486,10 +3508,31 @@ class World:
             "world_start_flicks": int(world_start_flicks),
             "time_scale": float(time_scale),
         }
+        if int(layer) != 0:
+            entry["layer"] = int(layer)
+        if audio_observer_id is not None:
+            entry["audio_observer_id"] = str(audio_observer_id)
+        if int(audio_offset_flicks) != 0:
+            entry["audio_offset_flicks"] = int(audio_offset_flicks)
         if transition is not None:
             entry["transition"] = str(transition)
         if int(transition_flicks) != 0:
             entry["transition_flicks"] = int(transition_flicks)
+        if transition_code is not None:
+            entry["transition_code"] = str(transition_code)
+        if transition_aux is not None:
+            entry["transition_aux"] = str(transition_aux)
+        if str(transition_align) != "center":
+            entry["transition_align"] = str(transition_align)
+        if audio_crossfade is not None:
+            entry["audio_crossfade"] = str(audio_crossfade)
+        rn = [float(c) for c in rect_norm]
+        if rn != [0.0, 0.0, 1.0, 1.0]:
+            entry["rect_norm"] = rn
+        if blend is not None:
+            entry["blend"] = str(blend)
+        if abs(float(opacity) - 1.0) > 0.0:
+            entry["opacity"] = float(opacity)
         self._output_cuts = [c for c in self._output_cuts if c.get("id") != entry["id"]] + [entry]
         return self
 
@@ -3498,17 +3541,41 @@ class World:
         id: str,
         kind: str,
         *,
+        op: str | None = None,
+        code: str | None = None,
+        aux: str | None = None,
         params: dict[str, float] | None = None,
         asset_path: str | None = None,
+        start_flicks: int | None = None,
+        duration_flicks: int | None = None,
+        blend: str | None = None,
+        opacity: float = 1.0,
+        mix: float = 1.0,
         enabled: bool = True,
     ) -> World:
         """Add a Layer-E pure functional optical post-processing operator (`OutputKernelOp`)."""
         entry: dict[str, Any] = {"id": str(id), "kind": str(kind), "enabled": bool(enabled)}
+        if op is not None:
+            entry["op"] = str(op)
+        if code is not None:
+            entry["code"] = str(code)
+        if aux is not None:
+            entry["aux"] = str(aux)
         if asset_path is not None:
             entry["asset_path"] = str(asset_path)
+        if start_flicks is not None:
+            entry["start_flicks"] = int(start_flicks)
+        if duration_flicks is not None:
+            entry["duration_flicks"] = int(duration_flicks)
+        if blend is not None:
+            entry["blend"] = str(blend)
+        if abs(float(opacity) - 1.0) > 0.0:
+            entry["opacity"] = float(opacity)
+        if abs(float(mix) - 1.0) > 0.0:
+            entry["mix"] = float(mix)
         if params:
             entry["params"] = {str(k): float(v) for k, v in sorted(params.items())}
-        self._output_optical_ops = [op for op in self._output_optical_ops if op.get("id") != entry["id"]] + [entry]
+        self._output_optical_ops = [x for x in self._output_optical_ops if x.get("id") != entry["id"]] + [entry]
         return self
 
     def add_audio_op(
@@ -3516,17 +3583,29 @@ class World:
         id: str,
         kind: str,
         *,
+        code: str | None = None,
         params: dict[str, float] | None = None,
         asset_path: str | None = None,
+        start_flicks: int | None = None,
+        duration_flicks: int | None = None,
+        mix: float = 1.0,
         enabled: bool = True,
     ) -> World:
-        """Add a Layer-E pure functional audio mastering operator (`OutputKernelOp`)."""
+        """Add a Layer-E pure functional audio finishing/mastering operator (`OutputKernelOp`)."""
         entry: dict[str, Any] = {"id": str(id), "kind": str(kind), "enabled": bool(enabled)}
+        if code is not None:
+            entry["code"] = str(code)
         if asset_path is not None:
             entry["asset_path"] = str(asset_path)
+        if start_flicks is not None:
+            entry["start_flicks"] = int(start_flicks)
+        if duration_flicks is not None:
+            entry["duration_flicks"] = int(duration_flicks)
+        if abs(float(mix) - 1.0) > 0.0:
+            entry["mix"] = float(mix)
         if params:
             entry["params"] = {str(k): float(v) for k, v in sorted(params.items())}
-        self._output_audio_ops = [op for op in self._output_audio_ops if op.get("id") != entry["id"]] + [entry]
+        self._output_audio_ops = [x for x in self._output_audio_ops if x.get("id") != entry["id"]] + [entry]
         return self
 
     def add_overlay(
@@ -3534,15 +3613,19 @@ class World:
         id: str,
         *,
         kind: str = "title",
+        stage: str = "post_grade",
+        z_order: int = 0,
         start_flicks: int = 0,
         duration_flicks: int,
         text: str | None = None,
         asset_path: str | None = None,
         rect_norm: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
         opacity: float = 1.0,
+        blend: str | None = None,
         style: dict[str, str] | None = None,
+        enabled: bool = True,
     ) -> World:
-        """Add a Layer-E 2D output overlay (`title`, `caption`, `svg`, `image`)."""
+        """Add a Layer-E 2D output overlay (`title`, `subtitle`, `hud`, `graphic`, `vector`, `shape`, `particles`, `sound_viz`, `solid`, `mask`)."""
         entry: dict[str, Any] = {
             "id": str(id),
             "kind": str(kind).strip().lower(),
@@ -3551,6 +3634,14 @@ class World:
             "rect_norm": [float(c) for c in rect_norm],
             "opacity": float(opacity),
         }
+        if str(stage) != "post_grade":
+            entry["stage"] = str(stage)
+        if int(z_order) != 0:
+            entry["z_order"] = int(z_order)
+        if blend is not None:
+            entry["blend"] = str(blend)
+        if not enabled:
+            entry["enabled"] = False
         if text is not None:
             entry["text"] = str(text)
         if asset_path is not None:

@@ -1031,85 +1031,45 @@ sequence main rate=24 size=320x180 audio=48000
     }
 
     #[test]
-    fn three_layer_audio_world_mic_bvh_occlusion_bypass_and_time_warp() {
+    fn three_layer_audio_bvh_occlusion_chunk_invariance_and_time_warp() {
         use gauge_model::{TimeWarp, WarpInterp, WarpKnot};
 
-        // 1. Non-spatial foley vs audio.world_mic(bypass=1) must be bit-identical (P = I).
-        let dry_src = r#"gauge 1
+        struct ToneLibrary;
+        struct ToneReader;
+        impl gauge_audio::Reader for ToneReader {
+            fn read(&mut self, first: i64, out: &mut [f32]) {
+                for (i, pair) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let t = (first + i as i64) as f64 / 48_000.0;
+                    let v = (std::f64::consts::TAU * 440.0 * t).sin() as f32 * 0.5;
+                    pair[0] = v;
+                    pair[1] = v;
+                }
+            }
+        }
+        impl gauge_audio::Library for ToneLibrary {
+            fn open(&self, path: &str) -> Option<Box<dyn gauge_audio::Reader>> {
+                (!path.is_empty()).then(|| Box::new(ToneReader) as Box<dyn gauge_audio::Reader>)
+            }
+        }
 
-sequence main rate=24 size=320x180 audio=48000
-  track a1 audio
-    clip r1 gen=audio.foley@1 at=0s dur=0.5s
-      set material=metal
-      set scale=1.0
-"#;
-        let bypass_src = r#"gauge 1
-
-sequence main rate=24 size=320x180 audio=48000
-  track a1 audio
-    clip r1 gen=audio.foley@1 at=0s dur=0.5s
-      set material=metal
-      set scale=1.0
-      fx audio.world_mic@1 x=0 y=0 z=-2 bypass=1
-"#;
-        let dry_proj = gauge_lang::parse_document(dry_src, Catalog::builtin())
-            .expect("parse dry")
-            .project;
-        let bypass_proj = gauge_lang::parse_document(bypass_src, Catalog::builtin())
-            .expect("parse bypass")
-            .project;
-        let dry_ws = CompiledWorldsheet::compile(&dry_proj, Catalog::builtin(), Some("main"))
-            .expect("compile dry");
-        let bypass_ws = CompiledWorldsheet::compile(&bypass_proj, Catalog::builtin(), Some("main"))
-            .expect("compile bypass");
-        let dry_pcm = dry_ws
-            .sound()
-            .expect("dry sound")
-            .render(Arc::new(SilentLibrary), 0, 24_000);
-        let bypass_pcm =
-            bypass_ws
-                .sound()
-                .expect("bypass sound")
-                .render(Arc::new(SilentLibrary), 0, 24_000);
-        assert_eq!(
-            dry_pcm, bypass_pcm,
-            "audio.world_mic bypass=1 (P=I) must match unbound non-spatial track bit-for-bit"
-        );
-
-        // 2. Spatialized foley behind a static 3D wall in the sequence BVH must attenuate vs open air.
+        // 1. Layer-P AcousticTransducer behind a static Layer-P 3D wall in SimEnv BVH must attenuate vs open air.
         let open_src = r#"gauge 1
 
 sequence main rate=24 size=320x180 audio=48000
-  track v1 video
-    clip floor gen=mesh@1 at=0s dur=1s
-      set kind=box
-      set physics=static
-      set y=2.0
-      set scale_x=4.0
-      set scale_y=0.1
-  track a1 audio
-    clip turbine gen=audio.foley@1 at=0s dur=0.6s
-      set material=metal
-      set scale=1.0
-      fx audio.world_mic@1 x=0 y=0 z=-2 listener_x=0 listener_y=0 listener_z=2
+  world frame=metric_y_up seconds=0.6
+    physics gravity=0,-9.81,0 substeps=4
+      body floor pos=0,-2,0 q=1,0,0,0 vel=0,0,0 omega=0,0,0 mass=0 restitution=0.2 friction=0.5 shape="box:4,0.1,4" color=0.5,0.5,0.5 static=true
+      sensor mic0 kind=acoustic_mic pos=0,0,2 q=1,0,0,0
+      media_source turbine kind=acoustic_transducer media="virtual/turbine.wav" pos=0,0,-2 q=1,0,0,0 size=1,1 dur=423360000
 "#;
         let walled_src = r#"gauge 1
 
 sequence main rate=24 size=320x180 audio=48000
-  track v1 video
-    clip wall gen=mesh@1 at=0s dur=1s
-      set kind=box
-      set physics=static
-      set x=0
-      set y=0
-      set z=0
-      set scale_x=6.0
-      set scale_y=6.0
-  track a1 audio
-    clip turbine gen=audio.foley@1 at=0s dur=0.6s
-      set material=metal
-      set scale=1.0
-      fx audio.world_mic@1 x=0 y=0 z=-2 listener_x=0 listener_y=0 listener_z=2
+  world frame=metric_y_up seconds=0.6
+    physics gravity=0,-9.81,0 substeps=4
+      body wall pos=0,0,0 q=1,0,0,0 vel=0,0,0 omega=0,0,0 mass=0 restitution=0.2 friction=0.5 shape="box:3,3,0.2" color=0.5,0.5,0.5 static=true
+      sensor mic0 kind=acoustic_mic pos=0,0,2 q=1,0,0,0
+      media_source turbine kind=acoustic_transducer media="virtual/turbine.wav" pos=0,0,-2 q=1,0,0,0 size=1,1 dur=423360000
 "#;
         let open_proj = gauge_lang::parse_document(open_src, Catalog::builtin())
             .expect("parse open")
@@ -1125,12 +1085,12 @@ sequence main rate=24 size=320x180 audio=48000
             open_ws
                 .sound()
                 .expect("open sound")
-                .render(Arc::new(SilentLibrary), 0, 28_800);
+                .render(Arc::new(ToneLibrary), 0, 28_800);
         let walled_pcm =
             walled_ws
                 .sound()
                 .expect("walled sound")
-                .render(Arc::new(SilentLibrary), 0, 28_800);
+                .render(Arc::new(ToneLibrary), 0, 28_800);
         let rms = |buf: &[f32]| -> f64 {
             (buf.iter()
                 .map(|&s| f64::from(s) * f64::from(s))
@@ -1139,15 +1099,15 @@ sequence main rate=24 size=320x180 audio=48000
                 .sqrt()
         };
         assert!(
-            rms(&walled_pcm) < rms(&open_pcm) * 0.45,
-            "3D BVH wall must attenuate audio.world_mic stream: open={} walled={}",
+            rms(&walled_pcm) < rms(&open_pcm) * 0.65,
+            "3D BVH wall must attenuate Layer-P AcousticTransducer stream: open={} walled={}",
             rms(&open_pcm),
             rms(&walled_pcm)
         );
 
-        // 3. Chunk-size invariance of Mixer running audio.world_mic.
+        // 2. Chunk-size invariance of Mixer running Layer-P AcousticTransducer.
         let prog = walled_ws.sound().expect("walled sound");
-        let mut chunked_mixer = Mixer::new(&prog, Arc::new(SilentLibrary), 0);
+        let mut chunked_mixer = Mixer::new(&prog, Arc::new(ToneLibrary), 0);
         let mut chunked_pcm = vec![0.0f32; 28_800 * 2];
         let mut pos = 0usize;
         for &sz in &[17usize, 131, 512, 2048, 7000, 19_092] {
@@ -1158,10 +1118,10 @@ sequence main rate=24 size=320x180 audio=48000
         assert_eq!(pos, 28_800);
         assert_eq!(
             walled_pcm, chunked_pcm,
-            "audio.world_mic inside Mixer must remain strictly chunk-size invariant"
+            "Layer-P AcousticTransducer inside Mixer must remain strictly chunk-size invariant"
         );
 
-        // 4. TimeWarp coherent sound_warped compilation succeeds and renders audibly.
+        // 3. TimeWarp coherent sound_warped compilation succeeds and renders audibly.
         let warp = TimeWarp::piecewise(
             vec![
                 WarpKnot::new(Time::ZERO, Time::ZERO, WarpInterp::Linear),
@@ -1176,13 +1136,13 @@ sequence main rate=24 size=320x180 audio=48000
         )
         .unwrap();
         let warped_prog = open_ws.sound_warped(&warp).expect("sound_warped");
-        let warped_pcm = warped_prog.render(Arc::new(SilentLibrary), 0, 28_800);
+        let warped_pcm = warped_prog.render(Arc::new(ToneLibrary), 0, 28_800);
         assert!(
             rms(&warped_pcm) > 1e-3,
             "warped worldsheet audio must be audible"
         );
 
-        // 5. `CompiledWorldsheet::heard()` automatically pulls back `sequence.warp` and tags
+        // 4. `CompiledWorldsheet::heard()` automatically pulls back `sequence.warp` and tags
         //    distinct `scene_digest` values whenever 3D walls or warp change.
         assert_ne!(
             open_ws.sound().unwrap().scene_digest(),
@@ -1237,7 +1197,6 @@ sequence main rate=24 size=160x90 audio=48000
   track a1 audio
     clip foley gen=audio.foley@1 at=0s dur=1.2s
       set events="physics"
-      fx audio.world_mic@1 emitter="orb" listener_x=0 listener_y=0 listener_z=2
 "#;
         let project = gauge_lang::parse_document(src, Catalog::builtin())
             .expect("parse phase6 unified physics project")
@@ -1279,12 +1238,12 @@ sequence main rate=24 size=160x90 audio=48000
         );
 
         // 3. Build 4D acoustic + Foley audio stream through the exact same shared timeline.
-        let prog = ws2.sound().expect("sound with foley + world_mic");
+        let prog = ws2.sound().expect("sound with physics foley");
         let pcm = prog.render(Arc::new(SilentLibrary), 0, 48_000);
         let peak = pcm.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
         assert!(
             peak > 1e-4,
-            "unified physics -> Foley -> 4D world_mic pipeline must produce audible signal, got {peak}"
+            "unified physics -> Foley 4D pipeline must produce audible signal, got {peak}"
         );
     }
 

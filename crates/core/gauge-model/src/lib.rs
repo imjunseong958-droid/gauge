@@ -58,8 +58,8 @@ pub use time_map::TimeMap;
 pub use time_warp::{Preimage, Stratum, StratumKind, TimeWarp, WarpInterp, WarpKnot};
 pub use validate::validate;
 pub use world::{
-    EntityRole, ObserverCut, OutputGraph, OutputKernelOp, OutputOverlay, OverlayKind, Physics,
-    World,
+    EntityRole, ObserverCut, OutputEdit, OutputGraph, OutputKernelOp, OutputOverlay, OverlayKind,
+    OverlayStage, Physics, World,
 };
 
 /// The effect that gives a `gen=shape` clip another outline. It draws no pass of its own: the shape

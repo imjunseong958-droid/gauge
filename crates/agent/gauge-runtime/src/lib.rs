@@ -38,10 +38,10 @@ pub use gauge_protocol::{
     ProjectionStatus, ProposalEntry, ProposalFreshness, ProposalStatus, ProposalVersion, RateSpec,
     RenderCodec, RenderJob, RenderQuality, RenderRange, RenderStatus, RequestEnvelope,
     RuntimeError, RuntimeRequest, RuntimeResponse, SpeedKeySpec, StartRenderOptions, StateSnapshot,
-    TimelineView, TrimSide, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewOutline,
-    ViewOutlineKey, ViewParam, ViewParamDef, ViewSequence, ViewSource, ViewSpeedKey, ViewTake,
-    ViewTrack, ViewTrackKind, ViewTransition, ViewWarp, ViewWarpKnot, MAX_PROPOSALS,
-    MAX_RENDER_RANGE_SECONDS,
+    TimelineView, TrimSide, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewObserverCut,
+    ViewOutline, ViewOutlineKey, ViewOutputGraph, ViewOutputKernelOp, ViewOutputOverlay, ViewParam,
+    ViewParamDef, ViewSequence, ViewSource, ViewSpeedKey, ViewTake, ViewTrack, ViewTrackKind,
+    ViewTransition, ViewWarp, ViewWarpKnot, ViewWorld, MAX_PROPOSALS, MAX_RENDER_RANGE_SECONDS,
 };
 #[cfg(unix)]
 pub use ipc::{

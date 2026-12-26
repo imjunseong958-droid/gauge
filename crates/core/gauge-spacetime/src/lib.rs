@@ -14,12 +14,13 @@ pub mod time;
 pub mod time_warp;
 
 pub use physics::{
+    evaluate_annotation_at_flicks, minimum_jerk_ease, solve_cubic_bezier_easing,
     AnnotationInterpolation, AnnotationOrigin, AnnotationTable, AnnotationValue,
     BezierAnnotationKey, ColliderDecl, ControlAnnotation, DiracCouplingKind, DiracPortDecl,
-    EmitterDecl, EmitterKind, FluidAdvectionDecl, FluidMultiphaseDecl, FluidTurbulenceDecl,
-    GeoGraphSpec, LightDecl, LightKind, MediaSourceDecl, MediaSourceKind, MpmIntegratorDecl,
-    MpmMaterialDecl, MultirateClockStrata, PhysicsDomainSpec, PhysicsSystem, Quat, Se3, SensorDecl,
-    SensorKind, SpatialFrame,
+    EmitterDecl, EmitterKind, EvaluatedAnnotation, FluidAdvectionDecl, FluidMultiphaseDecl,
+    FluidTurbulenceDecl, GeoGraphSpec, LightDecl, LightKind, MediaSourceDecl, MediaSourceKind,
+    MpmIntegratorDecl, MpmMaterialDecl, MultirateClockStrata, PhysicsDomainSpec, PhysicsSystem,
+    Quat, Se3, SensorDecl, SensorKind, SpatialFrame,
 };
 pub use recent::Recent;
 pub use time::{

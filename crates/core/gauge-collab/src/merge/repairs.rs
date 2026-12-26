@@ -4,8 +4,8 @@
 
 use super::collisions::prefix;
 use super::elements::{
-    clip_reads, expr_track_reads, landings, param_landings, track_extra_reads, track_reads,
-    world_mic_emitter, Flat, Placed,
+    clip_reads, expr_track_reads, landings, param_landings, track_extra_reads, track_reads, Flat,
+    Placed,
 };
 use super::Conflict;
 use gauge_model::{Catalog, Clip, Content, Id, IdGen, Project, Track, Transition};
@@ -97,32 +97,7 @@ fn restore_used(
         );
         restored |= put_back_contents(flat, [ours, theirs], &key.0, Some(&key.1));
     }
-    let emitter_clips: BTreeSet<Id> = flat
-        .clips
-        .iter()
-        .flat_map(|(_, placed)| placed.item.effects.iter().filter_map(world_mic_emitter))
-        .chain(
-            flat.tracks
-                .iter()
-                .flat_map(|(_, track)| track.effects.iter().filter_map(world_mic_emitter)),
-        )
-        .collect();
-    for id in emitter_clips {
-        let path = || {
-            ours.clips
-                .iter()
-                .chain(&theirs.clips)
-                .find(|(cid, _)| cid == &id)
-                .map_or_else(|| format!("clip {id}"), |(_, p)| Placed::path(&id, p))
-        };
-        restored |= bring_back(
-            &mut flat.clips,
-            [&ours.clips, &theirs.clips],
-            &id,
-            path,
-            conflicts,
-        );
-    }
+    let _ = &mut flat.clips;
     let sequences: BTreeSet<Id> = flat
         .tracks
         .iter()
@@ -619,42 +594,6 @@ pub(super) fn repair_transitions(
         }
         if conflicts.len() == before {
             return;
-        }
-    }
-}
-
-/// Clear any dangling `audio.world_mic` `emitter` clip references after 3-way merge.
-pub(super) fn repair_audio(project: &mut Project, conflicts: &mut Vec<Conflict>) {
-    for sequence in &mut project.sequences {
-        let clip_ids: HashSet<Id> = sequence
-            .tracks
-            .iter()
-            .flat_map(|t| t.clips.iter().map(|c| c.id.clone()))
-            .collect();
-        let mut clean_world_mic = |path: String, effects: &mut [gauge_model::Effect]| {
-            for effect in effects {
-                if let Some(emitter) = world_mic_emitter(effect)
-                    && !clip_ids.contains(&emitter)
-                {
-                    effect.params.remove("emitter");
-                    conflicts.push(Conflict {
-                        path: path.clone(),
-                        what: format!(
-                            "audio.world_mic emitter `{emitter}` is gone; cleared emitter binding"
-                        ),
-                        kept: "ours",
-                    });
-                }
-            }
-        };
-        for track in &mut sequence.tracks {
-            clean_world_mic(format!("{}/{}", sequence.id, track.id), &mut track.effects);
-            for clip in &mut track.clips {
-                clean_world_mic(
-                    format!("{}/{}/{}", sequence.id, track.id, clip.id),
-                    &mut clip.effects,
-                );
-            }
         }
     }
 }

@@ -8,8 +8,9 @@
 mod annotations;
 
 pub use annotations::{
+    evaluate_annotation_at_flicks, minimum_jerk_ease, solve_cubic_bezier_easing,
     AnnotationInterpolation, AnnotationOrigin, AnnotationTable, AnnotationValue,
-    BezierAnnotationKey, ControlAnnotation,
+    BezierAnnotationKey, ControlAnnotation, EvaluatedAnnotation,
 };
 
 use crate::time::FLICKS_PER_SECOND;
@@ -355,6 +356,14 @@ impl PhysicsSystem {
                 "world.physics.media_source",
                 format!(
                     "media_source `{}` requires positive size_m and rate_scale",
+                    ms.id
+                ),
+            );
+            req(
+                ms.source_in_flicks >= 0 && ms.duration_flicks.is_none_or(|d| d > 0),
+                "world.physics.media_source",
+                format!(
+                    "media_source `{}` requires source_in_flicks >= 0 and duration_flicks > 0",
                     ms.id
                 ),
             );
@@ -1056,11 +1065,14 @@ pub struct LightDecl {
 }
 
 /// Modality of an in-world recorded media source anchored in Layer-P spacetime.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MediaSourceKind {
+    #[default]
     VideoScreen,
     BackdropPlate,
     AcousticTransducer,
+    /// Non-spatialized stereo audio bed (dialogue/music/foley stem) anchored in exact Flicks.
+    AudioBed,
 }
 
 impl MediaSourceKind {
@@ -1069,6 +1081,7 @@ impl MediaSourceKind {
             Self::VideoScreen => "video_screen",
             Self::BackdropPlate => "backdrop_plate",
             Self::AcousticTransducer => "acoustic_transducer",
+            Self::AudioBed => "audio_bed",
         }
     }
 
@@ -1077,6 +1090,7 @@ impl MediaSourceKind {
             "video_screen" => Some(Self::VideoScreen),
             "backdrop_plate" => Some(Self::BackdropPlate),
             "acoustic_transducer" => Some(Self::AcousticTransducer),
+            "audio_bed" => Some(Self::AudioBed),
             _ => None,
         }
     }
@@ -1091,8 +1105,31 @@ pub struct MediaSourceDecl {
     pub pose: Se3,
     pub size_m: [f64; 2],
     pub start_flicks: i64,
+    pub source_in_flicks: i64,
+    pub duration_flicks: Option<i64>,
     pub rate_scale: f64,
     pub gain_db: f64,
+    pub loop_media: bool,
+    pub enabled: bool,
+}
+
+impl Default for MediaSourceDecl {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: MediaSourceKind::VideoScreen,
+            media_path: String::new(),
+            pose: Se3::IDENTITY,
+            size_m: [1.0, 1.0],
+            start_flicks: 0,
+            source_in_flicks: 0,
+            duration_flicks: None,
+            rate_scale: 1.0,
+            gain_db: 0.0,
+            loop_media: false,
+            enabled: true,
+        }
+    }
 }
 
 impl ColliderDecl {
@@ -1542,9 +1579,7 @@ mod tests {
             media_path: "media/clip.mp4".to_owned(),
             pose: Se3::from_translation([0.0, 1.5, -3.0]),
             size_m: [3.2, 1.8],
-            start_flicks: 0,
-            rate_scale: 1.0,
-            gain_db: 0.0,
+            ..MediaSourceDecl::default()
         });
         sys.annotations.push(ControlAnnotation {
             id: "fade".to_owned(),

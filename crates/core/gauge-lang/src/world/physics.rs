@@ -521,38 +521,54 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
         if ms.start_flicks != 0 {
             let _ = write!(out, " start={}", ms.start_flicks);
         }
+        if ms.source_in_flicks != 0 {
+            let _ = write!(out, " source_in={}", ms.source_in_flicks);
+        }
+        if let Some(dur) = ms.duration_flicks {
+            let _ = write!(out, " dur={dur}");
+        }
         if (ms.rate_scale - 1.0).abs() > 0.0 {
             let _ = write!(out, " rate={}", number(ms.rate_scale));
         }
         if ms.gain_db != 0.0 {
             let _ = write!(out, " gain={}", number(ms.gain_db));
         }
+        if ms.loop_media {
+            let _ = write!(out, " loop=true");
+        }
+        if !ms.enabled {
+            let _ = write!(out, " enabled=false");
+        }
         out.push('\n');
     }
     for a in &phys.annotations {
-        let _ = write!(
-            out,
-            "{p2}annotate {} domain={} port={} t={}",
-            name(&a.id),
-            name(&a.domain),
-            name(&a.port),
-            a.t_flicks
-        );
-        if let Some(dur) = a.duration_flicks {
-            let _ = write!(out, " dur={dur}");
-        }
-        if a.interpolation != AnnotationInterpolation::Linear {
-            let _ = write!(out, " interp={}", a.interpolation.id());
-        }
-        if a.origin != AnnotationOrigin::UserControl {
-            let _ = write!(out, " origin={}", a.origin.id());
-        }
-        if !a.tags.is_empty() {
-            let tags_json = serde_json::to_string(&a.tags).unwrap_or_else(|_| "{}".to_owned());
-            let _ = write!(out, " tags={}", quote(&tags_json));
-        }
-        let _ = writeln!(out, " value={}", quote(&a.value.to_json()));
+        print_annotation(out, a, &p2);
     }
+}
+
+pub(super) fn print_annotation(out: &mut String, a: &ControlAnnotation, indent: &str) {
+    let _ = write!(
+        out,
+        "{indent}annotate {} domain={} port={} t={}",
+        name(&a.id),
+        name(&a.domain),
+        name(&a.port),
+        a.t_flicks
+    );
+    if let Some(dur) = a.duration_flicks {
+        let _ = write!(out, " dur={dur}");
+    }
+    if a.interpolation != AnnotationInterpolation::Linear {
+        let _ = write!(out, " interp={}", a.interpolation.id());
+    }
+    if a.origin != AnnotationOrigin::UserControl {
+        let _ = write!(out, " origin={}", a.origin.id());
+    }
+    if !a.tags.is_empty() {
+        let tags_json = serde_json::to_string(&a.tags).unwrap_or_else(|_| "{}".to_owned());
+        let _ = write!(out, " tags={}", quote(&tags_json));
+    }
+    let _ = writeln!(out, " value={}", quote(&a.value.to_json()));
 }
 
 pub(super) fn read_physics_header(mut f: Fields<'_>) -> Step<PhysicsSystem> {
@@ -938,8 +954,12 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
             let pose = read_pose(&mut f)?;
             let size_m = f.take_with("size", places::<2>)?.unwrap_or([1.6, 0.9]);
             let start_flicks = f.take_with("start", read_i64)?.unwrap_or(0);
+            let source_in_flicks = f.take_with("source_in", read_i64)?.unwrap_or(0);
+            let duration_flicks = f.take_with("dur", read_i64)?;
             let rate_scale = f.take_with("rate", read_number)?.unwrap_or(1.0);
             let gain_db = f.take_with("gain", read_number)?.unwrap_or(0.0);
+            let loop_media = f.take_text("loop")?.is_some_and(|s| s == "true");
+            let enabled = f.take_text("enabled")?.is_none_or(|s| s != "false");
             f.finish(2)?;
             phys.media_sources.push(MediaSourceDecl {
                 id,
@@ -948,52 +968,16 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
                 pose,
                 size_m,
                 start_flicks,
+                source_in_flicks,
+                duration_flicks,
                 rate_scale,
                 gain_db,
+                loop_media,
+                enabled,
             });
         }
         "annotate" => {
-            let domain = f
-                .take_text("domain")?
-                .ok_or_else(|| line.error(1, "annotate requires `domain=`"))?
-                .to_owned();
-            let port = f
-                .take_text("port")?
-                .ok_or_else(|| line.error(1, "annotate requires `port=`"))?
-                .to_owned();
-            let t_flicks = f.take_with("t", read_i64)?.unwrap_or(0);
-            let duration_flicks = f.take_with("dur", read_i64)?;
-            let interpolation = match f.take_text("interp")? {
-                Some(s) => AnnotationInterpolation::from_id(s)
-                    .ok_or_else(|| line.error(1, format!("unknown annotation interp `{s}`")))?,
-                None => AnnotationInterpolation::Linear,
-            };
-            let origin = match f.take_text("origin")? {
-                Some(s) => AnnotationOrigin::from_id(s)
-                    .ok_or_else(|| line.error(1, format!("unknown annotation origin `{s}`")))?,
-                None => AnnotationOrigin::UserControl,
-            };
-            let tags: BTreeMap<String, String> = match f.take_text("tags")? {
-                Some(raw) => serde_json::from_str(raw)
-                    .map_err(|e| line.error(1, format!("invalid annotation tags JSON: {e}")))?,
-                None => BTreeMap::new(),
-            };
-            let val_raw = f
-                .take_text("value")?
-                .ok_or_else(|| line.error(1, "annotate requires `value=` JSON"))?;
-            let value = parse_annotation_value_json(val_raw).map_err(|e| line.error(1, e))?;
-            f.finish(2)?;
-            phys.annotations.push(ControlAnnotation {
-                id,
-                domain,
-                port,
-                t_flicks,
-                duration_flicks,
-                value,
-                interpolation,
-                origin,
-                tags,
-            });
+            phys.annotations.push(read_annotation(id, f, 2)?);
         }
         "port" => {
             let endpoint_a = f
@@ -1072,6 +1056,55 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
         other => return Err(line.error(1, format!("unknown physics entry `{other}`"))),
     }
     Ok(())
+}
+
+pub(super) fn read_annotation(
+    id: String,
+    mut f: Fields<'_>,
+    finish_at: usize,
+) -> Step<ControlAnnotation> {
+    let line = f.line();
+    let domain = f
+        .take_text("domain")?
+        .ok_or_else(|| line.error(1, "annotate requires `domain=`"))?
+        .to_owned();
+    let port = f
+        .take_text("port")?
+        .ok_or_else(|| line.error(1, "annotate requires `port=`"))?
+        .to_owned();
+    let t_flicks = f.take_with("t", read_i64)?.unwrap_or(0);
+    let duration_flicks = f.take_with("dur", read_i64)?;
+    let interpolation = match f.take_text("interp")? {
+        Some(s) => AnnotationInterpolation::from_id(s)
+            .ok_or_else(|| line.error(1, format!("unknown annotation interp `{s}`")))?,
+        None => AnnotationInterpolation::Linear,
+    };
+    let origin = match f.take_text("origin")? {
+        Some(s) => AnnotationOrigin::from_id(s)
+            .ok_or_else(|| line.error(1, format!("unknown annotation origin `{s}`")))?,
+        None => AnnotationOrigin::UserControl,
+    };
+    let tags: BTreeMap<String, String> = match f.take_text("tags")? {
+        Some(raw) => serde_json::from_str(raw)
+            .map_err(|e| line.error(1, format!("invalid annotation tags JSON: {e}")))?,
+        None => BTreeMap::new(),
+    };
+    let val_raw = f
+        .take_text("value")?
+        .ok_or_else(|| line.error(1, "annotate requires `value=` JSON"))?;
+    let value = parse_annotation_value_json(val_raw).map_err(|e| line.error(1, e))?;
+    f.finish(finish_at)?;
+    Ok(ControlAnnotation {
+        id,
+        domain,
+        port,
+        t_flicks,
+        duration_flicks,
+        value,
+        interpolation,
+        origin,
+        tags,
+    })
 }
 
 fn parse_annotation_value_json(raw: &str) -> Result<AnnotationValue, String> {

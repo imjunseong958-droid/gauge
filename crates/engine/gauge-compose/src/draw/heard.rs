@@ -91,11 +91,27 @@ impl Drawing {
         show: &SoundShow,
         run: &SourceRun,
     ) -> Image {
+        self.sound_on_at(
+            sequence,
+            show,
+            plan.clip.sequence_time(run.at).seconds(),
+            run,
+        )
+    }
+
+    /// Render a spectrum or waveform sound visualizer centered at `center_sec` on `run`.
+    pub(super) fn sound_on_at(
+        &self,
+        sequence: &SequencePlan,
+        show: &SoundShow,
+        center_sec: f64,
+        run: &SourceRun,
+    ) -> Image {
         let (w, h) = run.picture();
         let mut image = Image::new(w, h);
         let rate = crate::sound::RATE;
         let frames = ((show.window * f64::from(rate)) as usize).clamp(16, 1 << 16);
-        let at = plan.clip.sequence_time(run.at).seconds() - show.window / 2.0;
+        let at = center_sec - show.window / 2.0;
         let Some(stereo) = self.heard(sequence, &show.track, at, frames) else {
             return image;
         };

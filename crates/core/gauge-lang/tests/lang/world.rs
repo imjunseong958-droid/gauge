@@ -988,8 +988,19 @@ fn unified_layer_p_and_layer_e_output_graph_round_trip() {
         pose: Se3::from_translation([0.0, 1.5, -3.0]),
         size_m: [3.2, 1.8],
         start_flicks: 705_600_000,
+        source_in_flicks: 11_760_000,
+        duration_flicks: Some(1_411_200_000),
         rate_scale: 1.0,
         gain_db: -3.0,
+        loop_media: true,
+        enabled: true,
+    })
+    .add_media_source(MediaSourceDecl {
+        id: "score_bed".into(),
+        kind: MediaSourceKind::AudioBed,
+        media_path: "audio/bed.wav".into(),
+        gain_db: -6.0,
+        ..Default::default()
     })
     .annotate(ControlAnnotation {
         id: "fade".into(),
@@ -1051,37 +1062,52 @@ fn unified_layer_p_and_layer_e_output_graph_round_trip() {
     .add_observer_cut(ObserverCut {
         id: "cut0".into(),
         observer_id: "cam0".into(),
+        layer: 1,
         out_start_flicks: 0,
         duration_flicks: 705_600_000,
         world_start_flicks: 0,
         time_scale: 1.0,
+        audio_observer_id: Some("mic0".into()),
+        audio_offset_flicks: -11_760_000,
         transition: Some("dissolve".into()),
         transition_flicks: 11_760_000,
+        audio_crossfade: Some("equal-power".into()),
+        rect_norm: [0.0, 0.0, 0.5, 1.0],
+        blend: Some("screen".into()),
+        opacity: 0.95,
+        ..Default::default()
     })
     .add_optical_op(OutputKernelOp {
         id: "lut0".into(),
-        kind: "lut_3d".into(),
-        params: BTreeMap::from([("mix".into(), 0.75)]),
+        kind: "lut".into(),
+        op: Some("lut".into()),
+        params: BTreeMap::from([("p0".into(), 0.75)]),
         asset_path: Some("luts/cinema.cube".into()),
+        mix: 0.8,
         enabled: true,
+        ..Default::default()
     })
     .add_audio_op(OutputKernelOp {
-        id: "norm0".into(),
-        kind: "lufs_norm".into(),
-        params: BTreeMap::from([("target".into(), -14.0)]),
-        asset_path: None,
+        id: "dsp0".into(),
+        kind: "audio.kernel".into(),
+        code: Some("let y = x * 0.5; y".into()),
+        params: BTreeMap::from([("p0".into(), 0.5)]),
         enabled: false,
+        ..Default::default()
     })
     .add_overlay(OutputOverlay {
         id: "ov0".into(),
         kind: OverlayKind::Title,
+        stage: gauge_model::OverlayStage::PreGrade,
+        z_order: 2,
         start_flicks: 0,
         duration_flicks: 352_800_000,
         text: Some("UNIFIED".into()),
-        asset_path: None,
         rect_norm: [0.1, 0.8, 0.8, 0.1],
         opacity: 0.9,
+        blend: Some("add".into()),
         style: BTreeMap::from([("font".into(), "Inter".into())]),
+        ..Default::default()
     });
 
     project.sequences[0].world = Some(w);
@@ -1089,14 +1115,33 @@ fn unified_layer_p_and_layer_e_output_graph_round_trip() {
     assert!(text.contains("visual_mesh stage"));
     assert!(text.contains("light sun kind=directional"));
     assert!(text.contains("media_source screen0 kind=video_screen"));
+    assert!(text.contains("media_source score_bed kind=audio_bed"));
     assert!(text.contains("interp=bezier"));
     assert!(text.contains("interp=minimum_jerk"));
     assert!(text.contains("  output\n"));
     assert!(text.contains("cut cut0 observer=cam0"));
-    assert!(text.contains("optical_op lut0 kind=lut_3d"));
-    assert!(text.contains("audio_op norm0 kind=lufs_norm enabled=false"));
+    assert!(text.contains("layer=1"));
+    assert!(text.contains("audio_observer=mic0"));
+    assert!(text.contains("optical_op lut0 kind=lut"));
+    assert!(text.contains("audio_op dsp0 kind=audio.kernel"));
     assert!(text.contains("overlay ov0 kind=title"));
+    assert!(text.contains("stage=pre_grade"));
     let parsed = read(&text);
     assert_eq!(parsed, project);
     assert_eq!(printed(&parsed), text);
+
+    // Granular Op::Output script commands round-trip cleanly.
+    let applied = gauge_lang::apply_script(
+        &project,
+        Catalog::builtin(),
+        "output toggle audio_op dsp0 enabled=true\noutput remove overlay ov0\n",
+    )
+    .expect("output script applies");
+    let out = applied.project.sequences[0]
+        .world
+        .as_ref()
+        .and_then(|world| world.output.as_deref())
+        .unwrap();
+    assert!(out.audio_ops[0].enabled);
+    assert!(out.overlays.is_empty());
 }

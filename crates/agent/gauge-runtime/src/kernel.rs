@@ -4,6 +4,8 @@
 //! as an edit script or as typed operations from the editor, and is
 //! journaled as the script of the operations it ran.
 
+mod output;
+
 use crate::{
     EditOp, EditParam, EditWarp, ErrorCode, GeneratorSpec, MaskOutline, RateSpec, RuntimeError,
     SpeedKeySpec, TrimSide,
@@ -1351,6 +1353,13 @@ fn lower(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Vec<Op>, R
         EditOp::RemoveSequence { sequence } => Op::RemoveSequence {
             sequence: edit_id(sequence)?,
         },
+        EditOp::OutputCutSet { .. }
+        | EditOp::OutputCutRemove { .. }
+        | EditOp::OutputOpSet { .. }
+        | EditOp::OutputOpToggle { .. }
+        | EditOp::OutputOpRemove { .. }
+        | EditOp::OutputOverlaySet { .. }
+        | EditOp::OutputOverlayRemove { .. } => output::lower_output_edit(project, op)?,
     }])
 }
 

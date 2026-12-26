@@ -74,10 +74,11 @@ impl std::fmt::Debug for Program {
     }
 }
 
-/// A sequence's sound: its heard tracks.
+/// A sequence's sound: its heard tracks plus Layer-E `OutputGraph::audio_ops` master chain.
 #[derive(Debug)]
 pub(crate) struct SeqPlan {
     pub tracks: Vec<TrackPlan>,
+    pub master_effects: Vec<EffectPlan>,
     pub duration: Time,
 }
 
@@ -136,7 +137,7 @@ pub(crate) enum SourcePlan {
     WorldPcm(Arc<Vec<f32>>),
 }
 
-/// A clip as it is heard.
+/// A clip or Layer-P media source as it is heard.
 #[derive(Clone, Debug)]
 pub(crate) struct VoicePlan {
     /// Samples of its sequence it is heard over, `[lo, hi)`.
@@ -150,6 +151,8 @@ pub(crate) struct VoicePlan {
     pub source: SourcePlan,
     pub gain: Param,
     pub pan: Param,
+    /// Optional Layer-P 4D BVH spatial acoustic transfer (`AcousticTransducer -> AcousticMic`).
+    pub spatial: Option<crate::spatial::SpatialTransducerPlan>,
     pub effects: Vec<EffectPlan>,
     pub fade_in: Option<Fade>,
     pub fade_out: Option<Fade>,
@@ -444,6 +447,7 @@ impl Program {
         Some(Self {
             sequence: Arc::new(SeqPlan {
                 tracks: vec![plan.clone()],
+                master_effects: Vec::new(),
                 duration: self.sequence.duration,
             }),
             held: self.held.clone(),
@@ -515,6 +519,7 @@ impl Program {
                 .collect();
             Arc::new(SeqPlan {
                 tracks,
+                master_effects: plan.master_effects.clone(),
                 duration: plan.duration,
             })
         }
@@ -707,13 +712,7 @@ impl<'a> Planner<'a> {
             voices.sort_by_key(|voice| voice.lo);
             let mut track_effects = Vec::new();
             for effect in track.effects.iter().filter(|effect| effect.enabled) {
-                match EffectPlan::lower_with_acoustic(
-                    self.catalog,
-                    effect,
-                    Some(&self.base_dir),
-                    sequence.id.as_str(),
-                    self.acoustic_provider.clone(),
-                ) {
+                match EffectPlan::lower(self.catalog, effect, Some(&self.base_dir)) {
                     Some(plan) => track_effects.push(plan),
                     None => {
                         let what = format!("effect `{}` on sound", effect.fx);
@@ -739,6 +738,116 @@ impl<'a> Planner<'a> {
                 (secs * (gauge_model::time::FLICKS_PER_SECOND as f64)).round() as i64,
             );
         }
+        let mut master_effects = Vec::new();
+        if angle.is_none()
+            && let Some(world) = &sequence.world
+        {
+            // 1. Layer-E OutputGraph master audio finishing ops (all 10 audio.* ops with PDC).
+            if let Some(output) = world.output.as_deref() {
+                for op in output.audio_ops.iter().filter(|op| op.enabled) {
+                    if let Some(fx) = op.to_audio_effect() {
+                        match EffectPlan::lower(self.catalog, &fx, Some(&self.base_dir)) {
+                            Some(plan) => master_effects.push(plan),
+                            None => {
+                                let what = format!("output audio_op `{}` ({})", op.id, op.kind);
+                                self.leave::<()>(unsupported(&sequence.id, what), false)?;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Layer-P MediaSourceDecl (`AcousticTransducer` via 4D BVH + `AudioBed` stereo).
+            if let Some(phys) = world.physics.as_deref() {
+                let listener_pose = phys
+                    .sensors
+                    .iter()
+                    .find(|s| s.kind == gauge_model::world::SensorKind::AcousticMic)
+                    .or_else(|| {
+                        phys.sensors
+                            .iter()
+                            .find(|s| s.kind == gauge_model::world::SensorKind::Camera)
+                    })
+                    .map_or(
+                        gauge_geom::lie::Se3::from_translation([0.0, 1.5, 2.0]),
+                        |s| {
+                            gauge_geom::lie::Se3::new(
+                                gauge_geom::lie::Quat::new(
+                                    s.pose.rot.w,
+                                    s.pose.rot.x,
+                                    s.pose.rot.y,
+                                    s.pose.rot.z,
+                                ),
+                                s.pose.trans,
+                            )
+                        },
+                    );
+                let mut media_voices = Vec::new();
+                for ms in phys.media_sources.iter().filter(|m| m.enabled) {
+                    let is_spatial = match ms.kind {
+                        gauge_model::world::MediaSourceKind::AcousticTransducer => true,
+                        gauge_model::world::MediaSourceKind::AudioBed => false,
+                        gauge_model::world::MediaSourceKind::VideoScreen
+                        | gauge_model::world::MediaSourceKind::BackdropPlate => continue,
+                    };
+                    if ms.media_path.trim().is_empty() {
+                        continue;
+                    }
+                    let start_t = Time::from_flicks(ms.start_flicks.max(0));
+                    let source_in = Time::from_flicks(ms.source_in_flicks.max(0));
+                    let dur_t = ms
+                        .duration_flicks
+                        .map(Time::from_flicks)
+                        .unwrap_or_else(|| (duration - start_t).max(Time::ZERO));
+                    let lo = sample_of(start_t);
+                    let hi = sample_of(start_t + dur_t);
+                    if hi <= lo {
+                        continue;
+                    }
+                    let rate_num =
+                        (ms.rate_scale.abs().clamp(0.0625, 16.0) * 10_000.0).round() as i32;
+                    let speed = Speed::Constant(
+                        gauge_model::Ratio::new(rate_num.max(1), 10_000)
+                            .unwrap_or(gauge_model::Ratio::ONE),
+                    );
+                    let map = TimeMap::new(start_t, dur_t, source_in, &speed).into_owned();
+                    let spatial = is_spatial.then(|| crate::spatial::SpatialTransducerPlan {
+                        sequence_id: sequence.id.as_str().to_owned(),
+                        emitter_id: ms.id.clone(),
+                        emitter_pos: ms.pose.trans,
+                        listener_pose,
+                        provider: self.acoustic_provider.clone(),
+                    });
+                    media_voices.push(VoicePlan {
+                        lo,
+                        hi,
+                        from: start_t,
+                        start: start_t,
+                        map,
+                        source: SourcePlan::Media(ms.media_path.clone()),
+                        gain: Param::Static(Value::Number(ms.gain_db)),
+                        pan: Param::Static(Value::Number(0.0)),
+                        spatial,
+                        effects: Vec::new(),
+                        fade_in: None,
+                        fade_out: None,
+                    });
+                }
+                if !media_voices.is_empty()
+                    && let Ok(media_track_id) = Id::new("__world_media_audio")
+                {
+                    media_voices.sort_by_key(|v| v.lo);
+                    tracks.push(TrackPlan {
+                        id: media_track_id,
+                        gain: Param::Static(Value::Number(0.0)),
+                        pan: Param::Static(Value::Number(0.0)),
+                        effects: Vec::new(),
+                        voices: media_voices,
+                    });
+                }
+            }
+        }
+        // 3. Unified Layer-P WorldAudioProvider PCM (sliced/retimed through OutputGraph::cuts when present).
         if angle.is_none()
             && duration > Time::ZERO
             && let Some(provider) = self.world_audio
@@ -746,17 +855,18 @@ impl<'a> Planner<'a> {
             && pcm.len() >= crate::CHANNELS
         {
             let frames = (pcm.len() / crate::CHANNELS) as i64;
-            let hi = sample_of(duration).max(1).min(frames);
-            if hi > 0
-                && let Ok(world_track_id) = Id::new("__world_physics_audio")
-            {
-                let voice_dur = crate::time_of(hi);
-                tracks.push(TrackPlan {
-                    id: world_track_id,
-                    gain: Param::Static(Value::Number(0.0)),
-                    pan: Param::Static(Value::Number(0.0)),
-                    effects: Vec::new(),
-                    voices: vec![VoicePlan {
+            let cuts = sequence
+                .world
+                .as_ref()
+                .and_then(|w| w.output.as_deref())
+                .map(|o| o.cuts.as_slice())
+                .unwrap_or(&[]);
+            let mut voices = Vec::new();
+            if cuts.is_empty() {
+                let hi = sample_of(duration).max(1).min(frames);
+                if hi > 0 {
+                    let voice_dur = crate::time_of(hi);
+                    voices.push(VoicePlan {
                         lo: 0,
                         hi,
                         from: Time::ZERO,
@@ -766,14 +876,97 @@ impl<'a> Planner<'a> {
                         source: SourcePlan::WorldPcm(pcm),
                         gain: Param::Static(Value::Number(0.0)),
                         pan: Param::Static(Value::Number(0.0)),
+                        spatial: None,
                         effects: Vec::new(),
                         fade_in: None,
                         fade_out: None,
-                    }],
+                    });
+                }
+            } else {
+                let mut primary: Vec<&gauge_model::ObserverCut> =
+                    cuts.iter().filter(|c| c.layer == 0).collect();
+                if primary.is_empty() {
+                    primary = cuts.iter().collect();
+                }
+                primary.sort_by_key(|c| c.out_start_flicks);
+                for cut in primary {
+                    let start_f = cut
+                        .out_start_flicks
+                        .saturating_add(cut.audio_offset_flicks)
+                        .max(0);
+                    let start_t = Time::from_flicks(start_f);
+                    let dur_t = Time::from_flicks(cut.duration_flicks.max(0));
+                    let lo = sample_of(start_t);
+                    let hi = sample_of(start_t + dur_t);
+                    if hi <= lo {
+                        continue;
+                    }
+                    let world_in = Time::from_flicks(cut.world_start_flicks.max(0));
+                    let rate = if cut.time_scale.is_finite() && cut.time_scale.abs() > 1e-4 {
+                        cut.time_scale.abs().clamp(0.0625, 16.0)
+                    } else {
+                        1.0
+                    };
+                    let rate_num = (rate * 10_000.0).round() as i32;
+                    let speed = Speed::Constant(
+                        gauge_model::Ratio::new(rate_num.max(1), 10_000)
+                            .unwrap_or(gauge_model::Ratio::ONE),
+                    );
+                    let mut cut_effects = Vec::new();
+                    for op in cut.audio_ops.iter().filter(|op| op.enabled) {
+                        if let Some(fx) = op.to_audio_effect()
+                            && let Some(ep) =
+                                EffectPlan::lower(self.catalog, &fx, Some(&self.base_dir))
+                        {
+                            cut_effects.push(ep);
+                        }
+                    }
+                    let fade_in = if cut.transition_flicks > 0
+                        && (cut.audio_crossfade.is_some() || cut.transition.is_some())
+                    {
+                        let half = sample_of(Time::from_flicks(cut.transition_flicks));
+                        Some(Fade {
+                            start: lo,
+                            end: (lo + half).min(hi),
+                            equal_power: cut.audio_crossfade.as_deref() != Some("linear"),
+                        })
+                    } else {
+                        None
+                    };
+                    voices.push(VoicePlan {
+                        lo,
+                        hi,
+                        from: start_t,
+                        start: start_t,
+                        map: TimeMap::new(start_t, dur_t, world_in, &speed).into_owned(),
+                        source: SourcePlan::WorldPcm(pcm.clone()),
+                        gain: Param::Static(Value::Number(0.0)),
+                        pan: Param::Static(Value::Number(0.0)),
+                        spatial: None,
+                        effects: cut_effects,
+                        fade_in,
+                        fade_out: None,
+                    });
+                }
+            }
+            if !voices.is_empty()
+                && let Ok(world_track_id) = Id::new("__world_physics_audio")
+            {
+                voices.sort_by_key(|v| v.lo);
+                tracks.push(TrackPlan {
+                    id: world_track_id,
+                    gain: Param::Static(Value::Number(0.0)),
+                    pan: Param::Static(Value::Number(0.0)),
+                    effects: Vec::new(),
+                    voices,
                 });
             }
         }
-        let plan = SeqPlan { tracks, duration };
+        let plan = SeqPlan {
+            tracks,
+            master_effects,
+            duration,
+        };
         Ok((Arc::new(plan), depth))
     }
 
@@ -1030,13 +1223,7 @@ impl<'a> Planner<'a> {
         };
         let mut effects = Vec::new();
         for effect in clip.effects.iter().filter(|effect| effect.enabled) {
-            match EffectPlan::lower_with_acoustic(
-                self.catalog,
-                effect,
-                Some(&self.base_dir),
-                sequence.id.as_str(),
-                self.acoustic_provider.clone(),
-            ) {
+            match EffectPlan::lower(self.catalog, effect, Some(&self.base_dir)) {
                 Some(plan) => effects.push(plan),
                 None => {
                     let what = format!("effect `{}` on sound", effect.fx);
@@ -1060,6 +1247,7 @@ impl<'a> Planner<'a> {
             source,
             gain: self.prop(&clip.props, "gain"),
             pan: self.prop(&clip.props, "pan"),
+            spatial: None,
             effects,
             fade_in: fade(item.fade_in),
             fade_out: fade(item.fade_out),

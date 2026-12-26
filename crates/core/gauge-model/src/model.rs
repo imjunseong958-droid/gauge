@@ -254,14 +254,22 @@ impl Sequence {
         sequence
     }
 
-    /// The end of the last clip on any track.
+    /// Total sequence duration: the maximum of track clips, Layer-E [`OutputGraph`] cuts/overlays,
+    /// and declared [`World::seconds`].
     pub fn duration(&self) -> Time {
-        self.tracks
+        let track_end = self
+            .tracks
             .iter()
             .filter_map(|track| track.clips.last())
             .map(Clip::end)
             .max()
-            .unwrap_or(Time::ZERO)
+            .unwrap_or(Time::ZERO);
+        let world_end = self
+            .world
+            .as_ref()
+            .map(|w| Time::from_flicks(w.duration_flicks()))
+            .unwrap_or(Time::ZERO);
+        track_end.max(world_end)
     }
 
     pub fn track(&self, id: &str) -> Option<&Track> {
@@ -1305,15 +1313,14 @@ impl Project {
         for effect in clip_effects {
             resolve_fx(effect);
         }
+        let mut resolve_world = |path: &mut String| {
+            if !path.is_empty() && Path::new(path.as_str()).is_relative() {
+                *path = directory.join(path.as_str()).to_string_lossy().into_owned();
+            }
+        };
         for sequence in &mut self.sequences {
             if let Some(world) = &mut sequence.world {
-                for light in &mut world.auto_lights {
-                    if let Some(said) = &mut light.said
-                        && let Some(image) = &mut said.image
-                    {
-                        resolve(image);
-                    }
-                }
+                world.resolve_paths(&mut resolve_world);
             }
             for track in &mut sequence.tracks {
                 for effect in &mut track.effects {

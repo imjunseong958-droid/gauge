@@ -405,28 +405,138 @@ impl Body {
     }
 }
 
+fn print_output_op_fields(out: &mut String, op: &OutputKernelOp) {
+    let _ = write!(out, "{} kind={}", name(&op.id), name(&op.kind));
+    if let Some(sub) = &op.op {
+        let _ = write!(out, " op={}", name(sub));
+    }
+    if let Some(code) = &op.code {
+        let _ = write!(out, " code={}", quote(code));
+    }
+    if let Some(aux) = &op.aux {
+        let _ = write!(out, " aux={}", name(aux));
+    }
+    if let Some(asset) = &op.asset_path {
+        let _ = write!(out, " asset={}", quote(asset));
+    }
+    if let Some(start) = op.start_flicks {
+        let _ = write!(out, " start={start}");
+    }
+    if let Some(dur) = op.duration_flicks {
+        let _ = write!(out, " dur={dur}");
+    }
+    if let Some(blend) = &op.blend {
+        let _ = write!(out, " blend={}", name(blend));
+    }
+    if (op.opacity - 1.0).abs() > 0.0 {
+        let _ = write!(out, " opacity={}", number(op.opacity));
+    }
+    if (op.mix - 1.0).abs() > 0.0 {
+        let _ = write!(out, " mix={}", number(op.mix));
+    }
+    if !op.enabled {
+        let _ = write!(out, " enabled=false");
+    }
+    if !op.params.is_empty() {
+        let pj = serde_json::to_string(&op.params).unwrap_or_else(|_| "{}".to_owned());
+        let _ = write!(out, " params={}", quote(&pj));
+    }
+}
+
+fn print_cut_fields(out: &mut String, c: &ObserverCut) {
+    let _ = write!(
+        out,
+        "{} observer={} out={} dur={} world={}",
+        name(&c.id),
+        name(&c.observer_id),
+        c.out_start_flicks,
+        c.duration_flicks,
+        c.world_start_flicks
+    );
+    if c.layer != 0 {
+        let _ = write!(out, " layer={}", c.layer);
+    }
+    if (c.time_scale - 1.0).abs() > 0.0 {
+        let _ = write!(out, " scale={}", number(c.time_scale));
+    }
+    if let Some(aobs) = &c.audio_observer_id {
+        let _ = write!(out, " audio_observer={}", name(aobs));
+    }
+    if c.audio_offset_flicks != 0 {
+        let _ = write!(out, " audio_offset={}", c.audio_offset_flicks);
+    }
+    if let Some(tr) = &c.transition {
+        let _ = write!(out, " transition={}", name(tr));
+    }
+    if c.transition_flicks != 0 {
+        let _ = write!(out, " trans_dur={}", c.transition_flicks);
+    }
+    if let Some(code) = &c.transition_code {
+        let _ = write!(out, " trans_code={}", quote(code));
+    }
+    if let Some(aux) = &c.transition_aux {
+        let _ = write!(out, " trans_aux={}", name(aux));
+    }
+    if c.transition_align != gauge_model::Align::Center {
+        let _ = write!(out, " trans_align={}", c.transition_align.name());
+    }
+    if let Some(cf) = &c.audio_crossfade {
+        let _ = write!(out, " audio_crossfade={}", name(cf));
+    }
+    if c.rect_norm != [0.0, 0.0, 1.0, 1.0] {
+        let _ = write!(out, " rect={}", numbers(&c.rect_norm));
+    }
+    if let Some(blend) = &c.blend {
+        let _ = write!(out, " blend={}", name(blend));
+    }
+    if (c.opacity - 1.0).abs() > 0.0 {
+        let _ = write!(out, " opacity={}", number(c.opacity));
+    }
+}
+
+fn print_overlay_fields(out: &mut String, ov: &OutputOverlay) {
+    let _ = write!(
+        out,
+        "{} kind={} start={} dur={} rect={}",
+        name(&ov.id),
+        ov.kind.id(),
+        ov.start_flicks,
+        ov.duration_flicks,
+        numbers(&ov.rect_norm)
+    );
+    if ov.stage != gauge_model::OverlayStage::PostGrade {
+        let _ = write!(out, " stage={}", ov.stage.id());
+    }
+    if ov.z_order != 0 {
+        let _ = write!(out, " z={}", ov.z_order);
+    }
+    if (ov.opacity - 1.0).abs() > 0.0 {
+        let _ = write!(out, " opacity={}", number(ov.opacity));
+    }
+    if let Some(blend) = &ov.blend {
+        let _ = write!(out, " blend={}", name(blend));
+    }
+    if !ov.enabled {
+        let _ = write!(out, " enabled=false");
+    }
+    if let Some(text) = &ov.text {
+        let _ = write!(out, " text={}", quote(text));
+    }
+    if let Some(asset) = &ov.asset_path {
+        let _ = write!(out, " asset={}", quote(asset));
+    }
+    if !ov.style.is_empty() {
+        let sj = serde_json::to_string(&ov.style).unwrap_or_else(|_| "{}".to_owned());
+        let _ = write!(out, " style={}", quote(&sj));
+    }
+}
+
 fn print_output(out: &mut String, output: &OutputGraph, depth: usize) {
     let (p1, p2) = ("  ".repeat(depth), "  ".repeat(depth + 1));
     let _ = writeln!(out, "{p1}output");
     for c in &output.cuts {
-        let _ = write!(
-            out,
-            "{p2}cut {} observer={} out={} dur={} world={}",
-            name(&c.id),
-            name(&c.observer_id),
-            c.out_start_flicks,
-            c.duration_flicks,
-            c.world_start_flicks
-        );
-        if (c.time_scale - 1.0).abs() > 0.0 {
-            let _ = write!(out, " scale={}", number(c.time_scale));
-        }
-        if let Some(tr) = &c.transition {
-            let _ = write!(out, " transition={}", name(tr));
-        }
-        if c.transition_flicks != 0 {
-            let _ = write!(out, " trans_dur={}", c.transition_flicks);
-        }
+        let _ = write!(out, "{p2}cut ");
+        print_cut_fields(out, c);
         out.push('\n');
     }
     for (kw, ops) in [
@@ -434,138 +544,299 @@ fn print_output(out: &mut String, output: &OutputGraph, depth: usize) {
         ("audio_op", &output.audio_ops),
     ] {
         for op in ops {
-            let _ = write!(out, "{p2}{kw} {} kind={}", name(&op.id), name(&op.kind));
-            if let Some(asset) = &op.asset_path {
-                let _ = write!(out, " asset={}", quote(asset));
-            }
-            if !op.enabled {
-                let _ = write!(out, " enabled=false");
-            }
-            if !op.params.is_empty() {
-                let pj = serde_json::to_string(&op.params).unwrap_or_else(|_| "{}".to_owned());
-                let _ = write!(out, " params={}", quote(&pj));
-            }
+            let _ = write!(out, "{p2}{kw} ");
+            print_output_op_fields(out, op);
             out.push('\n');
         }
     }
     for ov in &output.overlays {
-        let _ = write!(
-            out,
-            "{p2}overlay {} kind={} start={} dur={} rect={}",
-            name(&ov.id),
-            ov.kind.id(),
-            ov.start_flicks,
-            ov.duration_flicks,
-            numbers(&ov.rect_norm)
-        );
-        if (ov.opacity - 1.0).abs() > 0.0 {
-            let _ = write!(out, " opacity={}", number(ov.opacity));
-        }
-        if let Some(text) = &ov.text {
-            let _ = write!(out, " text={}", quote(text));
-        }
-        if let Some(asset) = &ov.asset_path {
-            let _ = write!(out, " asset={}", quote(asset));
-        }
-        if !ov.style.is_empty() {
-            let sj = serde_json::to_string(&ov.style).unwrap_or_else(|_| "{}".to_owned());
-            let _ = write!(out, " style={}", quote(&sj));
-        }
+        let _ = write!(out, "{p2}overlay ");
+        print_overlay_fields(out, ov);
         out.push('\n');
+    }
+    for a in &output.annotations {
+        physics::print_annotation(out, a, &p2);
     }
 }
 
-fn read_output_entry(output: &mut OutputGraph, word: &str, mut f: Fields<'_>) -> Step {
+/// Script command line for a granular [`gauge_model::OutputEdit`].
+pub(crate) fn print_output_command(edit: &gauge_model::OutputEdit) -> String {
+    use gauge_model::OutputEdit as E;
+    let mut out = String::from("output ");
+    match edit {
+        E::UpsertCut(c) => {
+            out.push_str("cut ");
+            print_cut_fields(&mut out, c);
+        }
+        E::RemoveCut { id } => {
+            let _ = write!(out, "remove cut {}", name(id));
+        }
+        E::UpsertOpticalOp(op) => {
+            out.push_str("optical_op ");
+            print_output_op_fields(&mut out, op);
+        }
+        E::RemoveOpticalOp { id } => {
+            let _ = write!(out, "remove optical_op {}", name(id));
+        }
+        E::SetOpticalOpEnabled { id, enabled } => {
+            let _ = write!(out, "toggle optical_op {} enabled={enabled}", name(id));
+        }
+        E::UpsertAudioOp(op) => {
+            out.push_str("audio_op ");
+            print_output_op_fields(&mut out, op);
+        }
+        E::RemoveAudioOp { id } => {
+            let _ = write!(out, "remove audio_op {}", name(id));
+        }
+        E::SetAudioOpEnabled { id, enabled } => {
+            let _ = write!(out, "toggle audio_op {} enabled={enabled}", name(id));
+        }
+        E::UpsertOverlay(ov) => {
+            out.push_str("overlay ");
+            print_overlay_fields(&mut out, ov);
+        }
+        E::RemoveOverlay { id } => {
+            let _ = write!(out, "remove overlay {}", name(id));
+        }
+    }
+    out
+}
+
+/// Parse an `output <cut|optical_op|audio_op|overlay|remove|toggle> ...` script line into an [`gauge_model::OutputEdit`].
+pub(crate) fn read_output_command(mut f: Fields<'_>) -> Step<gauge_model::OutputEdit> {
+    use gauge_model::OutputEdit as E;
     let line = f.line();
-    let id = f.word(1, "an output entry id")?.to_owned();
+    let sub = f.word(1, "output subcommand")?;
+    match sub {
+        "cut" => {
+            let id = f.word(2, "a cut id")?.to_owned();
+            Ok(E::UpsertCut(read_cut_fields(id, f, 3)?))
+        }
+        "optical_op" => {
+            let id = f.word(2, "an optical_op id")?.to_owned();
+            Ok(E::UpsertOpticalOp(read_output_op_fields(
+                id,
+                "optical_op",
+                f,
+                3,
+            )?))
+        }
+        "audio_op" => {
+            let id = f.word(2, "an audio_op id")?.to_owned();
+            Ok(E::UpsertAudioOp(read_output_op_fields(
+                id, "audio_op", f, 3,
+            )?))
+        }
+        "overlay" => {
+            let id = f.word(2, "an overlay id")?.to_owned();
+            Ok(E::UpsertOverlay(read_overlay_fields(id, f, 3)?))
+        }
+        "remove" => {
+            let kind = f.word(2, "cut, optical_op, audio_op, or overlay")?;
+            let id = f.word(3, "an output entry id")?.to_owned();
+            f.finish(4)?;
+            match kind {
+                "cut" => Ok(E::RemoveCut { id }),
+                "optical_op" => Ok(E::RemoveOpticalOp { id }),
+                "audio_op" => Ok(E::RemoveAudioOp { id }),
+                "overlay" => Ok(E::RemoveOverlay { id }),
+                other => Err(line.error(1, format!("cannot remove output entry `{other}`"))),
+            }
+        }
+        "toggle" => {
+            let kind = f.word(2, "optical_op or audio_op")?;
+            let id = f.word(3, "an op id")?.to_owned();
+            let enabled = f.take_text("enabled")?.is_none_or(|s| s != "false");
+            f.finish(4)?;
+            match kind {
+                "optical_op" => Ok(E::SetOpticalOpEnabled { id, enabled }),
+                "audio_op" => Ok(E::SetAudioOpEnabled { id, enabled }),
+                other => Err(line.error(1, format!("cannot toggle output entry `{other}`"))),
+            }
+        }
+        other => Err(line.error(1, format!("unknown output command `{other}`"))),
+    }
+}
+
+fn read_cut_fields(id: String, mut f: Fields<'_>, finish_at: usize) -> Step<ObserverCut> {
+    let line = f.line();
     let parse_i64 = |text: &str| {
         text.parse::<i64>()
             .map_err(|_| format!("`{text}` is not an integer"))
     };
+    let parse_i32 = |text: &str| {
+        text.parse::<i32>()
+            .map_err(|_| format!("`{text}` is not an integer"))
+    };
+    let observer_id = f
+        .take_text("observer")?
+        .ok_or_else(|| line.error(1, "cut requires `observer=`"))?
+        .to_owned();
+    let layer = f.take_with("layer", parse_i32)?.unwrap_or(0);
+    let out_start_flicks = f.take_with("out", parse_i64)?.unwrap_or(0);
+    let duration_flicks = f
+        .take_with("dur", parse_i64)?
+        .ok_or_else(|| line.error(1, "cut requires `dur=`"))?;
+    let world_start_flicks = f.take_with("world", parse_i64)?.unwrap_or(0);
+    let time_scale = f.take_with("scale", read_number)?.unwrap_or(1.0);
+    let audio_observer_id = f.take_text("audio_observer")?.map(str::to_owned);
+    let audio_offset_flicks = f.take_with("audio_offset", parse_i64)?.unwrap_or(0);
+    let transition = f.take_text("transition")?.map(str::to_owned);
+    let transition_flicks = f.take_with("trans_dur", parse_i64)?.unwrap_or(0);
+    let transition_code = f.take_text("trans_code")?.map(str::to_owned);
+    let transition_aux = f.take_text("trans_aux")?.map(str::to_owned);
+    let transition_align = match f.take_text("trans_align")? {
+        Some(s) => gauge_model::Align::parse(s)
+            .ok_or_else(|| line.error(1, format!("unknown trans_align `{s}`")))?,
+        None => gauge_model::Align::Center,
+    };
+    let audio_crossfade = f.take_text("audio_crossfade")?.map(str::to_owned);
+    let rect_norm = f
+        .take_with("rect", places::<4>)?
+        .unwrap_or([0.0, 0.0, 1.0, 1.0]);
+    let blend = f.take_text("blend")?.map(str::to_owned);
+    let opacity = f.take_with("opacity", read_number)?.unwrap_or(1.0);
+    f.finish(finish_at)?;
+    Ok(ObserverCut {
+        id,
+        observer_id,
+        layer,
+        out_start_flicks,
+        duration_flicks,
+        world_start_flicks,
+        time_scale,
+        audio_observer_id,
+        audio_offset_flicks,
+        transition,
+        transition_flicks,
+        transition_code,
+        transition_aux,
+        transition_align,
+        audio_crossfade,
+        rect_norm,
+        blend,
+        opacity,
+        ..Default::default()
+    })
+}
+
+fn read_output_op_fields(
+    id: String,
+    word: &str,
+    mut f: Fields<'_>,
+    finish_at: usize,
+) -> Step<OutputKernelOp> {
+    let line = f.line();
+    let parse_i64 = |text: &str| {
+        text.parse::<i64>()
+            .map_err(|_| format!("`{text}` is not an integer"))
+    };
+    let kind = f
+        .take_text("kind")?
+        .ok_or_else(|| line.error(1, format!("{word} requires `kind=`")))?
+        .to_owned();
+    let op = f.take_text("op")?.map(str::to_owned);
+    let code = f.take_text("code")?.map(str::to_owned);
+    let aux = f.take_text("aux")?.map(str::to_owned);
+    let asset_path = f.take_text("asset")?.map(str::to_owned);
+    let start_flicks = f.take_with("start", parse_i64)?;
+    let duration_flicks = f.take_with("dur", parse_i64)?;
+    let blend = f.take_text("blend")?.map(str::to_owned);
+    let opacity = f.take_with("opacity", read_number)?.unwrap_or(1.0);
+    let mix = f.take_with("mix", read_number)?.unwrap_or(1.0);
+    let enabled = f.take_text("enabled")?.is_none_or(|s| s != "false");
+    let params: BTreeMap<String, f64> = match f.take_text("params")? {
+        Some(raw) => serde_json::from_str(raw)
+            .map_err(|e| line.error(1, format!("invalid output params JSON: {e}")))?,
+        None => BTreeMap::new(),
+    };
+    f.finish(finish_at)?;
+    Ok(OutputKernelOp {
+        id,
+        kind,
+        op,
+        code,
+        params,
+        aux,
+        asset_path,
+        start_flicks,
+        duration_flicks,
+        blend,
+        opacity,
+        mix,
+        enabled,
+        ..Default::default()
+    })
+}
+
+fn read_overlay_fields(id: String, mut f: Fields<'_>, finish_at: usize) -> Step<OutputOverlay> {
+    let line = f.line();
+    let parse_i64 = |text: &str| {
+        text.parse::<i64>()
+            .map_err(|_| format!("`{text}` is not an integer"))
+    };
+    let parse_i32 = |text: &str| {
+        text.parse::<i32>()
+            .map_err(|_| format!("`{text}` is not an integer"))
+    };
+    let ks = f.take_text("kind")?.unwrap_or("title");
+    let kind = OverlayKind::from_id(ks)
+        .ok_or_else(|| line.error(1, format!("unknown overlay kind `{ks}`")))?;
+    let stage = match f.take_text("stage")? {
+        Some(s) => gauge_model::OverlayStage::from_id(s)
+            .ok_or_else(|| line.error(1, format!("unknown overlay stage `{s}`")))?,
+        None => gauge_model::OverlayStage::PostGrade,
+    };
+    let z_order = f.take_with("z", parse_i32)?.unwrap_or(0);
+    let start_flicks = f.take_with("start", parse_i64)?.unwrap_or(0);
+    let duration_flicks = f
+        .take_with("dur", parse_i64)?
+        .ok_or_else(|| line.error(1, "overlay requires `dur=`"))?;
+    let rect_norm = f
+        .take_with("rect", places::<4>)?
+        .unwrap_or([0.0, 0.0, 1.0, 1.0]);
+    let opacity = f.take_with("opacity", read_number)?.unwrap_or(1.0);
+    let blend = f.take_text("blend")?.map(str::to_owned);
+    let enabled = f.take_text("enabled")?.is_none_or(|s| s != "false");
+    let text = f.take_text("text")?.map(str::to_owned);
+    let asset_path = f.take_text("asset")?.map(str::to_owned);
+    let style: BTreeMap<String, String> = match f.take_text("style")? {
+        Some(raw) => serde_json::from_str(raw)
+            .map_err(|e| line.error(1, format!("invalid overlay style JSON: {e}")))?,
+        None => BTreeMap::new(),
+    };
+    f.finish(finish_at)?;
+    Ok(OutputOverlay {
+        id,
+        kind,
+        stage,
+        z_order,
+        start_flicks,
+        duration_flicks,
+        text,
+        asset_path,
+        rect_norm,
+        opacity,
+        blend,
+        style,
+        enabled,
+        ..Default::default()
+    })
+}
+
+fn read_output_entry(output: &mut OutputGraph, word: &str, f: Fields<'_>) -> Step {
+    let line = f.line();
+    let id = f.word(1, "an output entry id")?.to_owned();
     match word {
-        "cut" => {
-            let observer_id = f
-                .take_text("observer")?
-                .ok_or_else(|| line.error(1, "cut requires `observer=`"))?
-                .to_owned();
-            let out_start_flicks = f.take_with("out", parse_i64)?.unwrap_or(0);
-            let duration_flicks = f
-                .take_with("dur", parse_i64)?
-                .ok_or_else(|| line.error(1, "cut requires `dur=`"))?;
-            let world_start_flicks = f.take_with("world", parse_i64)?.unwrap_or(0);
-            let time_scale = f.take_with("scale", read_number)?.unwrap_or(1.0);
-            let transition = f.take_text("transition")?.map(str::to_owned);
-            let transition_flicks = f.take_with("trans_dur", parse_i64)?.unwrap_or(0);
-            f.finish(2)?;
-            output.cuts.push(ObserverCut {
-                id,
-                observer_id,
-                out_start_flicks,
-                duration_flicks,
-                world_start_flicks,
-                time_scale,
-                transition,
-                transition_flicks,
-            });
-        }
-        "optical_op" | "audio_op" => {
-            let kind = f
-                .take_text("kind")?
-                .ok_or_else(|| line.error(1, format!("{word} requires `kind=`")))?
-                .to_owned();
-            let asset_path = f.take_text("asset")?.map(str::to_owned);
-            let enabled = f.take_text("enabled")?.is_none_or(|s| s != "false");
-            let params: BTreeMap<String, f64> = match f.take_text("params")? {
-                Some(raw) => serde_json::from_str(raw)
-                    .map_err(|e| line.error(1, format!("invalid output params JSON: {e}")))?,
-                None => BTreeMap::new(),
-            };
-            f.finish(2)?;
-            let op = OutputKernelOp {
-                id,
-                kind,
-                params,
-                asset_path,
-                enabled,
-            };
-            if word == "optical_op" {
-                output.optical_ops.push(op);
-            } else {
-                output.audio_ops.push(op);
-            }
-        }
-        "overlay" => {
-            let ks = f.take_text("kind")?.unwrap_or("title");
-            let kind = OverlayKind::from_id(ks)
-                .ok_or_else(|| line.error(1, format!("unknown overlay kind `{ks}`")))?;
-            let start_flicks = f.take_with("start", parse_i64)?.unwrap_or(0);
-            let duration_flicks = f
-                .take_with("dur", parse_i64)?
-                .ok_or_else(|| line.error(1, "overlay requires `dur=`"))?;
-            let rect_norm = f
-                .take_with("rect", places::<4>)?
-                .unwrap_or([0.0, 0.0, 1.0, 1.0]);
-            let opacity = f.take_with("opacity", read_number)?.unwrap_or(1.0);
-            let text = f.take_text("text")?.map(str::to_owned);
-            let asset_path = f.take_text("asset")?.map(str::to_owned);
-            let style: BTreeMap<String, String> = match f.take_text("style")? {
-                Some(raw) => serde_json::from_str(raw)
-                    .map_err(|e| line.error(1, format!("invalid overlay style JSON: {e}")))?,
-                None => BTreeMap::new(),
-            };
-            f.finish(2)?;
-            output.overlays.push(OutputOverlay {
-                id,
-                kind,
-                start_flicks,
-                duration_flicks,
-                text,
-                asset_path,
-                rect_norm,
-                opacity,
-                style,
-            });
-        }
+        "cut" => output.cuts.push(read_cut_fields(id, f, 2)?),
+        "optical_op" => output
+            .optical_ops
+            .push(read_output_op_fields(id, "optical_op", f, 2)?),
+        "audio_op" => output
+            .audio_ops
+            .push(read_output_op_fields(id, "audio_op", f, 2)?),
+        "overlay" => output.overlays.push(read_overlay_fields(id, f, 2)?),
+        "annotate" => output.annotations.push(physics::read_annotation(id, f, 2)?),
         other => return Err(line.error(1, format!("unknown output entry `{other}`"))),
     }
     Ok(())

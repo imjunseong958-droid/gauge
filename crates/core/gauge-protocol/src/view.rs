@@ -68,12 +68,106 @@ pub struct TimelineView {
     /// The timecode of its first frame, in seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start: Option<f64>,
-    /// Where its last clip ends.
+    /// Where its last clip or world output ends.
     pub duration: f64,
+    /// Optional 4D World + Layer-E OutputGraph summary for the active sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world: Option<ViewWorld>,
     /// Each media's readable name, by id: filled by a reader that names
     /// media for display (the editor), never read from or written to JSON.
     #[serde(skip)]
     pub media_names: HashMap<String, String>,
+}
+
+/// Summary of the active sequence's 4D World and Layer-E OutputGraph.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ViewWorld {
+    pub frame: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<f64>,
+    pub domains: usize,
+    pub sensors: Vec<String>,
+    pub lights: usize,
+    pub media_sources: usize,
+    pub annotations: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<ViewOutputGraph>,
+}
+
+/// Layer-E post-observer view and finishing DAG projected onto the editor.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ViewOutputGraph {
+    pub cuts: Vec<ViewObserverCut>,
+    pub optical_ops: Vec<ViewOutputKernelOp>,
+    pub audio_ops: Vec<ViewOutputKernelOp>,
+    pub overlays: Vec<ViewOutputOverlay>,
+    pub annotations: usize,
+}
+
+/// One Layer-E observer cut in seconds for UI display and inspection.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ViewObserverCut {
+    pub id: String,
+    pub observer_id: String,
+    pub layer: i32,
+    pub out_start: f64,
+    pub duration: f64,
+    pub world_start: f64,
+    pub time_scale: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_observer_id: Option<String>,
+    pub audio_offset: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transition: Option<String>,
+    pub transition_duration: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blend: Option<String>,
+    pub opacity: f64,
+}
+
+/// One Layer-E optical or audio finishing kernel op for UI display and toggling.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ViewOutputKernelOp {
+    pub id: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_path: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, f64>,
+    pub mix: f64,
+    pub opacity: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blend: Option<String>,
+    pub enabled: bool,
+}
+
+/// One Layer-E screen-space overlay in seconds for UI display and inspection.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ViewOutputOverlay {
+    pub id: String,
+    pub kind: String,
+    pub stage: String,
+    pub z_order: i32,
+    pub start: f64,
+    pub duration: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_path: Option<String>,
+    pub rect_norm: [f64; 4],
+    pub opacity: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blend: Option<String>,
+    pub enabled: bool,
 }
 
 impl TimelineView {

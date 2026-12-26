@@ -121,6 +121,26 @@ impl Editor<'_> {
         Ok(())
     }
 
+    pub(super) fn edit_output(
+        &mut self,
+        sequence: &Id,
+        edit: &crate::world::OutputEdit,
+    ) -> Outcome {
+        let s = self.sequence(sequence)?;
+        let world = self.project.sequences[s]
+            .world
+            .get_or_insert_with(World::metric_y_up);
+        world.output_mut().apply_edit(edit);
+        if world
+            .output
+            .as_deref()
+            .is_some_and(crate::OutputGraph::is_empty)
+        {
+            world.output = None;
+        }
+        Ok(())
+    }
+
     pub(super) fn remove_sequence(&mut self, sequence: &Id) -> Outcome {
         let s = self.sequence(sequence)?;
         let nested_in: Vec<String> = self

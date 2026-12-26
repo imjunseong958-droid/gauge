@@ -419,6 +419,105 @@ pub enum EditOp {
     RemoveSequence {
         sequence: String,
     },
+    /// Upsert a Layer-E `ObserverCut` on the active sequence's `World.output` (times in seconds).
+    OutputCutSet {
+        id: String,
+        observer_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<i32>,
+        out_start: f64,
+        duration: f64,
+        #[serde(default)]
+        world_start: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_scale: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_observer_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_offset: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition_duration: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blend: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opacity: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<String>,
+    },
+    OutputCutRemove {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<String>,
+    },
+    /// Upsert a Layer-E optical (`channel="optical"`) or audio (`channel="audio"`) finishing op.
+    OutputOpSet {
+        channel: String,
+        id: String,
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kernel_op: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asset_path: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        params: BTreeMap<String, f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mix: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opacity: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blend: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<String>,
+    },
+    OutputOpToggle {
+        channel: String,
+        id: String,
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<String>,
+    },
+    OutputOpRemove {
+        channel: String,
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<String>,
+    },
+    /// Upsert a Layer-E screen-space overlay on the active sequence's `World.output` (times in seconds).
+    OutputOverlaySet {
+        id: String,
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        z_order: Option<i32>,
+        start: f64,
+        duration: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asset_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rect_norm: Option<[f64; 4]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opacity: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blend: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<String>,
+    },
+    OutputOverlayRemove {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<String>,
+    },
 }
 
 impl EditOp {

@@ -38,6 +38,15 @@ pub(super) struct SequencePlan {
     pub(super) audio_table: Option<Arc<gauge_model::AudioTable>>,
     /// Optional non-monotone observer-to-world time warp applied when sampling physics.
     pub(super) warp: Option<gauge_model::TimeWarp>,
+    /// Thin Layer-E post-observer view and finishing DAG attached to `sequence.world`.
+    pub(super) output: Option<gauge_model::world::OutputGraph>,
+    /// Content digest of Layer-E `World::output` for frame-cache invalidation (strictly
+    /// decoupled from `physics_digest` so editing Layer E never invalidates Layer P).
+    pub(super) output_digest: Option<[u8; 32]>,
+    /// Pre-registered `ClipSource` indices for `OutputOverlay { kind: Graphic | Vector }` assets.
+    pub(super) overlay_pictures: HashMap<String, usize>,
+    /// Pre-resolved procedural generators (`Shape` / `Particles`) for `OutputOverlay` rendering.
+    pub(super) overlay_sources: HashMap<String, &'static dyn PictureSource>,
 }
 
 /// A sound track, for the effects that draw it.

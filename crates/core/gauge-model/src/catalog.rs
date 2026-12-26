@@ -1054,39 +1054,6 @@ fn builtin_catalog() -> Catalog {
         .param(P::number("p7", 0.0).range(-1000.0, 1000.0))
         .param(P::number("mix", 1.0).range(0.0, 1.0).doc("Wet/dry blend.")),
         FxDef::new(
-            "audio.world_mic",
-            FxKind::Effect,
-            Domain::Audio,
-            "4D spatial acoustics (BVH occlusion, Doppler, reverb).",
-        )
-        .category("Audio")
-        .param(
-            P::text("emitter", "")
-                .doc("Optional 3D clip/entity id bound as the acoustic emitter."),
-        )
-        .param(P::number("x", 0.0).range(-10_000.0, 10_000.0).doc("3D emitter X position (m)."))
-        .param(P::number("y", 0.0).range(-10_000.0, 10_000.0).doc("3D emitter Y position (m)."))
-        .param(P::number("z", 0.0).range(-10_000.0, 10_000.0).doc("3D emitter Z position (m)."))
-        .param(P::number("vx", 0.0).range(-1_000.0, 1_000.0).doc("3D emitter X velocity (m/s)."))
-        .param(P::number("vy", 0.0).range(-1_000.0, 1_000.0).doc("3D emitter Y velocity (m/s)."))
-        .param(P::number("vz", 0.0).range(-1_000.0, 1_000.0).doc("3D emitter Z velocity (m/s)."))
-        .param(P::number("listener_x", 0.0).range(-10_000.0, 10_000.0).doc("3D listener X position (m)."))
-        .param(P::number("listener_y", 1.0).range(-10_000.0, 10_000.0).doc("3D listener Y position (m)."))
-        .param(P::number("listener_z", 2.5).range(-10_000.0, 10_000.0).doc("3D listener Z position (m)."))
-        .param(
-            P::number("listener_yaw", 0.0)
-                .range(-180.0, 180.0)
-                .unit("deg")
-                .doc("3D listener yaw rotation (degrees)."),
-        )
-        .param(P::number("directivity", 0.0).range(0.0, 1.0))
-        .param(
-            P::number("bypass", 0.0)
-                .range(0.0, 1.0)
-                .doc("When >= 0.5, enforces exact bit-identical P=I spatial bypass."),
-        )
-        .param(P::number("mix", 1.0).range(0.0, 1.0).doc("Wet/dry blend.")),
-        FxDef::new(
             "audio.foley",
             FxKind::Generator,
             Domain::Audio,

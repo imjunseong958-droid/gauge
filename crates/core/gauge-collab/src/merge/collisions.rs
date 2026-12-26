@@ -143,15 +143,6 @@ impl Renames {
             let params = |params: &mut Params, defs: &[ParamDef]| self.params(params, defs, tracks);
             let rename_effect = |effect: &mut gauge_model::Effect| {
                 self.params(&mut effect.params, params_of(catalog, &effect.fx), tracks);
-                if effect.fx == "audio.world_mic"
-                    && let Some(Param::Static(Value::Text(emitter))) =
-                        effect.params.get_mut("emitter")
-                {
-                    let trimmed = emitter.trim();
-                    if let Some(new) = self.ids.get(trimmed) {
-                        *emitter = new.to_string();
-                    }
-                }
             };
             for marker in &mut sequence.markers {
                 rename(&mut marker.id);

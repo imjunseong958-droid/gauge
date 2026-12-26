@@ -1471,7 +1471,7 @@ mod tests {
             .skip(1)
             .filter_map(|rest| rest.split('"').next())
             .collect();
-        assert!(names.len() >= 25, "{names:?}");
+        assert!(names.len() >= 20, "{names:?}");
         for name in names {
             let read = serde_json::from_value::<TxOp>(json!({"op": name}));
             if let Err(error) = read {

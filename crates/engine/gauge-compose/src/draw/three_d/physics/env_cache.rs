@@ -47,6 +47,16 @@ pub(in crate::draw) struct SimEnvFrameSample {
     pub default_fov_y_deg: f64,
 }
 
+/// Lightweight camera + default directional/ambient lighting snapshot for `scene_at`/`camera_at`.
+#[derive(Clone, Debug)]
+pub(in crate::draw) struct SimEnvCameraLight {
+    pub cam: MetricCam,
+    pub light_dir: [f64; 3],
+    pub light_color: [f32; 3],
+    pub ambient: [f32; 3],
+    pub camera_name: Option<String>,
+}
+
 /// Rendered `SimEnv` pass separated into sky background and depth-bearing foreground layer
 /// (in compositor pixel depth units `d_px = d_m * h / metres_per_frame_height`).
 pub(in crate::draw) struct SimEnvRendered {
@@ -633,6 +643,122 @@ impl SimEnvTimelineCache {
         Some((sample, cam))
     }
 
+    /// Resolve a runtime `SimEnv` `entity_id` to its canonical domain name.
+    #[inline]
+    pub(in crate::draw) fn entity_name_for_id(&self, eid: u32) -> Option<&str> {
+        self.spec.entity_name_for_id(eid)
+    }
+
+    /// Lightweight camera + default lighting snapshot for `scene_at`/`camera_at` without building
+    /// the scene triangle soup.
+    pub(in crate::draw) fn sample_camera_and_lighting(
+        &mut self,
+        world_at: Time,
+        observer_id: &str,
+    ) -> Option<SimEnvCameraLight> {
+        let cam_idx = self.camera_index_for(observer_id);
+        let tick = self.tick_for(world_at);
+        let env = self.env_at_tick(tick)?;
+        let pose = env
+            .resolved_camera_poses()
+            .get(cam_idx)
+            .copied()
+            .unwrap_or(Se3::IDENTITY);
+        let fov_y_deg = env.active_camera_fov(cam_idx);
+        let light_dir = env.active_light_dir();
+        let li = env.active_light_intensity();
+        let lc = env.active_light_color();
+        let light_color = [
+            (lc[0] * li) as f32,
+            (lc[1] * li) as f32,
+            (lc[2] * li) as f32,
+        ];
+        let ambient = [
+            env.spec.ambient[0] as f32,
+            env.spec.ambient[1] as f32,
+            env.spec.ambient[2] as f32,
+        ];
+        let camera_name = env
+            .spec
+            .cameras
+            .get(cam_idx)
+            .map(|c| c.name.clone())
+            .filter(|n| !n.is_empty());
+        Some(SimEnvCameraLight {
+            cam: MetricCam {
+                pose,
+                prev_pose: pose,
+                fov_y_deg,
+            },
+            light_dir,
+            light_color,
+            ambient,
+            camera_name,
+        })
+    }
+
+    /// Sample rigid-body prop twists at `world_at` scaled by `speed_rate`, expressed in `frame`
+    /// (`MetricYUp` SI m/s, or `LegacyFrameHeightsYDown` frame heights/s).
+    pub(in crate::draw) fn sample_prop_twists(
+        &mut self,
+        world_at: Time,
+        speed_rate: f64,
+        frame: SpatialFrame,
+        mpfh: f64,
+    ) -> std::collections::HashMap<String, gauge_geom::lie::Twist> {
+        let Some(env) = self.env_at(world_at) else {
+            return std::collections::HashMap::new();
+        };
+        let is_metric = frame == SpatialFrame::MetricYUp;
+        let inv_m = if mpfh.is_finite() && mpfh > 0.0 {
+            1.0 / mpfh
+        } else {
+            1.0
+        };
+        let mut out = std::collections::HashMap::with_capacity(env.spec.props.len());
+        for (pi, p) in env.spec.props.iter().enumerate() {
+            let Some(body) = env.props.get(pi) else {
+                continue;
+            };
+            let twist = if is_metric {
+                gauge_geom::lie::Twist {
+                    v: body.twist.v.map(|v| v * speed_rate),
+                    omega: body.twist.omega.map(|w| w * speed_rate),
+                }
+            } else {
+                gauge_geom::lie::Twist {
+                    v: [
+                        body.twist.v[0] * inv_m * speed_rate,
+                        -body.twist.v[1] * inv_m * speed_rate,
+                        -body.twist.v[2] * inv_m * speed_rate,
+                    ],
+                    omega: [
+                        body.twist.omega[0] * speed_rate,
+                        -body.twist.omega[1] * speed_rate,
+                        -body.twist.omega[2] * speed_rate,
+                    ],
+                }
+            };
+            out.insert(p.name.clone(), twist);
+        }
+        out
+    }
+
+    /// Run unified Layer-1 radiative transport decomposed AOVs at `world_at` when indirect
+    /// transport is enabled in `self.spec.transport`.
+    pub(in crate::draw) fn render_transport_radiance_at(
+        &mut self,
+        world_at: Time,
+        cam: MetricCam,
+        (w, h): (usize, usize),
+    ) -> Option<gauge_world::backend::SimEnvTransportRadiance> {
+        if !self.spec.has_indirect_transport() {
+            return None;
+        }
+        let env = self.env_at(world_at)?;
+        env.render_transport_radiance(cam.pose, cam.prev_pose, w as u32, h as u32, cam.fov_y_deg)
+    }
+
     /// Snapshot the 6-buffer [`gauge_sim::WorldArena`] at sequence time `at`.
     pub(in crate::draw) fn arena_at(&mut self, at: Time) -> Option<gauge_sim::WorldArena> {
         self.env_at(at).map(SimEnv::arena_snapshot)
@@ -996,9 +1122,9 @@ pub(in crate::draw) fn render_sim_env_pass(
     cam: MetricCam,
     (w, h): (usize, usize),
     pass: Pass,
-    metres_per_frame_height: f64,
+    (metres_per_frame_height, draw_sky): (f64, bool),
     gpu: Option<&Gpu>,
-    draw_sky: bool,
+    entity_colors: Option<&std::collections::HashMap<u32, [f32; 3]>>,
 ) -> SimEnvRendered {
     let mut out = Image::new(w, h);
     if w == 0 || h == 0 {
@@ -1170,23 +1296,9 @@ pub(in crate::draw) fn render_sim_env_pass(
             for i in 0..n {
                 let eid = aov.entity_id[i];
                 if eid != 0 {
-                    let h6 = ((f32::from((eid.wrapping_mul(2654435761) >> 16) as u16) / 65535.0)
-                        * 6.0)
-                        % 6.0;
-                    let f = h6 - h6.floor();
-                    let (rs, gs, bs) = match h6 as u32 {
-                        0 => (1.0, f, 0.15),
-                        1 => (1.0 - f, 1.0, 0.15),
-                        2 => (0.15, 1.0, f),
-                        3 => (0.15, 1.0 - f, 1.0),
-                        4 => (f, 0.15, 1.0),
-                        _ => (1.0, 0.15, 1.0 - f),
-                    };
-                    let id_lin = [
-                        gauge_draw::color::to_linear(rs),
-                        gauge_draw::color::to_linear(gs),
-                        gauge_draw::color::to_linear(bs),
-                    ];
+                    let id_lin = entity_colors
+                        .and_then(|map| map.get(&eid).copied())
+                        .unwrap_or_else(|| fallback_entity_color(eid));
                     if pass == Pass::Cue {
                         let sx = aov.normals_cam[3 * i].clamp(-1.0, 1.0);
                         let sy = (-aov.normals_cam[3 * i + 1]).clamp(-1.0, 1.0);
@@ -1354,4 +1466,257 @@ pub(in crate::draw) fn render_sim_env_albedo_pbr(
         }
     }
     (albedo, pbr)
+}
+
+fn fallback_entity_color(eid: u32) -> [f32; 3] {
+    let h6 = ((f32::from((eid.wrapping_mul(2_654_435_761) >> 16) as u16) / 65535.0) * 6.0) % 6.0;
+    let f = h6 - h6.floor();
+    let (rs, gs, bs) = match h6 as u32 {
+        0 => (1.0, f, 0.15),
+        1 => (1.0 - f, 1.0, 0.15),
+        2 => (0.15, 1.0, f),
+        3 => (0.15, 1.0 - f, 1.0),
+        4 => (f, 0.15, 1.0),
+        _ => (1.0, 0.15, 1.0 - f),
+    };
+    [
+        gauge_draw::color::to_linear(rs),
+        gauge_draw::color::to_linear(gs),
+        gauge_draw::color::to_linear(bs),
+    ]
+}
+
+/// Render decomposed linear radiance [`super::super::Layer`]s for a `SimEnv` snapshot across
+/// `parts`, honoring unified `TransportConfig` (Split-RC GI, indirect specular, SSS) when
+/// `transport` is present, plus raymarched fluid/MPM volumes for `All` and `Volume`.
+pub(in crate::draw) fn render_sim_env_radiance_layers(
+    sample: &SimEnvFrameSample,
+    transport: Option<&gauge_world::backend::SimEnvTransportRadiance>,
+    cam: MetricCam,
+    (w, h): (usize, usize),
+    parts: &[super::super::mesh::indirect::LightPart],
+    metres_per_frame_height: f64,
+    gpu: Option<&Gpu>,
+) -> Vec<super::super::Layer> {
+    use super::super::mesh::indirect::LightPart;
+    let n = w * h;
+    let mpfh = if metres_per_frame_height.is_finite() && metres_per_frame_height > 0.0 {
+        metres_per_frame_height
+    } else {
+        1.0
+    };
+    let px_per_m = (h as f64 / mpfh) as f32;
+    let empty_layer = || super::super::Layer {
+        picture: Image::new(w, h),
+        within: super::super::Within::all((w, h)),
+        depth: vec![ENV_DEPTH_EMPTY; n],
+        opacity: 1.0,
+        blend: Blend::Normal,
+        clears: false,
+        hides: false,
+    };
+    if w == 0 || h == 0 {
+        return parts.iter().map(|_| empty_layer()).collect();
+    }
+
+    let need_fast_raster = transport.is_none();
+    let fast_data = need_fast_raster.then(|| {
+        let req = MeshAovSceneRequest {
+            positions: &sample.soup.positions,
+            prev_positions: &sample.soup.prev_positions,
+            triangles: &sample.soup.triangles,
+            tri_normals: &sample.soup.tri_normals,
+            tri_colors: &sample.soup.tri_colors,
+            tri_surface_materials: Some(&sample.soup.tri_surface_materials),
+            tri_entity_ids: &sample.soup.tri_entity_ids,
+            ground_y: sample.ground_y,
+            light_dir: sample.light_dir,
+            light_color: sample.light_color,
+            ambient: sample.ambient,
+            camera: MeshAovCamera {
+                width: w as u32,
+                height: h as u32,
+                fov_y_deg: cam.fov_y_deg,
+                pose: cam.pose,
+                prev_pose: cam.prev_pose,
+            },
+        };
+        let (aovs, packed_to_src) = crate::sim_gpu::rasterize_env_scene_aovs(&req, gpu);
+        let shaded = crate::sim_gpu::shade_env_surface_aovs(&req, &aovs, &packed_to_src);
+        (aovs, packed_to_src, shaded)
+    });
+
+    let base_depth_m: &[f32] = match (transport, &fast_data) {
+        (Some(tr), _) => &tr.depth,
+        (None, Some((_, _, sh))) => &sh.depth,
+        _ => &[],
+    };
+    let base_eids: &[u32] = match (transport, &fast_data) {
+        (Some(tr), _) => &tr.entity_id,
+        (None, Some((_, _, sh))) => &sh.entity_id,
+        _ => &[],
+    };
+
+    let need_vol = parts
+        .iter()
+        .any(|p| matches!(p, LightPart::All | LightPart::Volume))
+        && (!sample.fluids.is_empty() || !sample.mpm_densities.is_empty());
+    let volume_layer = need_vol.then(|| {
+        let mut vol_img = Image::new(w, h);
+        let mut vol_depth = vec![f32::INFINITY; n];
+        for (rho, temp) in &sample.fluids {
+            let (vrgba, vdepth) = raymarch_metric_volume(
+                sample,
+                (rho, Some(temp)),
+                cam,
+                (w, h),
+                ([0.76, 0.78, 0.82], 3.5),
+                Some(base_depth_m),
+                gpu,
+            );
+            composite_volume_over(&mut vol_img, &mut vol_depth, &vrgba, &vdepth);
+        }
+        for mpm_rho in &sample.mpm_densities {
+            let (vrgba, vdepth) = raymarch_metric_volume(
+                sample,
+                (mpm_rho, None),
+                cam,
+                (w, h),
+                ([0.32, 0.62, 0.90], 4.5),
+                Some(base_depth_m),
+                gpu,
+            );
+            composite_volume_over(&mut vol_img, &mut vol_depth, &vrgba, &vdepth);
+        }
+        (vol_img, vol_depth)
+    });
+
+    parts
+        .iter()
+        .map(|part| {
+            let mut img = Image::new(w, h);
+            let mut depth_m = base_depth_m.to_vec();
+            match part {
+                LightPart::Volume => {
+                    depth_m.fill(f32::INFINITY);
+                    if let Some((vimg, vdepth)) = &volume_layer {
+                        img = vimg.clone();
+                        depth_m = vdepth.clone();
+                    }
+                }
+                _ => {
+                    for i in 0..n {
+                        let eid = base_eids.get(i).copied().unwrap_or(0);
+                        if eid == 0 {
+                            continue;
+                        }
+                        let rgb = match (part, transport, &fast_data) {
+                            (LightPart::All, Some(tr), _) => {
+                                [tr.rgb[3 * i], tr.rgb[3 * i + 1], tr.rgb[3 * i + 2]]
+                            }
+                            (LightPart::Direct, Some(tr), _) => [
+                                tr.direct_rgb[3 * i],
+                                tr.direct_rgb[3 * i + 1],
+                                tr.direct_rgb[3 * i + 2],
+                            ],
+                            (LightPart::All | LightPart::Direct, None, Some((_, _, sh))) => {
+                                [sh.rgb[3 * i], sh.rgb[3 * i + 1], sh.rgb[3 * i + 2]]
+                            }
+                            (LightPart::IndirectDiffuse, Some(tr), _) => [
+                                tr.indirect_diffuse[3 * i],
+                                tr.indirect_diffuse[3 * i + 1],
+                                tr.indirect_diffuse[3 * i + 2],
+                            ],
+                            (LightPart::IndirectSpecular, Some(tr), _) => [
+                                tr.indirect_specular[3 * i],
+                                tr.indirect_specular[3 * i + 1],
+                                tr.indirect_specular[3 * i + 2],
+                            ],
+                            (LightPart::Subsurface, Some(tr), _) => [
+                                tr.sss_radiance[3 * i],
+                                tr.sss_radiance[3 * i + 1],
+                                tr.sss_radiance[3 * i + 2],
+                            ],
+                            (LightPart::Albedo, Some(tr), _) => {
+                                let m = tr.pbr[4 * i + 1].clamp(0.0, 1.0);
+                                [
+                                    tr.albedo[3 * i] * (1.0 - m),
+                                    tr.albedo[3 * i + 1] * (1.0 - m),
+                                    tr.albedo[3 * i + 2] * (1.0 - m),
+                                ]
+                            }
+                            (LightPart::Finish, Some(tr), _) => [
+                                tr.pbr[4 * i].clamp(0.045, 1.0),
+                                tr.pbr[4 * i + 1].clamp(0.0, 1.0),
+                                1.0,
+                            ],
+                            (LightPart::Glow, _, _) => [1.0, 0.0, 0.0],
+                            (
+                                LightPart::Albedo | LightPart::Finish,
+                                None,
+                                Some((aovs, packed_to_src, _)),
+                            ) => {
+                                let sp = aovs.at(i % w, i / w);
+                                let mat = sp
+                                    .triangle
+                                    .and_then(|ti| packed_to_src.get(ti as usize).copied())
+                                    .and_then(|src_ti| {
+                                        sample
+                                            .soup
+                                            .tri_surface_materials
+                                            .get(src_ti)
+                                            .copied()
+                                            .or_else(|| {
+                                                sample.soup.tri_colors.get(src_ti).copied().map(
+                                                    gauge_world::backend::SurfaceMaterial::from_albedo,
+                                                )
+                                            })
+                                    });
+                                match (part, mat) {
+                                    (LightPart::Albedo, Some(mat)) => {
+                                        let m = mat.metallic.clamp(0.0, 1.0);
+                                        mat.albedo.map(|c| c * (1.0 - m))
+                                    }
+                                    (LightPart::Albedo, None) => [0.45, 0.46, 0.48],
+                                    (LightPart::Finish, Some(mat)) => [
+                                        mat.roughness.clamp(0.045, 1.0),
+                                        mat.metallic.clamp(0.0, 1.0),
+                                        1.0,
+                                    ],
+                                    (LightPart::Finish, None) => [0.85, 0.0, 1.0],
+                                    _ => [0.0; 3],
+                                }
+                            }
+                            _ => [0.0; 3],
+                        };
+                        img.px[4 * i] = rgb[0];
+                        img.px[4 * i + 1] = rgb[1];
+                        img.px[4 * i + 2] = rgb[2];
+                        img.px[4 * i + 3] = 1.0;
+                    }
+                    if *part == LightPart::All
+                        && let Some((vimg, vdepth)) = &volume_layer
+                    {
+                        composite_volume_over(&mut img, &mut depth_m, &vimg.px, vdepth);
+                    }
+                }
+            }
+            let mut depth_px = vec![ENV_DEPTH_EMPTY; n];
+            for i in 0..n {
+                let d = depth_m.get(i).copied().unwrap_or(f32::INFINITY);
+                if img.px[4 * i + 3] > 0.0 && d.is_finite() && d > 0.0 {
+                    depth_px[i] = d * px_per_m;
+                }
+            }
+            super::super::Layer {
+                picture: img,
+                within: super::super::Within::all((w, h)),
+                depth: depth_px,
+                opacity: 1.0,
+                blend: Blend::Normal,
+                clears: false,
+                hides: false,
+            }
+        })
+        .collect()
 }

@@ -1360,7 +1360,7 @@ module crates/engine/gauge-compose/src/draw/spare.rs
 module crates/engine/gauge-compose/src/draw/stack.rs
 module crates/engine/gauge-compose/src/draw/stack/output_graph.rs
 module crates/engine/gauge-compose/src/draw/stack/radiance.rs
-module crates/engine/gauge-compose/src/draw/three_d.rs lines=3263
+module crates/engine/gauge-compose/src/draw/three_d.rs lines=3248
 module crates/engine/gauge-compose/src/draw/three_d/gltf.rs lines=2612
 module crates/engine/gauge-compose/src/draw/three_d/gltf.rs::json
 module crates/engine/gauge-compose/src/draw/three_d/handles_query.rs

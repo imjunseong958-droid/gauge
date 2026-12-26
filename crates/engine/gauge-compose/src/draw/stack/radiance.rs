@@ -65,11 +65,21 @@ impl Drawing {
 
     /// See [`Compositor::has_indirect_light`](crate::Compositor::has_indirect_light).
     pub fn has_indirect_light(&self) -> bool {
-        let mut shown = self.sequences[0]
+        let plan = &self.sequences[0];
+        let legacy = plan
             .tracks
             .iter()
-            .flat_map(|track| &track.shown);
-        shown.any(|shown| indirect::asked_of(&shown.plan.clip))
+            .flat_map(|track| &track.shown)
+            .any(|shown| indirect::asked_of(&shown.plan.clip));
+        if legacy {
+            return true;
+        }
+        plan.env_cache.as_ref().is_some_and(|env_arc| {
+            let cache = env_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.spec().has_indirect_transport()
+        })
     }
 
     /// The program's meshes at `at`, at `scale` of its canvas, as lit, transparent where none
@@ -91,6 +101,26 @@ impl Drawing {
         let _memo = CpuNestedMemoGuard::enter();
         let plan = &self.sequences[0];
         let (w, h) = output_size(plan.width, plan.height, scale);
+        let has_track_meshes = plan
+            .tracks
+            .iter()
+            .filter(|track| track.shows)
+            .flat_map(|track| &track.shown)
+            .any(|shown| {
+                shown.shows(at) && shown.plan.three_d && matches!(shown.plan.source, Source::Mesh)
+            });
+        if !has_track_meshes
+            && (plan.env_cache.is_some() || !plan.visual_meshes.is_empty())
+            && let Some(world_images) = three_d::world_scene::render_world_radiance_images(
+                plan,
+                at,
+                (w, h),
+                parts,
+                self.gpu(),
+            )
+        {
+            return world_images;
+        }
         let tracks = self.in_order(plan, at, scale, None);
         // Lit by the whole scene, whatever of it is drawn.
         let mut scene =

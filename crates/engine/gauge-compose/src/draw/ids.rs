@@ -242,7 +242,7 @@ pub(super) fn told_ids(sequences: &[SequencePlan]) -> Vec<(Id, Rgba)> {
     {
         let id = &shown.plan.clip.id;
         let draws = !matches!(shown.plan.source, Source::Nothing | Source::Adjustment);
-        if draws && told.insert(id) {
+        if draws && told.insert(id.clone()) {
             ids.push((id.clone(), id_color(ids.len())));
         }
     }
@@ -250,13 +250,31 @@ pub(super) fn told_ids(sequences: &[SequencePlan]) -> Vec<(Id, Rgba)> {
         .iter()
         .flat_map(|sequence| &sequence.visual_meshes)
     {
-        if told.insert(&vm.id) {
+        if told.insert(vm.id.clone()) {
             ids.push((vm.id.clone(), id_color(ids.len())));
         }
     }
     for wm in sequences.iter().flat_map(|sequence| &sequence.world_media) {
-        if told.insert(&wm.id) {
+        if told.insert(wm.id.clone()) {
             ids.push((wm.id.clone(), id_color(ids.len())));
+        }
+    }
+    for env_arc in sequences
+        .iter()
+        .filter_map(|sequence| sequence.env_cache.as_ref())
+    {
+        let names = {
+            let cache = env_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.spec().entity_names()
+        };
+        for name in names {
+            if let Ok(id) = Id::new(name)
+                && told.insert(id.clone())
+            {
+                ids.push((id, id_color(ids.len())));
+            }
         }
     }
     ids

@@ -1925,3 +1925,235 @@ fn trackless_output_graph_gpu_matches_cpu_across_cuts_transitions_filters_masks_
         );
     }
 }
+
+#[test]
+fn trackless_world_ids_palette_radiance_scene_at_and_twists_parity() {
+    use gauge_geom::graph::{GeoGraphSpec, GeoNode, GeoOp};
+    use gauge_model::time::FLICKS_PER_SECOND;
+    use gauge_model::world::{LightDecl, LightKind, ObserverCut, OutputGraph};
+
+    let doc = "gauge 1\n\nproject name=\"WorldPr5Parity\"\n\nsequence main rate=24 size=128x96 metres=2.0 audio=48000\n";
+    let mut proj = gauge_lang::parse_document(doc, Catalog::builtin())
+        .expect("parse empty seq")
+        .project;
+    assert!(proj.sequences[0].tracks.is_empty());
+
+    let mut phys = PhysicsSystem {
+        gravity: [0.0, 0.0, 0.0],
+        ground_y: None,
+        substeps: 2,
+        ..PhysicsSystem::default()
+    };
+    // Moving SimEnv RigidBody on the left (`x = -0.65, z = 0.0`), velocity vx = +1.5 m/s.
+    phys.domains.push(PhysicsDomainSpec::RigidBody {
+        id: "moving_box".to_owned(),
+        collider: ColliderDecl::Box {
+            half_extents: [0.35, 0.35, 0.25],
+        },
+        mass: 2.0,
+        pose: Se3::from_translation([-0.65, 0.0, 0.0]),
+        linear_vel: [1.5, 0.0, 0.0],
+        angular_vel: [0.0, 0.25, 0.0],
+        friction: 0.5,
+        restitution: 0.1,
+        color: [0.2, 0.75, 0.3],
+        is_static: false,
+    });
+    // Procedural VisualMesh on the right (`x = +0.65, z = 0.0`).
+    let hero_graph = GeoGraphSpec {
+        nodes: vec![GeoNode {
+            id: "box0".to_owned(),
+            op: GeoOp::SeedBox {
+                size: [0.7, 0.7, 0.5],
+                divs: [1, 1, 1],
+            },
+        }],
+        output: "box0".to_owned(),
+    };
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "hero_mesh".to_owned(),
+        asset_path: None,
+        geo_graph: Some(hero_graph),
+        pose: Se3::from_translation([0.65, 0.0, 0.0]),
+        scale: [1.0, 1.0, 1.0],
+        is_environment_shell: false,
+        material_override: Some("plastic".to_owned()),
+    });
+    phys.lights.push(LightDecl {
+        id: "key_point".to_owned(),
+        kind: LightKind::Point,
+        pose: Se3::from_translation([0.0, 2.0, 2.0]),
+        color_rgb: [1.0, 0.95, 0.9],
+        intensity: 6.0,
+        radius_m: Some(0.25),
+        spot_cone_deg: None,
+        environment_path: None,
+        shadow: false,
+    });
+    phys.sensors.push(SensorDecl {
+        id: "cam_a".to_owned(),
+        kind: SensorKind::Camera,
+        pose: Se3::from_translation([0.0, 0.0, 3.0]),
+        mount_domain: None,
+        width: Some(128),
+        height: Some(96),
+        fov_y_deg: Some(50.0),
+    });
+    phys.sensors.push(SensorDecl {
+        id: "cam_b".to_owned(),
+        kind: SensorKind::Camera,
+        pose: Se3::from_translation([1.0, 0.0, 3.0]),
+        mount_domain: None,
+        width: Some(128),
+        height: Some(96),
+        fov_y_deg: Some(50.0),
+    });
+
+    let output = OutputGraph {
+        cuts: vec![
+            ObserverCut {
+                id: "cut_a".to_owned(),
+                observer_id: "cam_a".to_owned(),
+                out_start_flicks: 0,
+                duration_flicks: FLICKS_PER_SECOND / 2,
+                world_start_flicks: 0,
+                ..ObserverCut::default()
+            },
+            ObserverCut {
+                id: "cut_b".to_owned(),
+                observer_id: "cam_b".to_owned(),
+                out_start_flicks: FLICKS_PER_SECOND / 2,
+                duration_flicks: FLICKS_PER_SECOND / 2,
+                world_start_flicks: FLICKS_PER_SECOND / 2,
+                ..ObserverCut::default()
+            },
+        ],
+        ..OutputGraph::default()
+    };
+    proj.sequences[0].world = Some(World {
+        frame: SpatialFrame::MetricYUp,
+        fps: Some(24.0),
+        seconds: Some(1.0),
+        physics: Some(Box::new(phys)),
+        output: Some(Box::new(output)),
+        ..World::default()
+    });
+
+    let ws = CompiledWorldsheet::compile(&proj, Catalog::builtin(), Some("main"))
+        .expect("compile PR 5 parity world");
+    let comp_ids = Compositor::from_worldsheet(
+        &ws,
+        &ComposeOptions {
+            sequence: Some("main".to_owned()),
+            pass: Pass::Ids,
+            accel: gauge_compose::Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .expect("ids compositor");
+
+    let ids = comp_ids.ids();
+    let box_rgb = ids
+        .iter()
+        .find(|(name, _)| name == "moving_box")
+        .map(|(_, c)| *c)
+        .expect("Compositor::ids() must contain SimEnv moving_box");
+    let hero_rgb = ids
+        .iter()
+        .find(|(name, _)| name == "hero_mesh")
+        .map(|(_, c)| *c)
+        .expect("Compositor::ids() must contain VisualMesh hero_mesh");
+    assert_ne!(box_rgb, hero_rgb);
+
+    // 1) Pass::Ids pixel colors match Compositor::ids() for BOTH SimEnv and VisualMesh.
+    let ids_frame = comp_ids.frame(Time::ZERO, 1.0);
+    let left_px = pixel_rgb(&ids_frame, 38, 48);
+    let right_px = pixel_rgb(&ids_frame, 90, 48);
+    for ch in 0..3 {
+        assert!(
+            left_px[ch].abs_diff(box_rgb[ch]) <= 2,
+            "SimEnv Pass::Ids pixel {left_px:?} must match Compositor::ids() {box_rgb:?}"
+        );
+        assert!(
+            right_px[ch].abs_diff(hero_rgb[ch]) <= 2,
+            "VisualMesh Pass::Ids pixel {right_px:?} must match Compositor::ids() {hero_rgb:?}"
+        );
+    }
+
+    // 2) Matte targeting SimEnv `moving_box` selects left box and rejects right VisualMesh.
+    let comp_matte = Compositor::from_worldsheet(
+        &ws,
+        &ComposeOptions {
+            sequence: Some("main".to_owned()),
+            matte: vec!["moving_box".to_owned()],
+            accel: gauge_compose::Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .expect("matte compositor");
+    let matte_frame = comp_matte.frame(Time::ZERO, 1.0);
+    assert!(
+        pixel_rgb(&matte_frame, 38, 48)[0] > 240 && pixel_rgb(&matte_frame, 90, 48)[0] < 10,
+        "matte must isolate SimEnv moving_box: left={:?} right={:?}",
+        pixel_rgb(&matte_frame, 38, 48),
+        pixel_rgb(&matte_frame, 90, 48)
+    );
+
+    // 3) scene_radiance & scene_radiance_parts cover BOTH SimEnv and VisualMesh on trackless world.
+    let rad = comp_ids.scene_radiance(Time::ZERO, 1.0);
+    let parts = comp_ids.scene_radiance_parts(Time::ZERO, 1.0);
+    let idx_left = 48 * 128 + 38;
+    let idx_right = 48 * 128 + 90;
+    assert!(rad.alpha[idx_left] > 0.9 && rad.alpha[idx_right] > 0.9);
+    assert!(
+        rad.rgb[idx_left * 3 + 1] > 0.01 && rad.rgb[idx_right * 3] > 0.01,
+        "scene_radiance must light both SimEnv and VisualMesh"
+    );
+    assert!(
+        parts.albedo[idx_left * 3 + 1] > 0.2 && parts.albedo[idx_right * 3] > 0.2,
+        "scene_radiance_parts must emit non-zero albedo for both domains"
+    );
+    assert!(
+        parts.pbr[idx_left * 4].is_finite() && parts.pbr[idx_right * 4].is_finite(),
+        "scene_radiance_parts must emit finite PBR finish for both domains"
+    );
+
+    // 4) scene_at honors active OutputGraph cuts and exact MetricYUp SI meter units (mpfh = 2.0).
+    let scene_a = comp_ids.scene_at(Time::ZERO, 1.0);
+    let scene_b = comp_ids.scene_at(Time::from_seconds(0.6).unwrap(), 1.0);
+    assert_eq!(scene_a.camera_clip.as_deref(), Some("cam_a"));
+    assert_eq!(scene_b.camera_clip.as_deref(), Some("cam_b"));
+    assert!(
+        (scene_a.camera.eye[2] - 3.0).abs() < 1e-6 && (scene_b.camera.eye[0] - 1.0).abs() < 1e-6,
+        "scene_at MetricYUp camera eye must be in exact SI meters: a={:?} b={:?}",
+        scene_a.camera.eye,
+        scene_b.camera.eye
+    );
+    assert!(
+        scene_a.lights.iter().any(|l| matches!(
+            l,
+            gauge_compose::SceneLight::Point { place, radius, .. }
+            if (place[1] - 2.0).abs() < 1e-6 && (place[2] - 2.0).abs() < 1e-6 && (*radius - 0.25).abs() < 1e-6
+        )),
+        "scene_at must expose Layer-P Point light in exact SI meters: {:?}",
+        scene_a.lights
+    );
+
+    // 5) physics_twists_at returns SimEnv RigidBody velocity in MetricYUp SI m/s.
+    let twists = comp_ids.physics_twists_at(Time::ZERO);
+    let tw = twists
+        .get("moving_box")
+        .expect("physics_twists_at must include SimEnv RigidBody moving_box");
+    assert!(
+        (tw.v[0] - 1.5).abs() < 1e-3 && (tw.omega[1] - 0.25).abs() < 1e-3,
+        "SimEnv twist must match MetricYUp SI m/s & rad/s, got {tw:?}"
+    );
+
+    // 6) mesh_aovs exposes canonical domain names (not `sim_env:entity:*`).
+    let aovs = comp_ids.mesh_aovs(Time::ZERO, 1.0);
+    assert!(
+        aovs.clips.iter().any(|c| c == "moving_box") && aovs.clips.iter().any(|c| c == "hero_mesh"),
+        "mesh_aovs.clips must use canonical domain names, got {:?}",
+        aovs.clips
+    );
+}

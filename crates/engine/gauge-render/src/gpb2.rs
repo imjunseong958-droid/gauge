@@ -272,14 +272,10 @@ impl Packets {
             },
         )
         .map_err(|error| error.to_string())?;
-        let inst = inst_ids(
-            sequence
-                .tracks
-                .iter()
-                .flat_map(|track| &track.clips)
-                .filter(|clip| generator(clip) == Some("mesh"))
-                .map(|clip| clip.id.as_str()),
-        );
+        let inst = {
+            let entities = footage::world_entities(&sequence);
+            inst_ids(entities.iter().map(|(id, _)| id.as_str()))
+        };
         let footage = options
             .footage
             .as_ref()
@@ -302,6 +298,23 @@ impl Packets {
             .map(|ask| packets.paired_ref(ask.frame, &ask.clip))
             .collect::<Result<_, _>>()?;
         Ok(packets)
+    }
+
+    /// Length multiplier converting compositor AOV/scene coordinates to physical SI metres:
+    /// `1.0` when the sequence is already authored in `MetricYUp` SI metres, or `self.metres`
+    /// when lifting legacy Y-down frame-height coordinates.
+    #[inline]
+    fn length_scale(&self) -> f64 {
+        if self
+            .sequence
+            .world
+            .as_ref()
+            .is_some_and(|w| w.frame == gauge_model::world::SpatialFrame::MetricYUp)
+        {
+            1.0
+        } else {
+            self.metres
+        }
     }
 
     /// The references asked for ([`PacketOptions::refs`]), which every frame's Stream C names:
@@ -341,7 +354,8 @@ impl Packets {
         let drawn = self.draw(frame, false);
         let seen = &drawn.seen;
         let pixels = seen.pixels();
-        let metres = self.metres as f32;
+        let length_scale = self.length_scale();
+        let metres = length_scale as f32;
         let mut canonical = vec![f32::NAN; pixels * 3];
         let mut mask = vec![0i64; pixels];
         let (mut filled, mut at_rest, mut kept) = (0u64, 0u64, 0u64);
@@ -386,7 +400,7 @@ impl Packets {
             .each_ref()
             .map(|tensor| sha256(tensor.bytes().expect("a tensor made here holds its bytes")));
         let rest = self.compositor.mesh_rest(clip);
-        let lengths = |lengths: [f64; 3]| lengths.map(|length| length * self.metres);
+        let lengths = |lengths: [f64; 3]| lengths.map(|length| length * length_scale);
         Ok(Reference {
             ask: RefAsk {
                 frame,
@@ -403,7 +417,7 @@ impl Packets {
             pixels: kept,
             gauge: json!({
                 "rest_box_m": rest.map(|rest| [lengths(rest.low), lengths(rest.high)]),
-                "clip_height_m": rest.map(|rest| rest.height * self.metres),
+                "clip_height_m": rest.map(|rest| rest.height * length_scale),
                 "metres_per_frame_height": self.metres,
             }),
         })
@@ -435,19 +449,14 @@ impl Packets {
     /// is to the world (`foreground`, `shell` or `plate`), and, where its id's hash was taken,
     /// how many times it was hashed again ([`inst_ids`]): the table of `entity_id`.
     pub fn entities(&self) -> Vec<Value> {
-        let mut said: Vec<(InstId, &Clip)> = self
-            .sequence
-            .tracks
-            .iter()
-            .flat_map(|track| &track.clips)
-            .filter(|clip| generator(clip) == Some("mesh"))
-            .map(|clip| (self.inst[clip.id.as_str()], clip))
+        let mut said: Vec<(InstId, String, &'static str)> = footage::world_entities(&self.sequence)
+            .into_iter()
+            .filter_map(|(id, role)| Some((*self.inst.get(&id)?, id, role)))
             .collect();
-        said.sort_by_key(|(inst, _)| inst.id);
+        said.sort_by_key(|(inst, _, _)| inst.id);
         said.into_iter()
-            .map(|(inst, clip)| {
-                let mut entity =
-                    json!({"inst_id": inst.id, "clip": clip.id.as_str(), "role": clip.role.id()});
+            .map(|(inst, id, role)| {
+                let mut entity = json!({"inst_id": inst.id, "clip": id, "role": role});
                 if inst.probes > 0 {
                     entity["probes"] = json!(inst.probes);
                 }
@@ -512,7 +521,7 @@ impl Packets {
     /// comes after the last one these were made of as `continuity` says.
     fn geometry(&mut self, seen: &Seen, continuity: Continuity) -> Vec<PacketTensor> {
         let size = self.size();
-        let metres = self.metres as f32;
+        let metres = self.length_scale() as f32;
         let follows = continuity == Continuity::Continuous;
         let pixels = seen.pixels();
         let (mut depth, mut world, mut canonical, mut normals, mut motion, mut ids) = (
@@ -570,7 +579,7 @@ impl Packets {
     /// Stream C of the frame `seen` is of, sent after the one this sent last.
     fn stream_c(&mut self, seen: &Seen) -> StreamC {
         let [width, height] = self.size();
-        let metres = self.metres;
+        let metres = self.length_scale();
         let camera = &seen.scene.camera;
         let focal = camera.focal_norm * f64::from(height);
         let rotation = Quat::from_basis(camera.right, camera.down, camera.forward);

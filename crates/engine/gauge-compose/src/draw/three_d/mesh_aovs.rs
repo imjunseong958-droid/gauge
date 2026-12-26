@@ -230,15 +230,45 @@ impl Drawing {
             if !metric_out {
                 convert_surface_aovs_metric_to_legacy(&mut env_aovs, mpfh);
             }
-            // Remap SimEnv entity IDs into `clips` so word 12 always indexes `clips` safely
-            // without colliding with 3D mesh indices `0..mesh_clips`.
+            // Remap SimEnv entity IDs into `clips` using canonical Layer-P domain names so word 12
+            // indexes `clips` cleanly and aligns with `Compositor::ids()` and `gpb2::Packets::entities`.
+            let env_entity_names: std::collections::HashMap<u32, String> = sequence
+                .env_cache
+                .as_ref()
+                .map(|env_arc| {
+                    let cache = env_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut map = std::collections::HashMap::new();
+                    if let Some(name) = cache.entity_name_for_id(1) {
+                        map.insert(1, name.to_owned());
+                    }
+                    for &eid in &sample.soup.tri_entity_ids {
+                        if eid != 0
+                            && !map.contains_key(&eid)
+                            && let Some(name) = cache.entity_name_for_id(eid)
+                        {
+                            map.insert(eid, name.to_owned());
+                        }
+                    }
+                    map
+                })
+                .unwrap_or_default();
             let mut env_entity_to_clip: std::collections::HashMap<u32, u32> =
                 std::collections::HashMap::new();
             let mut map_env_entity = |eid: u32, clips: &mut Vec<String>| -> u32 {
                 *env_entity_to_clip.entry(eid).or_insert_with(|| {
-                    let idx = clips.len() as u32;
-                    clips.push(format!("sim_env:entity:{eid}"));
-                    idx
+                    let name = env_entity_names
+                        .get(&eid)
+                        .cloned()
+                        .unwrap_or_else(|| format!("sim_env:entity:{eid}"));
+                    if let Some(existing) = clips.iter().position(|c| c == &name) {
+                        existing as u32
+                    } else {
+                        let idx = clips.len() as u32;
+                        clips.push(name);
+                        idx
+                    }
                 })
             };
             if packed.tris.is_empty() {

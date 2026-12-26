@@ -920,14 +920,37 @@ pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvR
         None
     };
     let effective_sky = draw_sky && !plan.has_environment_shell && backdrop_sky.is_none();
+    let entity_colors = matches!(pass, Pass::Ids | Pass::Cue).then(|| {
+        let mut map = HashMap::new();
+        if let Some(env_arc) = plan.env_cache.as_ref() {
+            let cache = env_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut register = |eid: u32| {
+                if eid == 0 || map.contains_key(&eid) {
+                    return;
+                }
+                if let Some(name) = cache.entity_name_for_id(eid)
+                    && let Ok(id) = Id::new(name)
+                {
+                    map.insert(eid, id_color(&id));
+                }
+            };
+            register(1);
+            for &eid in &sample.soup.tri_entity_ids {
+                register(eid);
+            }
+        }
+        map
+    });
     let mut env_rendered = env_cache::render_sim_env_pass(
         sample,
         cam,
         size,
         pass,
-        plan.metres_per_frame_height,
+        (plan.metres_per_frame_height, effective_sky),
         gpu,
-        effective_sky,
+        entity_colors.as_ref(),
     );
     if let Some(plate) = backdrop_sky {
         env_rendered.sky = Some(plate);
@@ -1146,6 +1169,301 @@ pub(super) fn pack_visual_meshes_for_aovs(
         })
         .collect();
     mesh::pack_gpu_tris_direct(scene, &specs, size, last_scene, true)
+}
+
+/// Active Layer-E [`gauge_model::world::ObserverCut`] at `at` on a trackless sequence, plus the
+/// resolved frozen Layer-P `world_at` and speed multiplier $dt_{\text{world}} / dt_{\text{out}}$.
+pub(in crate::draw) fn resolve_world_time_and_cut(
+    plan: &SequencePlan,
+    at: Time,
+) -> (Option<&gauge_model::world::ObserverCut>, Time, f64) {
+    let active_cut = plan
+        .tracks
+        .is_empty()
+        .then(|| {
+            plan.output.as_ref().and_then(|g| {
+                let out_flicks = at.flicks();
+                g.cuts
+                    .iter()
+                    .filter(|c| c.contains_out_flicks(out_flicks))
+                    .max_by_key(|c| c.layer)
+            })
+        })
+        .flatten();
+    if let Some(cut) = active_cut {
+        let world_at = Time::from_flicks(cut.out_to_world_flicks(at.flicks()));
+        let rate = if let Some(warp) = cut.warp.as_ref() {
+            let local = Time::from_flicks(at.flicks().saturating_sub(cut.out_start_flicks).max(0));
+            warp.rate_at(local)
+        } else if cut.time_scale.is_finite() {
+            cut.time_scale
+        } else {
+            1.0
+        };
+        (Some(cut), world_at, rate)
+    } else {
+        let world_at = plan
+            .warp
+            .as_ref()
+            .map_or(at, |w| w.eval(at).max(Time::ZERO));
+        let rate = plan.warp.as_ref().map_or(1.0, |w| w.rate_at(at));
+        (None, world_at, rate)
+    }
+}
+
+/// Express a compositor [`Scene`]'s camera and lights in `frame` (`MetricYUp` SI meters via the
+/// exact involution $C = \operatorname{diag}(1, -1, -1)$ + `* mpfh`, or legacy Y-down frame
+/// heights unchanged).
+pub(in crate::draw) fn scene_at_in_frame(
+    scene: &Scene,
+    frame: gauge_model::world::SpatialFrame,
+    mpfh: f64,
+) -> (crate::SceneCamera, Vec<crate::SceneLight>) {
+    let mut cam = scene.camera_in_frame_heights();
+    let mut lights = scene.lights_in_frame_heights();
+    if frame == gauge_model::world::SpatialFrame::MetricYUp {
+        let m = safe_mpfh(mpfh);
+        cam.eye = times(flip_yz(cam.eye), m);
+        cam.right = flip_yz(cam.right);
+        cam.down = flip_yz(cam.down);
+        cam.forward = flip_yz(cam.forward);
+        for light in &mut lights {
+            match light {
+                crate::SceneLight::Point { place, radius, .. } => {
+                    *place = times(flip_yz(*place), m);
+                    *radius *= m;
+                }
+                crate::SceneLight::Directional { way, .. } => {
+                    *way = flip_yz(*way);
+                }
+                crate::SceneLight::Ambient { .. }
+                | crate::SceneLight::Environment { .. }
+                | crate::SceneLight::Sh { .. } => {}
+            }
+        }
+    }
+    (cam, lights)
+}
+
+/// Resolve Layer-P camera, active observer id, and lights for `scene_at`/`camera_at` on sequences
+/// without an active legacy camera clip.
+pub(in crate::draw) fn resolve_world_scene_at(
+    plan: &SequencePlan,
+    at: Time,
+    size: (usize, usize),
+) -> Option<(crate::SceneCamera, Option<String>, Vec<crate::SceneLight>)> {
+    if plan.env_cache.is_none() && plan.world_lights.is_empty() && plan.visual_meshes.is_empty() {
+        return None;
+    }
+    let (active_cut, world_at, _) = resolve_world_time_and_cut(plan, at);
+    let obs_id = active_cut.map_or("", |c| c.observer_id.as_str());
+    let sampled = plan.env_cache.as_ref().and_then(|env_arc| {
+        let mut cache = env_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.sample_camera_and_lighting(world_at, obs_id)
+    });
+    let (cam, default_lights, camera_clip) = match sampled {
+        Some(snap) => {
+            let clip_name = if !obs_id.is_empty() {
+                Some(obs_id.to_owned())
+            } else {
+                snap.camera_name
+            };
+            (
+                snap.cam,
+                Some((snap.light_dir, snap.light_color, snap.ambient)),
+                clip_name,
+            )
+        }
+        None => {
+            let fallback = MetricCam {
+                pose: Se3::IDENTITY,
+                prev_pose: Se3::IDENTITY,
+                fov_y_deg: 50.0,
+            };
+            let clip_name = (!obs_id.is_empty()).then(|| obs_id.to_owned());
+            (fallback, None, clip_name)
+        }
+    };
+    let mpfh = plan.metres_per_frame_height;
+    let scene_cam = metric_camera_to_scene(cam, mpfh, size);
+    let mut lights = lower_world_lights(&plan.world_lights, None, mpfh, size.1);
+    if lights.is_empty()
+        && let Some((light_dir, light_color, ambient)) = default_lights
+    {
+        lights.push(Light::Directional(
+            directional_way_from_metric_to_light(light_dir),
+            light_color,
+            0.0,
+            0.0,
+        ));
+        lights.push(Light::Ambient(ambient));
+    }
+    let scene = Scene::from_world_parts(
+        scene_cam,
+        lights,
+        mesh::InTheWay::default(),
+        HashMap::new(),
+        Indirect::default(),
+    );
+    let (camera, scene_lights) = scene_at_in_frame(&scene, plan.frame, mpfh);
+    Some((camera, camera_clip, scene_lights))
+}
+
+/// Rest bounding box of a Layer-P `VisualMesh` expressed in `plan.frame` units (`MetricYUp` SI
+/// meters, or legacy Y-down frame heights).
+pub(in crate::draw) fn visual_mesh_rest_box(
+    plan: &SequencePlan,
+    id: &str,
+) -> Option<crate::MeshRest> {
+    let vm = plan
+        .visual_meshes
+        .iter()
+        .find(|vm| vm.raw_id == id || vm.id.as_str() == id)?;
+    let mpfh = safe_mpfh(plan.metres_per_frame_height);
+    let ev = eval_visual_mesh(vm, None, mpfh, 1)?;
+    if ev.points.is_empty() {
+        return None;
+    }
+    let is_metric = plan.frame == gauge_model::world::SpatialFrame::MetricYUp;
+    let mut low = [f64::INFINITY; 3];
+    let mut high = [f64::NEG_INFINITY; 3];
+    for &p in &ev.points {
+        // `eval_visual_mesh` with `h = 1` gives `p_fh = flip_yz(p_m) / mpfh`.
+        let q = if is_metric {
+            times(flip_yz(p), mpfh)
+        } else {
+            p
+        };
+        for axis in 0..3 {
+            low[axis] = low[axis].min(q[axis]);
+            high[axis] = high[axis].max(q[axis]);
+        }
+    }
+    let height = (high[1] - low[1]).abs();
+    Some(crate::MeshRest { low, high, height })
+}
+
+/// Render decomposed linear radiance images across `parts` for trackless Layer-P worlds
+/// (`SimEnv` physics/volumes/transport + `VisualMesh`es + `LightDecl`s + shadows), using the
+/// exact same active `OutputGraph` cut and metric frustum as `Drawing::mesh_aovs`.
+pub(in crate::draw) fn render_world_radiance_images(
+    plan: &SequencePlan,
+    at: Time,
+    size: (usize, usize),
+    parts: &[mesh::indirect::LightPart],
+    gpu: Option<&gauge_gpu::Gpu>,
+) -> Option<Vec<Image>> {
+    if plan.env_cache.is_none() && plan.visual_meshes.is_empty() {
+        return None;
+    }
+    let (w, h) = size;
+    if w == 0 || h == 0 {
+        return Some(parts.iter().map(|_| spare::clear(w, h)).collect());
+    }
+    let (active_cut, world_at, _) = resolve_world_time_and_cut(plan, at);
+    let obs_id = active_cut.map_or("", |c| c.observer_id.as_str());
+    let hidden: std::collections::HashSet<&str> = plan
+        .visual_meshes
+        .iter()
+        .map(|vm| vm.raw_id.as_str())
+        .collect();
+    let (sampled_env, transport) = match plan.env_cache.as_ref() {
+        Some(env_arc) => {
+            let mut cache = env_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let sampled = cache.sample_frame_for_observer_excluding(world_at, obs_id, &hidden);
+            let tr = sampled
+                .as_ref()
+                .and_then(|(_, cam)| cache.render_transport_radiance_at(world_at, *cam, size));
+            (sampled, tr)
+        }
+        None => (None, None),
+    };
+    let cam = sampled_env.as_ref().map_or(
+        MetricCam {
+            pose: Se3::IDENTITY,
+            prev_pose: Se3::IDENTITY,
+            fov_y_deg: 50.0,
+        },
+        |(_, c)| *c,
+    );
+    let mpfh = plan.metres_per_frame_height;
+    let time_s = world_at.seconds();
+    let evaluated: Vec<EvaluatedVisualMesh> = plan
+        .visual_meshes
+        .iter()
+        .filter_map(|vm| eval_visual_mesh(vm, Some(time_s), mpfh, h))
+        .collect();
+    let env_layers = sampled_env.as_ref().map(|(sample, cam)| {
+        env_cache::render_sim_env_radiance_layers(
+            sample,
+            transport.as_ref(),
+            *cam,
+            size,
+            parts,
+            mpfh,
+            gpu,
+        )
+    });
+    let mut scene = (!evaluated.is_empty()).then(|| {
+        build_world_scene(
+            plan,
+            sampled_env.as_ref().map(|(s, _)| s),
+            cam,
+            size,
+            &evaluated,
+            true,
+        )
+    });
+
+    let mut env_iter = env_layers.map(Vec::into_iter);
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        if let Some(sc) = &mut scene {
+            sc.indirect.part = *part;
+        }
+        let mut layers: Vec<Layer> = Vec::with_capacity(evaluated.len() + 1);
+        if let Some(layer) = env_iter.as_mut().and_then(Iterator::next)
+            && layer
+                .depth
+                .iter()
+                .any(|&d| d.is_finite() && d < ENV_DEPTH_EMPTY * 0.5)
+        {
+            layers.push(layer);
+        }
+        if let Some(sc) = scene.as_ref() {
+            for vm in &evaluated {
+                let input = mesh::DirectMesh {
+                    mesh: &vm.mesh,
+                    space: &vm.space,
+                    points: &vm.points,
+                    normals: &vm.normals,
+                    surface_colors: None,
+                    later: None,
+                    analytical_motion: None,
+                    spread: None,
+                };
+                let (pic, depth, within, _) =
+                    mesh::draw_direct(sc, input, size, mesh::Shade::Lit(&vm.id), None);
+                layers.push(Layer {
+                    picture: pic,
+                    within,
+                    depth,
+                    opacity: 1.0,
+                    blend: Blend::Normal,
+                    clears: false,
+                    hides: false,
+                });
+            }
+        }
+        let mut canvas = spare::clear(w, h);
+        composite_by_depth(&mut canvas, &layers, false, None);
+        out.push(canvas);
+    }
+    Some(out)
 }
 
 #[cfg(test)]

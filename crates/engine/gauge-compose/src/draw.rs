@@ -912,8 +912,11 @@ impl Drawing {
 
     /// See [`Compositor::mesh_rest`](crate::Compositor::mesh_rest).
     pub fn mesh_rest(&self, id: &str) -> Option<crate::MeshRest> {
-        let (_, plan) = self.mesh_plan(id)?;
-        three_d::mesh::rest_box(&plan.clip)
+        if let Some((_, plan)) = self.mesh_plan(id) {
+            return three_d::mesh::rest_box(&plan.clip);
+        }
+        let sequence = self.sequences.first()?;
+        three_d::world_scene::visual_mesh_rest_box(sequence, id)
     }
 
     /// See [`Compositor::mesh_file`](crate::Compositor::mesh_file).
@@ -955,8 +958,21 @@ impl Drawing {
     pub fn camera_at(&self, at: Time) -> Option<crate::SceneCamera> {
         let sequence = self.sequences.first()?;
         let size = (sequence.width as usize, sequence.height as usize);
+        if sequence.active_camera(at).is_none()
+            && let Some((cam, _, _)) =
+                three_d::world_scene::resolve_world_scene_at(sequence, at, size)
+        {
+            return Some(cam);
+        }
         let scene = three_d::Scene::at(sequence, at, size);
-        Some(scene.camera_in_frame_heights())
+        Some(
+            three_d::world_scene::scene_at_in_frame(
+                &scene,
+                sequence.frame,
+                sequence.metres_per_frame_height,
+            )
+            .0,
+        )
     }
 
     /// See [`Compositor::scene_at`](crate::Compositor::scene_at).
@@ -975,34 +991,62 @@ impl Drawing {
             };
         };
         let size = output_size(sequence.width, sequence.height, scale);
+        if sequence.active_camera(at).is_none()
+            && let Some((camera, camera_clip, lights)) =
+                three_d::world_scene::resolve_world_scene_at(sequence, at, size)
+        {
+            return crate::SceneAt {
+                camera,
+                camera_clip,
+                lights,
+            };
+        }
         let scene = three_d::Scene::at(sequence, at, size);
+        let (camera, lights) = three_d::world_scene::scene_at_in_frame(
+            &scene,
+            sequence.frame,
+            sequence.metres_per_frame_height,
+        );
         crate::SceneAt {
-            camera: scene.camera_in_frame_heights(),
+            camera,
             camera_clip: sequence
                 .active_camera(at)
                 .map(|camera| camera.clip.id.to_string()),
-            lights: scene.lights_in_frame_heights(),
+            lights,
         }
     }
 
-    /// Observer-frame $T(SE(3))$ twists (linear in frame heights/s, angular in rad/s) of every
-    /// simulated rigid body at observer time `at`, pulled back through `sequence.warp` when set.
+    /// Observer-frame $T(SE(3))$ twists (SI m/s in `MetricYUp` or frame heights/s in legacy
+    /// Y-down, angular in rad/s) of every simulated rigid body at observer time `at`, pulled back
+    /// through the active `OutputGraph` cut or `sequence.warp` when set.
     pub fn physics_twists_at(&self, at: Time) -> HashMap<String, gauge_geom::lie::Twist> {
         let Some(sequence) = self.sequences.first() else {
             return HashMap::new();
         };
-        let Some(world) = sequence.physics.as_ref() else {
-            return HashMap::new();
-        };
-        let Ok(mut guard) = world.lock() else {
-            return HashMap::new();
-        };
-        guard
-            .sample_warped(at, sequence.warp.as_ref())
-            .rigid
-            .into_iter()
-            .map(|(id, (_, twist))| (id.to_string(), twist))
-            .collect()
+        let mut out = HashMap::new();
+        if let Some(world) = sequence.physics.as_ref()
+            && let Ok(mut guard) = world.lock()
+        {
+            for (id, (_, twist)) in guard.sample_warped(at, sequence.warp.as_ref()).rigid {
+                out.insert(id.to_string(), twist);
+            }
+        }
+        if let Some(env_arc) = sequence.env_cache.as_ref() {
+            let (_, world_at, speed_rate) =
+                three_d::world_scene::resolve_world_time_and_cut(sequence, at);
+            let mut cache = env_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (name, twist) in cache.sample_prop_twists(
+                world_at,
+                speed_rate,
+                sequence.frame,
+                sequence.metres_per_frame_height,
+            ) {
+                out.entry(name).or_insert(twist);
+            }
+        }
+        out
     }
 
     /// See [`Compositor::in_depth`](crate::Compositor::in_depth).

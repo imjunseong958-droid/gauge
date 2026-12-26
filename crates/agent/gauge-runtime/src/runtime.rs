@@ -610,22 +610,12 @@ impl Runtime {
                     })?,
                 };
                 let at = gauge_model::Time::from_flicks(at_flicks.max(0));
-                let rows = max_rows.clamp(1, 256);
-                let mut clips = std::collections::BTreeMap::new();
-                for track in &seq.tracks {
-                    for c in &track.clips {
-                        if let Some(target_id) = clip.as_deref()
-                            && c.id.as_str() != target_id
-                        {
-                            continue;
-                        }
-                        if let Some(sheet) =
-                            gauge_engine::compose::clip_geo_spreadsheet(c, at, rows)
-                        {
-                            clips.insert(c.id.to_string(), sheet);
-                        }
-                    }
-                }
+                let clips = gauge_engine::compose::sequence_geo_spreadsheets(
+                    seq,
+                    clip.as_deref(),
+                    at,
+                    max_rows,
+                );
                 Ok(RuntimeResponse::GeoSpreadsheet {
                     revision: self.state.revision,
                     clips,

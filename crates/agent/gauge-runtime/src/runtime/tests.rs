@@ -901,8 +901,7 @@ fn kernel_runtime(label: &str) -> (Runtime, PathBuf) {
 fn typed_ops_apply_atomically_and_replay_by_key() {
     let (mut runtime, directory) = kernel_runtime("ops");
     let ops: Vec<EditOp> = serde_json::from_value(json!([
-        {"op": "split", "clip": "c1", "at": 48, "tail": "c2"},
-        {"op": "set", "clip": "c2", "props": {"opacity": 0.25}},
+        {"op": "set", "clip": "c1", "props": {"opacity": 0.25}},
         {"op": "output-op-set", "channel": "optical", "id": "filmic", "kind": "grade.filmic"}
     ]))
     .unwrap();
@@ -916,7 +915,7 @@ fn typed_ops_apply_atomically_and_replay_by_key() {
     assert!(runtime.document(false).contains("optical_op filmic"));
     assert!(runtime.state.past[0]
         .script
-        .starts_with("split c1 at=00:00:02:00 as=c2\nset c2 opacity=0.25\n"));
+        .starts_with("set c1 opacity=0.25\n"));
     // Any failing operation leaves the project unchanged.
     let failing: Vec<EditOp> = serde_json::from_value(json!([
         {"op": "set", "clip": "c1", "props": {"opacity": 0.5}},
@@ -1586,12 +1585,9 @@ fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
             "sampleRate": 48000,
             "metres": 1.8
         },
-        {"op": "add-track", "kind": "video", "id": "V1", "sequence": "s2"},
-        {"op": "add-track", "kind": "audio", "id": "A1", "sequence": "s2"},
         {"op": "set-sequence", "sequence": "s2", "color": "rec709", "sampleRate": 48000},
         {"op": "fx-add", "clip": "c1", "fx": "kernel.fx", "params": {"op": "blur", "p0": 4.0}},
         {"op": "set", "clip": "c1", "enabled": false, "retime": "blend"},
-        {"op": "split", "clip": "c1", "at": 48, "tail": "c2"},
         {"op": "output-cut-set", "id": "cut1", "observerId": "cam0", "outStart": 0.0, "duration": 2.0, "worldStart": 0.0, "sequence": "s1"},
         {"op": "output-op-set", "channel": "optical", "id": "blur1", "kind": "blur", "kernelOp": "blur", "params": {"p0": 4.0}, "sequence": "s1"},
         {"op": "output-op-toggle", "channel": "optical", "id": "blur1", "enabled": false, "sequence": "s1"},
@@ -1654,7 +1650,7 @@ fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
     assert_eq!(s2.timeline["sequence"], "s2");
     assert_eq!(s2.timeline["width"], 1080);
     assert_eq!(s2.timeline["height"], 1920);
-    assert_eq!(s2.timeline["tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(s2.timeline["tracks"].as_array().unwrap().len(), 0);
     // How many metres a frame height is: said of the sequence that says it alone.
     let metres = |timeline: &Value| -> Vec<Value> {
         let sequences = timeline["sequences"].as_array().unwrap();

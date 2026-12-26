@@ -760,3 +760,160 @@ fn one_sequence(options: &[ComposeOptions]) -> Result<(), ComposeError> {
         _ => Ok(()),
     }
 }
+
+/// Evaluate every procedural geometry domain in `sequence.world.physics` (`VisualMesh`,
+/// `Fracture`, `Cloth`, `TetFem`, `Mpm`) plus any legacy `gen=mesh@1` clips on `sequence.tracks`,
+/// returning their 4-class Geometry Spreadsheets keyed by domain/clip id.
+pub fn sequence_geo_spreadsheets(
+    sequence: &gauge_model::Sequence,
+    target_id: Option<&str>,
+    at: Time,
+    max_rows: usize,
+) -> std::collections::BTreeMap<String, gauge_geom::geo::GeoSpreadsheet> {
+    let rows = max_rows.clamp(1, 256);
+    let mut sheets = std::collections::BTreeMap::new();
+    let eval_sec = at.seconds().max(0.0) as f32;
+    let total_sec = sequence.duration().seconds().max(0.0) as f32;
+    let u = if total_sec > 1e-6 {
+        (eval_sec / total_sec).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if let Some(physics) = sequence
+        .world
+        .as_ref()
+        .and_then(|world| world.physics.as_deref())
+    {
+        let ctx = gauge_world::geo_graph::GeoEvalContext {
+            time: Some(eval_sec),
+            u: Some(u),
+            param_overrides: [None; 8],
+        };
+        for domain in &physics.domains {
+            let id = domain.id();
+            if let Some(want) = target_id
+                && id != want
+            {
+                continue;
+            }
+            let graph = match domain {
+                gauge_model::world::PhysicsDomainSpec::VisualMesh {
+                    geo_graph: Some(g), ..
+                }
+                | gauge_model::world::PhysicsDomainSpec::Fracture { graph: g, .. }
+                | gauge_model::world::PhysicsDomainSpec::Cloth { graph: g, .. }
+                | gauge_model::world::PhysicsDomainSpec::TetFem { graph: g, .. }
+                | gauge_model::world::PhysicsDomainSpec::Mpm { graph: g, .. } => g,
+                _ => continue,
+            };
+            if let Ok(eval) = gauge_world::geo_graph::eval_geo_graph_with_context(graph, &ctx) {
+                sheets.insert(id.to_owned(), eval.geo.spreadsheet(rows));
+            }
+        }
+    }
+    for track in &sequence.tracks {
+        for clip in &track.clips {
+            if let Some(want) = target_id
+                && clip.id.as_str() != want
+            {
+                continue;
+            }
+            if sheets.contains_key(clip.id.as_str()) {
+                continue;
+            }
+            if let Some(sheet) = clip_geo_spreadsheet(clip, at, rows) {
+                sheets.insert(clip.id.to_string(), sheet);
+            }
+        }
+    }
+    sheets
+}
+
+#[cfg(test)]
+mod geo_spreadsheet_tests {
+    use super::*;
+    use gauge_geom::graph::{GeoGraphSpec, GeoNode, GeoOp};
+    use gauge_geom::lie::Se3;
+    use gauge_model::world::{PhysicsDomainSpec, PhysicsSystem, World};
+    use gauge_model::{Id, Sequence};
+
+    #[test]
+    fn sequence_geo_spreadsheets_evaluates_trackless_world_physics_domains() {
+        let box_graph = GeoGraphSpec {
+            nodes: vec![GeoNode {
+                id: "b".into(),
+                op: GeoOp::SeedBox {
+                    size: [1.0, 2.0, 3.0],
+                    divs: [1, 1, 1],
+                },
+            }],
+            output: "b".into(),
+        };
+        let cloth_graph = GeoGraphSpec {
+            nodes: vec![GeoNode {
+                id: "g".into(),
+                op: GeoOp::SeedGrid {
+                    width: 2.0,
+                    depth: 2.0,
+                    rows: 4,
+                    cols: 4,
+                },
+            }],
+            output: "g".into(),
+        };
+        let mut world = World::metric_y_up();
+        world.seconds = Some(2.0);
+        world.physics = Some(Box::new(PhysicsSystem {
+            domains: vec![
+                PhysicsDomainSpec::VisualMesh {
+                    id: "hero_mesh".into(),
+                    asset_path: None,
+                    geo_graph: Some(box_graph),
+                    pose: Se3::IDENTITY,
+                    scale: [1.0, 1.0, 1.0],
+                    is_environment_shell: false,
+                    material_override: None,
+                },
+                PhysicsDomainSpec::Cloth {
+                    id: "cape_cloth".into(),
+                    graph: cloth_graph,
+                    stretch_stiffness: 100.0,
+                    bending_stiffness: 1.0,
+                    damping: 0.1,
+                    use_ipc: false,
+                    pinned_vertices: Vec::new(),
+                    area_density: None,
+                    contact_margin: None,
+                    self_collision: false,
+                },
+            ],
+            ..PhysicsSystem::default()
+        }));
+        let seq = Sequence {
+            id: Id::new("main").unwrap(),
+            name: "Main".into(),
+            rate: Rate::FPS_24,
+            drop_frame: false,
+            width: 320,
+            height: 180,
+            sample_rate: 48_000,
+            color: gauge_model::ColorSpace::Rec709,
+            start: Time::ZERO,
+            metres: None,
+            tracks: Vec::new(),
+            markers: Vec::new(),
+            world: Some(world),
+            warp: None,
+        };
+
+        let all = sequence_geo_spreadsheets(&seq, None, Time::ZERO, 8);
+        assert!(all.contains_key("hero_mesh"));
+        assert!(all.contains_key("cape_cloth"));
+        assert!(all["hero_mesh"].point_count >= 8);
+        assert!(all["cape_cloth"].point_count >= 16);
+
+        let filtered = sequence_geo_spreadsheets(&seq, Some("hero_mesh"), Time::ZERO, 8);
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered.contains_key("hero_mesh"));
+    }
+}

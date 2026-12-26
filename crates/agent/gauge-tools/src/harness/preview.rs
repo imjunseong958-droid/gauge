@@ -134,6 +134,89 @@ fn changed_span(sequence: &Sequence, old: Option<&Sequence>) -> Option<(Time, Ti
             }
         }
     }
+    let old_world = old.and_then(|o| o.world.as_ref());
+    match (sequence.world.as_ref(), old_world) {
+        (Some(cur), Some(prev)) if cur != prev => {
+            if cur.physics != prev.physics
+                || cur.fps != prev.fps
+                || cur.seconds != prev.seconds
+                || cur.frame != prev.frame
+            {
+                extend(Time::ZERO, whole);
+            }
+            let cur_out = cur.output.as_deref();
+            let prev_out = prev.output.as_deref();
+            if cur_out != prev_out {
+                let ops_changed = cur_out.map(|o| (&o.optical_ops, &o.audio_ops, &o.annotations))
+                    != prev_out.map(|o| (&o.optical_ops, &o.audio_ops, &o.annotations));
+                if ops_changed {
+                    extend(Time::ZERO, whole);
+                }
+                let empty_cuts: &[gauge_model::world::ObserverCut] = &[];
+                let cur_cuts = cur_out.map_or(empty_cuts, |o| o.cuts.as_slice());
+                let prev_cuts = prev_out.map_or(empty_cuts, |o| o.cuts.as_slice());
+                for c in cur_cuts {
+                    match prev_cuts.iter().find(|p| p.id == c.id) {
+                        Some(was) if was == c => {}
+                        Some(was) => {
+                            extend(
+                                Time::from_flicks(was.out_start_flicks),
+                                Time::from_flicks(was.out_end_flicks()),
+                            );
+                            extend(
+                                Time::from_flicks(c.out_start_flicks),
+                                Time::from_flicks(c.out_end_flicks()),
+                            );
+                        }
+                        None => extend(
+                            Time::from_flicks(c.out_start_flicks),
+                            Time::from_flicks(c.out_end_flicks()),
+                        ),
+                    }
+                }
+                for was in prev_cuts {
+                    if !cur_cuts.iter().any(|c| c.id == was.id) {
+                        extend(
+                            Time::from_flicks(was.out_start_flicks),
+                            Time::from_flicks(was.out_end_flicks()),
+                        );
+                    }
+                }
+                let empty_ov: &[gauge_model::world::OutputOverlay] = &[];
+                let cur_ov = cur_out.map_or(empty_ov, |o| o.overlays.as_slice());
+                let prev_ov = prev_out.map_or(empty_ov, |o| o.overlays.as_slice());
+                for ov in cur_ov {
+                    match prev_ov.iter().find(|p| p.id == ov.id) {
+                        Some(was) if was == ov => {}
+                        Some(was) => {
+                            extend(
+                                Time::from_flicks(was.start_flicks),
+                                Time::from_flicks(was.end_flicks()),
+                            );
+                            extend(
+                                Time::from_flicks(ov.start_flicks),
+                                Time::from_flicks(ov.end_flicks()),
+                            );
+                        }
+                        None => extend(
+                            Time::from_flicks(ov.start_flicks),
+                            Time::from_flicks(ov.end_flicks()),
+                        ),
+                    }
+                }
+                for was in prev_ov {
+                    if !cur_ov.iter().any(|o| o.id == was.id) {
+                        extend(
+                            Time::from_flicks(was.start_flicks),
+                            Time::from_flicks(was.end_flicks()),
+                        );
+                    }
+                }
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => extend(Time::ZERO, whole),
+        _ => {}
+    }
     let (from, to) = span?;
     (to > from).then_some((from, to))
 }
@@ -311,6 +394,92 @@ fn preview_times(side: &Project, other: &Project, _catalog: &Catalog, sequence: 
                 let first = rate.frames_floor(clip.end() - before);
                 let frames = rate.frames_floor(transition.duration).max(1);
                 middles.extend([1, 2, 3].map(|quarter| rate.time_of(first + frames * quarter / 4)));
+            }
+        }
+    }
+    let old_world = old.and_then(|o| o.world.as_ref());
+    if sequence.world.as_ref() != old_world {
+        let mut world_whole_changed = match (sequence.world.as_ref(), old_world) {
+            (Some(cur), Some(prev)) => {
+                cur.physics != prev.physics
+                    || cur.fps != prev.fps
+                    || cur.seconds != prev.seconds
+                    || cur.frame != prev.frame
+            }
+            (Some(_), None) | (None, Some(_)) => true,
+            (None, None) => false,
+        };
+        let cur_out = sequence.world.as_ref().and_then(|w| w.output.as_deref());
+        let prev_out = old_world.and_then(|w| w.output.as_deref());
+        if cur_out.map(|o| (&o.optical_ops, &o.audio_ops, &o.annotations))
+            != prev_out.map(|o| (&o.optical_ops, &o.audio_ops, &o.annotations))
+        {
+            world_whole_changed = true;
+        }
+        let empty_cuts: &[gauge_model::world::ObserverCut] = &[];
+        let cur_cuts = cur_out.map_or(empty_cuts, |o| o.cuts.as_slice());
+        let prev_cuts = prev_out.map_or(empty_cuts, |o| o.cuts.as_slice());
+        for c in cur_cuts {
+            let start = Time::from_flicks(c.out_start_flicks);
+            let end = Time::from_flicks(c.out_end_flicks());
+            match prev_cuts.iter().find(|p| p.id == c.id) {
+                Some(was) if was == c => {}
+                Some(was) => {
+                    if (was.out_start_flicks, was.duration_flicks)
+                        != (c.out_start_flicks, c.duration_flicks)
+                    {
+                        cut(start);
+                        cut(end);
+                    }
+                    let (first, last) = (rate.frames_floor(start), rate.frames_floor(end));
+                    middles.push(rate.time_of(first + (last - first) / 2));
+                    if (was.transition.as_deref(), was.transition_flicks)
+                        != (c.transition.as_deref(), c.transition_flicks)
+                        && c.transition_flicks > 0
+                    {
+                        let frames = rate
+                            .frames_floor(Time::from_flicks(c.transition_flicks))
+                            .max(1);
+                        middles.extend([1, 2, 3].map(|q| rate.time_of(first + frames * q / 4)));
+                    }
+                }
+                None => {
+                    cut(start);
+                    cut(end);
+                    let (first, last) = (rate.frames_floor(start), rate.frames_floor(end));
+                    middles.push(rate.time_of(first + (last - first) / 2));
+                }
+            }
+        }
+        for was in prev_cuts {
+            if !cur_cuts.iter().any(|c| c.id == was.id) {
+                cut(Time::from_flicks(was.out_start_flicks));
+            }
+        }
+        let empty_ov: &[gauge_model::world::OutputOverlay] = &[];
+        let cur_ov = cur_out.map_or(empty_ov, |o| o.overlays.as_slice());
+        let prev_ov = prev_out.map_or(empty_ov, |o| o.overlays.as_slice());
+        for ov in cur_ov {
+            if prev_ov.iter().find(|p| p.id == ov.id) != Some(ov) {
+                let start = Time::from_flicks(ov.start_flicks);
+                let end = Time::from_flicks(ov.end_flicks());
+                let (first, last) = (rate.frames_floor(start), rate.frames_floor(end));
+                most.push(rate.time_of(first + (last - first) / 2));
+            }
+        }
+        for was in prev_ov {
+            if !cur_ov.iter().any(|o| o.id == was.id) {
+                cut(Time::from_flicks(was.start_flicks));
+            }
+        }
+        if world_whole_changed {
+            let total = rate.frames_floor(sequence.duration());
+            if total > 0 {
+                middles.extend([
+                    rate.time_of(0),
+                    rate.time_of(total / 2),
+                    rate.time_of((total - 1).max(0)),
+                ]);
             }
         }
     }

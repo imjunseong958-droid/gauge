@@ -587,7 +587,7 @@ impl GaugeMcpRouter {
             let mut frames = Vec::new();
             for at in &query.at {
                 let time = program_position(&project, sequence, at)?;
-                let on: Vec<String> = sequence
+                let mut on: Vec<String> = sequence
                     .tracks
                     .iter()
                     .rev()
@@ -596,6 +596,36 @@ impl GaugeMcpRouter {
                     .filter(|clip| clip.start <= time && time < clip.start + clip.duration)
                     .map(|clip| clip.id.to_string())
                     .collect();
+                if let Some(world) = sequence.world.as_ref() {
+                    let f = time.flicks();
+                    if let Some(out) = world.output.as_deref() {
+                        for ov in &out.overlays {
+                            if ov.is_active_at(f) {
+                                on.push(ov.id.clone());
+                            }
+                        }
+                        for c in &out.cuts {
+                            if c.contains_out_flicks(f) {
+                                on.push(c.id.clone());
+                            }
+                        }
+                    }
+                    if let Some(phys) = world.physics.as_deref() {
+                        for d in &phys.domains {
+                            on.push(d.id().to_owned());
+                        }
+                        for ms in &phys.media_sources {
+                            if ms.enabled
+                                && f >= ms.start_flicks
+                                && ms
+                                    .duration_flicks
+                                    .is_none_or(|d| f < ms.start_flicks.saturating_add(d))
+                            {
+                                on.push(ms.id.clone());
+                            }
+                        }
+                    }
+                }
                 frames.push(json!({"at": clock.print_position(time), "clips": on}));
             }
             ir.insert("frames".into(), json!(frames));
@@ -604,13 +634,28 @@ impl GaugeMcpRouter {
         if includes(StateSlice::Clips) || !query.clips.is_empty() {
             let document = print_document(&project, &catalog, PrintOptions::default());
             let wanted: Vec<String> = if query.clips.is_empty() {
-                project
+                let mut ids: Vec<String> = project
                     .sequences
                     .iter()
                     .flat_map(|sequence| &sequence.tracks)
                     .flat_map(|track| &track.clips)
                     .map(|clip| clip.id.to_string())
-                    .collect()
+                    .collect();
+                for sequence in &project.sequences {
+                    if let Some(world) = sequence.world.as_ref() {
+                        if let Some(phys) = world.physics.as_deref() {
+                            ids.extend(phys.domains.iter().map(|d| d.id().to_owned()));
+                            ids.extend(phys.sensors.iter().map(|s| s.id.clone()));
+                            ids.extend(phys.lights.iter().map(|l| l.id.clone()));
+                            ids.extend(phys.media_sources.iter().map(|m| m.id.clone()));
+                        }
+                        if let Some(out) = world.output.as_deref() {
+                            ids.extend(out.cuts.iter().map(|c| c.id.clone()));
+                            ids.extend(out.overlays.iter().map(|o| o.id.clone()));
+                        }
+                    }
+                }
+                ids
             } else {
                 query.clips.clone()
             };
@@ -786,25 +831,18 @@ impl GaugeMcpRouter {
     }
 }
 
-/// Each sequence of `project`: its rate, size, end, and tracks.
+/// Each sequence of `project`: its rate, size, end, tracks, and Layer-P/E world summary.
 fn sequences_of(project: &Project) -> Value {
     json!(project
         .sequences
         .iter()
         .map(|sequence| {
             let clock = Clock::of_sequence(sequence);
-            let end = sequence
-                .tracks
-                .iter()
-                .flat_map(|track| &track.clips)
-                .map(|clip| clip.start + clip.duration)
-                .max()
-                .unwrap_or(gauge_model::Time::ZERO);
-            json!({
+            let mut obj = json!({
                 "id": sequence.id.to_string(),
                 "rate": sequence.rate.to_string(),
                 "size": format!("{}x{}", sequence.width, sequence.height),
-                "end": clock.print_position(end),
+                "end": clock.print_position(sequence.duration()),
                 "tracks": sequence
                     .tracks
                     .iter()
@@ -821,19 +859,55 @@ fn sequences_of(project: &Project) -> Value {
                         )
                     })
                     .collect::<Vec<_>>(),
-            })
+            });
+            if let Some(world) = sequence.world.as_ref() {
+                let phys = world.physics.as_deref();
+                let out = world.output.as_deref();
+                obj["world"] = json!({
+                    "domains": phys.map_or(0, |p| p.domains.len()),
+                    "sensors": phys.map_or(0, |p| p.sensors.len()),
+                    "lights": phys.map_or(0, |p| p.lights.len()),
+                    "mediaSources": phys.map_or(0, |p| p.media_sources.len()),
+                    "cuts": out.map_or(0, |o| o.cuts.len()),
+                    "overlays": out.map_or(0, |o| o.overlays.len()),
+                });
+            }
+            obj
         })
         .collect::<Vec<_>>())
 }
 
-/// The lines of `document` that say the clip `id`: its own, and those under it.
+/// The lines of `document` that say the clip or Layer-P/E entity `id`: its own, and those under it.
 fn clip_lines(document: &str, id: &str) -> Option<String> {
+    const PREFIXES: &[&str] = &[
+        "clip ",
+        "visual_mesh ",
+        "visual_text ",
+        "rigid ",
+        "cloth ",
+        "fem ",
+        "fluid ",
+        "smoke ",
+        "articulation ",
+        "mpm ",
+        "hair ",
+        "sensor ",
+        "light ",
+        "media_source ",
+        "cut ",
+        "overlay ",
+        "optical_op ",
+        "audio_op ",
+    ];
     let lines: Vec<&str> = document.lines().collect();
     let indent = |line: &str| line.len() - line.trim_start().len();
     let start = lines.iter().position(|line| {
-        line.trim_start()
-            .strip_prefix("clip ")
-            .is_some_and(|rest| rest.split_whitespace().next() == Some(id))
+        let trimmed = line.trim_start();
+        PREFIXES.iter().any(|prefix| {
+            trimmed
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.split_whitespace().next() == Some(id))
+        })
     })?;
     let depth = indent(lines[start]);
     let end = lines[start + 1..]

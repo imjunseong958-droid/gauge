@@ -9,7 +9,10 @@ use gauge_engine::analysis::flicker::{
 };
 use gauge_engine::analysis::sensor::{measure_fingerprint, solve_sensor_match};
 use gauge_lang::Clock;
-use gauge_model::{Clip, Content, Id, Project, Sequence, Speed, Time, Track, TrackKind};
+use gauge_model::world::{
+    MediaSourceDecl, MediaSourceKind, ObserverCut, OutputGraph, SensorDecl, SensorKind, World,
+};
+use gauge_model::{Clip, Id, Project, Sequence, Time, TrackKind};
 use serde_json::{json, Value};
 
 fn find_video_clip<'a>(seq: &'a Sequence, clip_id: &str) -> Option<&'a Clip> {
@@ -18,6 +21,35 @@ fn find_video_clip<'a>(seq: &'a Sequence, clip_id: &str) -> Option<&'a Clip> {
         .filter(|t| t.kind == TrackKind::Video)
         .flat_map(|t| &t.clips)
         .find(|c| c.id.as_str() == clip_id)
+}
+
+fn find_world_video_mid(seq: &Sequence, target_id: &str) -> Option<Time> {
+    let world = seq.world.as_ref()?;
+    if let Some(out) = world.output.as_deref()
+        && let Some(cut) = out.cuts.iter().find(|c| c.id == target_id)
+    {
+        return Some(Time::from_flicks(
+            cut.out_start_flicks + cut.duration_flicks / 2,
+        ));
+    }
+    if let Some(ms) = world.physics.as_deref().and_then(|p| {
+        p.media_sources.iter().find(|m| {
+            m.id == target_id
+                && matches!(
+                    m.kind,
+                    MediaSourceKind::BackdropPlate | MediaSourceKind::VideoScreen
+                )
+        })
+    }) {
+        let dur = ms
+            .duration_flicks
+            .unwrap_or_else(|| seq.duration().flicks().max(1));
+        return Some(Time::from_flicks(ms.start_flicks + dur / 2));
+    }
+    if target_id == "world" || target_id == seq.id.as_str() {
+        return Some(Time::from_flicks(seq.duration().flicks() / 2));
+    }
+    None
 }
 
 impl GaugeMcpRouter {
@@ -109,8 +141,8 @@ impl GaugeMcpRouter {
 
     /// Handle `look` with `matchSensor`: measure source clip & target footage sensor fingerprints
     /// at native 1:1 pixel scale (multiscale noise, Poisson–Gaussian NLF, Gaussian-ACF correlation
-    /// length, slanted-edge PSF & overshoot) and emit a calibrated `kernel.fx@1`
-    /// (`op=blur`, `op=unsharp`, `stdlib="grade.film_grain"`) script.
+    /// length, slanted-edge PSF & overshoot) and emit a calibrated `kernel.fx@1` or Layer-E
+    /// `output optical_op` script.
     pub(crate) fn match_sensor_clip(
         &self,
         project: &Project,
@@ -119,11 +151,16 @@ impl GaugeMcpRouter {
         req: &MatchSensorInput,
     ) -> Result<Value, McpError> {
         let seq = program(project, sequence_id)?;
-        let Some(clip) = find_video_clip(seq, &req.clip) else {
+        let legacy_clip = find_video_clip(seq, &req.clip);
+        let default_mid = if let Some(clip) = legacy_clip {
+            Time::from_flicks(clip.start.flicks() + clip.duration.flicks() / 2)
+        } else if let Some(mid) = find_world_video_mid(seq, &req.clip) {
+            mid
+        } else {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
                 format!(
-                    "video clip `{}` not found in sequence `{}`",
+                    "video clip or world target `{}` not found in sequence `{}`",
                     req.clip, seq.id
                 ),
             ));
@@ -138,7 +175,7 @@ impl GaugeMcpRouter {
         let clock = Clock::of_sequence(seq);
         let src_time = match &req.at {
             Some(at) => program_position(project, seq, at)?,
-            None => Time::from_flicks(clip.start.flicks() + clip.duration.flicks() / 2),
+            None => default_mid,
         };
         let duration = seq.duration();
         if src_time.is_negative() || src_time >= duration {
@@ -204,18 +241,29 @@ impl GaugeMcpRouter {
             let target_seq_id = Id::new("sensor_match_ref").expect("valid id");
             let one_frame = media.rate.time_of(1).flicks().max(1);
             let clip_dur = Time::from_flicks(media.duration.flicks().max(one_frame));
-            let ref_clip = Clip::new(
-                Id::new("ref_clip").expect("valid id"),
-                Content::Media {
-                    media: media.id.clone(),
-                    source_in: Time::ZERO,
-                    speed: Speed::ONE,
-                },
-                Time::ZERO,
-                clip_dur,
-            );
-            let mut ref_track = Track::new(Id::new("V1").expect("valid id"), TrackKind::Video);
-            ref_track.clips.push(ref_clip);
+            let mut world = World::metric_y_up();
+            world.seconds = Some(clip_dur.seconds().max(0.05));
+            let phys = world.physics_mut();
+            phys.media_sources.push(MediaSourceDecl {
+                id: "ref_plate".to_owned(),
+                kind: MediaSourceKind::BackdropPlate,
+                media_path: media.path.clone(),
+                duration_flicks: Some(clip_dur.flicks().max(1)),
+                ..MediaSourceDecl::default()
+            });
+            phys.sensors.push(SensorDecl {
+                id: "ref_cam".to_owned(),
+                kind: SensorKind::Camera,
+                ..SensorDecl::default()
+            });
+            let mut out = OutputGraph::default();
+            out.cuts.push(ObserverCut {
+                id: "c0".to_owned(),
+                observer_id: "ref_cam".to_owned(),
+                duration_flicks: clip_dur.flicks().max(1),
+                ..ObserverCut::default()
+            });
+            world.output = Some(Box::new(out));
             let mut ref_seq = seq.clone();
             ref_seq.id = target_seq_id.clone();
             ref_seq.rate = media.rate;
@@ -223,7 +271,9 @@ impl GaugeMcpRouter {
                 ref_seq.width = video.width;
                 ref_seq.height = video.height;
             }
-            ref_seq.tracks = vec![ref_track];
+            ref_seq.tracks.clear();
+            ref_seq.markers.clear();
+            ref_seq.world = Some(world);
             let mut ref_project = resolved.clone();
             // Replace sequences so a user sequence named `sensor_match_ref` cannot collide.
             ref_project.sequences = vec![ref_seq];
@@ -265,6 +315,11 @@ impl GaugeMcpRouter {
             dst_frame.height as usize,
         );
         let sol = solve_sensor_match(&req.clip, &src_fp, &dst_fp);
+        let script = if legacy_clip.is_some() {
+            sol.script
+        } else {
+            sol.output_script(&req.clip)
+        };
 
         Ok(json!({
             "sequence": seq.id.to_string(),
@@ -281,7 +336,7 @@ impl GaugeMcpRouter {
             "grainSize": sol.grain_size,
             "grainSaturation": sol.grain_saturation,
             "grainTones": sol.grain_tones,
-            "script": sol.script,
+            "script": script,
         }))
     }
 }

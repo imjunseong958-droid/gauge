@@ -101,11 +101,35 @@ pub(crate) fn made(preset: &Preset) -> Vec<PresetMade> {
 }
 
 fn clips_using(pattern: &Project, slot: &Id) -> usize {
-    pattern
+    let slot_path = pattern.media(slot.as_str()).map(|m| m.path.as_str());
+    let matches_slot =
+        |s: &str| s == slot.as_str() || slot_path.is_some_and(|p| !p.is_empty() && s == p);
+    let legacy = pattern
         .sequences
         .iter()
         .flat_map(|sequence| &sequence.tracks)
         .flat_map(|track| &track.clips)
         .filter(|clip| matches!(&clip.content, Content::Media { media, .. } if media == slot))
-        .count()
+        .count();
+    let world: usize = pattern
+        .sequences
+        .iter()
+        .filter_map(|s| s.world.as_ref())
+        .map(|w| {
+            let ms = w.physics.as_deref().map_or(0, |p| {
+                p.media_sources
+                    .iter()
+                    .filter(|m| matches_slot(&m.media_path))
+                    .count()
+            });
+            let ov = w.output.as_deref().map_or(0, |o| {
+                o.overlays
+                    .iter()
+                    .filter(|ov| ov.asset_path.as_deref().is_some_and(matches_slot))
+                    .count()
+            });
+            ms + ov
+        })
+        .sum();
+    legacy + world
 }

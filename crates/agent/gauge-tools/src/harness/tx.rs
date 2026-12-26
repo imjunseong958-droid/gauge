@@ -22,7 +22,9 @@ use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+
+pub(super) mod world;
 
 /// The ops a transaction takes as gauged's typed edits ([`EditOp`]), by their `op`: World /
 /// Sequence / Layer-E OutputGraph edits plus the retained internal harness operations.
@@ -1210,8 +1212,14 @@ impl GaugeMcpRouter {
                 };
                 lines(line)
             }
-            TxOp::SetPose(pose) => edits(vec![set_pose(state, catalog, pose)?]),
+            TxOp::SetPose(pose) => match world::try_set_pose(state, pose) {
+                Some(res) => res.map(One::Ops),
+                None => edits(vec![set_pose(state, catalog, pose)?]),
+            },
             TxOp::SetCamera(camera) => {
+                if let Some(res) = world::try_set_camera(state, camera) {
+                    return res.map(One::Ops);
+                }
                 let mut props = BTreeMap::new();
                 put_position(&mut props, camera.position);
                 for (name, value) in [
@@ -1226,49 +1234,58 @@ impl GaugeMcpRouter {
                 ] {
                     put_number(&mut props, name, value);
                 }
-                if let Some(target) = &camera.look_at {
-                    props.insert("look_at".into(), EditParam::Value(json!(target)));
+                for (name, value) in [
+                    ("look_at", &camera.look_at),
+                    ("framing", &camera.framing),
+                    ("avoid", &camera.avoid),
+                ] {
+                    if let Some(v) = value {
+                        props.insert(name.into(), EditParam::Value(json!(v)));
+                    }
                 }
-                if let Some(framing) = &camera.framing {
-                    props.insert("framing".into(), EditParam::Value(json!(framing)));
-                }
-                if let Some(avoid) = &camera.avoid {
-                    props.insert("avoid".into(), EditParam::Value(json!(avoid)));
-                }
-                if let Some(geodesic) = camera.geodesic
-                    && has_param(state, catalog, &camera.clip, "geodesic")
-                {
-                    props.insert("geodesic".into(), EditParam::Value(json!(geodesic)));
-                }
-                if let Some(cubic) = camera.cubic
-                    && has_param(state, catalog, &camera.clip, "cubic")
-                {
-                    props.insert("cubic".into(), EditParam::Value(json!(cubic)));
+                for (name, flag) in [("geodesic", camera.geodesic), ("cubic", camera.cubic)] {
+                    if let Some(v) = flag
+                        && has_param(state, catalog, &camera.clip, name)
+                    {
+                        props.insert(name.into(), EditParam::Value(json!(v)));
+                    }
                 }
                 edits(vec![set(&camera.clip, props)])
             }
-            TxOp::SetHandles(handles) => {
-                let mut props = BTreeMap::new();
-                props.insert("handles".into(), EditParam::Value(json!(handles.handles)));
-                edits(vec![set(&handles.clip, props)])
-            }
+            TxOp::SetHandles(handles) => match world::try_set_handles(state, handles) {
+                Some(res) => res.map(One::Ops),
+                None => edits(vec![set(
+                    &handles.clip,
+                    BTreeMap::from([("handles".into(), EditParam::Value(json!(handles.handles)))]),
+                )]),
+            },
             TxOp::SetSoftSurface(surface) => {
-                let mut props = BTreeMap::new();
-                props.insert("physics".into(), EditParam::Value(json!("cloth")));
-                put_number(&mut props, "stretch", surface.stretch);
-                put_number(&mut props, "bending", surface.bending);
-                put_number(&mut props, "mass", surface.mass);
-                put_number(&mut props, "wind_x", surface.wind_x);
-                put_number(&mut props, "wind_z", surface.wind_z);
-                put_number(&mut props, "world_gravity", surface.world_gravity);
-                put_number(&mut props, "linear_drag", surface.linear_drag);
-                put_number(&mut props, "friction", surface.friction);
+                if let Some(res) = world::try_set_soft_surface(state, surface) {
+                    return res.map(One::Ops);
+                }
+                let mut props =
+                    BTreeMap::from([("physics".into(), EditParam::Value(json!("cloth")))]);
+                for (name, val) in [
+                    ("stretch", surface.stretch),
+                    ("bending", surface.bending),
+                    ("mass", surface.mass),
+                    ("wind_x", surface.wind_x),
+                    ("wind_z", surface.wind_z),
+                    ("world_gravity", surface.world_gravity),
+                    ("linear_drag", surface.linear_drag),
+                    ("friction", surface.friction),
+                ] {
+                    put_number(&mut props, name, val);
+                }
                 if let Some(pin) = &surface.pin {
                     props.insert("cloth_pin".into(), EditParam::Value(json!(pin)));
                 }
                 edits(vec![set(&surface.clip, props)])
             }
             TxOp::UpsertLight(light) => {
+                if let Some(res) = world::try_upsert_light(state, light) {
+                    return res.map(One::Ops);
+                }
                 let mut params = BTreeMap::new();
                 for (name, value) in [
                     ("kind", light.kind.as_ref()),
@@ -1317,6 +1334,9 @@ impl GaugeMcpRouter {
                 edits(placed)
             }
             TxOp::UpsertKernel(kernel) => {
+                if let Some(res) = world::try_upsert_kernel(state, kernel) {
+                    return res.map(One::Ops);
+                }
                 let params: BTreeMap<String, EditParam> = kernel
                     .params
                     .iter()
@@ -1359,9 +1379,13 @@ impl GaugeMcpRouter {
                             ))
                         })?;
                 }
-                let mut props = BTreeMap::new();
-                props.insert(bind.param.clone(), EditParam::Value(json!(bind.path)));
-                edits(vec![set(&bind.clip, props)])
+                if let Some(res) = world::try_bind_field(state, bind) {
+                    return res.map(One::Ops);
+                }
+                edits(vec![set(
+                    &bind.clip,
+                    BTreeMap::from([(bind.param.clone(), EditParam::Value(json!(bind.path)))]),
+                )])
             }
             TxOp::ApplyPreset(apply) => {
                 let (script, ids, asset_files) = self.preset_script(
@@ -1429,6 +1453,9 @@ impl GaugeMcpRouter {
                 lines(script)
             }
             TxOp::SetRole(role) => {
+                if let Some(res) = world::try_set_role(state, role) {
+                    return res.map(One::Ops);
+                }
                 let word = match role.role {
                     RoleName::Foreground => gauge_model::EntityRole::Foreground,
                     RoleName::Shell => gauge_model::EntityRole::EnvironmentShell,
@@ -1710,52 +1737,16 @@ pub(crate) fn envelope_of(answer: Value, change: Option<(&Project, &Project)>) -
 /// The most of each kind of target an envelope names.
 const MAX_TARGETS: usize = 16;
 
-/// The clips a change makes, changes or removes, the tracks they are on, and where on the
-/// program each starts.
+/// The clips and Layer-P/E entities a change makes, changes or removes, the buckets they are in,
+/// and where on the program each starts.
 fn targets(before: &Project, after: &Project) -> Value {
-    let mut clips = Vec::new();
-    let mut tracks = BTreeSet::new();
-    let mut times = Vec::new();
-    for sequence in &after.sequences {
-        let clock = Clock::of_sequence(sequence);
-        for track in &sequence.tracks {
-            for clip in &track.clips {
-                if before.clip(clip.id.as_str()) != Some(clip) && clips.len() < MAX_TARGETS {
-                    clips.push(clip.id.to_string());
-                    tracks.insert(track.id.to_string());
-                    let time = clock.print_position(clip.start);
-                    if !times.contains(&time) && times.len() < MAX_TARGETS {
-                        times.push(time);
-                    }
-                }
-            }
-        }
-    }
-    for sequence in &before.sequences {
-        for track in &sequence.tracks {
-            for clip in &track.clips {
-                if after.clip(clip.id.as_str()).is_none() && clips.len() < MAX_TARGETS {
-                    clips.push(clip.id.to_string());
-                    tracks.insert(track.id.to_string());
-                }
-            }
-        }
-    }
-    if clips.is_empty()
-        && let Some((sequence, from, _)) = changed_range(before, after)
-    {
-        times.push(Clock::of_sequence(&sequence).print_position(from));
-    }
-    json!({
-        "clips": clips,
-        "tracks": tracks.into_iter().take(MAX_TARGETS).collect::<Vec<_>>(),
-        "times": times,
-    })
+    world::targets(before, after, MAX_TARGETS)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     /// Every name [`tx_op_for`] writes a model operation by is one a transaction reads, and
     /// each of gauged's typed edits it reads is one gauged has: no model operation is out of

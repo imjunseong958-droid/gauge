@@ -111,19 +111,20 @@ impl GaugeMcpRouter {
             ));
         }
         let target = match &track.clip {
-            Some(id) => Some(
-                sequence
+            Some(id) => {
+                let legacy = sequence
                     .tracks
                     .iter()
                     .flat_map(|track| &track.clips)
-                    .find(|clip| clip.id.as_str() == id)
-                    .ok_or_else(|| {
-                        McpError::new(
-                            McpCode::InvalidArguments,
-                            format!("no clip `{id}` in the sequence"),
-                        )
-                    })?,
-            ),
+                    .find(|clip| clip.id.as_str() == id);
+                if legacy.is_none() && !super::tx::world::world_entity_exists(sequence, id) {
+                    return Err(McpError::new(
+                        McpCode::InvalidArguments,
+                        format!("no clip or world entity `{id}` in the sequence"),
+                    ));
+                }
+                legacy
+            }
             None => None,
         };
         let catalog = self.catalog();
@@ -131,11 +132,16 @@ impl GaugeMcpRouter {
         gauge_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
         // The clip that will follow a point is not drawn while the point is followed, or what
         // was followed would be the clip.
-        if let (Some(_), Some(at)) = (
-            point,
-            target.and_then(|clip| project.locate(clip.id.as_str())),
-        ) {
-            resolved.clip_at_mut(at).enabled = false;
+        if point.is_some() {
+            if let Some(at) = target.and_then(|clip| project.locate(clip.id.as_str())) {
+                resolved.clip_at_mut(at).enabled = false;
+            } else if let Some(target_id) = track.clip.as_deref()
+                && let Some(s) = resolved.sequences.iter_mut().find(|s| s.id == sequence.id)
+                && let Some(phys) = s.world.as_mut().and_then(|w| w.physics.as_deref_mut())
+            {
+                phys.domains.retain(|d| d.id() != target_id);
+                phys.media_sources.retain(|m| m.id != target_id);
+            }
         }
         let scale = (SCOPE_WIDTH / f64::from(sequence.width.max(1))).min(1.0);
         let id = sequence.id.as_str();
@@ -164,9 +170,15 @@ impl GaugeMcpRouter {
                 "frames": frames,
             });
             match solved {
-                Ok(shot) => {
-                    solved_camera(&shot, sequence, target, (first, origin), scale, &mut result)
-                }
+                Ok(shot) => solved_camera(
+                    &shot,
+                    (project, sequence),
+                    target,
+                    track.clip.as_deref(),
+                    (first, origin),
+                    scale,
+                    &mut result,
+                ),
                 Err(why) => {
                     result["solved"] = json!(false);
                     result["reason"] = json!(why.to_string());
@@ -421,8 +433,9 @@ impl GaugeMcpRouter {
 /// `scale` is how much smaller than the sequence's frames it was read.
 fn solved_camera(
     shot: &gauge_track::camera::SolvedShot,
-    sequence: &Sequence,
+    (project, sequence): (&Project, &Sequence),
     target: Option<&Clip>,
+    target_id: Option<&str>,
     (first, origin): (i64, i64),
     scale: f64,
     result: &mut Value,
@@ -464,30 +477,54 @@ fn solved_camera(
         keys(&|camera| camera.tilt, 4),
         keys(&|camera| camera.roll, 4),
     );
-    let script = match target {
-        Some(clip) => format!("set {} {params}", clip.id),
-        None => {
-            // A new camera on a new track, which is on top and so is the one that sees.
-            let free = |taken: &dyn Fn(&str) -> bool, stem: &str| {
-                (1..)
-                    .map(|index| format!("{stem}{index}"))
-                    .find(|name| !taken(name))
-                    .unwrap_or_default()
-            };
-            let on = free(&|name| sequence.track(name).is_some(), "V");
-            let id = free(
-                &|name| {
-                    sequence
-                        .tracks
-                        .iter()
-                        .any(|track| track.clip(name).is_some())
-                },
-                "camera",
-            );
-            let dur = shot.cameras.last().map_or(1, |camera| camera.frame + 1);
-            format!(
-                "track add {on} video\noverwrite gen=camera@1 at={first}f dur={dur}f on={on} as={id}\nset {id} {params}"
-            )
+    let script = if target.is_none()
+        && (super::tx::world::is_trackless_world(sequence)
+            || target_id.is_some_and(|id| super::tx::world::world_entity_exists(sequence, id)))
+    {
+        let cam_id = target_id.unwrap_or("cam");
+        let cam_keys: Vec<super::tx::world::WorldCameraKey> = kept
+            .iter()
+            .map(|&index| {
+                let c = &shot.cameras[index];
+                super::tx::world::WorldCameraKey {
+                    frame: first + c.frame as i64,
+                    at: [c.x, c.y, c.z],
+                    pan: c.pan,
+                    tilt: c.tilt,
+                    roll: c.roll,
+                    fov: shot.zooms.then_some(c.fov),
+                }
+            })
+            .collect();
+        super::tx::world::write_world_camera_script(
+            project, sequence, cam_id, &cam_keys, fov, false,
+        )
+    } else {
+        match target {
+            Some(clip) => format!("set {} {params}", clip.id),
+            None => {
+                // A new camera on a new track, which is on top and so is the one that sees.
+                let free = |taken: &dyn Fn(&str) -> bool, stem: &str| {
+                    (1..)
+                        .map(|index| format!("{stem}{index}"))
+                        .find(|name| !taken(name))
+                        .unwrap_or_default()
+                };
+                let on = free(&|name| sequence.track(name).is_some(), "V");
+                let id = free(
+                    &|name| {
+                        sequence
+                            .tracks
+                            .iter()
+                            .any(|track| track.clip(name).is_some())
+                    },
+                    "camera",
+                );
+                let dur = shot.cameras.last().map_or(1, |camera| camera.frame + 1);
+                format!(
+                    "track add {on} video\noverwrite gen=camera@1 at={first}f dur={dur}f on={on} as={id}\nset {id} {params}"
+                )
+            }
         }
     };
     result["solved"] = json!(true);

@@ -58,54 +58,107 @@ impl Seen<'_> {
     fn alone(&self, place: Option<(&gauge_compose::CameraPlace, f64)>) -> Option<Project> {
         let mut project = self.project.clone();
         let sequence = project.sequences.get_mut(self.sequence)?;
-        let mesh = sequence
+        if let Some(mesh) = sequence
             .tracks
             .iter()
             .flat_map(|track| &track.clips)
-            .find(|clip| clip.id.as_str() == self.clip)?
-            .clone();
-        let model = sequence
-            .tracks
-            .iter()
-            .find(|track| track.clips.iter().any(|clip| clip.id.as_str() == self.clip))?;
-        let track = |id: &str, clip: Clip| Track {
-            id: Id::new(id).expect("called only with \"V1\" and \"V2\", which are valid ids"),
-            clips: vec![clip],
-            transitions: Vec::new(),
-            ..model.clone()
-        };
-        let mut tracks = vec![track("V1", mesh.clone())];
-        if let Some((place, fov)) = place {
-            let mut camera = Clip::new(
-                Id::new("fitcamera").expect("\"fitcamera\" is a valid id"),
-                Content::Generator {
-                    fx: Id::new("camera").expect("\"camera\" is a valid id"),
-                    version: 1,
-                    params: Default::default(),
-                },
-                mesh.start,
-                mesh.duration,
-            );
-            // Where it is is a clip's, and how it is turned and its lens are a camera's.
-            for (name, value) in [("x", place.x), ("y", place.y), ("z", place.z)] {
-                camera
-                    .props
-                    .insert(name.to_owned(), Param::Static(Value::Number(value)));
-            }
-            let Content::Generator { params, .. } = &mut camera.content else {
-                return None;
+            .find(|clip| clip.id.as_str() == self.clip)
+            .cloned()
+        {
+            let model = sequence
+                .tracks
+                .iter()
+                .find(|track| track.clips.iter().any(|clip| clip.id.as_str() == self.clip))?;
+            let track = |id: &str, clip: Clip| Track {
+                id: Id::new(id).expect("called only with \"V1\" and \"V2\", which are valid ids"),
+                clips: vec![clip],
+                transitions: Vec::new(),
+                ..model.clone()
             };
-            for (name, value) in [
-                ("pan", place.pan),
-                ("tilt", place.tilt),
-                ("roll", place.roll),
-                ("fov", fov),
-            ] {
-                params.insert(name.to_owned(), Param::Static(Value::Number(value)));
+            let mut tracks = vec![track("V1", mesh.clone())];
+            if let Some((place, fov)) = place {
+                let mut camera = Clip::new(
+                    Id::new("fitcamera").expect("\"fitcamera\" is a valid id"),
+                    Content::Generator {
+                        fx: Id::new("camera").expect("\"camera\" is a valid id"),
+                        version: 1,
+                        params: Default::default(),
+                    },
+                    mesh.start,
+                    mesh.duration,
+                );
+                for (name, value) in [("x", place.x), ("y", place.y), ("z", place.z)] {
+                    camera
+                        .props
+                        .insert(name.to_owned(), Param::Static(Value::Number(value)));
+                }
+                let Content::Generator { params, .. } = &mut camera.content else {
+                    return None;
+                };
+                for (name, value) in [
+                    ("pan", place.pan),
+                    ("tilt", place.tilt),
+                    ("roll", place.roll),
+                    ("fov", fov),
+                ] {
+                    params.insert(name.to_owned(), Param::Static(Value::Number(value)));
+                }
+                tracks.push(track("V2", camera));
             }
-            tracks.push(track("V2", camera));
+            sequence.tracks = tracks;
+            return Some(project);
         }
-        sequence.tracks = tracks;
+        // Trackless Layer-P VisualMesh branch
+        let aspect = f64::from(sequence.width.max(1)) / f64::from(sequence.height.max(1));
+        let is_metric = sequence
+            .world
+            .as_ref()
+            .is_some_and(|w| w.frame == gauge_model::world::SpatialFrame::MetricYUp);
+        let mpfh = sequence.metres_per_frame_height();
+        let dur_flicks = sequence.duration().max(sequence.rate.time_of(1)).flicks();
+        let (w, h) = (sequence.width, sequence.height);
+        let world = sequence.world.as_mut()?;
+        let phys = world.physics.as_deref_mut()?;
+        phys.domains.retain(|d| d.id() == self.clip);
+        if phys.domains.is_empty() {
+            return None;
+        }
+        phys.media_sources.clear();
+        if let Some((place, fov)) = place {
+            let lens = gauge_geom::place::Lens {
+                at: [place.x, place.y, place.z],
+                pan: place.pan,
+                tilt: place.tilt,
+                roll: place.roll,
+                fov,
+            };
+            let gauge_se3 = gauge_geom::lie::Se3::from_lens(&lens, (aspect, 1.0));
+            let pose = if is_metric {
+                gauge_geom::space::legacy_world_to_metric_se3(gauge_se3, mpfh)
+            } else {
+                gauge_se3
+            };
+            phys.sensors
+                .retain(|s| s.kind != gauge_model::world::SensorKind::Camera);
+            phys.sensors.push(gauge_model::world::SensorDecl {
+                id: "fitcamera".to_owned(),
+                kind: gauge_model::world::SensorKind::Camera,
+                pose,
+                width: Some(w),
+                height: Some(h),
+                fov_y_deg: Some(fov),
+                ..gauge_model::world::SensorDecl::default()
+            });
+            let out = world.output_mut();
+            out.overlays.clear();
+            out.cuts = vec![gauge_model::world::ObserverCut {
+                id: "fitcut".to_owned(),
+                observer_id: "fitcamera".to_owned(),
+                duration_flicks: dur_flicks,
+                ..gauge_model::world::ObserverCut::default()
+            }];
+        }
+        sequence.tracks.clear();
         Some(project)
     }
 
@@ -137,6 +190,14 @@ impl Seen<'_> {
             .flat_map(|track| &track.clips)
             .find(|clip| clip.id.as_str() == self.clip)
             .map(|clip| clip.start)
+            .or_else(|| {
+                sequence
+                    .world
+                    .as_ref()
+                    .and_then(|w| w.physics.as_deref())
+                    .is_some_and(|p| p.domains.iter().any(|d| d.id() == self.clip))
+                    .then_some(Time::ZERO)
+            })
     }
 
     /// The set as a camera at `view` in its file's space sees it through a lens of `fov`.
@@ -326,8 +387,16 @@ fn file_in_sequence(
         .tracks
         .iter()
         .flat_map(|track| &track.clips)
-        .find(|found| found.id.as_str() == clip)?
-        .start;
+        .find(|found| found.id.as_str() == clip)
+        .map(|found| found.start)
+        .or_else(|| {
+            planned
+                .world
+                .as_ref()
+                .and_then(|w| w.physics.as_deref())
+                .is_some_and(|p| p.domains.iter().any(|d| d.id() == clip))
+                .then_some(Time::ZERO)
+        })?;
     let compositor = Compositor::new(
         project,
         catalog,
@@ -367,9 +436,9 @@ fn clip_of<'a>(project: &'a mut Project, sequence: usize, id: &str) -> Option<&'
         .find(|clip| clip.id.as_str() == id)
 }
 
-/// The line that puts the file of mesh clip `clip` where the file of `other` is, the two
-/// files being in one space: as tall as `other` has a unit of its file, and moved until the
-/// two origins are one place.
+/// The line that puts the file of mesh clip or Layer-P `VisualMesh` `clip` where `other` is,
+/// the two files being in one space: as tall as `other` has a unit of its file, and moved until
+/// the two origins are one place.
 pub(crate) fn beside(
     project: &Project,
     catalog: &Catalog,
@@ -378,6 +447,9 @@ pub(crate) fn beside(
     other: &str,
 ) -> Result<String, String> {
     let mut project = project.clone();
+    if clip_of(&mut project, sequence, clip).is_none() {
+        return beside_world(&mut project, catalog, sequence, clip, other);
+    }
     let number = |param: Option<&Param>, otherwise: f64| match param {
         None => Some(otherwise),
         Some(Param::Static(Value::Number(value))) => Some(*value),
@@ -437,4 +509,81 @@ pub(crate) fn beside(
         rounded(place[1]),
         rounded(place[2])
     ))
+}
+
+fn beside_world(
+    project: &mut Project,
+    catalog: &Catalog,
+    sequence: usize,
+    clip: &str,
+    other: &str,
+) -> Result<String, String> {
+    let wanted = |project: &Project, id: &str| {
+        file_in_sequence(project, catalog, sequence, id)
+            .ok_or_else(|| format!("`{id}`: it is no `visual_mesh` with an asset file"))
+    };
+    let (to, unit) = wanted(project, other)?;
+    let (_, own) = wanted(project, clip)?;
+    let ratio = unit / own.max(1e-9);
+    let seq = project.sequences.get_mut(sequence).ok_or("no sequence")?;
+    let wide = f64::from(seq.width.max(1)) / f64::from(seq.height.max(1));
+    let is_metric = seq
+        .world
+        .as_ref()
+        .is_some_and(|w| w.frame == gauge_model::world::SpatialFrame::MetricYUp);
+    let mpfh = seq.metres_per_frame_height();
+    let mut found = false;
+    if let Some(phys) = seq.world.as_mut().and_then(|w| w.physics.as_deref_mut()) {
+        for d in &mut phys.domains {
+            if let gauge_model::world::PhysicsDomainSpec::VisualMesh {
+                id, scale, props, ..
+            } = d
+                && id == clip
+            {
+                if let Some(fh) = props.as_mut().and_then(|p| p.fit_height.as_mut()) {
+                    *fh *= ratio;
+                } else {
+                    *scale = [scale[0] * ratio, scale[1] * ratio, scale[2] * ratio];
+                }
+                found = true;
+            }
+        }
+    }
+    if !found {
+        return Err(format!("no visual_mesh `{clip}` in sequence"));
+    }
+    for _ in 0..3 {
+        let (from, _) = wanted(project, clip)?;
+        let delta_gauge = [(to[0] - from[0]) * wide, to[1] - from[1], to[2] - from[2]];
+        let delta = if is_metric {
+            [
+                delta_gauge[0] * mpfh,
+                -delta_gauge[1] * mpfh,
+                -delta_gauge[2] * mpfh,
+            ]
+        } else {
+            delta_gauge
+        };
+        if let Some(phys) = project.sequences[sequence]
+            .world
+            .as_mut()
+            .and_then(|w| w.physics.as_deref_mut())
+        {
+            for d in &mut phys.domains {
+                if let gauge_model::world::PhysicsDomainSpec::VisualMesh { id, pose, .. } = d
+                    && id == clip
+                {
+                    pose.trans[0] += delta[0];
+                    pose.trans[1] += delta[1];
+                    pose.trans[2] += delta[2];
+                }
+            }
+        }
+    }
+    let seq = &project.sequences[sequence];
+    let op = gauge_model::Op::SetWorld {
+        sequence: seq.id.clone(),
+        world: seq.world.clone(),
+    };
+    Ok(gauge_lang::print_op(project, catalog, &op))
 }

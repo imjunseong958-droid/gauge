@@ -961,6 +961,7 @@ module crates/agent/gauge-tools/src/harness/surface.rs
 module crates/agent/gauge-tools/src/harness/tools.rs
 module crates/agent/gauge-tools/src/harness/track.rs
 module crates/agent/gauge-tools/src/harness/tx.rs
+module crates/agent/gauge-tools/src/harness/tx/world.rs
 module crates/agent/gauge-tools/src/lib.rs
 module crates/agent/gauge-tools/src/making.rs
 module crates/agent/gauge-tools/src/media_facts.rs

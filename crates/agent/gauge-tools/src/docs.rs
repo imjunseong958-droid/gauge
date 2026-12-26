@@ -253,13 +253,28 @@ fn project_summary_markdown(metadata: &Value, project: &Project) -> String {
         output.push_str("No sequences.\n\n");
     } else {
         output.push_str(
-            "| ID | Name | Rate | Size | Duration | Tracks | Clips |\n| --- | --- | ---: | ---: | ---: | ---: | ---: |\n",
+            "| ID | Name | Rate | Size | Duration | Tracks | Clips | World |\n| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |\n",
         );
         for sequence in &project.sequences {
             let clock = Clock::of_sequence(sequence);
+            let world_summary = match sequence.world.as_ref() {
+                Some(w) => {
+                    let phys = w.physics.as_deref();
+                    let out = w.output.as_deref();
+                    format!(
+                        "{}d/{}s/{}l/{}c/{}o",
+                        phys.map_or(0, |p| p.domains.len()),
+                        phys.map_or(0, |p| p.sensors.len()),
+                        phys.map_or(0, |p| p.lights.len()),
+                        out.map_or(0, |o| o.cuts.len()),
+                        out.map_or(0, |o| o.overlays.len()),
+                    )
+                }
+                None => "-".to_owned(),
+            };
             let _ = writeln!(
                 output,
-                "| `{}` | {} | `{}` | `{}×{}` | `{}` | `{}` | `{}` |",
+                "| `{}` | {} | `{}` | `{}×{}` | `{}` | `{}` | `{}` | `{}` |",
                 markdown_inline(sequence.id.as_str()),
                 markdown_table_text(&sequence.name),
                 sequence.rate,
@@ -271,7 +286,8 @@ fn project_summary_markdown(metadata: &Value, project: &Project) -> String {
                     .tracks
                     .iter()
                     .map(|track| track.clips.len())
-                    .sum::<usize>()
+                    .sum::<usize>(),
+                world_summary
             );
         }
         output.push('\n');

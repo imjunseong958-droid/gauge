@@ -637,6 +637,18 @@ pub(crate) fn run_check(
                 .iter()
                 .map(|seq| {
                     let clips: usize = seq.tracks.iter().map(|t| t.clips.len()).sum();
+                    let (domains, sensors, lights, cuts, overlays) =
+                        seq.world.as_ref().map_or((0, 0, 0, 0, 0), |w| {
+                            let phys = w.physics.as_deref();
+                            let out = w.output.as_deref();
+                            (
+                                phys.map_or(0, |p| p.domains.len()),
+                                phys.map_or(0, |p| p.sensors.len()),
+                                phys.map_or(0, |p| p.lights.len()),
+                                out.map_or(0, |o| o.cuts.len()),
+                                out.map_or(0, |o| o.overlays.len()),
+                            )
+                        });
                     json!({
                         "id": seq.id.as_str(),
                         "name": seq.name,
@@ -646,6 +658,13 @@ pub(crate) fn run_check(
                         "tracks": seq.tracks.len(),
                         "clips": clips,
                         "markers": seq.markers.len(),
+                        "world": {
+                            "domains": domains,
+                            "sensors": sensors,
+                            "lights": lights,
+                            "cuts": cuts,
+                            "overlays": overlays,
+                        },
                     })
                 })
                 .collect();

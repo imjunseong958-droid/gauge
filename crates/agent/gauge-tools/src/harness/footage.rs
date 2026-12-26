@@ -150,6 +150,25 @@ impl GaugeMcpRouter {
                     }));
                 }
             }
+            if let Some(phys) = sequence.world.as_ref().and_then(|w| w.physics.as_deref()) {
+                for ms in &phys.media_sources {
+                    if ms.media_path != media.id.as_str() && ms.media_path != media.path {
+                        continue;
+                    }
+                    let start = Time::from_flicks(ms.start_flicks);
+                    let dur = ms.duration_flicks.map_or(media.duration, Time::from_flicks);
+                    let src = Time::from_flicks(ms.source_in_flicks);
+                    uses.push(json!({
+                        "clip": ms.id,
+                        "sequence": sequence.id.to_string(),
+                        "track": "world",
+                        "at": at.print_position(start),
+                        "end": at.print_position(start + dur),
+                        "src": clock.print_position(src),
+                        "out": clock.print_position(src + dur),
+                    }));
+                }
+            }
         }
         let path = resolve_project_source_path(&self.dir, &media.path);
         let mut result = json!({

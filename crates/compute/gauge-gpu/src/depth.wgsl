@@ -87,6 +87,7 @@ const AMBIENT: u32 = 0u;
 const POINT: u32 = 1u;
 const DIRECTIONAL: u32 = 2u;
 const SH: u32 = 4u;
+const SPOT: u32 = 5u;
 
 const TAKES_NOTHING: f32 = 0.0;
 const TAKES_SOME: f32 = 1.0;
@@ -933,13 +934,27 @@ fn shade_with(
         let color = scene.lights[index].color.xyz;
         if kind == AMBIENT {
             sum += select(k_d_ibl + r_spec_ibl, albedo, legacy) * color * occ;
-        } else if kind == POINT || kind == DIRECTIONAL {
-            let is_point = kind == POINT;
+        } else if kind == POINT || kind == DIRECTIONAL || kind == SPOT {
+            let is_point = kind == POINT || kind == SPOT;
             let place = scene.lights[index].place.xyz;
             let shadow = scene.lights[index].place.w;
             let wide = scene.lights[index].color.w;
             let to = select(place, place - at, is_point);
             let way = select(place, unit(to), is_point);
+            var cone = 1.0;
+            if kind == SPOT && scene.lights[index].what.z != 0u {
+                let s_off = scene.lights[index].what.y;
+                let aim = vec3<f32>(floats[s_off], floats[s_off + 1u], floats[s_off + 2u]);
+                let cos_in = floats[s_off + 3u];
+                let cos_out = floats[s_off + 4u];
+                let ct = -dot(way, aim);
+                if ct <= cos_out {
+                    continue;
+                }
+                let u = clamp((ct - cos_out) / max(cos_in - cos_out, 1e-5), 0.0, 1.0);
+                cone = u * u * (3.0 - 2.0 * u);
+            }
+            let lit_color = color * cone;
             let cosine = dot(way, select(n, normal, legacy));
             let facing = select(
                 max(cosine, 0.0),
@@ -960,7 +975,7 @@ fn shade_with(
                 through = gets_through(at, shadow_n, way, reach, shadow, clip_id, self_bias);
             }
             if legacy {
-                sum += albedo * color * facing * through;
+                sum += albedo * lit_color * facing * through;
             } else {
                 let alpha_eff = select(
                     alpha,
@@ -987,7 +1002,7 @@ fn shade_with(
                 let diff = diffuse_albedo * max(vec3<f32>(1.0) - fresnel, vec3<f32>(0.0));
                 let raw_scale = n_dot_l * through;
                 let scale = select(raw_scale, cel_quantize(raw_scale, mat.w), mat.w >= 1.5);
-                sum += (diff + spec) * color * scale;
+                sum += (diff + spec) * lit_color * scale;
             }
         } else if kind == SH {
             if scene.lights[index].what.z != 0u {

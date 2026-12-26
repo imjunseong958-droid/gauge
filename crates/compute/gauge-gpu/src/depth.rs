@@ -594,6 +594,9 @@ pub enum LightKind {
     /// evaluated against the unnormalized polynomial basis
     /// `[1, ny, nz, nx, nx*ny, ny*nz, 3*nz*nz - 1, nx*nz, nx*nx - ny*ny]`.
     Sh = 4,
+    /// Cone-attenuated spotlight with 5 floats `[aim_x, aim_y, aim_z, cos_inner, cos_outer]`
+    /// packed into `floats` with zero WGSL struct changes.
+    Spot = 5,
 }
 
 /// A light, with the world measured from the eye.
@@ -628,6 +631,9 @@ pub struct Seen {
     /// Order-2 Spherical Harmonics payloads `(light_index, [[r0..r8], [g0..g8], [b0..b8]])` for
     /// `LightKind::Sh` entries in `lights`, packed into `floats` with zero WGSL struct changes.
     pub sh_lights: Vec<(usize, [[f32; 9]; 3])>,
+    /// Spotlight cone payloads `(light_index, [aim_x, aim_y, aim_z, cos_inner, cos_outer])` for
+    /// `LightKind::Spot` entries in `lights`, packed into `floats`.
+    pub spot_lights: Vec<(usize, [f32; 5])>,
 }
 
 /// A plane in the world, measured from the eye.
@@ -1291,6 +1297,14 @@ impl Frame<'_> {
             }
             float_at += 27;
         }
+        let spot_float_start = float_at;
+        let mut spot_offsets: Vec<(usize, u32)> = Vec::with_capacity(seen.spot_lights.len());
+        let mut spot_floats: Vec<f32> = Vec::with_capacity(seen.spot_lights.len() * 5);
+        for &(light_idx, params) in &seen.spot_lights {
+            spot_offsets.push((light_idx, float_at as u32));
+            spot_floats.extend_from_slice(&params);
+            float_at += 5;
+        }
 
         let most = gpu.device.limits().max_storage_buffer_binding_size;
         if float_at * 4 > most || table_at * 4 > most {
@@ -1314,6 +1328,13 @@ impl Frame<'_> {
                 &floats,
                 sh_float_start * 4,
                 bytemuck::cast_slice(&sh_floats),
+            );
+        }
+        if !spot_floats.is_empty() {
+            gpu.queue.write_buffer(
+                &floats,
+                spot_float_start * 4,
+                bytemuck::cast_slice(&spot_floats),
             );
         }
         if !mesh_tables.is_empty() {
@@ -1392,17 +1413,22 @@ impl Frame<'_> {
         for (index, light) in seen.lights.iter().enumerate() {
             push_way(&mut scene, light.place, light.shadow);
             push_way(&mut scene, light.color, light.wide);
-            if light.kind == LightKind::Sh {
-                let sh_at = sh_offsets
+            if light.kind == LightKind::Sh || light.kind == LightKind::Spot {
+                let offsets = if light.kind == LightKind::Sh {
+                    &sh_offsets
+                } else {
+                    &spot_offsets
+                };
+                let off = offsets
                     .iter()
                     .find(|&&(li, _)| li == index)
-                    .map(|&(_, off)| off);
+                    .map(|&(_, o)| o);
                 push_whole(
                     &mut scene,
                     &[
                         light.kind as u32,
-                        sh_at.unwrap_or(0),
-                        u32::from(sh_at.is_some()),
+                        off.unwrap_or(0),
+                        u32::from(off.is_some()),
                         0,
                     ],
                 );

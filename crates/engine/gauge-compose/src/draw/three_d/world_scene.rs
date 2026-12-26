@@ -59,6 +59,94 @@ impl Scene {
             indirect,
         }
     }
+
+    /// This scene as the GPU's depth kernels take it: camera and lights measured from the eye.
+    pub(in crate::draw) fn seen(&self) -> gauge_gpu::depth::Seen {
+        use gauge_gpu::depth::{Light as GpuLight, LightKind};
+        let mut sh_lights = Vec::new();
+        let mut spot_lights = Vec::new();
+        let lights = self
+            .lights
+            .iter()
+            .enumerate()
+            .map(|(index, light)| match light {
+                Light::Ambient(color) => GpuLight {
+                    kind: LightKind::Ambient,
+                    place: [0.0; 3],
+                    color: *color,
+                    shadow: 0.0,
+                    wide: 0.0,
+                },
+                Light::Point(place, color, shadow, radius) => GpuLight {
+                    kind: LightKind::Point,
+                    place: narrow(minus(*place, self.camera.eye)),
+                    color: *color,
+                    shadow: *shadow,
+                    wide: *radius as f32,
+                },
+                Light::Spot {
+                    place,
+                    aim,
+                    color,
+                    shadow,
+                    radius,
+                    cos_inner,
+                    cos_outer,
+                } => {
+                    let a = narrow(*aim);
+                    spot_lights.push((index, [a[0], a[1], a[2], *cos_inner, *cos_outer]));
+                    GpuLight {
+                        kind: LightKind::Spot,
+                        place: narrow(minus(*place, self.camera.eye)),
+                        color: *color,
+                        shadow: *shadow,
+                        wide: *radius as f32,
+                    }
+                }
+                Light::Directional(way, color, shadow, spread) => GpuLight {
+                    kind: LightKind::Directional,
+                    place: narrow(times(*way, -1.0)),
+                    color: *color,
+                    shadow: *shadow,
+                    wide: *spread as f32,
+                },
+                Light::Environment(color, _, _) => GpuLight {
+                    kind: LightKind::Environment,
+                    place: [0.0; 3],
+                    color: *color,
+                    shadow: 0.0,
+                    wide: 0.0,
+                },
+                Light::Sh { tint, coeffs } => {
+                    sh_lights.push((index, *coeffs));
+                    GpuLight {
+                        kind: LightKind::Sh,
+                        place: [0.0; 3],
+                        color: *tint,
+                        shadow: 0.0,
+                        wide: 0.0,
+                    }
+                }
+            })
+            .collect();
+        gauge_gpu::depth::Seen {
+            right: narrow(self.camera.right),
+            down: narrow(self.camera.down),
+            forward: narrow(self.camera.forward),
+            focal: self.camera.focal as f32,
+            center: [self.camera.center.0 as f32, self.camera.center.1 as f32],
+            near: (NEAR * self.camera.height) as f32,
+            lights,
+            spiral: spiral()
+                .iter()
+                .map(|(a, b)| [*a as f32, *b as f32])
+                .collect(),
+            share: share() as f32,
+            materials: Vec::new(),
+            sh_lights,
+            spot_lights,
+        }
+    }
 }
 
 impl Light {

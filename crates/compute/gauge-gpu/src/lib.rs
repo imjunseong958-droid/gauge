@@ -4366,6 +4366,7 @@ mod tests {
             share: 0.0,
             materials: vec![[1.0, 0.0, 0.0, 0.0]; 4],
             sh_lights: Vec::new(),
+            spot_lights: Vec::new(),
         }
     }
 
@@ -4539,6 +4540,84 @@ mod tests {
                 1 << shift
             );
         }
+    }
+
+    #[test]
+    fn spot_light_cone_attenuates_outside_outer_angle() {
+        let Some(gpu) = shared() else {
+            eprintln!("no GPU: skipping spot light shader test");
+            return;
+        };
+        let (w, h) = (64u32, 64u32);
+        let (sub_w, sub_h) = ((w * 2) as f32, (h * 2) as f32);
+        // Full-screen white quad facing the camera (-Z normal) at depth 100 px (RASTER_STRIDE stores 1/z).
+        let inv_z = 1.0 / 100.0f32;
+        let owns = |p: [f32; 2], q: [f32; 2]| {
+            let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+            u32::from(dy < 0.0 || (dy == 0.0 && dx > 0.0))
+        };
+        let tri = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| -> [f32; 24] {
+            let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            let edge = (owns(b, c) | (owns(c, a) << 1) | (owns(a, b) << 2)) as f32;
+            [
+                a[0], a[1], inv_z, b[0], b[1], inv_z, c[0], c[1],
+                inv_z, // 3 vertices (2x subpixel + 1/z)
+                0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0, // 3 normals
+                1.0, 1.0, 1.0, // albedo RGB
+                0.0, area, edge, // clip_id<<1, signed 2x area, top-left edge flags
+            ]
+        };
+        let mut tris = Vec::new();
+        tris.extend_from_slice(&tri([0.0, 0.0], [sub_w, 0.0], [sub_w, sub_h]));
+        tris.extend_from_slice(&tri([0.0, 0.0], [sub_w, sub_h], [0.0, sub_h]));
+        let shift = depth::RASTER_TILE_SHIFTS[0];
+        let nodes = tile_nodes(&tris, depth::RASTER_STRIDE, (w, h), shift);
+
+        let render_with_aim = |aim: [f32; 3]| -> f32 {
+            let mut seen = ambient_seen(w, h);
+            seen.lights = vec![
+                depth::Light {
+                    kind: depth::LightKind::Ambient,
+                    place: [0.0; 3],
+                    color: [0.05; 3],
+                    shadow: 0.0,
+                    wide: 0.0,
+                },
+                depth::Light {
+                    kind: depth::LightKind::Spot,
+                    place: [0.0, 0.0, 20.0],
+                    color: [1.0, 1.0, 1.0],
+                    shadow: 0.0,
+                    wide: 0.0,
+                },
+            ];
+            let cos_in = (10.0f32).to_radians().cos();
+            let cos_out = (18.0f32).to_radians().cos();
+            seen.spot_lights = vec![(1, [aim[0], aim[1], aim[2], cos_in, cos_out])];
+            let mut frame = gpu.frame();
+            let binned = frame
+                .bin_meshes(
+                    &tris,
+                    depth::RASTER_STRIDE,
+                    (w, h),
+                    (shift, nodes),
+                    None,
+                    &[],
+                )
+                .expect("binned");
+            let scene = frame.depth_scene(&seen, &[], &[], &[]).expect("scene");
+            let pic = frame.raster_lit(&binned, &scene, None).expect("lit");
+            let px = frame.read_floats(&pic).expect("read");
+            let center = ((h / 2) * w + (w / 2)) as usize * 4;
+            px[center]
+        };
+
+        let aimed_straight = render_with_aim([0.0, 0.0, 1.0]);
+        let aimed_away = render_with_aim([1.0, 0.0, 0.0]);
+        assert!(
+            aimed_straight > aimed_away + 0.5,
+            "GPU LightKind::Spot must strongly brighten inside cone vs outside outer angle: straight={aimed_straight}, away={aimed_away}"
+        );
     }
 
     #[test]

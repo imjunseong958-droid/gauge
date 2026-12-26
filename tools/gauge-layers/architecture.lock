@@ -1346,6 +1346,7 @@ module crates/engine/gauge-compose/src/draw/effects.rs
 module crates/engine/gauge-compose/src/draw/focus.rs
 module crates/engine/gauge-compose/src/draw/geometry.rs
 module crates/engine/gauge-compose/src/draw/gpu.rs lines=4140
+module crates/engine/gauge-compose/src/draw/gpu/output_graph.rs
 module crates/engine/gauge-compose/src/draw/heard.rs
 module crates/engine/gauge-compose/src/draw/ids.rs
 module crates/engine/gauge-compose/src/draw/kernel.rs lines=1658

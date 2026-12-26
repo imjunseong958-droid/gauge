@@ -3,6 +3,8 @@
 //! [`Drawing::gpu_can_draw`] decides for a whole frame before anything is decoded, and whatever it
 //! refuses (Morph Cut, effects without a kernel) the CPU draws.
 
+mod output_graph;
+
 use super::*;
 use gauge_gpu::{
     AsDecoded, Frame as GpuFrame, Gpu, MaskCombine, MaskGeom, MaskSpec, Picture as GpuPicture,
@@ -849,6 +851,16 @@ impl Drawing {
             return Vec::new();
         }
         let plan = &self.sequences[0];
+        if plan.tracks.is_empty()
+            && let Some(graph) = plan.output.as_ref()
+        {
+            let mut why = Vec::new();
+            self.why_output_graph_on_cpu(gpu, plan, graph, at, scale, &mut why);
+            if why.is_empty() {
+                why.push("something in it has no kernel".to_owned());
+            }
+            return why;
+        }
         let (w, h) = output_size(plan.width, plan.height, scale);
         let mut why = Vec::new();
         if !gpu.fits(w, h) {
@@ -940,8 +952,11 @@ impl Drawing {
         angle: Option<&gauge_model::Id>,
     ) -> bool {
         let plan = &self.sequences[index];
-        if plan.output.is_some() {
-            return false;
+        if angle.is_none()
+            && plan.tracks.is_empty()
+            && let Some(graph) = plan.output.as_ref()
+        {
+            return self.gpu_can_draw_output_graph(gpu, plan, graph, at, scale);
         }
         let (w, h) = output_size(plan.width, plan.height, scale);
         if !gpu.fits(w, h) || !self.gpu_can_draw_depth(gpu, plan, at, scale, angle) {
@@ -983,6 +998,13 @@ impl Drawing {
             {
                 return false;
             }
+        }
+        if self.current_pass() == Pass::Picture
+            && angle.is_none()
+            && let Some(graph) = plan.output.as_ref()
+            && !self.gpu_can_run_output_post(gpu, plan, graph, at, scale)
+        {
+            return false;
         }
         // Keep single-clip CPU-only timelines on CPU (avoiding upload+readback overhead),
         // while allowing hybrid GPU+CPU execution on multi-clip frames so one CPU-only effect
@@ -1322,6 +1344,12 @@ impl Drawing {
     ) -> Option<GpuPicture> {
         let plan = &self.sequences[index];
         let (w, h) = output_size(plan.width, plan.height, scale);
+        if angle.is_none()
+            && plan.tracks.is_empty()
+            && let Some(graph) = plan.output.as_ref()
+        {
+            return self.gpu_draw_output_graph(frame, plan, graph, at, scale, (w, h));
+        }
         let pass = self.current_pass();
         let active_cam = (pass == Pass::Picture)
             .then(|| plan.active_camera(at))
@@ -1412,7 +1440,7 @@ impl Drawing {
                 None
             };
             let ids_aov = if cam_mask.contains(gauge_kernel::program::InputMask::IDS) {
-                let cache_ref = multi.or(local_multi.as_mut());
+                let cache_ref = multi.as_deref_mut().or(local_multi.as_mut());
                 Some(self.with_pass(Pass::Ids, || {
                     self.gpu_draw_cached(frame, index, at, scale, angle, cache_ref)
                 })?)
@@ -1457,6 +1485,20 @@ impl Drawing {
             if let Some(p) = ids_aov {
                 frame.release(p);
             }
+        }
+        if pass == Pass::Picture
+            && angle.is_none()
+            && let Some(graph) = plan.output.as_ref()
+        {
+            let cache_ref = multi.or(local_multi.as_mut());
+            canvas = self.gpu_apply_hybrid_output_post(
+                frame,
+                canvas,
+                (index, plan, graph),
+                (at, scale),
+                angle,
+                cache_ref,
+            )?;
         }
         if self.captions && pass == Pass::Picture {
             for caption in plan.captions.iter().filter(|caption| caption.shows(at)) {
@@ -4019,8 +4061,25 @@ fn build_gpu_shape(
 
 /// Build [`gauge_gpu::motion::GpuShapeData`] either for the full `run.picture()` or shifted directly
 /// into the tight RoI subrectangle `roi`.
+fn clip_gen_params(clip: &gauge_model::Clip) -> &Params {
+    static EMPTY: std::sync::LazyLock<Params> = std::sync::LazyLock::new(Params::new);
+    match &clip.content {
+        Content::Generator { params, .. } => params,
+        _ => &EMPTY,
+    }
+}
+
 fn build_gpu_shape_roi(
     clip: &gauge_model::Clip,
+    run: &SourceRun,
+    roi: Option<dod::PixelBox>,
+) -> Option<gauge_gpu::motion::GpuShapeData> {
+    build_gpu_shape_params(clip_gen_params(clip), &clip.effects, run, roi)
+}
+
+fn build_gpu_shape_params(
+    params: &Params,
+    effects: &[Effect],
     run: &SourceRun,
     roi: Option<dod::PixelBox>,
 ) -> Option<gauge_gpu::motion::GpuShapeData> {
@@ -4033,7 +4092,7 @@ fn build_gpu_shape_roi(
         return None;
     }
     let (ox, oy) = roi.map_or((0.0f32, 0.0f32), |r| (r.x0 as f32, r.y0 as f32));
-    let (shape, raw_center) = gauge_motion::shape_for_clip(clip, run);
+    let (shape, raw_center) = gauge_motion::shape_for_params(params, effects, run);
     let center = [raw_center[0] - ox, raw_center[1] - oy];
     let (contours, closed) = shape.contours();
     let placed: Vec<Vec<[f32; 2]>> = contours
@@ -4279,101 +4338,7 @@ fn build_gpu_particles_roi(
     run: &SourceRun,
     roi: Option<dod::PixelBox>,
 ) -> Option<gauge_gpu::motion::GpuParticlesData> {
-    use gauge_gpu::motion::{GpuParticle, GpuParticlesData, TILE_SIZE};
-    const MAX_PARTICLE_TILE_REFS: usize = 4_000_000;
-
-    let (w, h) = roi.map_or(run.picture(), |r| (r.width() as usize, r.height() as usize));
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let (ox, oy) = roi.map_or((0.0f32, 0.0f32), |r| (r.x0 as f32, r.y0 as f32));
-    let emitter = gauge_motion::emitter_for_clip(clip, run);
-    let splats = emitter.alive_splats(run.at);
-    if splats.is_empty() {
-        return Some(GpuParticlesData {
-            width: w as u32,
-            height: h as u32,
-            particles: Vec::new(),
-            tile_offsets: Vec::new(),
-            tile_refs: Vec::new(),
-        });
-    }
-
-    let tiles_x = w.div_ceil(TILE_SIZE);
-    let tiles_y = h.div_ceil(TILE_SIZE);
-    let tile_count = tiles_x * tiles_y;
-    let mut counts = vec![0u32; tile_count];
-    let mut particles: Vec<GpuParticle> = Vec::with_capacity(splats.len());
-    let mut p_tiles: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(splats.len());
-    let mut total_refs = 0usize;
-
-    for (raw_pos_rad, color) in splats {
-        let pos_rad = [
-            raw_pos_rad[0] - ox,
-            raw_pos_rad[1] - oy,
-            raw_pos_rad[2],
-            raw_pos_rad[3],
-        ];
-        let reach = pos_rad[2] + 1.0;
-        let x_from = (pos_rad[0] - reach).floor().clamp(0.0, w as f32) as usize;
-        let x_to = (pos_rad[0] + reach).ceil().clamp(0.0, w as f32) as usize;
-        let y_from = (pos_rad[1] - reach).floor().clamp(0.0, h as f32) as usize;
-        let y_to = (pos_rad[1] + reach).ceil().clamp(0.0, h as f32) as usize;
-        if x_to <= x_from || y_to <= y_from {
-            continue;
-        }
-        let (tx0, tx1) = (x_from / TILE_SIZE, x_to.div_ceil(TILE_SIZE));
-        let (ty0, ty1) = (y_from / TILE_SIZE, y_to.div_ceil(TILE_SIZE));
-        total_refs = total_refs.checked_add((tx1 - tx0) * (ty1 - ty0))?;
-        if total_refs > MAX_PARTICLE_TILE_REFS {
-            return None;
-        }
-        for ty in ty0..ty1 {
-            let row = ty * tiles_x;
-            for count in &mut counts[row + tx0..row + tx1] {
-                *count += 1;
-            }
-        }
-        particles.push(GpuParticle { pos_rad, color });
-        p_tiles.push((tx0, tx1, ty0, ty1));
-    }
-
-    if particles.is_empty() {
-        return Some(GpuParticlesData {
-            width: w as u32,
-            height: h as u32,
-            particles,
-            tile_offsets: Vec::new(),
-            tile_refs: Vec::new(),
-        });
-    }
-
-    let mut tile_offsets = vec![0u32; tile_count + 1];
-    let mut cursor = 0u32;
-    for (tile, &count) in counts.iter().enumerate() {
-        tile_offsets[tile] = cursor;
-        cursor += count;
-    }
-    tile_offsets[tile_count] = cursor;
-    let mut tile_refs = vec![0u32; cursor as usize];
-    let mut write = tile_offsets[..tile_count].to_vec();
-    for (p_idx, &(tx0, tx1, ty0, ty1)) in p_tiles.iter().enumerate() {
-        for ty in ty0..ty1 {
-            let row = ty * tiles_x;
-            for slot in &mut write[row + tx0..row + tx1] {
-                tile_refs[*slot as usize] = p_idx as u32;
-                *slot += 1;
-            }
-        }
-    }
-
-    Some(GpuParticlesData {
-        width: w as u32,
-        height: h as u32,
-        particles,
-        tile_offsets,
-        tile_refs,
-    })
+    output_graph::build_gpu_particles_params(clip_gen_params(clip), run, roi)
 }
 
 /// Convert cutting clip masks at `at` into analytic GPU [`MaskSpec`] primitives (exact box/ellipse

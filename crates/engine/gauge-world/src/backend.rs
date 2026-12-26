@@ -382,3 +382,198 @@ pub(crate) fn build_cloth_optimizer_from_gmdl_with_loader(
         use_planar_dat,
     )))
 }
+
+/// Decomposed radiative transport buffers produced by [`crate::env::SimEnv::render_transport_radiance`].
+#[derive(Clone, Debug)]
+pub struct SimEnvTransportRadiance {
+    pub rgb: Vec<f32>,
+    pub direct_rgb: Vec<f32>,
+    pub indirect_diffuse: Vec<f32>,
+    pub indirect_specular: Vec<f32>,
+    pub sss_radiance: Vec<f32>,
+    pub albedo: Vec<f32>,
+    pub pbr: Vec<f32>,
+    pub depth: Vec<f32>,
+    pub entity_id: Vec<u32>,
+}
+
+impl crate::env::SimEnv {
+    /// Render unified Layer-1 radiative transport decomposed AOVs (direct, Split-RC GI, indirect
+    /// specular, SSS, albedo, PBR, metric depth, entity ID) for an arbitrary camera pose.
+    pub fn render_transport_radiance(
+        &self,
+        cam_pose: gauge_geom::lie::Se3,
+        prev_pose: gauge_geom::lie::Se3,
+        width: u32,
+        height: u32,
+        fov_y_deg: f64,
+    ) -> Option<SimEnvTransportRadiance> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let soup = self.build_scene_soup().ok()?;
+        let cached_bvh = self.cached_acoustic_bvh_mesh();
+        let light_dir = self.active_light_dir();
+        let eff_lc = self.active_light_color();
+        let eff_li = self.active_light_intensity();
+        let light_col = [
+            (eff_lc[0] * eff_li) as f32,
+            (eff_lc[1] * eff_li) as f32,
+            (eff_lc[2] * eff_li) as f32,
+        ];
+        let amb = [
+            self.spec.ambient[0] as f32,
+            self.spec.ambient[1] as f32,
+            self.spec.ambient[2] as f32,
+        ];
+        let light_env =
+            crate::transport::DirectLightEnv::from_key_and_ambient(light_dir, light_col, amb);
+        let mut config = self.spec.transport;
+        config.emit_decomposed_aovs = true;
+        let out =
+            crate::transport::render_scene_transport_aovs(&crate::transport::SceneTransportInput {
+                width,
+                height,
+                fov_y_deg,
+                pose: cam_pose,
+                prev_pose,
+                bvh: &cached_bvh.bvh,
+                positions: &soup.positions,
+                prev_positions: &soup.prev_positions,
+                rest_positions: &soup.rest_positions,
+                triangles: &soup.triangles,
+                tri_normals: &soup.tri_normals,
+                tri_materials: &soup.tri_surface_materials,
+                tri_entity_ids: &soup.tri_entity_ids,
+                ground_y: self.spec.ground_y,
+                light_env,
+                config,
+            });
+        Some(SimEnvTransportRadiance {
+            rgb: out.rgb,
+            direct_rgb: out.direct_rgb,
+            indirect_diffuse: out.indirect_diffuse,
+            indirect_specular: out.indirect_specular,
+            sss_radiance: out.sss_radiance,
+            albedo: out.albedo,
+            pbr: out.pbr,
+            depth: out.depth,
+            entity_id: out.entity_id,
+        })
+    }
+}
+
+impl crate::env::EnvSpec {
+    /// Whether this environment enables any indirect radiative transport pass (Split-RC GI,
+    /// indirect specular reflections, subsurface scattering, or multi-scatter volumes).
+    #[inline]
+    pub fn has_indirect_transport(&self) -> bool {
+        let t = self.transport;
+        t.enable_split_rc_gi
+            || t.enable_indirect_specular
+            || t.enable_sss
+            || t.enable_multi_scatter_volume
+    }
+
+    /// Deterministic ordered list of canonical renderable entity names declared in this
+    /// environment (articulations, props, multiphysics domains, and `"ground"` when enabled).
+    pub fn entity_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut push = |name: &str| {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                names.push(trimmed.to_owned());
+            }
+        };
+        for art in &self.articulations {
+            push(&art.id);
+        }
+        for prop in &self.props {
+            push(&prop.name);
+        }
+        for frac in &self.fractures {
+            push(&frac.id);
+        }
+        for tet in &self.tet_fems {
+            push(&tet.id);
+        }
+        for cloth in &self.cloths {
+            push(&cloth.id);
+        }
+        for rod in &self.rods {
+            push(&rod.id);
+        }
+        for mpm in &self.mpms {
+            push(&mpm.id);
+        }
+        for chip in &self.chip_fields {
+            push(&chip.id);
+        }
+        for fluid in &self.fluids {
+            push(&fluid.id);
+        }
+        if self.ground_y.is_finite() {
+            push("ground");
+        }
+        names
+    }
+
+    /// Resolve a runtime `SimEnv` triangle/pixel `entity_id` back to its canonical domain name.
+    pub fn entity_name_for_id(&self, entity_id: u32) -> Option<&str> {
+        if entity_id == 0 {
+            return None;
+        }
+        if entity_id == 1 {
+            return self.ground_y.is_finite().then_some("ground");
+        }
+        if (2..200).contains(&entity_id) {
+            return self.articulations.first().map(|a| a.id.as_str());
+        }
+        if (200..1000).contains(&entity_id) {
+            let ei = ((entity_id - 200) / 64) as usize;
+            return self.articulations.get(1 + ei).map(|a| a.id.as_str());
+        }
+        for (pi, prop) in self.props.iter().enumerate() {
+            let eid = if prop.entity_id != 0 {
+                prop.entity_id
+            } else {
+                1000 + pi as u32
+            };
+            if eid == entity_id {
+                return Some(prop.name.as_str());
+            }
+        }
+        match entity_id {
+            5000..6000 => self
+                .fractures
+                .get(((entity_id - 5000) / 100) as usize)
+                .map(|f| f.id.as_str()),
+            6000..7000 => self
+                .tet_fems
+                .get((entity_id - 6000) as usize)
+                .map(|t| t.id.as_str()),
+            7000..7500 => self
+                .cloths
+                .get((entity_id - 7000) as usize)
+                .map(|c| c.id.as_str()),
+            7500..8000 => self
+                .rods
+                .get((entity_id - 7500) as usize)
+                .map(|r| r.id.as_str()),
+            8000..8500 => self
+                .mpms
+                .get((entity_id - 8000) as usize)
+                .map(|m| m.id.as_str()),
+            8500..9000 => self
+                .chip_fields
+                .get((entity_id - 8500) as usize)
+                .map(|c| c.id.as_str()),
+            9000..9500 => self
+                .fluids
+                .get((entity_id - 9000) as usize)
+                .map(|f| f.id.as_str()),
+            _ => None,
+        }
+    }
+}

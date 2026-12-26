@@ -178,8 +178,65 @@ impl Footage {
     }
 }
 
+/// Every renderable 3D entity of `sequence` (`(id, role)` where `role` is `"foreground"`,
+/// `"shell"`, or `"plate"`): legacy `gen=mesh` track clips plus Layer-P `World::physics`
+/// domains (`VisualMesh`, `RigidBody`, `Articulation`, cloth/rod/MPM/FEM/fracture/fluid/chip,
+/// and `"ground"` when `ground_y` is finite), deduplicated preserving the first role.
+pub(super) fn world_entities(sequence: &Sequence) -> Vec<(String, &'static str)> {
+    let mut out: Vec<(String, &'static str)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |id: &str, role: &'static str| {
+        if !id.is_empty() && seen.insert(id.to_owned()) {
+            out.push((id.to_owned(), role));
+        }
+    };
+    for clip in sequence.tracks.iter().flat_map(|track| &track.clips) {
+        if generator(clip) == Some("mesh") {
+            push(clip.id.as_str(), clip.role.id());
+        }
+    }
+    if let Some(phys) = sequence.world.as_ref().and_then(|w| w.physics.as_deref()) {
+        use gauge_model::world::PhysicsDomainSpec;
+        for domain in &phys.domains {
+            match domain {
+                PhysicsDomainSpec::VisualMesh {
+                    id,
+                    is_environment_shell,
+                    ..
+                } => push(
+                    id,
+                    if *is_environment_shell {
+                        "shell"
+                    } else {
+                        "foreground"
+                    },
+                ),
+                PhysicsDomainSpec::RigidBody { id, is_static, .. } => {
+                    push(id, if *is_static { "shell" } else { "foreground" });
+                }
+                PhysicsDomainSpec::Articulation { id, .. }
+                | PhysicsDomainSpec::Fracture { id, .. }
+                | PhysicsDomainSpec::Cloth { id, .. }
+                | PhysicsDomainSpec::TetFem { id, .. }
+                | PhysicsDomainSpec::Mpm { id, .. }
+                | PhysicsDomainSpec::Fluid { id, .. }
+                | PhysicsDomainSpec::CosseratRod { id, .. }
+                | PhysicsDomainSpec::ChipCochainField { id, .. } => push(id, "foreground"),
+                PhysicsDomainSpec::AcousticCavity { .. }
+                | PhysicsDomainSpec::AcousticBody { .. }
+                | PhysicsDomainSpec::AnalogCircuit { .. } => {}
+            }
+        }
+        if phys.ground_y.is_some_and(f64::is_finite) {
+            push("ground", "shell");
+        }
+    }
+    out
+}
+
 /// `project` with the foreground meshes of `sequence` taken off, where anything is left to see.
-/// What is background to the world (`role=shell|plate`) stays, as do the lights.
+/// What is background to the world (`role=shell|plate`, Layer-P `VisualMesh` with
+/// `is_environment_shell = true`, and enabled Layer-P `BackdropPlate`s) stays, as do the lights.
 ///
 /// It is a whole project because a [`Compositor`] draws one: it has no way to leave clips out.
 pub fn without_foreground(project: &Project, sequence: &Sequence) -> Option<Project> {
@@ -191,18 +248,61 @@ pub fn without_foreground(project: &Project, sequence: &Sequence) -> Option<Proj
         }
         _ => false,
     };
-    let mut clips = sequence
+    let track_background = sequence
         .tracks
         .iter()
         .filter(|track| track.enabled)
-        .flat_map(|track| &track.clips);
-    clips.any(|clip| clip.enabled && shows(clip)).then(|| {
-        with_tracks(project, sequence, |tracks| {
-            for track in tracks {
-                track.clips.retain(|clip| !foreground(clip));
-            }
-        })
-    })
+        .flat_map(|track| &track.clips)
+        .any(|clip| clip.enabled && shows(clip));
+    let world_background = sequence
+        .world
+        .as_ref()
+        .and_then(|w| w.physics.as_deref())
+        .is_some_and(|phys| {
+            phys.domains.iter().any(|d| {
+                matches!(
+                    d,
+                    gauge_model::world::PhysicsDomainSpec::VisualMesh {
+                        is_environment_shell: true,
+                        ..
+                    }
+                )
+            }) || phys
+                .media_sources
+                .iter()
+                .any(|m| m.enabled && m.kind == gauge_model::world::MediaSourceKind::BackdropPlate)
+        });
+    if !track_background && !world_background {
+        return None;
+    }
+    let mut cloned = project.clone();
+    if let Some(held) = cloned
+        .sequences
+        .iter_mut()
+        .find(|held| held.id == sequence.id)
+    {
+        for track in &mut held.tracks {
+            track.clips.retain(|clip| !foreground(clip));
+        }
+        if let Some(world) = held.world.as_mut()
+            && let Some(phys) = world.physics.as_deref_mut()
+        {
+            phys.domains.retain(|d| {
+                matches!(
+                    d,
+                    gauge_model::world::PhysicsDomainSpec::VisualMesh {
+                        is_environment_shell: true,
+                        ..
+                    }
+                )
+            });
+            phys.media_sources.retain(|m| {
+                m.enabled && m.kind == gauge_model::world::MediaSourceKind::BackdropPlate
+            });
+            phys.ground_y = None;
+        }
+    }
+    Some(cloned)
 }
 
 /// `project` with nothing in `sequence` but `media`, from its first frame, for as long as the
@@ -359,6 +459,9 @@ impl Packets {
                 .iter()
                 .flat_map(|track| &track.clips)
                 .any(|clip| clip.id == id && !clip.role.is_background())
+                || world_entities(&self.sequence)
+                    .iter()
+                    .any(|(eid, role)| eid == id && *role == "foreground")
         })
     }
 

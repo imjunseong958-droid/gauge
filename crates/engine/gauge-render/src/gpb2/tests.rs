@@ -1809,3 +1809,220 @@ fn footage_that_cannot_be_had_is_refused_with_why() {
     assert!(!out.exists());
     assert!(parse_footage(None, Some("m1"), "--footage").is_err());
 }
+
+#[test]
+fn trackless_metric_world_gpb2_packets_units_entities_and_without_foreground() {
+    use gauge_geom::graph::{GeoGraphSpec, GeoNode, GeoOp};
+    use gauge_geom::lie::Se3;
+    use gauge_model::time::FLICKS_PER_SECOND;
+    use gauge_model::world::{
+        ColliderDecl, LightDecl, LightKind, ObserverCut, OutputGraph, PhysicsDomainSpec,
+        PhysicsSystem, SensorDecl, SensorKind, SpatialFrame, World,
+    };
+
+    let doc = "gauge 1\n\nproject name=\"TracklessGpb2\"\n\nsequence main rate=24 size=64x48 metres=2.0 audio=48000\n";
+    let mut project = gauge_lang::parse_document(doc, Catalog::builtin())
+        .expect("parse empty seq")
+        .project;
+    assert!(project.sequences[0].tracks.is_empty());
+
+    let mut phys = PhysicsSystem {
+        gravity: [0.0, 0.0, 0.0],
+        ground_y: None,
+        substeps: 2,
+        ..PhysicsSystem::default()
+    };
+    phys.domains.push(PhysicsDomainSpec::RigidBody {
+        id: "moving_box".to_owned(),
+        collider: ColliderDecl::Box {
+            half_extents: [0.35, 0.35, 0.25],
+        },
+        mass: 2.0,
+        pose: Se3::from_translation([-0.6, 0.0, 0.0]),
+        linear_vel: [1.2, 0.0, 0.0],
+        angular_vel: [0.0; 3],
+        friction: 0.5,
+        restitution: 0.1,
+        color: [0.2, 0.75, 0.3],
+        is_static: false,
+    });
+    let box_graph = |size: [f64; 3]| GeoGraphSpec {
+        nodes: vec![GeoNode {
+            id: "b".to_owned(),
+            op: GeoOp::SeedBox {
+                size,
+                divs: [1, 1, 1],
+            },
+        }],
+        output: "b".to_owned(),
+    };
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "hero_mesh".to_owned(),
+        asset_path: None,
+        geo_graph: Some(box_graph([0.6, 0.6, 0.4])),
+        pose: Se3::from_translation([0.6, 0.0, 0.0]),
+        scale: [1.0, 1.0, 1.0],
+        is_environment_shell: false,
+        material_override: Some("plastic".to_owned()),
+    });
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "room_shell".to_owned(),
+        asset_path: None,
+        geo_graph: Some(box_graph([5.0, 4.0, 0.2])),
+        pose: Se3::from_translation([0.0, 0.0, -1.5]),
+        scale: [1.0, 1.0, 1.0],
+        is_environment_shell: true,
+        material_override: Some("matte".to_owned()),
+    });
+    phys.lights.push(LightDecl {
+        id: "key".to_owned(),
+        kind: LightKind::Point,
+        pose: Se3::from_translation([0.0, 1.5, 2.5]),
+        color_rgb: [1.0, 1.0, 1.0],
+        intensity: 8.0,
+        radius_m: Some(0.2),
+        spot_cone_deg: None,
+        environment_path: None,
+        shadow: false,
+    });
+    phys.sensors.push(SensorDecl {
+        id: "cam_a".to_owned(),
+        kind: SensorKind::Camera,
+        pose: Se3::from_translation([0.0, 0.0, 3.0]),
+        mount_domain: None,
+        width: Some(64),
+        height: Some(48),
+        fov_y_deg: Some(50.0),
+    });
+    phys.sensors.push(SensorDecl {
+        id: "cam_b".to_owned(),
+        kind: SensorKind::Camera,
+        pose: Se3::from_translation([0.5, 0.0, 3.0]),
+        mount_domain: None,
+        width: Some(64),
+        height: Some(48),
+        fov_y_deg: Some(50.0),
+    });
+    let frame_flicks = FLICKS_PER_SECOND / 24;
+    let output = OutputGraph {
+        cuts: vec![
+            ObserverCut {
+                id: "c0".to_owned(),
+                observer_id: "cam_a".to_owned(),
+                out_start_flicks: 0,
+                duration_flicks: frame_flicks * 2,
+                world_start_flicks: 0,
+                ..ObserverCut::default()
+            },
+            ObserverCut {
+                id: "c1".to_owned(),
+                observer_id: "cam_b".to_owned(),
+                out_start_flicks: frame_flicks * 2,
+                duration_flicks: frame_flicks * 2,
+                world_start_flicks: frame_flicks * 2,
+                ..ObserverCut::default()
+            },
+        ],
+        ..OutputGraph::default()
+    };
+    project.sequences[0].world = Some(World {
+        frame: SpatialFrame::MetricYUp,
+        fps: Some(24.0),
+        seconds: Some(4.0 / 24.0),
+        physics: Some(Box::new(phys)),
+        output: Some(Box::new(output)),
+        ..World::default()
+    });
+
+    // 1) Entities table contains foreground & shell Layer-P domains.
+    let opts = PacketOptions {
+        accel: Accel::Never,
+        ..PacketOptions::default()
+    };
+    let mut packets = Packets::new(&project, Catalog::builtin(), &opts).expect("packets");
+    assert_eq!(packets.metres_per_frame_height(), 2.0);
+    let entities = packets.entities();
+    let role_of = |name: &str| {
+        entities
+            .iter()
+            .find(|e| e["clip"] == name)
+            .and_then(|e| e["role"].as_str())
+            .map(str::to_owned)
+    };
+    assert_eq!(role_of("moving_box").as_deref(), Some("foreground"));
+    assert_eq!(role_of("hero_mesh").as_deref(), Some("foreground"));
+    assert_eq!(role_of("room_shell").as_deref(), Some("shell"));
+
+    // 2) Frame 0 tensors & StreamC are in exact SI meters (NOT double-scaled by mpfh = 2.0).
+    let f0 = packets.request(0);
+    assert_eq!(f0.stream_c.clock.shot_id, "cam_a");
+    let cam_t = f0.stream_c.camera.world_from_camera.translation_m;
+    assert!(
+        (cam_t[0]).abs() < 1e-6 && (cam_t[1]).abs() < 1e-6 && (cam_t[2] - 3.0).abs() < 1e-6,
+        "MetricYUp camera translation must be 3.0m (not 6.0m): {cam_t:?}"
+    );
+    assert!(
+        f0.stream_c.lighting.lights.iter().any(|l| l
+            .position_m
+            .is_some_and(|p| (p[1] - 1.5).abs() < 1e-6 && (p[2] - 2.5).abs() < 1e-6)),
+        "MetricYUp light position must not double-scale: {:?}",
+        f0.stream_c.lighting.lights
+    );
+    let depth_t = f0
+        .tensors
+        .iter()
+        .find(|t| t.name == "depth")
+        .expect("depth tensor");
+    let depth_vals = floats_of(depth_t.bytes().expect("depth bytes"));
+    let hero_depth = depth_vals[24 * 64 + 44];
+    assert!(
+        hero_depth.is_finite() && hero_depth > 2.4 && hero_depth < 3.2,
+        "MetricYUp depth at hero_mesh (z=0.2 front from cam z=3 -> 2.8m) must not double-scale, got {hero_depth}"
+    );
+    let box_inst = packets.inst["moving_box"].id;
+    let box_vis = f0
+        .stream_c
+        .entities
+        .iter()
+        .find(|e| e.inst_id == box_inst)
+        .expect("moving_box must appear in StreamC.entities");
+    assert!(
+        (box_vis.velocity.linear[0] - 1.2).abs() < 1e-3,
+        "MetricYUp entity velocity must be 1.2 m/s (not 2.4 m/s): {:?}",
+        box_vis.velocity
+    );
+
+    // 3) Frame 1 -> Continuous, Frame 2 -> Cut onto cam_b.
+    let f1 = packets.request(1);
+    assert_eq!(f1.stream_c.clock.continuity, Continuity::Continuous);
+    let f2 = packets.request(2);
+    assert_eq!(f2.stream_c.clock.shot_id, "cam_b");
+    assert_eq!(f2.stream_c.clock.continuity, Continuity::Cut);
+
+    // 4) without_foreground retains only environment shell & Plate::Behind works on trackless world.
+    let bg = without_foreground(&project, &project.sequences[0])
+        .expect("without_foreground must retain is_environment_shell VisualMesh");
+    let bg_domains = &bg.sequences[0]
+        .world
+        .as_ref()
+        .unwrap()
+        .physics
+        .as_ref()
+        .unwrap()
+        .domains;
+    assert_eq!(bg_domains.len(), 1);
+    assert_eq!(bg_domains[0].id(), "room_shell");
+    let behind_opts = PacketOptions {
+        accel: Accel::Never,
+        footage: Some(FootageAsk {
+            plate: Plate::Behind,
+            trust: None,
+        }),
+        ..PacketOptions::default()
+    };
+    let mut behind_packets =
+        Packets::new(&project, Catalog::builtin(), &behind_opts).expect("Plate::Behind packets");
+    behind_packets.ready(0..2).expect("ready behind plate");
+    let fb = behind_packets.request(0);
+    assert!(fb.tensors.iter().any(|t| t.name == "footage_rgb"));
+}

@@ -211,41 +211,6 @@ fn frames(case: &Case, project: &Project) -> impl Iterator<Item = (i64, Time)> {
 }
 
 proptest! {
-    /// The editor's view of a clip says what it plays from seconds into it: the second of
-    /// its source, the frame of its media, and the way back.
-    #[test]
-    #[ignore = "slow: exhaustive proptest over bridge timeline view framing"]
-    fn the_view_names_the_frame_the_model_names(case in case()) {
-        let (document, project) = read(&case)?;
-        let top = &project.sequences[0].tracks[0].clips[0];
-        prop_assume!(!matches!(top.speed(), gauge_model::Speed::Ramp(_)));
-        let view = gauge_runtime::proposal_timeline_view(&document, "").expect("its view");
-        let shown = &view.tracks[0].clips[0];
-        for (frame, at) in frames(&case, &project) {
-            let (source, played) = model(&project, top, at);
-            let into = at.seconds() - shown.timeline_start;
-            let seconds = shown.source_at(into).expect("the view has a source");
-            prop_assert!(
-                (seconds - source.seconds()).abs() < 1e-9,
-                "frame {} of\n{}the view says {} s of the source for {} s",
-                frame, document, seconds, source.seconds()
-            );
-            if case.holder.is_none() {
-                prop_assert_eq!(
-                    shown.source_frame_at(into), Some(played.max(0)),
-                    "frame {} of\n{}", frame, document
-                );
-            }
-            let back = shown.played_at(seconds).expect("the view has a source");
-            let model_back = top.played_at(source).expect("it plays a source").seconds();
-            prop_assert!(
-                (back - model_back).abs() < 1e-9,
-                "frame {} of\n{}the view plays {} s of the source at {} s for {} s",
-                frame, document, seconds, back, model_back
-            );
-        }
-    }
-
     /// The timeline playback plays from says the frame of the media, and its second, where
     /// it plays the clip itself.
     #[test]

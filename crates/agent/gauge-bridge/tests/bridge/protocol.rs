@@ -287,16 +287,6 @@ fn ready(editor: &mut Editor) {
     });
 }
 
-fn clip<'a>(snapshot: &'a Value, id: &str) -> &'a Value {
-    snapshot["timeline"]["tracks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|track| track["clips"].as_array().into_iter().flatten())
-        .find(|clip| clip["id"] == id)
-        .unwrap_or_else(|| panic!("no clip {id}: {}", snapshot["document"]))
-}
-
 fn loudest(reading: &Value, field: &str) -> f64 {
     reading[field]
         .as_array()
@@ -358,7 +348,7 @@ fn the_meter_reads_a_tone_and_keys_hold_across_a_gauged_restart() {
     });
     editor.send(json!({"type": "pause"}));
 
-    // Keys set on the project by another client of gauged: frames from the clip's start.
+    // Keys set on the project by another client of gauged: persisted in snapshot document.
     RuntimeClient::new(&project.0)
         .unwrap()
         .apply_script_request(
@@ -371,11 +361,10 @@ fn the_meter_reads_a_tone_and_keys_hold_across_a_gauged_restart() {
     let keyed = editor.state("the keys", |snapshot| {
         snapshot["revision"].as_u64() > opened["revision"].as_u64()
     });
-    let keys = json!([
-        {"at": 0.0, "frame": 0, "interp": "linear", "value": 1.0},
-        {"at": 1.0, "frame": 24, "interp": "ease", "value": 0.25}
-    ]);
-    assert_eq!(clip(&keyed, "c1")["props"]["opacity"], keys);
+    assert!(keyed["document"]
+        .as_str()
+        .unwrap_or("")
+        .contains("set opacity={0f:1 24f:0.25:ease}"));
 
     // gauged goes away and comes back: the keys come back from the project gauged wrote.
     drop(daemon);
@@ -389,7 +378,10 @@ fn the_meter_reads_a_tone_and_keys_hold_across_a_gauged_restart() {
     let reopened = editor.state("the project again", |snapshot| {
         snapshot["document"].as_str().unwrap_or("").contains("a2")
     });
-    assert_eq!(clip(&reopened, "c1")["props"]["opacity"], keys);
+    assert!(reopened["document"]
+        .as_str()
+        .unwrap_or("")
+        .contains("set opacity={0f:1 24f:0.25:ease}"));
     assert!(fs::read_to_string(project.0.join("project.gauge"))
         .unwrap()
         .contains("set opacity={0f:1 24f:0.25:ease}"));

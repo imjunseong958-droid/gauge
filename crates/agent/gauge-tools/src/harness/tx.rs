@@ -10,14 +10,12 @@
 
 use super::preview::changed_range;
 use super::tools::EditInput;
-use super::{program_position, MAX_LOOK_FRAMES};
+use super::MAX_LOOK_FRAMES;
 use crate::{GaugeMcpRouter, McpCode, McpError};
 use base64::Engine;
-use gauge_lang::{apply_script_with, print_document, print_ops, Clock, PrintOptions};
-use gauge_model::{Catalog, Content, Id, Op, Project, Synced};
-use gauge_runtime::{
-    cas, CachedFacts, EditKey, EditOp, EditParam, FileChange, GeneratorSpec, Interp,
-};
+use gauge_lang::{apply_script_with, print_document, print_ops, PrintOptions};
+use gauge_model::{Catalog, Id, Op, Project, Synced};
+use gauge_runtime::{cas, CachedFacts, EditOp, FileChange};
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
@@ -27,16 +25,8 @@ use std::collections::BTreeMap;
 pub(super) mod world;
 
 /// The ops a transaction takes as gauged's typed edits ([`EditOp`]), by their `op`: World /
-/// Sequence / Layer-E OutputGraph edits plus the retained internal harness operations.
+/// Sequence / Layer-E OutputGraph edits.
 pub(crate) const EDIT_OPS: &[&str] = &[
-    "split",
-    "delete",
-    "set",
-    "fx-add",
-    "fx-set",
-    "transition-set",
-    "overwrite",
-    "add-track",
     "add-sequence",
     "set-sequence",
     "remove-sequence",
@@ -105,10 +95,6 @@ pub(crate) fn tx_op_for(op: &Op) -> &'static str {
             gauge_model::OutputEdit::UpsertOverlay(_) => "output-overlay-set",
             gauge_model::OutputEdit::RemoveOverlay { .. } => "output-overlay-remove",
         },
-        Op::AddTrack { .. } => "add-track",
-        Op::Overwrite { .. } => "overwrite",
-        Op::Delete { .. } => "delete",
-        Op::Split { .. } => "split",
         Op::Set { changes, .. }
             if changes
                 .iter()
@@ -116,12 +102,16 @@ pub(crate) fn tx_op_for(op: &Op) -> &'static str {
         {
             "set-role"
         }
-        Op::Set { .. } => "set",
-        Op::FxAdd { .. } => "fx-add",
-        Op::FxSet { .. } => "fx-set",
-        Op::SetTransition { .. } => "transition-set",
-        // Legacy NLE/DAW model ops remain script-reachable without dedicated wire EditOps.
-        Op::TrackFx { .. }
+        // Legacy NLE/DAW model ops remain script-reachable only until Wave 4C excision.
+        Op::AddTrack { .. }
+        | Op::Overwrite { .. }
+        | Op::Delete { .. }
+        | Op::Split { .. }
+        | Op::Set { .. }
+        | Op::FxAdd { .. }
+        | Op::FxSet { .. }
+        | Op::SetTransition { .. }
+        | Op::TrackFx { .. }
         | Op::SetTrack { .. }
         | Op::SetTrackRole { .. }
         | Op::RemoveTrack { .. }
@@ -1212,160 +1202,28 @@ impl GaugeMcpRouter {
                 };
                 lines(line)
             }
-            TxOp::SetPose(pose) => match world::try_set_pose(state, pose) {
-                Some(res) => res.map(One::Ops),
-                None => edits(vec![set_pose(state, catalog, pose)?]),
-            },
-            TxOp::SetCamera(camera) => {
-                if let Some(res) = world::try_set_camera(state, camera) {
-                    return res.map(One::Ops);
-                }
-                let mut props = BTreeMap::new();
-                put_position(&mut props, camera.position);
-                for (name, value) in [
-                    ("pan", camera.pan),
-                    ("tilt", camera.tilt),
-                    ("roll", camera.roll),
-                    ("fov", camera.fov),
-                    ("focus", camera.focus),
-                    ("aperture", camera.aperture),
-                    ("headroom", camera.headroom),
-                    ("frame_x", camera.frame_x),
-                ] {
-                    put_number(&mut props, name, value);
-                }
-                for (name, value) in [
-                    ("look_at", &camera.look_at),
-                    ("framing", &camera.framing),
-                    ("avoid", &camera.avoid),
-                ] {
-                    if let Some(v) = value {
-                        props.insert(name.into(), EditParam::Value(json!(v)));
-                    }
-                }
-                for (name, flag) in [("geodesic", camera.geodesic), ("cubic", camera.cubic)] {
-                    if let Some(v) = flag
-                        && has_param(state, catalog, &camera.clip, name)
-                    {
-                        props.insert(name.into(), EditParam::Value(json!(v)));
-                    }
-                }
-                edits(vec![set(&camera.clip, props)])
-            }
-            TxOp::SetHandles(handles) => match world::try_set_handles(state, handles) {
-                Some(res) => res.map(One::Ops),
-                None => edits(vec![set(
-                    &handles.clip,
-                    BTreeMap::from([("handles".into(), EditParam::Value(json!(handles.handles)))]),
-                )]),
-            },
-            TxOp::SetSoftSurface(surface) => {
-                if let Some(res) = world::try_set_soft_surface(state, surface) {
-                    return res.map(One::Ops);
-                }
-                let mut props =
-                    BTreeMap::from([("physics".into(), EditParam::Value(json!("cloth")))]);
-                for (name, val) in [
-                    ("stretch", surface.stretch),
-                    ("bending", surface.bending),
-                    ("mass", surface.mass),
-                    ("wind_x", surface.wind_x),
-                    ("wind_z", surface.wind_z),
-                    ("world_gravity", surface.world_gravity),
-                    ("linear_drag", surface.linear_drag),
-                    ("friction", surface.friction),
-                ] {
-                    put_number(&mut props, name, val);
-                }
-                if let Some(pin) = &surface.pin {
-                    props.insert("cloth_pin".into(), EditParam::Value(json!(pin)));
-                }
-                edits(vec![set(&surface.clip, props)])
-            }
-            TxOp::UpsertLight(light) => {
-                if let Some(res) = world::try_upsert_light(state, light) {
-                    return res.map(One::Ops);
-                }
-                let mut params = BTreeMap::new();
-                for (name, value) in [
-                    ("kind", light.kind.as_ref()),
-                    ("color", light.color.as_ref()),
-                    ("sh_coeffs", light.sh_coeffs.as_ref()),
-                    ("image", light.image.as_ref()),
-                ] {
-                    if let Some(value) = value {
-                        params.insert(name.to_owned(), EditParam::Value(json!(value)));
-                    }
-                }
-                put_number(&mut params, "intensity", light.intensity);
-                put_number(&mut params, "shadow", light.shadow);
-                put_number(&mut params, "size", light.size);
-                let mut position = BTreeMap::new();
-                put_position(&mut position, light.position);
-                if state.clip(&light.clip).is_some() {
-                    params.extend(position);
-                    return edits(vec![set(&light.clip, params)]);
-                }
-                let (Some(track), Some(at), Some(dur)) = (&light.track, &light.at, &light.dur)
-                else {
-                    return Err(invalid(format!(
-                        "there is no clip `{}`: to place a light, give `track`, `at` and `dur`",
-                        light.clip
-                    )));
-                };
-                let (at, frames) = self.span(state, track, at, dur)?;
-                let mut placed = vec![EditOp::Overwrite {
-                    media: None,
-                    source_in: 0,
-                    generator: Some(GeneratorSpec {
-                        fx: "light".into(),
-                        params,
-                    }),
-                    frames,
-                    at,
-                    tracks: vec![track.clone()],
-                    ids: vec![light.clip.clone()],
-                    sequence: None,
-                    mode: None,
-                }];
-                if !position.is_empty() {
-                    placed.push(set(&light.clip, position));
-                }
-                edits(placed)
-            }
-            TxOp::UpsertKernel(kernel) => {
-                if let Some(res) = world::try_upsert_kernel(state, kernel) {
-                    return res.map(One::Ops);
-                }
-                let params: BTreeMap<String, EditParam> = kernel
-                    .params
-                    .iter()
-                    .map(|(name, value)| (name.clone(), EditParam::from_json(value.clone())))
-                    .collect();
-                match (&kernel.clip, &kernel.transition, kernel.index) {
-                    (Some(clip), None, Some(index)) => edits(vec![EditOp::FxSet {
-                        clip: clip.clone(),
-                        index,
-                        enabled: None,
-                        params,
-                    }]),
-                    (Some(clip), None, None) => edits(vec![EditOp::FxAdd {
-                        clip: clip.clone(),
-                        fx: "kernel.fx".into(),
-                        params,
-                        index: None,
-                    }]),
-                    (None, Some(id), None) => edits(vec![EditOp::TransitionSet {
-                        id: id.clone(),
-                        frames: None,
-                        align: None,
-                        params,
-                    }]),
-                    _ => Err(invalid(
-                        "`upsert-kernel` names a `clip` (with `index` to set one it has) or a `transition`".into(),
-                    )),
-                }
-            }
+            TxOp::SetPose(pose) => world::try_set_pose(state, pose)
+                .unwrap_or_else(|| Err(invalid(format!("no world entity `{}`", pose.clip))))
+                .map(One::Ops),
+            TxOp::SetCamera(camera) => world::try_set_camera(state, camera)
+                .unwrap_or_else(|| Err(invalid(format!("no world camera `{}`", camera.clip))))
+                .map(One::Ops),
+            TxOp::SetHandles(handles) => world::try_set_handles(state, handles)
+                .unwrap_or_else(|| Err(invalid(format!("no world mesh `{}`", handles.clip))))
+                .map(One::Ops),
+            TxOp::SetSoftSurface(surface) => world::try_set_soft_surface(state, surface)
+                .unwrap_or_else(|| Err(invalid(format!("no world domain `{}`", surface.clip))))
+                .map(One::Ops),
+            TxOp::UpsertLight(light) => world::try_upsert_light(state, light)
+                .unwrap_or_else(|| Err(invalid(format!("no world for light `{}`", light.clip))))
+                .map(One::Ops),
+            TxOp::UpsertKernel(kernel) => world::try_upsert_kernel(state, kernel)
+                .unwrap_or_else(|| {
+                    Err(invalid(
+                        "`upsert-kernel` requires an active world sequence and op target".into(),
+                    ))
+                })
+                .map(One::Ops),
             TxOp::BindField(bind) => {
                 let attached = files.iter().any(|file| file.path == bind.path);
                 if !attached {
@@ -1379,13 +1237,9 @@ impl GaugeMcpRouter {
                             ))
                         })?;
                 }
-                if let Some(res) = world::try_bind_field(state, bind) {
-                    return res.map(One::Ops);
-                }
-                edits(vec![set(
-                    &bind.clip,
-                    BTreeMap::from([(bind.param.clone(), EditParam::Value(json!(bind.path)))]),
-                )])
+                world::try_bind_field(state, bind)
+                    .unwrap_or_else(|| Err(invalid(format!("no world domain `{}`", bind.clip))))
+                    .map(One::Ops)
             }
             TxOp::ApplyPreset(apply) => {
                 let (script, ids, asset_files) = self.preset_script(
@@ -1479,31 +1333,6 @@ impl GaugeMcpRouter {
             }
         }
     }
-
-    /// Where `at` is on the sequence `track` is on, and how many of its frames `dur` is.
-    fn span(
-        &self,
-        state: &Project,
-        track: &str,
-        at: &str,
-        dur: &str,
-    ) -> Result<(i64, i64), McpError> {
-        let sequence = state
-            .sequences
-            .iter()
-            .find(|sequence| sequence.tracks.iter().any(|t| t.id == track))
-            .ok_or_else(|| {
-                McpError::new(McpCode::InvalidArguments, format!("no track `{track}`"))
-            })?;
-        let start = program_position(state, sequence, at)?;
-        let length = Clock::of_sequence(sequence)
-            .duration(dur)
-            .map_err(|error| McpError::new(McpCode::InvalidArguments, error))?;
-        Ok((
-            sequence.rate.frames_round(start),
-            sequence.rate.frames_round(length),
-        ))
-    }
 }
 
 /// The change to the cast file that adds `lines` to it: the file as it would be with them now,
@@ -1529,125 +1358,6 @@ enum One {
     Ops(Vec<Op>),
     File(FileChange),
     OpsAndFiles(Vec<Op>, Vec<FileChange>),
-}
-
-fn set(clip: &str, props: BTreeMap<String, EditParam>) -> EditOp {
-    EditOp::Set {
-        clip: clip.to_owned(),
-        props,
-        name: None,
-        enabled: None,
-        parent: None,
-        retime: None,
-        angle: None,
-        caption: None,
-    }
-}
-
-fn put_number(props: &mut BTreeMap<String, EditParam>, name: &str, value: Option<f64>) {
-    if let Some(value) = value {
-        props.insert(name.to_owned(), EditParam::Value(json!(value)));
-    }
-}
-
-fn put_position(props: &mut BTreeMap<String, EditParam>, position: Option<[f64; 3]>) {
-    if let Some([x, y, z]) = position {
-        put_number(props, "x", Some(x));
-        put_number(props, "y", Some(y));
-        put_number(props, "z", Some(z));
-    }
-}
-
-/// Whether `clip` is a generator that has the parameter `name`.
-fn has_param(project: &Project, catalog: &Catalog, clip: &str, name: &str) -> bool {
-    project.clip(clip).is_some_and(|clip| match &clip.content {
-        Content::Generator { fx, .. } => catalog
-            .fx(fx.as_str())
-            .is_some_and(|def| def.find(name).is_some()),
-        _ => false,
-    })
-}
-
-/// `set-pose` as gauged's typed `set`: each property it gives, static or keyed.
-fn set_pose(project: &Project, catalog: &Catalog, pose: &SetPose) -> Result<EditOp, McpError> {
-    let invalid = |message: String| McpError::new(McpCode::InvalidArguments, message);
-    let at = project
-        .locate(&pose.clip)
-        .ok_or_else(|| invalid(format!("no clip `{}` in the project", pose.clip)))?;
-    let sequence = &project.sequences[at.sequence];
-    let start = project.clip_at(at).start;
-    let names = ["x", "y", "z", "rotate_x", "rotate_y", "rotation", "scale"];
-    let of = |position: Option<[f64; 3]>, rotation: Option<[f64; 3]>, scale: Option<f64>| {
-        let mut values = [None; 7];
-        if let Some(position) = position {
-            values[..3].copy_from_slice(&position.map(Some));
-        }
-        if let Some(rotation) = rotation {
-            values[3..6].copy_from_slice(&rotation.map(Some));
-        }
-        values[6] = scale;
-        values
-    };
-    let mut props = BTreeMap::new();
-    for (name, value) in names
-        .iter()
-        .zip(of(pose.position, pose.rotation, pose.scale))
-    {
-        put_number(&mut props, name, value);
-    }
-    let mut keyed: BTreeMap<&str, Vec<EditKey>> = BTreeMap::new();
-    for key in &pose.keys {
-        let when = program_position(project, sequence, &key.at)?;
-        let frame = sequence.rate.frames_round(when - start);
-        let interp = match key.interp.as_deref() {
-            None => Interp::Linear,
-            Some(text) => {
-                Interp::parse(text).ok_or_else(|| invalid(format!("no interpolation `{text}`")))?
-            }
-        };
-        for (name, value) in names.iter().zip(of(key.position, key.rotation, key.scale)) {
-            if let Some(value) = value {
-                keyed.entry(name).or_default().push(EditKey {
-                    at: frame,
-                    value: json!(value),
-                    interp,
-                });
-            }
-        }
-    }
-    for (name, keys) in keyed {
-        if props.contains_key(name) {
-            return Err(invalid(format!(
-                "`{name}` is given both static and in `keys`"
-            )));
-        }
-        props.insert(name.to_owned(), EditParam::Keyed(keys));
-    }
-    if props.is_empty() {
-        return Err(invalid(
-            "`set-pose` gives `position`, `rotation`, `scale`, or `keys`".into(),
-        ));
-    }
-    // A pose places a flat clip in depth only where it is drawn in 3D: one that is not yet is
-    // made so. A mesh, camera, or light is in 3D as it is.
-    let in_depth = matches!(&project.clip_at(at).content, Content::Generator { fx, .. }
-        if matches!(fx.as_str(), "mesh" | "camera" | "light"));
-    if !in_depth {
-        props
-            .entry("three_d".into())
-            .or_insert(EditParam::Value(json!(true)));
-    }
-    if let Some(geodesic) = pose.geodesic
-        && has_param(project, catalog, &pose.clip, "geodesic")
-    {
-        props.insert("geodesic".into(), EditParam::Value(json!(geodesic)));
-    }
-    if let Some(cubic) = pose.cubic
-        && has_param(project, catalog, &pose.clip, "cubic")
-    {
-        props.insert("cubic".into(), EditParam::Value(json!(cubic)));
-    }
-    Ok(set(&pose.clip, props))
 }
 
 /// `media-add` or `media-replace` as the language's line.

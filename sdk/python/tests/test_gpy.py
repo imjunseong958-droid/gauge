@@ -145,11 +145,6 @@ class GpyEngineIntegrationTests(unittest.TestCase):
             self.assertIn("attach prt1 to=bg", script)
             self.assertGreater(script.index("track set V7 locked=true"), script.index("overwrite gen=sound@1"))
 
-            # Verify re-applying against the existing document reconciles mask/marker with `set`.
-            reconcile = proj.to_edit_script(existing_doc=doc_text)
-            self.assertIn("mask title1 set win", reconcile)
-            self.assertIn("marker set mk1", reconcile)
-
             # Pre-flight DSL check with aux track succeeds.
             cc = compile_check(Kernel.track_luma("V4"), gauge_bin=gauge_bin)
             self.assertTrue(cc["ok"], cc)

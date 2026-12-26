@@ -901,8 +901,7 @@ fn kernel_runtime(label: &str) -> (Runtime, PathBuf) {
 fn typed_ops_apply_atomically_and_replay_by_key() {
     let (mut runtime, directory) = kernel_runtime("ops");
     let ops: Vec<EditOp> = serde_json::from_value(json!([
-        {"op": "split", "clip": "c1", "at": 48, "tail": "c2"},
-        {"op": "set", "clip": "c2", "props": {"opacity": 0.25}},
+        {"op": "output-cut-set", "id": "cut1", "observerId": "cam0", "outStart": 0.0, "duration": 2.0, "worldStart": 0.0},
         {"op": "output-op-set", "channel": "optical", "id": "filmic", "kind": "grade.filmic"}
     ]))
     .unwrap();
@@ -912,22 +911,19 @@ fn typed_ops_apply_atomically_and_replay_by_key() {
     assert_eq!(first.revision, 1);
     let replay = runtime.apply_ops_request("ui", "ops-1", ops, 0).unwrap();
     assert_eq!(replay.revision, 1);
-    assert!(runtime.document(false).contains("set opacity=0.25"));
+    assert!(runtime.document(false).contains("cut cut1"));
     assert!(runtime.document(false).contains("optical_op filmic"));
-    assert!(runtime.state.past[0]
-        .script
-        .starts_with("split c1 at=00:00:02:00 as=c2\nset c2 opacity=0.25\n"));
     // Any failing operation leaves the project unchanged.
     let failing: Vec<EditOp> = serde_json::from_value(json!([
-        {"op": "set", "clip": "c1", "props": {"opacity": 0.5}},
-        {"op": "set", "clip": "missing", "props": {"opacity": 0.5}}
+        {"op": "output-op-toggle", "channel": "optical", "id": "filmic", "enabled": false},
+        {"op": "remove-sequence", "sequence": "missing"}
     ]))
     .unwrap();
     let before = runtime.document(false);
     let error = runtime
         .apply_ops_request("ui", "ops-2", failing, 1)
         .unwrap_err();
-    assert_eq!(error.code.as_str(), "INVALID_EDIT");
+    assert_eq!(error.code.as_str(), "EDIT_REJECTED");
     assert_eq!(runtime.document(false), before);
     assert_eq!(runtime.snapshot().revision, 1);
     drop(runtime);
@@ -935,7 +931,7 @@ fn typed_ops_apply_atomically_and_replay_by_key() {
 }
 
 #[test]
-fn a_typed_edit_keyframes_cage_handles_and_undo_puts_their_text_back() {
+fn a_script_keyframes_cage_handles_and_undo_puts_their_text_back() {
     let (mut runtime, directory) = kernel_runtime("handles");
     edit(
         &mut runtime,
@@ -948,28 +944,10 @@ fn a_typed_edit_keyframes_cage_handles_and_undo_puts_their_text_back() {
         still.contains("handles=\"0:0.1,0,0 top:0,0.2,0\""),
         "{still}"
     );
-    // Keys as the editor sends them: each value the handles at its frame, as one text.
-    let keyed = |at_twelve: &str| -> Vec<EditOp> {
-        serde_json::from_value(
-            json!([{"op": "set", "clip": "cage", "props": {"handles": {"keys": [
-                {"at": 12, "value": at_twelve, "interp": "linear"},
-                {"at": 24, "value": "0:0,0,0", "interp": "ease"},
-                {"at": 0, "value": "0:0,0,0", "interp": "0.3,0,0.7,1"}
-            ]}}}]),
-        )
-        .unwrap()
-    };
-    let moving = keyed("0:0.1,0,0,0,0,10;top:0,0.2,0");
-    assert!(matches!(
-        &moving[0],
-        EditOp::Set { props, .. } if matches!(props["handles"], crate::EditParam::Keyed(_))
-    ));
-    let state = runtime
-        .apply_ops_request("ui", "handles-1", moving, 1)
-        .unwrap();
-    assert_eq!(state.revision, 2);
     let written =
         "handles={0f:0:0,0,0:0.3,0,0.7,1 12f:0:0.1,0,0,0,0,10;top:0,0.2,0 24f:0:0,0,0:ease}";
+    let state = edit(&mut runtime, &format!("set cage {written}"), 1).unwrap();
+    assert_eq!(state.revision, 2);
     assert!(
         runtime.document(false).contains(written),
         "{}",
@@ -980,90 +958,9 @@ fn a_typed_edit_keyframes_cage_handles_and_undo_puts_their_text_back() {
         format!("set cage {written}\n")
     );
 
-    // What the editor reads of them at a frame is what the engine poses the mesh with there.
-    let shown = state.timeline["tracks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|track| track["clips"].as_array().unwrap())
-        .find(|clip| clip["id"] == "cage")
-        .unwrap()["props"]["handles"]
-        .clone();
-    let shown: gauge_protocol::ViewParam = serde_json::from_value(shown).unwrap();
-    let project = gauge_lang::parse_document(&runtime.document(false), Catalog::builtin())
-        .unwrap()
-        .project;
-    let gauge_model::Content::Generator { params, .. } = &project.clip("cage").unwrap().content
-    else {
-        panic!("cage is a generator");
-    };
-    // The editor counts a frame's place between two keys in seconds and the engine in flicks, so
-    // the two agree to the last bits of a number, not in every digit written.
-    let numbers = |text: &str| -> Vec<(String, Vec<f64>)> {
-        let handles = gauge_model::handles::parse_key(text).unwrap();
-        let numbers = |handle: &gauge_model::handles::Handle| {
-            let turn = handle.turn.into_iter().flatten();
-            handle.by.into_iter().chain(turn).collect()
-        };
-        handles
-            .iter()
-            .map(|handle| (handle.target.clone(), numbers(handle)))
-            .collect()
-    };
-    for frame in 0..=26 {
-        let at = gauge_model::Rate::FPS_24.time_of(frame);
-        let gauge_model::Value::Text(posed) = params["handles"].value_at(at) else {
-            panic!("handles are a text");
-        };
-        let read = shown.value_at(at.seconds());
-        let (read, posed) = (numbers(read.as_str().unwrap()), numbers(&posed));
-        let same = read.len() == posed.len()
-            && read.iter().zip(&posed).all(|((one, a), (other, b))| {
-                one == other
-                    && a.len() == b.len()
-                    && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9)
-            });
-        assert!(same, "frame {frame}: read {read:?}, posed {posed:?}");
-    }
-    // At a key they are the key as it is written, whatever curve leaves it.
-    assert_eq!(shown.value_at(0.0), json!("0:0,0,0"));
-    assert_eq!(shown.value_at(0.5), json!("0:0.1,0,0,0,0,10;top:0,0.2,0"));
-    // Halfway from the second key to the third, each handle is halfway: the one both keys
-    // name, and the one only the second does.
-    assert_eq!(shown.value_at(0.75), json!("0:0.05,0,0,0,0,5;top:0,0.1,0"));
-
-    // A key that does not read is refused as a document would refuse it, and changes nothing.
-    for (unread, why) in [
-        ("0:0.1,0,0 top:0,0.2,0", "no space"),
-        ("0:0,0", "should read id:dx,dy,dz"),
-        ("0:0,0,0;0:1,0,0", "twice"),
-        ("", "needs a handle"),
-    ] {
-        let error = runtime
-            .apply_ops_request("ui", &unique_id(), keyed(unread), 2)
-            .unwrap_err();
-        assert_eq!(error.code.as_str(), "EDIT_REJECTED", "{unread}: {error:?}");
-        assert!(error.message.contains(why), "{unread}: {error:?}");
-        assert!(runtime.document(false).contains(written));
-        assert_eq!(runtime.snapshot().revision, 2);
-    }
-    // No other text takes keys.
-    let other: Vec<EditOp> = serde_json::from_value(json!([{"op": "set", "clip": "cage",
-        "props": {"animation": {"keys": [{"at": 0, "value": "0:0,0,0", "interp": "linear"}]}}}]))
-    .unwrap();
-    let error = runtime
-        .apply_ops_request("ui", &unique_id(), other, 2)
-        .unwrap_err();
-    assert!(
-        error.message.contains("`animation` cannot be animated"),
-        "{error:?}"
-    );
-
     let undone = undo(&mut runtime, 2).unwrap();
     assert_eq!(runtime.document(false), still);
 
-    // A script says the same keys in a document's words, as an agent's edit does, and a key
-    // that does not read is refused where the script is read.
     let error = edit(&mut runtime, "set cage handles={0f:0:0,0}", undone.revision).unwrap_err();
     assert!(
         error.message.contains("should read id:dx,dy,dz"),
@@ -1082,7 +979,7 @@ fn a_typed_edit_keyframes_cage_handles_and_undo_puts_their_text_back() {
 }
 
 #[test]
-fn a_typed_attach_has_a_clip_follow_another_as_the_timeline_then_says() {
+fn a_script_attach_has_a_clip_follow_another_in_the_document() {
     let (mut runtime, directory) = kernel_runtime("attach");
     edit(
         &mut runtime,
@@ -1090,22 +987,7 @@ fn a_typed_attach_has_a_clip_follow_another_as_the_timeline_then_says() {
         0,
     )
     .unwrap();
-    let followed = |runtime: &Runtime| {
-        let timeline = runtime.snapshot().timeline;
-        let title = timeline["tracks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|track| track["clips"].as_array().unwrap())
-            .find(|clip| clip["id"] == "t1")
-            .unwrap()
-            .clone();
-        (title["follows"].clone(), title["startFrame"].clone())
-    };
-    assert_eq!(followed(&runtime), (Value::Null, json!(24)));
-    // Attached, it is where it was, and then goes where the shot goes.
     edit(&mut runtime, "attach t1 to=c1\nmove c1 by=+12f", 1).unwrap();
-    assert_eq!(followed(&runtime), (json!("c1"), json!(36)));
     assert!(runtime
         .document(false)
         .contains("clip t1 gen=title@1 at=c1.start+24f"));
@@ -1114,7 +996,7 @@ fn a_typed_attach_has_a_clip_follow_another_as_the_timeline_then_says() {
         "attach t1 to=c1\nmove c1 by=+12f\n"
     );
     edit(&mut runtime, "detach t1", 2).unwrap();
-    assert_eq!(followed(&runtime), (Value::Null, json!(36)));
+    assert!(!runtime.document(false).contains("at=c1.start+24f"));
     drop(runtime);
     let _ = fs::remove_dir_all(directory);
 }
@@ -1472,90 +1354,6 @@ fn a_job_update_gauged_cannot_take_is_refused_by_its_own_code() {
     let _ = fs::remove_dir_all(root);
 }
 
-/// Sound takes keyframes wherever the mixer moves a number without a click: pan on a clip and
-/// on a bus, and every number of every sound effect but the few refused with the reason.
-#[test]
-fn sound_takes_keyframes_except_where_they_would_click() {
-    let (mut runtime, directory) = kernel_runtime("sound-keys");
-    let keys = |from: f64, to: f64| {
-        json!({"keys": [{"at": 0, "value": from, "interp": "linear"},
-                        {"at": 48, "value": to, "interp": "ease"}]})
-    };
-    let apply = |runtime: &mut Runtime, ops: Value| {
-        let ops: Vec<EditOp> = serde_json::from_value(ops).unwrap();
-        let revision = runtime.snapshot().revision;
-        runtime.apply_ops_request("ui", &unique_id(), ops, revision)
-    };
-    apply(
-        &mut runtime,
-        json!([
-            {"op": "set", "clip": "a1", "props": {"pan": keys(1.0, -1.0), "gain": keys(-12.0, 0.0)}}
-        ]),
-    )
-    .expect("pan and gain take keyframes");
-    let document = runtime.document(false);
-    assert!(document.contains("pan={0f:1 48f:-1:ease}"), "{document}");
-
-    let refused = [
-        ("audio.delay", "time_ms"),
-        ("audio.delay", "feedback"),
-        ("audio.delay", "mix"),
-        ("audio.reverb", "size"),
-        ("audio.limiter", "limit_db"),
-    ];
-    let catalog = gauge_model::Catalog::builtin();
-    let numbers = catalog
-        .all()
-        .filter(|def| {
-            def.domain == gauge_model::Domain::Audio && def.kind == gauge_model::FxKind::Effect
-        })
-        .flat_map(|def| def.params.iter().map(move |param| (def.id.as_str(), param)))
-        .filter(|(_, param)| param.ty == gauge_model::ParamType::Number);
-    let mut seen = 0;
-    for (fx, param) in numbers {
-        // From the most it may be to the least, but a low cut, which is off at its least.
-        let (most, least) = (param.max.unwrap(), param.min.unwrap());
-        let least = if param.name == "lowcut_hz" {
-            20.0
-        } else {
-            least
-        };
-        let on_clip = json!([{"op": "fx-add", "clip": "a1", "fx": fx,
-            "params": {param.name.as_str(): keys(most, least)}}]);
-        let before = runtime.snapshot().revision;
-        let made = apply(&mut runtime, on_clip);
-        if refused.contains(&(fx, param.name.as_str())) {
-            let error = made.unwrap_err();
-            assert_eq!(error.code.as_str(), "INVALID_EDIT", "{error:?}");
-            let said = format!("`{fx}` {} cannot be animated: ", param.name);
-            assert!(error.message.contains(&said), "{error:?}");
-            assert_eq!(runtime.snapshot().revision, before);
-        } else {
-            made.unwrap_or_else(|error| panic!("{fx} {}: {error:?}", param.name));
-        }
-        seen += 1;
-    }
-    assert!(seen > refused.len(), "the catalog has sound effects");
-
-    // A low cut is off at 0 and starts afresh above it, so its keys stay above 0.
-    for low in [
-        keys(120.0, 0.0),
-        json!({"keys": [{"at": 0, "value": 40, "interp": "0.3,-2,0.7,1"}, {"at": 48, "value": 200}]}),
-    ] {
-        let error = apply(
-            &mut runtime,
-            json!([{"op": "fx-add", "clip": "a1", "fx": "audio.eq", "params": {"lowcut_hz": low}}]),
-        )
-        .unwrap_err();
-        assert!(
-            error.message.contains("lowcut_hz keyframes stay above 0"),
-            "{error:?}"
-        );
-    }
-    drop(runtime);
-    let _ = fs::remove_dir_all(directory);
-}
-
 #[test]
 fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
     let (mut runtime, directory) = kernel_runtime("extended-ops-multiseq");
@@ -1586,12 +1384,7 @@ fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
             "sampleRate": 48000,
             "metres": 1.8
         },
-        {"op": "add-track", "kind": "video", "id": "V1", "sequence": "s2"},
-        {"op": "add-track", "kind": "audio", "id": "A1", "sequence": "s2"},
         {"op": "set-sequence", "sequence": "s2", "color": "rec709", "sampleRate": 48000},
-        {"op": "fx-add", "clip": "c1", "fx": "kernel.fx", "params": {"op": "blur", "p0": 4.0}},
-        {"op": "set", "clip": "c1", "enabled": false, "retime": "blend"},
-        {"op": "split", "clip": "c1", "at": 48, "tail": "c2"},
         {"op": "output-cut-set", "id": "cut1", "observerId": "cam0", "outStart": 0.0, "duration": 2.0, "worldStart": 0.0, "sequence": "s1"},
         {"op": "output-op-set", "channel": "optical", "id": "blur1", "kind": "blur", "kernelOp": "blur", "params": {"p0": 4.0}, "sequence": "s1"},
         {"op": "output-op-toggle", "channel": "optical", "id": "blur1", "enabled": false, "sequence": "s1"},
@@ -1624,15 +1417,6 @@ fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
     assert_eq!(s1.timeline["sequence"], "s1");
     assert_eq!(s1.timeline["width"], 1920);
     assert_eq!(
-        s1.timeline["tracks"][0]["clips"][0]["effects"][0]["fx"],
-        "kernel.fx"
-    );
-    assert_eq!(
-        s1.timeline["tracks"][0]["clips"][0]["effects"][0]["params"]["op"],
-        "blur"
-    );
-    assert_eq!(s1.timeline["tracks"][0]["clips"][0]["enabled"], false);
-    assert_eq!(
         s1.timeline["world"]["output"]["cuts"]
             .as_array()
             .unwrap()
@@ -1654,7 +1438,6 @@ fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
     assert_eq!(s2.timeline["sequence"], "s2");
     assert_eq!(s2.timeline["width"], 1080);
     assert_eq!(s2.timeline["height"], 1920);
-    assert_eq!(s2.timeline["tracks"].as_array().unwrap().len(), 2);
     // How many metres a frame height is: said of the sequence that says it alone.
     let metres = |timeline: &Value| -> Vec<Value> {
         let sequences = timeline["sequences"].as_array().unwrap();

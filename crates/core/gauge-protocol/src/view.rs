@@ -1,20 +1,17 @@
 //! The project view that editor snapshots carry (`WIRE_VERSION = 3`): a read-only picture
-//! of the 4D World, Layer-E OutputGraph, sequences, media, and minimal legacy clip summaries.
+//! of the 4D World, Layer-E OutputGraph, sequences, and media.
 
-use gauge_model::{Interp, Rate, Ratio, Rgba, Speed, Time, TimeMap};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
-/// A project as snapshots show it: its media, its sequences, its active 4D World + Layer-E
-/// OutputGraph, and minimal track/clip summaries for existing sequence documents.
+/// A project as snapshots show it: its media, its sequences, and its active 4D World + Layer-E
+/// OutputGraph.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TimelineView {
     pub name: String,
     pub sources: Vec<ViewSource>,
     pub sequences: Vec<ViewSequence>,
-    pub tracks: Vec<ViewTrack>,
     /// The first sequence's id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sequence: Option<String>,
@@ -33,7 +30,7 @@ pub struct TimelineView {
     /// The timecode of its first frame, in seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start: Option<f64>,
-    /// Where its last clip or world output ends.
+    /// Where its world output ends.
     pub duration: f64,
     /// Optional 4D World + Layer-E OutputGraph summary for the active sequence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,15 +142,16 @@ impl TimelineView {
         }
     }
 
-    /// Clip `id` of the first sequence, and the track it is on.
-    pub fn clip(&self, id: &str) -> Option<(&ViewTrack, &ViewClip)> {
-        self.tracks.iter().find_map(|track| {
-            track
-                .clips
-                .iter()
-                .find(|clip| clip.id == id)
-                .map(|clip| (track, clip))
-        })
+    /// Layer-E observer cut `id` of the active sequence (accepts either `<id>` or `cut:<id>`).
+    pub fn output_cut(&self, id: &str) -> Option<&ViewObserverCut> {
+        let id = id.strip_prefix("cut:").unwrap_or(id);
+        self.world
+            .as_ref()?
+            .output
+            .as_ref()?
+            .cuts
+            .iter()
+            .find(|cut| cut.id == id)
     }
 
     /// Media `id`.
@@ -177,9 +175,9 @@ impl TimelineView {
         })
     }
 
-    /// Whether any track of the first sequence has a clip or a 4D World program is active.
+    /// Whether the active sequence has a playable 4D World or Layer-E OutputGraph program.
     pub fn has_clips(&self) -> bool {
-        self.has_world_program() || self.tracks.iter().any(|track| !track.clips.is_empty())
+        self.has_world_program()
     }
 
     /// The whole frame nearest `seconds`, at [`TimelineView::rate`].
@@ -303,7 +301,7 @@ pub struct ViewSequence {
     pub rate: String,
     pub fps: f64,
     pub drop_frame: bool,
-    /// Where its last clip or world output ends.
+    /// Where its world output ends.
     pub duration: f64,
     /// What it is finished in: `rec709`, or an HDR signal.
     pub color: String,
@@ -315,335 +313,6 @@ pub struct ViewSequence {
     pub warp: Option<ViewWarp>,
 }
 
-/// What a track holds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ViewTrackKind {
-    #[default]
-    Video,
-    Audio,
-    Subtitle,
-}
-
-/// Minimal track summary of a sequence.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct ViewTrack {
-    pub id: String,
-    #[serde(rename = "type")]
-    pub kind: ViewTrackKind,
-    pub enabled: bool,
-    /// Its clips, ordered by start.
-    pub clips: Vec<ViewClip>,
-    pub transitions: Vec<ViewTransition>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-}
-
-/// A clip, at its own span on the sequence.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct ViewClip {
-    pub id: String,
-    pub timeline_start: f64,
-    pub duration: f64,
-    pub start_frame: i64,
-    pub duration_frames: i64,
-    pub enabled: bool,
-    /// What it goes by: its own name, else a nested sequence's name (or id),
-    /// a generator's static `text` (or its fx id), or a caption's text. Only
-    /// a media clip without a name of its own has none.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// The link group it moves with.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub link: Option<String>,
-    /// The clip it is placed relative to.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent: Option<String>,
-    /// The clip it follows in time: it moves when that one moves, and ripple
-    /// edits pass under it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub follows: Option<String>,
-    /// Where in its source it starts and ends, in seconds; media and nested
-    /// sequence clips only, as are `speed` and `speedRatio`.
-    #[serde(rename = "in", skip_serializing_if = "Option::is_none")]
-    pub source_in: Option<f64>,
-    #[serde(rename = "out", skip_serializing_if = "Option::is_none")]
-    pub source_out: Option<f64>,
-    /// How fast it plays its source on average, without direction.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub speed: Option<f64>,
-    /// Its speed as documents write it (`1`, `1/2`, `-2`), or `ramp`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub speed_ratio: Option<String>,
-    /// It plays its source backwards. Absent otherwise.
-    #[serde(skip_serializing_if = "is_false")]
-    pub reverse: bool,
-    /// `media`, `sequence`, `generator`, or `caption`.
-    pub kind: String,
-    /// The media a media clip plays.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_id: Option<String>,
-    /// That media's rate; absent when the project has no such media.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_rate: Option<String>,
-    /// The sequence a nested sequence clip plays.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sequence_id: Option<String>,
-    /// A generator's fx and its version.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fx: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<u32>,
-    /// A caption's text.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    /// A signal generator's number along the clip, for an editor to draw as
-    /// a curve: 0 to 1 to four places, read every few frames (at most 512
-    /// points) and on its last frame.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub signal: Vec<f64>,
-    /// The properties it sets, then a generator's parameters, each a
-    /// parameter value.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub props: BTreeMap<String, ViewParam>,
-    /// Its effect stack, in order.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub effects: Vec<ViewEffect>,
-    /// Its media's readable name, for a clip of media with a file: filled
-    /// by a reader that names media for display (the editor), never read
-    /// from or written to JSON.
-    #[serde(skip)]
-    pub media_name: Option<String>,
-}
-
-impl ViewClip {
-    /// Where it ends, in seconds.
-    pub fn end(&self) -> f64 {
-        self.timeline_start + self.duration
-    }
-
-    /// The frame after its last.
-    pub fn end_frame(&self) -> i64 {
-        self.start_frame + self.duration_frames
-    }
-
-    /// How it maps the sequence's time onto its source, as gauge-model's `Clip::time_map`
-    /// has it.
-    pub fn time_map(&self) -> Option<TimeMap<'static>> {
-        let source_in = Time::from_seconds(self.source_in?)?;
-        let speed = match self.speed_ratio.as_deref() {
-            None => Speed::ONE,
-            Some(ratio) => Ratio::parse(ratio).ok()?.into(),
-        };
-        let start = Time::from_seconds(self.timeline_start)?;
-        let duration = Time::from_seconds(self.duration)?;
-        Some(TimeMap::new(start, duration, source_in, &speed).into_owned())
-    }
-
-    /// The second of its source shown `offset` seconds into the clip.
-    pub fn source_at(&self, offset: f64) -> Option<f64> {
-        let map = self.time_map()?;
-        let at = map.start() + Time::from_seconds(offset)?;
-        Some(map.source(at).seconds())
-    }
-
-    /// Where on the sequence, in seconds, it plays second `source` of its source.
-    pub fn played_at(&self, source: f64) -> Option<f64> {
-        let map = self.time_map()?;
-        Some(map.played_at(Time::from_seconds(source)?).seconds())
-    }
-
-    /// The frame of its media shown `offset` seconds into the clip.
-    pub fn source_frame_at(&self, offset: f64) -> Option<i64> {
-        let rate = Rate::parse(self.source_rate.as_deref()?).ok()?;
-        let map = self.time_map()?;
-        let at = map.start() + Time::from_seconds(offset)?;
-        Some(map.frame(at, rate).max(0))
-    }
-
-    /// A second of its media to ask a decoder for, to be given the frame shown `offset`
-    /// seconds into the clip ([`Self::source_frame_at`]).
-    pub fn source_frame_second_at(&self, offset: f64) -> Option<f64> {
-        let rate = Rate::parse(self.source_rate.as_deref()?).ok()?;
-        Some(rate.seek_time(self.source_frame_at(offset)?).seconds())
-    }
-}
-
-/// An effect on a clip.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct ViewEffect {
-    pub fx: String,
-    pub version: u32,
-    pub enabled: bool,
-    /// The catalog's description of the fx; null where the catalog of the
-    /// process that made the view does not have it.
-    pub doc: Option<String>,
-    /// The parameters it sets, each a parameter value.
-    pub params: BTreeMap<String, ViewParam>,
-}
-
-/// A parameter's value as a view gives it: in JSON the value itself, or an
-/// array of its keyframes.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ViewParam {
-    /// Keyframes, in time order.
-    Keyed(Vec<ViewKey>),
-    /// One value throughout: a number, a bool, a text, or a color as
-    /// `#rrggbb[aa]`.
-    Value(Value),
-}
-
-impl Default for ViewParam {
-    fn default() -> Self {
-        Self::Value(Value::Null)
-    }
-}
-
-impl ViewParam {
-    /// Its one value; none for keyframes.
-    pub fn value(&self) -> Option<&Value> {
-        match self {
-            Self::Value(value) => Some(value),
-            Self::Keyed(_) => None,
-        }
-    }
-
-    /// Its keyframes; none for one value.
-    pub fn keys(&self) -> &[ViewKey] {
-        match self {
-            Self::Keyed(keys) => keys,
-            Self::Value(_) => &[],
-        }
-    }
-
-    /// What it comes to `at` seconds into its clip, as gauge-model's
-    /// `Param::value_at` works it out.
-    pub fn value_at(&self, at: f64) -> Value {
-        let keys = match self {
-            Self::Value(value) => return value.clone(),
-            Self::Keyed(keys) => keys,
-        };
-        let next = keys.partition_point(|key| key.at <= at);
-        match (
-            next.checked_sub(1).map(|index| &keys[index]),
-            keys.get(next),
-        ) {
-            (None, Some(first)) => first.value.clone(),
-            (Some(last), None) => last.value.clone(),
-            (Some(left), Some(_))
-                if at == left.at
-                    && left
-                        .value
-                        .as_str()
-                        .is_some_and(|text| Rgba::parse(text).is_none()) =>
-            {
-                left.value.clone()
-            }
-            (Some(left), Some(right)) => {
-                let span = right.at - left.at;
-                let t = if span > 0.0 {
-                    (at - left.at) / span
-                } else {
-                    1.0
-                };
-                interpolate(&left.value, &right.value, left.interp.curve(t))
-            }
-            (None, None) => Value::Null,
-        }
-    }
-
-    /// [`ViewParam::value_at`] as a number; none where that is not one.
-    pub fn number_at(&self, at: f64) -> Option<f64> {
-        self.value_at(at).as_f64()
-    }
-}
-
-impl From<Value> for ViewParam {
-    fn from(value: Value) -> Self {
-        Self::Value(value)
-    }
-}
-
-/// `a` `t` of the way to `b`, `t` already eased, by gauge-model's
-/// `Value::interpolate`.
-fn interpolate(a: &Value, b: &Value, t: f64) -> Value {
-    if let (Value::String(from), Value::String(to)) = (a, b)
-        && let Some(blended) = gauge_model::handles::blend_keys(from, to, t)
-    {
-        return Value::String(blended);
-    }
-    let model = |value: &Value| match value {
-        Value::Number(number) => number.as_f64().map(gauge_model::Value::Number),
-        Value::String(text) => Rgba::parse(text).map(gauge_model::Value::Color),
-        _ => None,
-    };
-    match (model(a), model(b)) {
-        (Some(from), Some(to)) => match from.interpolate(&to, t) {
-            gauge_model::Value::Number(number) => Value::from(number),
-            gauge_model::Value::Color(color) => Value::String(color.to_string()),
-            _ => a.clone(),
-        },
-        _ => a.clone(),
-    }
-}
-
-/// A keyframe of a [`ViewParam`].
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ViewKey {
-    /// Seconds from its clip's first frame.
-    pub at: f64,
-    /// The same offset in whole frames of the sequence's rate.
-    pub frame: i64,
-    pub value: Value,
-    /// How its curve takes the value to the next key's: a name, or a
-    /// curve's handles `x1,y1,x2,y2`. One this build cannot read eases
-    /// linearly.
-    #[serde(with = "interp_name")]
-    pub interp: Interp,
-}
-
-/// An [`Interp`] as the language writes it.
-mod interp_name {
-    use super::*;
-
-    pub fn serialize<S: Serializer>(interp: &Interp, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&interp.name())
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Interp, D::Error> {
-        Ok(Value::deserialize(deserializer)?
-            .as_str()
-            .and_then(Interp::parse)
-            .unwrap_or_default())
-    }
-}
-
-/// A transition across the cut at the end of its `from` clip.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct ViewTransition {
-    pub id: String,
-    pub from: String,
-    pub to: String,
-    pub fx: String,
-    pub version: u32,
-    /// Where it sits on the cut: `center`, `start`, or `end`.
-    pub align: String,
-    /// The region it covers, in seconds.
-    pub start: f64,
-    pub end: f64,
-    pub duration: f64,
-}
-
 fn is_zero(count: &usize) -> bool {
     *count == 0
-}
-
-fn is_false(flag: &bool) -> bool {
-    !flag
 }

@@ -33,14 +33,13 @@ mod timeline;
 /// For a client's own names to read as gauged's do: one this build does not know is kept.
 pub use gauge_protocol::named;
 pub use gauge_protocol::{
-    validate_actor, Author, AuthorKind, EditKey, EditOp, EditParam, EditWarp, EditWarpKnot,
-    ErrorCode, FileChange, GeneratorSpec, Interp, PendingProposal, Preimage, ProjectionStatus,
-    ProposalEntry, ProposalFreshness, ProposalStatus, ProposalVersion, RateSpec, RenderCodec,
-    RenderJob, RenderQuality, RenderRange, RenderStatus, RequestEnvelope, RuntimeError,
-    RuntimeRequest, RuntimeResponse, StartRenderOptions, StateSnapshot, TimelineView, ViewClip,
-    ViewEffect, ViewKey, ViewObserverCut, ViewOutputGraph, ViewOutputKernelOp, ViewOutputOverlay,
-    ViewParam, ViewSequence, ViewSource, ViewTake, ViewTrack, ViewTrackKind, ViewTransition,
-    ViewWarp, ViewWarpKnot, ViewWorld, MAX_PROPOSALS, MAX_RENDER_RANGE_SECONDS,
+    validate_actor, Author, AuthorKind, EditOp, EditWarp, EditWarpKnot, ErrorCode, FileChange,
+    PendingProposal, Preimage, ProjectionStatus, ProposalEntry, ProposalFreshness, ProposalStatus,
+    ProposalVersion, RateSpec, RenderCodec, RenderJob, RenderQuality, RenderRange, RenderStatus,
+    RequestEnvelope, RuntimeError, RuntimeRequest, RuntimeResponse, StartRenderOptions,
+    StateSnapshot, TimelineView, ViewObserverCut, ViewOutputGraph, ViewOutputKernelOp,
+    ViewOutputOverlay, ViewSequence, ViewSource, ViewTake, ViewWarp, ViewWarpKnot, ViewWorld,
+    MAX_PROPOSALS, MAX_RENDER_RANGE_SECONDS,
 };
 #[cfg(unix)]
 pub use ipc::{
@@ -59,7 +58,7 @@ pub use kernel::{
 pub use named_pipe::{connect as connect_named_pipe, PipeListener, PipeStream};
 pub use projection::{
     describe_param, document_view, extract_suggested_scripts, format_value, fx_json, param_json,
-    pose_keys, pose_names, script_sets, CATALOG_MACROS,
+    script_sets, CATALOG_MACROS,
 };
 pub use render::{render_cancel_path, run_render_job};
 pub use store::directory_owned;

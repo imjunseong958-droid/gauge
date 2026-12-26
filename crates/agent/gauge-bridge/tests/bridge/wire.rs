@@ -11,8 +11,6 @@ use gauge_bridge::event::{
     ViewOutputGraph, ViewOutputKernelOp, ViewOutputOverlay, ViewWorld,
 };
 use gauge_bridge::{AgentSettings, Command, Event, Mode};
-use gauge_model::{Content, Interp, Param, Rgba, Time, Value};
-use gauge_runtime::EditParam;
 use proptest::collection::{btree_map, vec};
 use proptest::option;
 use proptest::prelude::*;
@@ -142,104 +140,6 @@ proptest! {
         prop_assume!(!["ask", "accept-edits", "auto"].contains(&name.as_str()));
         prop_assert_eq!(turn(json!(name)), Some(Mode::Ask));
     }
-
-    /// gauged journals a typed edit by its text and checks a retried request against it, so a
-    /// parameter's value reads into an `EditParam` that writes the very text it came as: one
-    /// value, `null`, keys as they write themselves, keys written as gauged has also always read
-    /// them (`at` as `24.0`, no `interp`, fields beside), and what gauged refuses.
-    #[test]
-    fn a_parameter_value_reads_as_a_type_that_writes_the_text_it_came_as(json in param_json()) {
-        let written = serde_json::to_string(&json).unwrap();
-        let read: EditParam = serde_json::from_str(&written).unwrap();
-        prop_assert_eq!(serde_json::to_string(&read).unwrap(), written);
-    }
-
-    /// The editor draws and inspects a keyed parameter at the playhead from the timeline view
-    /// alone, so what it reads there is what gauged's model renders: on each key, and between.
-    #[test]
-    fn a_keyed_parameter_reads_at_any_moment_as_the_model_works_it_out(
-        opacity in vec((1i64..20, 0u8..=100, interp()), 1..6),
-        fill in vec((1i64..20, any::<[u8; 3]>(), interp()), 1..6),
-        between in vec(-0.5f64..8.0, 0..12),
-    ) {
-        let spaced = |keys: Vec<(i64, String)>| {
-            let mut frame = 0;
-            keys.into_iter()
-                .map(|(gap, key)| {
-                    let at = format!("{frame}f:{key}");
-                    frame += gap;
-                    at
-                })
-                .collect::<Vec<_>>()
-        };
-        let opacity = spaced(
-            opacity
-                .into_iter()
-                .map(|(gap, level, interp)| (gap, format!("{}:{interp}", f64::from(level) / 100.0)))
-                .collect(),
-        );
-        let fill = spaced(
-            fill.into_iter()
-                .map(|(gap, [r, g, b], interp)| (gap, format!("#{r:02x}{g:02x}{b:02x}:{interp}")))
-                .collect(),
-        );
-        let document = format!(
-            "gauge 1\nproject name=\"Keys\"\nsequence s1 rate=30 size=64x36\n  track V1 video\n    \
-             clip g1 gen=shape@1 at=0f dur=240f\n      set opacity={{{}}} fill={{{}}}\n",
-            opacity.join(" "),
-            fill.join(" "),
-        );
-        let project = gauge_runtime::parse_document(&document).expect("a document");
-        let model = project.clip("g1").expect("its clip");
-        let Content::Generator { params, .. } = &model.content else {
-            panic!("not a generator");
-        };
-        let view = gauge_runtime::proposal_timeline_view(&document, "").expect("its view");
-        let shown = &view.tracks[0].clips[0];
-        for (name, param) in [("opacity", &model.props["opacity"]), ("fill", &params["fill"])] {
-            let Param::Animated(keys) = param else {
-                panic!("{name} is not keyed");
-            };
-            let times = keys
-                .iter()
-                .map(|key| key.at)
-                .chain(between.iter().filter_map(|seconds| Time::from_seconds(*seconds)));
-            for at in times {
-                let read = shown.props[name].value_at(at.seconds());
-                match param.value_at(at) {
-                    Value::Number(number) => {
-                        let read = read.as_f64().expect("a number");
-                        prop_assert!((read - number).abs() < 1e-9, "{name} at {at:?}: {read} for {number}");
-                    }
-                    Value::Color(color) => {
-                        let read = read.as_str().and_then(Rgba::parse).expect("a color");
-                        let apart = [read.r.abs_diff(color.r), read.g.abs_diff(color.g),
-                            read.b.abs_diff(color.b), read.a.abs_diff(color.a)];
-                        // A channel halfway between two may round either way.
-                        prop_assert!(apart.iter().all(|apart| *apart <= 1), "{name} at {at:?}: {read} for {color}");
-                    }
-                    other => panic!("{name} came to {other:?}"),
-                }
-            }
-        }
-    }
-}
-
-/// How a keyframe eases to the next, as a document writes it: by name, or a curve's handles.
-fn interp() -> impl Strategy<Value = String> {
-    prop_oneof![
-        select(vec!["linear", "hold", "ease-in", "ease-out", "ease"]).prop_map(str::to_owned),
-        (0u8..=100, -100i16..=200, 0u8..=100, -100i16..=200).prop_map(|(x1, y1, x2, y2)| {
-            let unit = |value: f64| value / 100.0;
-            format!(
-                "{},{},{},{}",
-                unit(f64::from(x1)),
-                unit(f64::from(y1)),
-                unit(f64::from(x2)),
-                unit(f64::from(y2))
-            )
-        }),
-    ]
 }
 
 /// Seconds, levels and progress: whole ones, which stay floats, and any other finite one.
@@ -741,74 +641,6 @@ fn command() -> impl Strategy<Value = Command> {
     ]
 }
 
-/// A number (whole, or a float), a bool, or a text.
-fn one_value() -> impl Strategy<Value = Json> {
-    prop_oneof![
-        any::<i64>().prop_map(Json::from),
-        number().prop_map(Json::from),
-        any::<bool>().prop_map(Json::from),
-        text().prop_map(Json::from),
-    ]
-}
-
-/// What a parameter's value may come as: anything a typed op's value could hold, and keys
-/// written each of the ways a client has written them, or gauged refuses them.
-fn param_json() -> impl Strategy<Value = Json> {
-    let at = prop_oneof![
-        any::<i64>().prop_map(Json::from),
-        any::<u64>().prop_map(Json::from),
-        (-1000i32..1000).prop_map(|frames| Json::from(f64::from(frames))),
-        number().prop_map(Json::from),
-        Just(json!("1s")),
-        Just(Json::Null),
-    ];
-    let interp = prop_oneof![
-        interp().prop_map(Json::from),
-        Just(json!("0.250,0.1,0.75,0.90")),
-        Just(json!("wobble")),
-        Just(json!(3)),
-        Just(Json::Null),
-    ];
-    let key = (
-        option::of(at),
-        option::of(one_value()),
-        option::of(interp),
-        option::of(one_value()),
-        any::<bool>(),
-    )
-        .prop_map(|(at, value, interp, beside, backwards)| {
-            let mut fields = vec![
-                ("at", at),
-                ("value", value),
-                ("interp", interp),
-                ("frame", beside),
-            ];
-            if backwards {
-                fields.reverse();
-            }
-            let key: serde_json::Map<String, Json> = fields
-                .into_iter()
-                .filter_map(|(name, field)| field.map(|field| (name.to_owned(), field)))
-                .collect();
-            Json::Object(key)
-        });
-    let keys = vec(prop_oneof![9 => key, 1 => one_value()], 0..4);
-    let leaf = prop_oneof![Just(Json::Null), one_value()];
-    let any_json = leaf.clone().prop_recursive(3, 16, 4, |inner| {
-        prop_oneof![
-            vec(inner.clone(), 0..4).prop_map(Json::Array),
-            btree_map(text(), inner, 0..4)
-                .prop_map(|fields| Json::Object(fields.into_iter().collect())),
-        ]
-    });
-    prop_oneof![
-        leaf,
-        keys.clone().prop_map(|keys| json!({ "keys": keys })),
-        (keys, any_json.clone()).prop_map(|(keys, beside)| json!({ "keys": keys, "loop": beside })),
-        any_json,
-    ]
-}
-
 /// The wire as files, for an editor written in any language to be built against: one command
 /// of each kind as the bridge reads it, every field said and none at its default, and then
 /// more of a kind that holds something said in more ways than one (an edit's `op`, a
@@ -1155,11 +987,6 @@ fn as_read<T: serde::de::DeserializeOwned>(value: &Json) -> Option<T> {
     serde_json::from_value(value.clone()).ok()
 }
 
-/// How a key moves toward the next, by the name a key says, or as a curve's four numbers.
-fn interp_read(value: &Json) -> Option<Interp> {
-    Interp::parse(value.as_str()?)
-}
-
 wire_names! {
     fn conversations_action_name(gauge_bridge::ConversationsRequest) in CONVERSATIONS_ACTIONS {
         gauge_bridge::ConversationsRequest::List => "list",
@@ -1167,18 +994,6 @@ wire_names! {
         gauge_bridge::ConversationsRequest::Archive { .. } => "archive",
         gauge_bridge::ConversationsRequest::Rename { .. } => "rename",
         gauge_bridge::ConversationsRequest::Delete { .. } => "delete",
-    }
-}
-
-wire_names! {
-    /// A curve has no name: it is said as its four numbers.
-    fn interp_name(Interp) in INTERPS {
-        Interp::Linear => "linear",
-        Interp::Hold => "hold",
-        Interp::EaseIn => "ease-in",
-        Interp::EaseOut => "ease-out",
-        Interp::Ease => "ease",
-        Interp::Bezier(_) => "a curve",
     }
 }
 
@@ -1396,22 +1211,6 @@ wire_names! {
 }
 
 wire_names! {
-    fn track_kind_name(gauge_bridge::event::ViewTrackKind) in TRACK_KINDS {
-        gauge_bridge::event::ViewTrackKind::Video => "video",
-        gauge_bridge::event::ViewTrackKind::Audio => "audio",
-        gauge_bridge::event::ViewTrackKind::Subtitle => "subtitle",
-    }
-}
-
-wire_names! {
-    /// A parameter as a timeline has it, which nothing names: its keys, or its one value.
-    fn view_param_name(gauge_bridge::event::ViewParam) in VIEW_PARAMS {
-        gauge_bridge::event::ViewParam::Keyed(_) => "keyed",
-        gauge_bridge::event::ViewParam::Value(_) => "value",
-    }
-}
-
-wire_names! {
     fn interaction_kind_name(InteractionKind) in INTERACTION_KINDS {
         InteractionKind::Contact3d => "contact3d",
         InteractionKind::ZSwap => "z_swap",
@@ -1503,36 +1302,6 @@ fn each_value_an_event_of_the_wire_holds_is_filed() {
         as_read,
         freshness_name,
         FRESHNESSES,
-    );
-    every_value_is_filed(
-        "a track's type",
-        EVENTS,
-        &[("state", "snapshot.**.tracks.*.type")],
-        Said::Itself,
-        as_read,
-        track_kind_name,
-        TRACK_KINDS,
-    );
-    every_value_is_filed(
-        "a timeline's parameter",
-        EVENTS,
-        &[
-            ("state", "snapshot.**.clips.*.props.*"),
-            ("state", "snapshot.**.effects.*.params.*"),
-        ],
-        Said::Shape,
-        as_read,
-        view_param_name,
-        VIEW_PARAMS,
-    );
-    every_value_is_filed(
-        "a key's interp",
-        EVENTS,
-        &[("state", "snapshot.**.interp")],
-        Said::Shape,
-        interp_read,
-        interp_name,
-        INTERPS,
     );
 
     // What gauged names and a newer one may name otherwise: the names this build has.

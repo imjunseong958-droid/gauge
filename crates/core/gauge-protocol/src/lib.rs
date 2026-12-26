@@ -8,8 +8,7 @@
 //! A [`RuntimeRequest`] asks, in a [`RequestEnvelope`]; a [`RuntimeResponse`] or a
 //! [`RuntimeError`] answers. What a client is shown of the project is a [`StateSnapshot`],
 //! with its [`TimelineView`] and its proposals; what an editor's gesture changes is an
-//! [`EditOp`]. A parameter's value is a [`ViewParam`] as a view shows it, and an
-//! [`EditParam`] as an op sets it. The values gauged writes as names ([`ErrorCode`], the statuses, a render's
+//! [`EditOp`]. The values gauged writes as names ([`ErrorCode`], the statuses, a render's
 //! quality and codec, an author's kind) are enums that keep a name this build does not know.
 
 mod author;
@@ -38,10 +37,8 @@ pub const FORMER_TOOL_NAMES: &[&str] = &[
 
 pub use author::{Author, AuthorKind};
 pub use canonical::{canonical_json, canonicalize_json, to_canonical_json_string};
-pub use edit::{EditKey, EditOp, EditParam, EditWarp, EditWarpKnot, GeneratorSpec, RateSpec};
+pub use edit::{EditOp, EditWarp, EditWarpKnot, RateSpec};
 pub use error::{ErrorCode, RuntimeError};
-/// A keyframe's ease ([`ViewKey::interp`], [`EditKey::interp`]), the model's own.
-pub use gauge_model::Interp;
 pub use named::Unnamed;
 pub use render::{RenderJob, RenderRange, StartRenderOptions, MAX_RENDER_RANGE_SECONDS};
 pub use request::{validate_actor, RequestEnvelope, RuntimeRequest, RuntimeResponse};
@@ -51,7 +48,6 @@ pub use state::{
 };
 pub use status::{ProjectionStatus, ProposalStatus, RenderCodec, RenderQuality, RenderStatus};
 pub use view::{
-    TimelineView, ViewClip, ViewEffect, ViewKey, ViewObserverCut, ViewOutputGraph,
-    ViewOutputKernelOp, ViewOutputOverlay, ViewParam, ViewSequence, ViewSource, ViewTake,
-    ViewTrack, ViewTrackKind, ViewTransition, ViewWarp, ViewWarpKnot, ViewWorld,
+    TimelineView, ViewObserverCut, ViewOutputGraph, ViewOutputKernelOp, ViewOutputOverlay,
+    ViewSequence, ViewSource, ViewTake, ViewWarp, ViewWarpKnot, ViewWorld,
 };

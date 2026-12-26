@@ -1233,130 +1233,16 @@ fn direct_check_and_catalog_work_without_gauged() {
     );
 }
 
-/// A clip's keyed pose numbers are told on each other's frames too: where one has no key of
-/// its own and another has, the view says what its curve comes to there and how it eases
-/// on from there, a held key its own value and a straight one the way between. A world that
-/// counts frames at another rate is told them on its own.
-#[test]
-fn a_keyed_number_is_told_on_the_frames_of_its_clips_other_keys() {
-    let dir = tempfile::tempdir().unwrap();
-    let document = "gauge 1\nproject name=\"keys\"\n\n\
-sequence s1 rate=30 size=320x180\n  track V1 video\n    \
-clip c1 gen=solid@1 at=10f dur=90f\n      \
-set x={0f:1:hold 60f:3} y={0f:0 30f:0.5 60f:0} opacity={0f:0 60f:1} \
-z={0f:0:ease-in 60f:4} rotation={0f:0 716184000fl:9}\n";
-    let (stdout, stderr, ok) = gauge_direct_reading(
-        document,
-        &[
-            "check",
-            "-",
-            "--view",
-            "--dir",
-            dir.path().to_str().unwrap(),
-        ],
-    );
-    assert!(ok, "stderr={stderr} stdout={stdout}");
-    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    // The sequence's own frames, where no other rate is asked for.
-    assert!(report["view"]["sequences"][0].get("poseFps").is_none());
-    assert_eq!(
-        report["view"]["sequences"][0]["tracks"][0]["clips"][0]["poseKeys"],
-        serde_json::json!({
-            // A key the number did not have is where its curve was, and a held one holds on.
-            "x": [[0, 1.0, "hold"], [30, 1.0, "hold"], [60, 3.0, "linear"]],
-            "y": [[0, 0.0, "linear"], [30, 0.5, "linear"], [60, 0.0, "linear"]],
-            // A key written a little past a frame is that frame's, and past its last key a
-            // number stays.
-            "rotation": [[0, 0.0, "linear"], [30, 9.0, "linear"], [60, 9.0, "linear"]],
-            // An eased key leaves slowly, a quarter of the way at the half, and its curve is
-            // cut there in two that draw it.
-            "z": [
-                [0, 0.0, "0.3333,0,0.6667,0.3333"],
-                [30, 1.0, "0.3334,0.2222,0.6667,0.5555"],
-                [60, 4.0, "linear"]
-            ],
-        })
-    );
-    // Cut more than once, a curve is still told where it was itself: each value is the
-    // written curve's, however many keys the others add to it.
-    let (stdout, stderr, ok) = gauge_direct_reading(
-        &document.replace("opacity={0f:0 60f:1}", "rotate_x={15f:0 45f:1}"),
-        &[
-            "check",
-            "-",
-            "--view",
-            "--dir",
-            dir.path().to_str().unwrap(),
-        ],
-    );
-    assert!(ok, "stderr={stderr} stdout={stdout}");
-    let cut: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    let z: Vec<(i64, f64)> = cut["view"]["sequences"][0]["tracks"][0]["clips"][0]["poseKeys"]["z"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|key| (key[0].as_i64().unwrap(), key[1].as_f64().unwrap()))
-        .collect();
-    assert_eq!(z, [(0, 0.0), (15, 0.25), (30, 1.0), (45, 2.25), (60, 4.0)]);
-    // A clip that ends before a key of its pose has one on its last frame too, where the
-    // curve is by then: a world keeps an object's keys within its clip.
-    let (stdout, stderr, ok) = gauge_direct_reading(
-        &document.replace("dur=90f", "dur=45f"),
-        &[
-            "check",
-            "-",
-            "--view",
-            "--dir",
-            dir.path().to_str().unwrap(),
-        ],
-    );
-    assert!(ok, "stderr={stderr} stdout={stdout}");
-    let short: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(
-        short["view"]["sequences"][0]["tracks"][0]["clips"][0]["poseKeys"]["y"],
-        serde_json::json!([
-            [0, 0.0, "linear"],
-            [30, 0.5, "linear"],
-            [44, 0.26666666666666666, "linear"],
-            [60, 0.0, "linear"]
-        ])
-    );
-    // On the frames of a world at another rate where it asks: 24 to the second for 30.
-    let (stdout, stderr, ok) = gauge_direct_reading(
-        document,
-        &[
-            "check",
-            "-",
-            "--view",
-            "--view-fps",
-            "24",
-            "--dir",
-            dir.path().to_str().unwrap(),
-        ],
-    );
-    assert!(ok, "stderr={stderr} stdout={stdout}");
-    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    let sequence = &report["view"]["sequences"][0];
-    assert_eq!(sequence["poseFps"], 24.0);
-    assert_eq!(
-        sequence["tracks"][0]["clips"][0]["poseKeys"]["y"],
-        serde_json::json!([[0, 0.0, "linear"], [24, 0.5, "linear"], [48, 0.0, "linear"]])
-    );
-}
-
-/// `gauge check - --view` reads a document from its input and says what it holds in whole
-/// frames of each sequence, however the document writes a time: a timecode from the
-/// sequence's origin, flicks, or frames, at a rate written as a fraction.
+/// `gauge check - --view` reads a document from its input and says what it holds,
+/// including sequences, retired ids, lexer lines, and errors on invalid input.
 #[test]
 fn a_document_on_the_input_is_read_into_its_view_in_frames() {
     let dir = tempfile::tempdir().unwrap();
     let document = "gauge 1\nproject name=\"view\" retired=old1\n\n\
 sequence s1 rate=30000/1001 size=320x180 audio=48000 start=01:00:00:00\n  \
-track V1 video\n    \
-clip c1 gen=solid@1 at=01:00:01:00 dur=1412611200fl\n      \
-set color=#ff0000 opacity={0f:0 706305600fl:1:ease}\n    \
-clip c2 gen=solid@1 at=c1.start+60f dur=12f enabled=false\n      \
-set color=#00ff00\n";
+world seconds=2 objects=hero\n    \
+object hero mid=0,0,0\n      \
+key t=0 at=0,0,0 turn=0,0,0 q=0,0,0,1\n";
     let (stdout, stderr, ok) = gauge_direct_reading(
         document,
         &[
@@ -1382,48 +1268,13 @@ set color=#00ff00\n";
         (&sequence["width"], &sequence["height"]),
         (&320.into(), &180.into())
     );
-    let clips = sequence["tracks"][0]["clips"].as_array().unwrap();
-    let frames = |clip: &serde_json::Value| {
-        (
-            clip["startFrame"].as_i64().unwrap(),
-            clip["durationFrames"].as_i64().unwrap(),
-        )
-    };
-    assert_eq!(frames(&clips[0]), (30, 60), "{}", clips[0]);
-    assert_eq!(frames(&clips[1]), (90, 12), "{}", clips[1]);
-    assert_eq!(clips[1]["enabled"], false);
-    assert_eq!(clips[0]["props"]["color"], "#ff0000");
-    let keys = clips[0]["props"]["opacity"].as_array().unwrap();
-    let said: Vec<_> = keys
-        .iter()
-        .map(|key| {
-            (
-                key["frame"].as_i64().unwrap(),
-                key["value"].as_f64().unwrap(),
-                key["interp"].as_str().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(said, [(0, 0.0, "linear"), (30, 1.0, "ease")]);
-    // The keys are there as the document writes them too, for a program that writes it back.
-    assert_eq!(
-        clips[0]["written"],
-        serde_json::json!({"opacity": "{0f:0 706305600fl:1:ease}"})
-    );
-    assert!(clips[1].get("written").is_none(), "{}", clips[1]);
-    // The opacity places nothing, so the clip has no pose keys.
-    assert!(clips[0].get("poseKeys").is_none(), "{}", clips[0]);
-    // And each line's words as the lexer takes them, a `{…}` group saying nothing, for what
-    // the view leaves unsaid of a line.
+    assert!(sequence.get("tracks").is_none(), "{sequence}");
+    // And each line's words as the lexer takes them, for what the view leaves unsaid of a line.
     let lines = view["lines"].as_array().unwrap();
-    assert_eq!(lines.len(), 8, "{}", view["lines"]);
+    assert_eq!(lines.len(), 6, "{}", view["lines"]);
     assert_eq!(
         lines[1],
         serde_json::json!([[null, "project"], ["name", "view"], ["retired", "old1"]])
-    );
-    assert_eq!(
-        lines[5],
-        serde_json::json!([[null, "set"], ["color", "#ff0000"], ["opacity", null]])
     );
 
     // Nothing is written from the input. A document that says what cannot be fails the
@@ -1431,26 +1282,7 @@ set color=#00ff00\n";
     // has no view.
     assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
     let (stdout, _stderr, ok) = gauge_direct_reading(
-        "gauge 1\nproject name=\"view\"\nsequence s1 rate=24 size=320x180\n  track V1 video\n    clip c1 gen=nothing@1 at=0f dur=1f\n    clip c2 gen=solid@1 at=1f dur=2f\n      set opacity={0f:0   1f:1}  # as written\n",
-        &["check", "-", "--view", "--dir", dir.path().to_str().unwrap()],
-    );
-    assert!(!ok, "a document that says what cannot be fails the check");
-    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(report["ok"], false);
-    assert_eq!(report["errors"][0]["code"], "fx.unknown", "{report}");
-    let clips = report["view"]["sequences"][0]["tracks"][0]["clips"]
-        .as_array()
-        .unwrap();
-    assert_eq!(clips[0]["id"], "c1");
-    assert_eq!(
-        (&clips[1]["startFrame"], &clips[1]["durationFrames"]),
-        (&1.into(), &2.into())
-    );
-    assert_eq!(clips[1]["written"]["opacity"], "{0f:0   1f:1}");
-    // What is under a line that does not read belongs to nothing, not to the line before
-    // it; and a media that does not read leaves the sequences as they are.
-    let (stdout, _stderr, ok) = gauge_direct_reading(
-        "gauge 1\nproject name=\"view\"\nmedia m1 path=\"a.mp4\" rate=24\nsequence s0 rate=none size=1x1\n  track V1 video\n    clip z gen=solid@1 at=0f dur=1f\nsequence s1 rate=24 size=320x180\n  track V1 video\n    clip c1 gen=solid@1 at=0f dur=2f\n      set opacity={0f:0 1f:1}\n    clip c2 gen=solid@1 at=2f\n      set opacity={0f:0.5 1f:0.25}\n  track V9 nothing\n    clip c3 gen=solid@1 at=0f dur=2f\n",
+        "gauge 1\nproject name=\"view\"\nmedia m1 path=\"a.mp4\" rate=24\nsequence s0 rate=none size=1x1\nsequence s1 rate=24 size=320x180\n",
         &["check", "-", "--view", "--dir", dir.path().to_str().unwrap()],
     );
     assert!(!ok);
@@ -1458,15 +1290,8 @@ set color=#00ff00\n";
     let sequences = report["view"]["sequences"].as_array().unwrap();
     assert_eq!(sequences.len(), 1, "{report}");
     assert_eq!(sequences[0]["id"], "s1");
-    let tracks = sequences[0]["tracks"].as_array().unwrap();
-    assert_eq!(tracks.len(), 1, "{report}");
-    let clips = tracks[0]["clips"].as_array().unwrap();
-    assert_eq!(clips.len(), 1, "{report}");
-    assert_eq!(clips[0]["id"], "c1");
-    assert_eq!(clips[0]["props"]["opacity"][1]["value"], 1.0);
-    assert_eq!(clips[0]["written"]["opacity"], "{0f:0 1f:1}");
     let (stdout, _stderr, ok) = gauge_direct_reading(
-        "gauge 1\nproject name=\"view\"\nsequence s1 rate=24 size=320x180\n  track V1 video\n     clip c1 gen=solid@1 at=0f dur=1f\n",
+        "gauge 1\nproject name=\"view\"\nsequence s1 rate=24 size=320x180\n  world seconds=1\n     object hero mid=0,0,0\n",
         &["check", "-", "--view", "--dir", dir.path().to_str().unwrap()],
     );
     assert!(
@@ -2760,60 +2585,46 @@ assert os.environ.get("GAUGED_BIN"), "gauge run --gauged must forward GAUGED_BIN
 
 scene = gpy.Scene3D("cube")
 scene.box(size=(0.6, 0.6, 0.6), mat=gpy.Material(color="#e05030"))
-glb_path = proj_dir / "assets" / "cube.glb"
-scene.save(glb_path)
 
-proj = gpy.Project("UserEdit", dir=proj_dir, rate=24, size=(320, 180))
-seq = proj.sequence("s1", rate=24, size=(320, 180))
-cube = seq.mesh("cube1", file="assets/cube.glb", track="V_3d", at="0f", dur="48f", y=0.1, z=2.0)
-cube.fx("kernel.fx@1", mix=0.8)
-seq.camera("cam1", at="0f", dur="48f", track="CAM", look_at=cube)
+world = gpy.World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=proj_dir)
+world.add_scene3d("cube1", scene, pos=(0.2, 0.1, 2.0), height=0.4)
 
 # 1. Dry-run stages nothing.
-dry = proj.stage_proposal(dry_run=True)
+dry = world.stage_proposal(proj_dir, sequence="s1", dry_run=True)
 assert dry["ok"] is True and dry["mode"] == "proposal_dry_run"
 
 # 2. Stage v1 proposal.
-p1 = proj.stage_proposal(author="python-sdk")
+p1 = world.stage_proposal(proj_dir, sequence="s1", author="python-world")
 assert p1["ok"] is True and p1["mode"] == "proposal"
-assert p1["status"] == "awaiting_review" and p1["author"] == "python-sdk"
+assert p1["status"] == "awaiting_review" and p1["author"] == "python-world"
 assert p1["version"] == 1 and p1["proposalId"]
 
-# 3. Accept v1 via gauge CLI and confirm untouched user clips survive.
+# 3. Accept v1 via gauge CLI and confirm untouched user content survives alongside Layer-P world.
+proj = gpy.Project("UserEdit", dir=proj_dir, rate=24, size=(320, 180))
 proj._run_gauge(["--dir", str(proj_dir), "--gauged", os.environ["GAUGED_BIN"], "accept", "--yes"])
 doc_after_v1 = (proj_dir / "project.gauge").read_text(encoding="utf-8")
 assert "clip user_bg" in doc_after_v1 and "p0=0.25" in doc_after_v1
 assert "clip user_title" in doc_after_v1 and "Keep Me" in doc_after_v1
-assert "clip cube1" in doc_after_v1 and "clip cam1" in doc_after_v1
+assert "visual_mesh cube1" in doc_after_v1
 
-# 4. Mutate ALREADY-ACCEPTED clip and re-stage -> must reconcile in-place without id.retired or dup fx!
-cube.set(y=0.35)
-cube._node.effects[0] = ("kernel.fx@1", {"mix": 0.65})
-p2 = proj.stage_proposal(author="python-sdk")
+# 4. Mutate ALREADY-ACCEPTED world and re-stage -> reconciles cleanly in place.
+world.add_scene3d("wprop", scene, pos=(-0.2, 0.0, 2.2), height=0.4)
+p2 = world.stage_proposal(proj_dir, sequence="s1", author="python-world")
 assert p2["ok"] is True and p2["version"] == 1
 
 # 5. Revise pending p2 to v2, then accept and validate.
-cube.set(y=0.15)
-p2_v2 = proj.stage_proposal(author="python-sdk", revise=p2["proposalId"])
+world.add_light("rim", kind="directional", pos=(0.5, 1.0, -0.5), intensity=1.2)
+p2_v2 = world.stage_proposal(proj_dir, sequence="s1", author="python-world", revise=p2["proposalId"])
 assert p2_v2["ok"] is True and p2_v2["version"] == 2 and p2_v2["supersedes"] == p2["proposalId"]
 proj._run_gauge(["--dir", str(proj_dir), "--gauged", os.environ["GAUGED_BIN"], "accept", "--yes"])
-doc_after_v2 = (proj_dir / "project.gauge").read_text(encoding="utf-8")
-assert doc_after_v2.count("clip cube1 ") == 1
-assert doc_after_v2.count("mix=0.65") == 1
-assert "y=0.15" in doc_after_v2
-assert "clip user_bg" in doc_after_v2 and "Keep Me" in doc_after_v2
-
-# 6. 4D World.stage_proposal() onto existing sequence preserves user V1 via Layer-P world block.
-world = gpy.World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=proj_dir)
-world.add_scene3d("wprop", scene, pos=(0.2, 0.0, 2.2), height=0.4)
-pw = world.stage_proposal(proj_dir, sequence="s1", author="python-world")
-assert pw["ok"] is True and pw["author"] == "python-world"
-proj._run_gauge(["--dir", str(proj_dir), "--gauged", os.environ["GAUGED_BIN"], "accept", "--yes"])
 final_doc = (proj_dir / "project.gauge").read_text(encoding="utf-8")
-assert "clip user_bg" in final_doc and "visual_mesh wprop" in final_doc
+assert final_doc.count("visual_mesh cube1 ") == 1
+assert "visual_mesh wprop" in final_doc
+assert "light rim " in final_doc
+assert "clip user_bg" in final_doc and "Keep Me" in final_doc
 chk = json.loads(proj._run_gauge(["check", str(proj_dir)]).stdout)
 assert chk["ok"] is True, chk
-print(json.dumps({"ok": True, "p1": p1["proposalId"], "p2_v2": p2_v2["proposalId"], "pw": pw["proposalId"]}))
+print(json.dumps({"ok": True, "p1": p1["proposalId"], "p2_v2": p2_v2["proposalId"]}))
 "##,
     )
     .unwrap();
@@ -3161,28 +2972,8 @@ fn an_edit_script_is_run_and_what_it_set_is_said_beside_the_document_it_leaves()
             {"clip": "sol", "whole": true},
         ])
     );
-    let tracks = said["view"]["sequences"][0]["tracks"].as_array().unwrap();
-    let cam = &tracks[0]["clips"][0];
-    assert!(cam["props"].get("pan").is_none(), "{cam}");
-    assert_eq!(cam["props"]["x"], 7.0);
-    let keys: Vec<_> = cam["props"]["z"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|key| {
-            (
-                key["frame"].as_i64().unwrap(),
-                key["value"].as_f64().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(keys, [(0, -2.0), (24, -3.0)]);
-    let on_v1 = tracks[1]["clips"].as_array().unwrap();
-    assert_eq!(on_v1[0]["enabled"], false);
-    assert_eq!(
-        (&on_v1[1]["id"], &on_v1[1]["startFrame"]),
-        (&"sol".into(), &30.into())
-    );
+    assert_eq!(said["view"]["sequences"][0]["id"], "main");
+    assert!(said["view"]["sequences"][0].get("tracks").is_none());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), document);
 }
 
@@ -4440,7 +4231,7 @@ fn the_terminal_agent_decides_only_its_own_proposals_and_stages_as_an_agent() {
             "call_2",
             "tx",
             // Staged by name: with no mode it would be accepted, as `auto` allows.
-            serde_json::json!({"baseRevision": 0, "mode": "stage", "ops": [{"op": "delete", "clips": ["c1"]}]}),
+            serde_json::json!({"baseRevision": 0, "mode": "stage", "ops": [{"op": "set-sequence", "name": "Staged"}]}),
         ),
     ]);
     std::fs::write(directory.join("agent.json"), r#"{"permissions": "auto"}"#).unwrap();

@@ -972,7 +972,7 @@ module crates/agent/gauge-tools/src/script.rs pub
 module crates/agent/gauge-tools/src/set_scale.rs
 module crates/agent/gauge-tools/src/stands.rs
 module crates/agent/gauge-tools/src/three_d.rs pub
-module crates/agent/gauge-tools/src/worker.rs pub lines=3225
+module crates/agent/gauge-tools/src/worker.rs pub lines=3218
 module crates/agent/gauge-tools/src/worker/world_rpc.rs
 module crates/compute/gauge-audio/src/atlas.rs pub
 module crates/compute/gauge-audio/src/atomic/daw_clip.rs
@@ -1315,7 +1315,6 @@ module crates/core/gauge-protocol/src/request.rs
 module crates/core/gauge-protocol/src/state.rs
 module crates/core/gauge-protocol/src/status.rs
 module crates/core/gauge-protocol/src/view.rs
-module crates/core/gauge-protocol/src/view.rs::interp_name
 module crates/core/gauge-secrets/src/lib.rs
 module crates/core/gauge-sidecar/src/job.rs
 module crates/core/gauge-sidecar/src/lib.rs

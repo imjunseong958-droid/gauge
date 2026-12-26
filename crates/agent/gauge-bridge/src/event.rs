@@ -24,11 +24,10 @@ pub use gauge_mcp::harness::ListedModel;
 
 pub use gauge_model::GeoSpreadsheet;
 pub use gauge_runtime::{
-    Author, AuthorKind, EditOp, EditParam, EditWarp, EditWarpKnot, ErrorCode, Interp,
-    PendingProposal, ProjectionStatus, ProposalEntry, ProposalFreshness, ProposalStatus,
-    ProposalVersion, RenderCodec, RenderQuality, RenderStatus, TimelineView, ViewClip, ViewEffect,
-    ViewKey, ViewObserverCut, ViewOutputGraph, ViewOutputKernelOp, ViewOutputOverlay, ViewParam,
-    ViewSequence, ViewSource, ViewTake, ViewTrack, ViewTrackKind, ViewTransition, ViewWarp,
+    Author, AuthorKind, EditOp, EditWarp, EditWarpKnot, ErrorCode, PendingProposal,
+    ProjectionStatus, ProposalEntry, ProposalFreshness, ProposalStatus, ProposalVersion,
+    RenderCodec, RenderQuality, RenderStatus, TimelineView, ViewObserverCut, ViewOutputGraph,
+    ViewOutputKernelOp, ViewOutputOverlay, ViewSequence, ViewSource, ViewTake, ViewWarp,
     ViewWarpKnot, ViewWorld,
 };
 

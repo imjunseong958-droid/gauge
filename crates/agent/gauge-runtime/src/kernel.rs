@@ -6,20 +6,18 @@
 
 mod output;
 
-use crate::{EditOp, EditParam, EditWarp, ErrorCode, GeneratorSpec, RateSpec, RuntimeError};
+use crate::{EditOp, EditWarp, ErrorCode, RateSpec, RuntimeError};
 use gauge_engine::ProbeInfo;
 use gauge_lang::{
     apply_script_with, bring_forward, parse_document, print_document, print_ops, Breaks, Facts,
     NoFacts, PrintOptions, Sound, Speech,
 };
 use gauge_model::{
-    apply, Align, AudioInfo, Catalog, ClipChange, ColorSpace, Content, Diagnostic, Domain, Effect,
-    FxDef, FxKind, Id, Interp, Keyframe, Media, NewClip, Op, Param, ParamDef, ParamType, Project,
-    Rate, Ratio, Rejected, Retime, Sequence, SequenceChange, Time, TimeWarp, TrackChange,
+    apply, AudioInfo, Catalog, ClipChange, ColorSpace, Content, Diagnostic, Id, Media, NewClip, Op,
+    Param, ParamType, Project, Rate, Ratio, Rejected, Sequence, SequenceChange, Time, TimeWarp,
     TrackKind, Value, WarpInterp, WarpKnot,
 };
 use serde::Serialize;
-use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -1024,38 +1022,6 @@ fn new_track_id(sequence: &Sequence, kind: TrackKind) -> Id {
 /// Why `set-sequence` refuses a new frame rate for a sequence with content.
 pub const RATE_NEEDS_EMPTY: &str = "Frame rate can change only while the sequence is empty";
 
-/// The clip content a generator makes; keyframes count frames of `rate`.
-fn generator_content(
-    catalog: &Catalog,
-    spec: &GeneratorSpec,
-    rate: Rate,
-) -> Result<Content, RuntimeError> {
-    let def = catalog
-        .fx(&spec.fx)
-        .ok_or_else(|| invalid(format!("no generator `{}`", spec.fx)))?;
-    if def.kind != FxKind::Generator {
-        return Err(invalid(format!(
-            "`{}` is {} {}, not a generator",
-            spec.fx,
-            if def.kind == FxKind::Effect {
-                "an"
-            } else {
-                "a"
-            },
-            def.kind.name()
-        )));
-    }
-    let params = fx_params(def, &spec.params, Some(rate))?
-        .into_iter()
-        .filter_map(|(name, param)| param.map(|param| (name, param)))
-        .collect();
-    Ok(Content::Generator {
-        fx: def.id.clone(),
-        version: def.version,
-        params,
-    })
-}
-
 /// The rate a [`RateSpec`] names.
 fn spec_rate(spec: &RateSpec) -> Result<Rate, RuntimeError> {
     match spec {
@@ -1074,13 +1040,9 @@ fn edit_id(text: &str) -> Result<Id, RuntimeError> {
     Id::new(text).map_err(|error| invalid(error.to_string()))
 }
 
-fn edit_ids(texts: &[String]) -> Result<Vec<Id>, RuntimeError> {
-    texts.iter().map(|text| edit_id(text)).collect()
-}
-
 /// Lower typed operations to kernel operations. Each one is read against the
-/// project as the earlier ones leave it, so later operations may name clips
-/// that earlier ones created.
+/// project as the earlier ones leave it, so later operations may name sequences
+/// or output nodes that earlier ones created.
 pub fn lower_ops(
     project: &Project,
     catalog: &Catalog,
@@ -1089,76 +1051,16 @@ pub fn lower_ops(
     let mut state = project.clone();
     let mut lowered = Vec::with_capacity(ops.len());
     for op in ops {
-        let ops = lower(&state, catalog, op)?;
+        let ops = lower(&state, op)?;
         state = apply(&state, catalog, &ops).map_err(rejected_error)?.0;
         lowered.extend(ops);
     }
     Ok(lowered)
 }
 
-/// Lower one typed operation, read against `project`. Most lower to one
-/// kernel operation; `add-track` may lower to two.
-fn lower(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
+/// Lower one typed operation, read against `project`.
+fn lower(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
     Ok(vec![match op {
-        EditOp::Split { clip, at, tail } => Op::Split {
-            clip: edit_id(clip)?,
-            at: clip_rate(project, clip)?.time_of(*at),
-            tail: tail.as_deref().map(edit_id).transpose()?,
-        },
-        EditOp::Delete { clips } => Op::Delete {
-            clips: edit_ids(clips)?,
-        },
-        EditOp::Set { .. } => lower_set(project, catalog, op)?,
-        EditOp::FxAdd {
-            clip,
-            fx,
-            params,
-            index,
-        } => lower_fx_add(project, catalog, clip, fx, params, *index)?,
-        EditOp::FxSet {
-            clip,
-            index,
-            enabled,
-            params,
-        } => lower_fx_set(project, catalog, clip, *index, *enabled, params)?,
-        EditOp::TransitionSet {
-            id,
-            frames,
-            align,
-            params,
-        } => lower_transition_set(project, catalog, id, *frames, align, params)?,
-        EditOp::Overwrite {
-            media,
-            source_in,
-            generator,
-            frames,
-            at,
-            tracks,
-            ids,
-            sequence: id,
-            mode,
-        } => {
-            let sequence = sequence_or_first(project, id)?;
-            if ids.len() > tracks.len() {
-                return Err(invalid("give at most one id per track"));
-            }
-            let content = placed_content(
-                project,
-                catalog,
-                sequence.rate,
-                media,
-                generator,
-                *source_in,
-            )?;
-            let overwrite = overwrites(op, mode)?;
-            lower_placement(sequence, overwrite, content, tracks, ids, *at, *frames)?
-        }
-        EditOp::AddTrack {
-            kind,
-            id,
-            name,
-            sequence: sequence_id,
-        } => return lower_add_track(sequence_or_first(project, sequence_id)?, kind, id, name),
         EditOp::AddSequence { .. } => lower_add_sequence(project, op)?,
         EditOp::SetSequence { .. } => lower_set_sequence(project, op)?,
         EditOp::RemoveSequence { sequence } => Op::RemoveSequence {
@@ -1172,18 +1074,6 @@ fn lower(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Vec<Op>, R
         | EditOp::OutputOverlaySet { .. }
         | EditOp::OutputOverlayRemove { .. } => output::lower_output_edit(project, op)?,
     }])
-}
-
-/// The rate of the sequence that holds `clip`, when there is that clip.
-fn rate_of(project: &Project, clip: &str) -> Option<Rate> {
-    project
-        .locate(clip)
-        .map(|at| project.sequences[at.sequence].rate)
-}
-
-/// The rate of the sequence that holds `clip`, which must be there.
-fn clip_rate(project: &Project, clip: &str) -> Result<Rate, RuntimeError> {
-    rate_of(project, clip).ok_or_else(|| invalid(format!("no clip `{clip}`")))
 }
 
 /// The sequence `id` names, or the project's first.
@@ -1200,283 +1090,6 @@ fn sequence_or_first<'a>(
             .first()
             .ok_or_else(|| invalid("the project has no sequence")),
     }
-}
-
-/// Lower `EditOp::Set`: each of `props` is a property of the clip's track
-/// kind or a parameter of its generator, alongside optional clip flags.
-fn lower_set(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Op, RuntimeError> {
-    let EditOp::Set {
-        clip,
-        props,
-        name,
-        enabled,
-        parent,
-        retime,
-        angle,
-        caption,
-    } = op
-    else {
-        return Err(invalid("expected Set"));
-    };
-    let at = project
-        .locate(clip)
-        .ok_or_else(|| invalid(format!("no clip `{clip}`")))?;
-    let target = project.clip_at(at);
-    let rate = project.sequences[at.sequence].rate;
-    let domain = project.sequences[at.sequence].tracks[at.track]
-        .kind
-        .domain();
-    let mut changes = Vec::new();
-    for (name, value) in props {
-        let prop = domain.and_then(|domain| catalog.prop(domain, name));
-        let def = prop
-            .or_else(|| match &target.content {
-                Content::Generator { fx, .. } => {
-                    catalog.fx(fx.as_str()).and_then(|def| def.find(name))
-                }
-                _ => None,
-            })
-            .ok_or_else(|| invalid(format!("clip `{clip}` has no property `{name}`")))?;
-        let param = param_value(name, def, value, Some(rate))?;
-        changes.push(ClipChange::Param(name.clone(), param));
-    }
-    if let Some(name) = name {
-        let name = name.trim();
-        changes.push(ClipChange::Name(
-            (!name.is_empty()).then(|| name.to_owned()),
-        ));
-    }
-    if let Some(enabled) = *enabled {
-        changes.push(ClipChange::Enabled(enabled));
-    }
-    if let Some(parent) = parent {
-        let parent = parent.trim();
-        let id = (!parent.is_empty()).then(|| edit_id(parent)).transpose()?;
-        changes.push(ClipChange::Parent(id));
-    }
-    if let Some(retime) = retime {
-        let parsed = Retime::from_id(retime.trim())
-            .ok_or_else(|| invalid(format!("`{retime}` is not a retime mode")))?;
-        changes.push(ClipChange::Retime(parsed));
-    }
-    if let Some(angle) = angle {
-        let angle = angle.trim();
-        let id = (!angle.is_empty()).then(|| edit_id(angle)).transpose()?;
-        changes.push(ClipChange::Angle(id));
-    }
-    if let Some(caption) = caption {
-        changes.push(ClipChange::Caption(caption.clone()));
-    }
-    Ok(Op::Set {
-        clip: edit_id(clip)?,
-        changes,
-    })
-}
-
-fn lower_transition_set(
-    project: &Project,
-    catalog: &Catalog,
-    id: &str,
-    frames: Option<i64>,
-    align: &Option<String>,
-    params: &BTreeMap<String, EditParam>,
-) -> Result<Op, RuntimeError> {
-    let (sequence, transition) = project
-        .sequences
-        .iter()
-        .find_map(|seq| {
-            seq.tracks
-                .iter()
-                .find_map(|track| track.transitions.iter().find(|tr| tr.id == id))
-                .map(|tr| (seq, tr))
-        })
-        .ok_or_else(|| invalid(format!("no transition `{id}`")))?;
-    let def = catalog
-        .fx(transition.fx.as_str())
-        .ok_or_else(|| invalid(format!("no transition `{}`", transition.fx)))?;
-    let align = align
-        .as_deref()
-        .map(|text| {
-            Align::parse(text.trim())
-                .ok_or_else(|| invalid(format!("`{text}` is not a transition alignment")))
-        })
-        .transpose()?;
-    Ok(Op::SetTransition {
-        id: edit_id(id)?,
-        duration: frames.map(|f| sequence.rate.time_of(f)),
-        align,
-        params: fx_params(def, params, Some(sequence.rate))?,
-    })
-}
-
-/// Lower `EditOp::FxAdd` of the effect `fx`.
-fn lower_fx_add(
-    project: &Project,
-    catalog: &Catalog,
-    clip: &str,
-    fx: &str,
-    params: &BTreeMap<String, EditParam>,
-    index: Option<usize>,
-) -> Result<Op, RuntimeError> {
-    let def = catalog
-        .fx(fx)
-        .ok_or_else(|| invalid(format!("no effect `{fx}`")))?;
-    let params = fx_params(def, params, rate_of(project, clip))?
-        .into_iter()
-        .filter_map(|(name, param)| param.map(|param| (name, param)))
-        .collect();
-    Ok(Op::FxAdd {
-        clip: edit_id(clip)?,
-        effect: Effect {
-            fx: def.id.clone(),
-            version: def.version,
-            enabled: true,
-            params,
-        },
-        index,
-    })
-}
-
-/// Lower `EditOp::FxSet` on the effect at `index` of `clip`.
-fn lower_fx_set(
-    project: &Project,
-    catalog: &Catalog,
-    clip: &str,
-    index: usize,
-    enabled: Option<bool>,
-    params: &BTreeMap<String, EditParam>,
-) -> Result<Op, RuntimeError> {
-    let effect = project
-        .clip(clip)
-        .and_then(|found| found.effects.get(index))
-        .ok_or_else(|| invalid(format!("clip `{clip}` has no effect {index}")))?;
-    let def = catalog
-        .fx(effect.fx.as_str())
-        .ok_or_else(|| invalid(format!("no effect `{}`", effect.fx)))?;
-    Ok(Op::FxSet {
-        clip: edit_id(clip)?,
-        index,
-        enabled,
-        params: fx_params(def, params, rate_of(project, clip))?,
-    })
-}
-
-/// What an insert or overwrite places in each clip it makes: `media` from
-/// frame `source_in` of it, or `generator`, its keyframes counting frames
-/// of `rate`, the sequence's.
-fn placed_content(
-    project: &Project,
-    catalog: &Catalog,
-    rate: Rate,
-    media: &Option<String>,
-    generator: &Option<GeneratorSpec>,
-    source_in: i64,
-) -> Result<Content, RuntimeError> {
-    Ok(match (media, generator) {
-        (Some(media), None) => {
-            let found = project
-                .media(media)
-                .ok_or_else(|| invalid(format!("no media `{media}`")))?;
-            Content::Media {
-                media: found.id.clone(),
-                source_in: found.rate.time_of(source_in),
-                speed: Ratio::ONE.into(),
-            }
-        }
-        (None, Some(generator)) => {
-            if source_in != 0 {
-                return Err(invalid("a generator has no source in point"));
-            }
-            generator_content(catalog, generator, rate)?
-        }
-        (Some(_), Some(_)) => {
-            return Err(invalid("place media or a generator, not both"));
-        }
-        (None, None) => return Err(invalid("give the media or the generator to place")),
-    })
-}
-
-/// Whether `op`, an insert or overwrite, overwrites: as `mode` says, else
-/// as `op` is named.
-fn overwrites(op: &EditOp, mode: &Option<String>) -> Result<bool, RuntimeError> {
-    Ok(match mode.as_deref().map(str::trim) {
-        None => matches!(op, EditOp::Overwrite { .. }),
-        Some("insert") => false,
-        Some("overwrite") => true,
-        Some(other) => {
-            return Err(invalid(format!(
-                "`{other}` is not an edit mode; use insert or overwrite"
-            )))
-        }
-    })
-}
-
-/// Lower an insert, or an overwrite when `overwrite`, of `content` on
-/// `tracks` of `sequence`: one clip a track, with the id `ids` gives it,
-/// `frames` long from frame `at`.
-fn lower_placement(
-    sequence: &Sequence,
-    overwrite: bool,
-    content: Content,
-    tracks: &[String],
-    ids: &[String],
-    at: i64,
-    frames: i64,
-) -> Result<Op, RuntimeError> {
-    let mut targets = Vec::new();
-    for (index, track) in tracks.iter().enumerate() {
-        let mut clip = NewClip::new(content.clone());
-        clip.id = ids.get(index).map(|id| edit_id(id)).transpose()?;
-        targets.push((edit_id(track)?, clip));
-    }
-    let (at, duration) = (sequence.rate.time_of(at), sequence.rate.time_of(frames));
-    Ok(if !overwrite {
-        Op::Insert {
-            sequence: sequence.id.clone(),
-            at,
-            duration,
-            targets,
-        }
-    } else {
-        Op::Overwrite {
-            sequence: sequence.id.clone(),
-            at,
-            duration,
-            targets,
-        }
-    })
-}
-
-/// Lower `EditOp::AddTrack` to `sequence`, and the name it gives the track.
-fn lower_add_track(
-    sequence: &Sequence,
-    kind: &str,
-    id: &Option<String>,
-    name: &Option<String>,
-) -> Result<Vec<Op>, RuntimeError> {
-    let kind =
-        TrackKind::parse(kind).ok_or_else(|| invalid(format!("`{kind}` is not a track kind")))?;
-    let id = match id {
-        Some(id) => edit_id(id)?,
-        None => new_track_id(sequence, kind),
-    };
-    let mut ops = vec![Op::AddTrack {
-        sequence: sequence.id.clone(),
-        id: id.clone(),
-        kind,
-        index: None,
-    }];
-    if let Some(name) = name {
-        ops.push(Op::SetTrack {
-            sequence: sequence.id.clone(),
-            track: id,
-            change: TrackChange {
-                name: Some(Some(name.clone())),
-                ..TrackChange::default()
-            },
-        });
-    }
-    Ok(ops)
 }
 
 /// Lower `EditOp::AddSequence`.
@@ -1654,165 +1267,6 @@ fn lower_set_sequence(project: &Project, op: &EditOp) -> Result<Op, RuntimeError
             metres: edit_metres(*metres)?.map(Some),
             warp,
         },
-    })
-}
-
-/// An effect's parameters: a static value or keyframes each (see
-/// `edit_param`), or `None` (for `null`) to restore the default.
-/// Keyframes count frames of `rate`, the rate of the clip's sequence.
-fn fx_params(
-    def: &FxDef,
-    params: &BTreeMap<String, EditParam>,
-    rate: Option<Rate>,
-) -> Result<Vec<(String, Option<Param>)>, RuntimeError> {
-    params
-        .iter()
-        .map(|(name, value)| {
-            let param = def
-                .find(name)
-                .ok_or_else(|| invalid(format!("`{}` has no parameter `{name}`", def.id)))?;
-            let value = param_value(name, param, value, rate)?;
-            if def.domain == Domain::Audio {
-                sound_keyframes(def.id.as_str(), name, value.as_ref())?;
-            }
-            Ok((name.clone(), value))
-        })
-        .collect()
-}
-
-/// A property or parameter value a typed op gives: `None` for `null`, which
-/// restores the default, else a static value or keyframes. `rate` is the
-/// rate of the clip's sequence, or `None` when there is no such clip.
-fn param_value(
-    name: &str,
-    def: &ParamDef,
-    value: &EditParam,
-    rate: Option<Rate>,
-) -> Result<Option<Param>, RuntimeError> {
-    if value.is_default() {
-        return Ok(None);
-    }
-    let keyed = value.is_keyed();
-    if keyed && !def.animatable {
-        return Err(invalid(format!("`{name}` cannot be animated")));
-    }
-    let param = match rate {
-        Some(rate) => edit_param(&def.ty, value, rate),
-        None if keyed => return Err(invalid("keyframes need a clip to count frames on")),
-        None => static_param(&def.ty, value),
-    };
-    param.map(Some).ok_or_else(|| {
-        invalid(if keyed {
-            format!(
-                "`{name}` keyframes are {{\"keys\": [{{\"at\": <frame>, \"value\": <{}>, \
-                 \"interp\": {}}}]}}, at least one, at whole frames",
-                def.ty.name(),
-                Interp::ALL.map(Interp::name).join("|"),
-            )
-        } else {
-            format!("`{name}` expects a {}", def.ty.name())
-        })
-    })
-}
-
-/// Refuse keyframes on the parameters of the sound effect `fx` that the mixer
-/// cannot move without a click; it follows keyframes on every other, as on
-/// gain and pan. An edit that makes them is refused here, with the reason,
-/// before it lands.
-///
-/// An echo is read a whole number of samples back and plays from a level of
-/// 0.01 up, so one that moves or comes in does so by a step (`audio.delay`,
-/// the size of `audio.reverb`). The limiter has already set its gain for the
-/// peaks it holds when its limit changes. The low cut of `audio.eq` is off at
-/// 0 and starts afresh above it, so its keyframes stay above 0.
-fn sound_keyframes(fx: &str, name: &str, param: Option<&Param>) -> Result<(), RuntimeError> {
-    let Some(Param::Animated(keys)) = param else {
-        return Ok(());
-    };
-    let why = match (fx, name) {
-        ("audio.delay", _) => "an echo that moves or comes in clicks",
-        ("audio.reverb", "size") => "a reflection that moves clicks",
-        ("audio.limiter", "limit_db") => "peaks already looked at would pass a limit that falls",
-        ("audio.eq", "lowcut_hz") => {
-            let reaches_off = keys.iter().any(|key| {
-                key.value.as_number().is_none_or(|hertz| hertz <= 0.0)
-                    || matches!(key.interp, Interp::Bezier(curve) if curve.overshoots())
-            });
-            if reaches_off {
-                return Err(invalid(
-                    "`audio.eq` lowcut_hz keyframes stay above 0, with no curve that \
-                     overshoots: the low cut turning on or off clicks",
-                ));
-            }
-            return Ok(());
-        }
-        _ => return Ok(()),
-    };
-    Err(invalid(format!("`{fx}` {name} cannot be animated: {why}")))
-}
-
-/// The largest keyframe offset a typed op takes, in frames: well past any
-/// clip, and far inside what a time holds.
-const MAX_KEY_FRAMES: i64 = 1 << 30;
-
-/// A parameter of type `ty` from an [`EditParam`]: a static value, or its
-/// keys, however they are written ([`EditParam::keys`]). A key's `at` counts
-/// whole frames of `rate` (the clip's sequence) from the clip's first frame,
-/// as the model keeps keyframes clip-relative, up to [`MAX_KEY_FRAMES`]
-/// either way; its `interp` says how the value moves toward the next key.
-/// Keys are put in time order; two at one frame are refused when the edit
-/// is checked. `None` for anything else.
-fn edit_param(ty: &ParamType, value: &EditParam, rate: Rate) -> Option<Param> {
-    if !value.is_keyed() {
-        return static_param(ty, value);
-    }
-    let mut keys = value
-        .keys()?
-        .iter()
-        .map(|key| {
-            if key.at.unsigned_abs() > MAX_KEY_FRAMES.unsigned_abs() {
-                return None;
-            }
-            Some(Keyframe {
-                at: rate.time_of(key.at),
-                value: json_value(ty, &key.value)?,
-                interp: key.interp,
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    if keys.is_empty() {
-        return None;
-    }
-    keys.sort_by_key(|key| key.at);
-    Some(Param::Animated(keys))
-}
-
-/// One value of type `ty` throughout.
-fn static_param(ty: &ParamType, value: &EditParam) -> Option<Param> {
-    match value {
-        EditParam::Value(value) => json_value(ty, value).map(Param::Static),
-        EditParam::Default | EditParam::Keyed(_) => None,
-    }
-}
-
-fn json_value(ty: &ParamType, value: &Json) -> Option<Value> {
-    Some(match (ty, value) {
-        (ParamType::Number | ParamType::Time, Json::Number(n)) => Value::Number(n.as_f64()?),
-        (ParamType::Bool, Json::Bool(b)) => Value::Bool(*b),
-        (
-            ParamType::Text
-            | ParamType::File(_)
-            | ParamType::Track
-            | ParamType::Sound
-            | ParamType::Mask
-            | ParamType::Features
-            // A time given as text names a marker to land on.
-            | ParamType::Time,
-            Json::String(s),
-        ) => Value::Text(s.clone()),
-        (ParamType::Enum(_), Json::String(s)) => Value::Enum(s.clone()),
-        (ParamType::Color, Json::String(s)) => Value::Color(gauge_model::Rgba::parse(s)?),
-        _ => return None,
     })
 }
 

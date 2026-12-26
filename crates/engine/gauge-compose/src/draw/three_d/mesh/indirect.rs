@@ -461,7 +461,7 @@ pub(in crate::draw) fn subsurface(plan: &ClipPlan, at: Time) -> Option<[f32; 3]>
 }
 
 /// The light at each corner of a mesh after it has spread inside it.
-pub(super) struct Spread(Vec<[f32; 3]>);
+pub(in crate::draw::three_d) struct Spread(Vec<[f32; 3]>);
 
 impl Spread {
     /// The light of `scene` on `mesh`, whose corners are at `points` and face along `normals`,

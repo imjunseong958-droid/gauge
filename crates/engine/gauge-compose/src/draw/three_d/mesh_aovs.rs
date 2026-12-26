@@ -17,13 +17,14 @@ impl Drawing {
             };
         };
         let size = output_size(sequence.width, sequence.height, scale);
-        let scene = Scene::at(sequence, at, size);
-        // The frame before, which the first frame has none of.
+        let mpfh = if sequence.metres_per_frame_height.is_finite()
+            && sequence.metres_per_frame_height > 0.0
+        {
+            sequence.metres_per_frame_height
+        } else {
+            1.0
+        };
         let before = at - self.step;
-        let last = (before >= Time::ZERO).then(|| {
-            // `ahead` by a step back: the camera and the parents that show now, as they were.
-            Scene::ahead(sequence, at, Time::ZERO - self.step, size)
-        });
         let mut specs: Vec<(&ClipPlan, Placement, u32)> = Vec::new();
         let mut clips = Vec::new();
         for track in sequence.tracks.iter().filter(|track| track.shows) {
@@ -41,21 +42,136 @@ impl Drawing {
                 clips.push(plan.clip.id.to_string());
             }
         }
-        // Where each was a frame back, as the motion pass has where it is a frame on.
-        let earlier: Vec<Placement> = specs
-            .iter()
-            .map(
-                |(plan, placement, _)| match sequence.moving(plan, at, scale) {
-                    Some(moving) => {
-                        let (there, moved) = moving.to(before);
-                        there.with(moved.then_apply(&placement.to_output))
-                    }
-                    None => *placement,
+
+        // Resolve Layer-P world time and observer camera (honoring active OutputGraph cut on
+        // trackless worlds) once so both VisualMesh and SimEnv share one exact metric frustum.
+        let active_cut = sequence
+            .tracks
+            .is_empty()
+            .then(|| {
+                sequence.output.as_ref().and_then(|g| {
+                    let out_flicks = at.flicks();
+                    g.cuts
+                        .iter()
+                        .filter(|c| c.contains_out_flicks(out_flicks))
+                        .max_by_key(|c| c.layer)
+                })
+            })
+            .flatten();
+        let world_at = active_cut.map_or_else(
+            || {
+                sequence
+                    .warp
+                    .as_ref()
+                    .map_or(at, |w| w.eval(at).max(Time::ZERO))
+            },
+            |c| Time::from_flicks(c.out_to_world_flicks(at.flicks())),
+        );
+        let before_world_at = (before >= Time::ZERO).then(|| {
+            active_cut.map_or_else(
+                || {
+                    sequence
+                        .warp
+                        .as_ref()
+                        .map_or(before, |w| w.eval(before).max(Time::ZERO))
                 },
+                |c| Time::from_flicks(c.out_to_world_flicks(before.flicks())),
             )
-            .collect();
-        let moved = last.as_ref().map(|last| (last, earlier.as_slice()));
-        let packed = mesh::pack_gpu_tris(&scene, &specs, size, moved, false, true);
+        });
+        let pure_layer_p = specs.is_empty()
+            && sequence.active_camera(at).is_none()
+            && sequence.env_cache.is_some();
+
+        let mut env_hidden: std::collections::HashSet<&str> =
+            clips.iter().map(String::as_str).collect();
+        for vm in &sequence.visual_meshes {
+            env_hidden.insert(vm.raw_id.as_str());
+        }
+        let sampled_env = sequence.env_cache.as_ref().and_then(|env_arc| {
+            if pure_layer_p {
+                let mut cache = env_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let obs_id = active_cut.map_or("", |c| c.observer_id.as_str());
+                cache.sample_frame_for_observer_excluding(world_at, obs_id, &env_hidden)
+            } else {
+                let sample = {
+                    let mut cache = env_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    cache.sample_frame_excluding(world_at, &env_hidden)?
+                };
+                let cam = physics::env_cache::resolve_env_camera(
+                    sequence,
+                    &sample,
+                    at,
+                    self.step,
+                    size,
+                    !specs.is_empty(),
+                );
+                Some((sample, cam))
+            }
+        });
+
+        let (scene, last) = if pure_layer_p && let Some((_, cam)) = sampled_env.as_ref() {
+            let cur_cam = world_scene::metric_camera_to_scene(*cam, mpfh, size);
+            let cur_scene = Scene::from_world_parts(
+                cur_cam,
+                Vec::new(),
+                mesh::InTheWay::default(),
+                HashMap::new(),
+                Indirect::default(),
+            );
+            let prev_scene = (before >= Time::ZERO).then(|| {
+                let prev_cam =
+                    world_scene::pose_to_scene_camera(cam.prev_pose, cam.fov_y_deg, mpfh, size);
+                Scene::from_world_parts(
+                    prev_cam,
+                    Vec::new(),
+                    mesh::InTheWay::default(),
+                    HashMap::new(),
+                    Indirect::default(),
+                )
+            });
+            (cur_scene, prev_scene)
+        } else {
+            let scene = Scene::at(sequence, at, size);
+            let last = (before >= Time::ZERO).then(|| {
+                // `ahead` by a step back: the camera and the parents that show now, as they were.
+                Scene::ahead(sequence, at, Time::ZERO - self.step, size)
+            });
+            (scene, last)
+        };
+
+        let packed = if !specs.is_empty() {
+            // Where each was a frame back, as the motion pass has where it is a frame on.
+            let earlier: Vec<Placement> = specs
+                .iter()
+                .map(
+                    |(plan, placement, _)| match sequence.moving(plan, at, scale) {
+                        Some(moving) => {
+                            let (there, moved) = moving.to(before);
+                            there.with(moved.then_apply(&placement.to_output))
+                        }
+                        None => *placement,
+                    },
+                )
+                .collect();
+            let moved = last.as_ref().map(|last| (last, earlier.as_slice()));
+            mesh::pack_gpu_tris(&scene, &specs, size, moved, false, true)
+        } else if !sequence.visual_meshes.is_empty() {
+            world_scene::pack_visual_meshes_for_aovs(
+                &scene,
+                last.as_ref(),
+                sequence,
+                world_at,
+                before_world_at,
+                size,
+                &mut clips,
+            )
+        } else {
+            mesh::pack_gpu_tris(&scene, &[], size, None, false, true)
+        };
         let f = |v: Vector| v.map(|value| value as f32);
         let height = scene.camera.height.max(1.0);
         let camera = SurfaceCamera {
@@ -104,83 +220,53 @@ impl Drawing {
                 let vis = zbuf::visibility(&tris, size);
                 zbuf::surface_aovs(&tris, Some(&packed.canonical), &vis, size, &camera)
             });
-        let mpfh = if sequence.metres_per_frame_height.is_finite()
-            && sequence.metres_per_frame_height > 0.0
-        {
-            sequence.metres_per_frame_height
-        } else {
-            1.0
-        };
         let metric_out = sequence.frame == gauge_model::world::SpatialFrame::MetricYUp;
         if metric_out && !packed.tris.is_empty() {
             convert_surface_aovs_legacy_to_metric(&mut pixels, mpfh);
         }
-        if let Some(env_arc) = sequence.env_cache.as_ref() {
-            let world_at = sequence
-                .warp
-                .as_ref()
-                .map_or(at, |w| w.eval(at).max(Time::ZERO));
-            let active_mesh_ids: std::collections::HashSet<&str> =
-                clips.iter().map(String::as_str).collect();
-            let sample = {
-                let mut cache = env_arc
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                cache.sample_frame_excluding(world_at, &active_mesh_ids)
+        if let Some((sample, cam)) = sampled_env {
+            let mut env_aovs =
+                physics::env_cache::render_sim_env_surface_aovs(&sample, cam, size, self.gpu());
+            if !metric_out {
+                convert_surface_aovs_metric_to_legacy(&mut env_aovs, mpfh);
+            }
+            // Remap SimEnv entity IDs into `clips` so word 12 always indexes `clips` safely
+            // without colliding with 3D mesh indices `0..mesh_clips`.
+            let mut env_entity_to_clip: std::collections::HashMap<u32, u32> =
+                std::collections::HashMap::new();
+            let mut map_env_entity = |eid: u32, clips: &mut Vec<String>| -> u32 {
+                *env_entity_to_clip.entry(eid).or_insert_with(|| {
+                    let idx = clips.len() as u32;
+                    clips.push(format!("sim_env:entity:{eid}"));
+                    idx
+                })
             };
-            if let Some(sample) = sample {
-                let has_3d_tracks = !packed.tris.is_empty();
-                let cam = physics::env_cache::resolve_env_camera(
-                    sequence,
-                    &sample,
-                    at,
-                    self.step,
-                    size,
-                    has_3d_tracks,
-                );
-                let mut env_aovs =
-                    physics::env_cache::render_sim_env_surface_aovs(&sample, cam, size, self.gpu());
-                if !metric_out {
-                    convert_surface_aovs_metric_to_legacy(&mut env_aovs, mpfh);
-                }
-                // Remap SimEnv entity IDs into `clips` so word 12 always indexes `clips` safely
-                // without colliding with 3D track clip indices `0..track_clips`.
-                let mut env_entity_to_clip: std::collections::HashMap<u32, u32> =
-                    std::collections::HashMap::new();
-                let mut map_env_entity = |eid: u32, clips: &mut Vec<String>| -> u32 {
-                    *env_entity_to_clip.entry(eid).or_insert_with(|| {
-                        let idx = clips.len() as u32;
-                        clips.push(format!("sim_env:entity:{eid}"));
-                        idx
-                    })
-                };
-                if packed.tris.is_empty() {
-                    let stride = zbuf::SURFACE_AOV_WORDS;
-                    for px in env_aovs.words.chunks_exact_mut(stride) {
-                        if px[12] != zbuf::VIS_EMPTY {
-                            px[12] = map_env_entity(px[12], &mut clips);
-                        }
+            if packed.tris.is_empty() {
+                let stride = zbuf::SURFACE_AOV_WORDS;
+                for px in env_aovs.words.chunks_exact_mut(stride) {
+                    if px[12] != zbuf::VIS_EMPTY {
+                        px[12] = map_env_entity(px[12], &mut clips);
                     }
-                    pixels = env_aovs;
-                } else {
-                    let stride = zbuf::SURFACE_AOV_WORDS;
-                    let n = size.0 * size.1;
-                    for i in 0..n {
-                        let base = i * stride;
-                        let cur_tri = pixels.words[base + 12];
-                        let env_tri = env_aovs.words[base + 12];
-                        if env_tri == zbuf::VIS_EMPTY {
-                            continue;
-                        }
-                        let cur_d = f32::from_bits(pixels.words[base]);
-                        let env_d = f32::from_bits(env_aovs.words[base]);
-                        if cur_tri == zbuf::VIS_EMPTY
-                            || (env_d.is_finite() && (!cur_d.is_finite() || env_d < cur_d))
-                        {
-                            pixels.words[base..base + stride]
-                                .copy_from_slice(&env_aovs.words[base..base + stride]);
-                            pixels.words[base + 12] = map_env_entity(env_tri, &mut clips);
-                        }
+                }
+                pixels = env_aovs;
+            } else {
+                let stride = zbuf::SURFACE_AOV_WORDS;
+                let n = size.0 * size.1;
+                for i in 0..n {
+                    let base = i * stride;
+                    let cur_tri = pixels.words[base + 12];
+                    let env_tri = env_aovs.words[base + 12];
+                    if env_tri == zbuf::VIS_EMPTY {
+                        continue;
+                    }
+                    let cur_d = f32::from_bits(pixels.words[base]);
+                    let env_d = f32::from_bits(env_aovs.words[base]);
+                    if cur_tri == zbuf::VIS_EMPTY
+                        || (env_d.is_finite() && (!cur_d.is_finite() || env_d < cur_d))
+                    {
+                        pixels.words[base..base + stride]
+                            .copy_from_slice(&env_aovs.words[base..base + stride]);
+                        pixels.words[base + 12] = map_env_entity(env_tri, &mut clips);
                     }
                 }
             }

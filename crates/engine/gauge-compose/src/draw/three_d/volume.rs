@@ -247,7 +247,13 @@ pub(super) fn draw_volume(
                     key_color = [c[0] * 3.0, c[1] * 3.0, c[2] * 3.0];
                     found_dir = true;
                 }
-                Light::Point(pos, c, shadow, _) if !found_dir => {
+                Light::Point(pos, c, shadow, _)
+                | Light::Spot {
+                    place: pos,
+                    color: c,
+                    shadow,
+                    ..
+                } if !found_dir => {
                     (key_place, key_shadow) = (Some(*pos), *shadow);
                     key_dir_world = unit(minus(*pos, space.t));
                     key_color = [c[0] * 3.0, c[1] * 3.0, c[2] * 3.0];

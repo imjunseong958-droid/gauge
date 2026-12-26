@@ -59,6 +59,7 @@ pub(crate) mod surface;
 mod texture;
 pub(super) mod volume;
 pub(super) mod world;
+pub(in crate::draw) mod world_scene;
 
 use irradiance::{eval_sh_order2, Irradiance};
 pub(super) use seen::Seen;
@@ -443,11 +444,21 @@ enum Light {
     Ambient([f32; 3]),
     /// A position, in output pixels, and the radius of the disc it is, in the same.
     Point(Vector, [f32; 3], f32, f64),
+    /// A spot light in output pixels, unit `aim` (photon travel direction), color, shadow, disc
+    /// radius, and `(cos_inner, cos_outer)` cone falloff thresholds.
+    Spot {
+        place: Vector,
+        aim: Vector,
+        color: [f32; 3],
+        shadow: f32,
+        radius: f64,
+        cos_inner: f32,
+        cos_outer: f32,
+    },
     /// The way it shines, and the tangent of half the angle it fills.
     Directional(Vector, [f32; 3], f32, f64),
-    /// All around, from what shows on a track, once it is read: its color, the track, and what comes
-    /// of it from each way.
-    Environment([f32; 3], String, Option<Irradiance>),
+    /// All around, from what shows on a track or IBL map: its color, source tag, and irradiance.
+    Environment([f32; 3], String, Option<Arc<Irradiance>>),
     /// Order-2 real Spherical Harmonics environment light (`tint` = linear `color * intensity`,
     /// `coeffs` = `[[r0..r8], [g0..g8], [b0..b8]]` over basis `[1, ny, nz, nx, nx*ny, ny*nz, 3*nz*nz - 1, nx*nz, nx*nx - ny*ny]`).
     Sh {
@@ -1065,7 +1076,13 @@ impl Scene {
             .iter()
             .map(|light| match light {
                 Light::Ambient(color) => crate::SceneLight::Ambient { color: *color },
-                Light::Point(place, color, _, radius) => crate::SceneLight::Point {
+                Light::Point(place, color, _, radius)
+                | Light::Spot {
+                    place,
+                    color,
+                    radius,
+                    ..
+                } => crate::SceneLight::Point {
                     place: place.map(|value| value / h),
                     color: *color,
                     radius: radius / h,
@@ -1214,7 +1231,10 @@ impl Scene {
         self.lights.iter().any(|light| {
             matches!(
                 light,
-                Light::Point(_, _, shadow, _) | Light::Directional(_, _, shadow, _) if *shadow > 0.0
+                Light::Point(_, _, shadow, _)
+                    | Light::Directional(_, _, shadow, _)
+                    | Light::Spot { shadow, .. }
+                    if *shadow > 0.0
             )
         })
     }
@@ -1232,7 +1252,7 @@ impl Scene {
 
     /// Have the lights wrapped around `track` take their light from `picture`.
     pub fn light_from(&mut self, track: &str, picture: &Image) {
-        let light = Irradiance::of(picture);
+        let light = Arc::new(Irradiance::of(picture));
         let mut light = Some(light);
         for each in &mut self.lights {
             if let Light::Environment(_, wanted, table) = each
@@ -1250,7 +1270,10 @@ impl Scene {
         self.lights.iter().any(|light| {
             matches!(
                 light,
-                Light::Point(_, _, _, wide) | Light::Directional(_, _, _, wide) if *wide > 0.0
+                Light::Point(_, _, _, wide)
+                    | Light::Directional(_, _, _, wide)
+                    | Light::Spot { radius: wide, .. }
+                    if *wide > 0.0
             )
         })
     }
@@ -1599,7 +1622,7 @@ impl Scene {
         let r_spec_ibl = r_spec_ibl.map(|share| share * of_glossy * by_itself);
         for light in &self.lights {
             match light {
-                Light::Point(..) | Light::Directional(..) if !direct => {}
+                Light::Point(..) | Light::Spot { .. } | Light::Directional(..) if !direct => {}
                 Light::Ambient(color) => {
                     // Isotropic white-furnace uniform dome: `L_env(omega) = color` everywhere so
                     // conductors (`metallic=1, albedo=1`) conserve unit energy across all roughness.
@@ -1628,11 +1651,19 @@ impl Scene {
                             (k_d_ibl[c] * diff_sh[c] + r_spec_ibl[c] * spec_sh[c]) * tint[c] * occ;
                     }
                 }
-                Light::Point(place, color, shadow, radius) => {
+                Light::Point(place, color, shadow, radius)
+                | Light::Spot {
+                    place,
+                    color,
+                    shadow,
+                    radius,
+                    ..
+                } => {
                     let to = minus(*place, at);
                     let way = unit(to);
+                    let cone = light.spot_attenuation(way);
                     let raw_ndl = dot(way, n);
-                    if raw_ndl <= 0.0 {
+                    if raw_ndl <= 0.0 || cone <= 0.0 {
                         continue;
                     }
                     let reach = dot(to, to).sqrt();
@@ -1666,7 +1697,7 @@ impl Scene {
                         &mut sum,
                         (v, n, way, n_dot_v),
                         (alpha, alpha_eff, f0, diffuse_albedo, f_ms),
-                        (*color, through, mat.cel_bands),
+                        (color.map(|c| c * cone), through, mat.cel_bands),
                     );
                 }
                 Light::Directional(dir, color, shadow, spread) => {
@@ -1753,10 +1784,12 @@ impl Scene {
         }
         for light in &self.lights {
             let (color, facing, through) = match light {
-                Light::Point(..) | Light::Directional(..) if !part.has(LightPart::Direct) => {
+                Light::Point(..) | Light::Spot { .. } | Light::Directional(..)
+                    if !part.has(LightPart::Direct) =>
+                {
                     continue
                 }
-                Light::Ambient(color) => (color, 1.0, by_itself),
+                Light::Ambient(color) => (*color, 1.0, by_itself),
                 Light::Environment(color, _, table) => {
                     let Some(table) = table else {
                         continue;
@@ -1778,14 +1811,22 @@ impl Scene {
                     }
                     continue;
                 }
-                Light::Point(place, color, shadow, radius) => {
+                Light::Point(place, color, shadow, radius)
+                | Light::Spot {
+                    place,
+                    color,
+                    shadow,
+                    radius,
+                    ..
+                } => {
                     let to = minus(*place, at);
                     let way = unit(to);
+                    let cone = light.spot_attenuation(way);
                     let cos_n = dot(way, normal);
                     let facing = facing(cos_n);
                     // What faces away from a light gets none of it, whatever is in the light's
                     // way, which is then not asked what it lets through.
-                    if facing == 0.0 {
+                    if facing == 0.0 || cone <= 0.0 {
                         continue;
                     }
                     let shadow_n = if cos_n >= 0.0 {
@@ -1814,7 +1855,7 @@ impl Scene {
                     } else {
                         self.gets_through(receiver, at, shadow_n, (way, reach), *shadow, self_bias)
                     };
-                    (color, facing, through)
+                    (color.map(|c| c * cone), facing, through)
                 }
                 Light::Directional(way, color, shadow, spread) => {
                     let back = times(*way, -1.0);
@@ -1852,7 +1893,7 @@ impl Scene {
                             self_bias,
                         )
                     };
-                    (color, facing, through)
+                    (*color, facing, through)
                 }
             };
             for (sum, channel) in sum.iter_mut().zip(color) {
@@ -2315,7 +2356,14 @@ impl Scene {
                     shadow: 0.0,
                     wide: 0.0,
                 },
-                Light::Point(place, color, shadow, radius) => GpuLight {
+                Light::Point(place, color, shadow, radius)
+                | Light::Spot {
+                    place,
+                    color,
+                    shadow,
+                    radius,
+                    ..
+                } => GpuLight {
                     kind: LightKind::Point,
                     place: narrow(minus(*place, self.camera.eye)),
                     color: *color,

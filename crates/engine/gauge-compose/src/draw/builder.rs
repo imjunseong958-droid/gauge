@@ -234,6 +234,57 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        let mut visual_meshes = Vec::new();
+        let mut world_lights = Vec::new();
+        let mut has_environment_shell = false;
+        if let Some(phys) = sequence.world.as_ref().and_then(|w| w.physics.as_deref()) {
+            let is_metric = frame == gauge_model::world::SpatialFrame::MetricYUp;
+            let lift_se3 = |t: gauge_geom::lie::Se3| {
+                if is_metric {
+                    t
+                } else {
+                    gauge_geom::space::legacy_world_to_metric_se3(t, metres_per_frame_height)
+                }
+            };
+            for (idx, domain) in phys.domains.iter().enumerate() {
+                if let gauge_model::world::PhysicsDomainSpec::VisualMesh {
+                    id,
+                    asset_path,
+                    geo_graph,
+                    pose,
+                    scale,
+                    is_environment_shell,
+                    material_override,
+                } = domain
+                {
+                    if *is_environment_shell {
+                        has_environment_shell = true;
+                    }
+                    let model_id = Id::new(id.as_str()).unwrap_or_else(|_| {
+                        Id::new(format!("vm_{idx}")).expect("valid synthetic visual mesh id")
+                    });
+                    visual_meshes.push(VisualMeshPlan {
+                        id: model_id,
+                        raw_id: id.clone(),
+                        asset_path: asset_path.clone(),
+                        geo_graph: geo_graph.clone(),
+                        pose_metric: lift_se3(*pose),
+                        scale: *scale,
+                        is_environment_shell: *is_environment_shell,
+                        material_override: material_override.clone(),
+                    });
+                }
+            }
+            world_lights = phys
+                .lights
+                .iter()
+                .map(|light| {
+                    let mut lifted = light.clone();
+                    lifted.pose = lift_se3(light.pose);
+                    lifted
+                })
+                .collect();
+        }
         if (output.is_some() || env_cache.is_some())
             && !sounds.iter().any(|sound| sound.id == "__world_mix")
         {
@@ -257,6 +308,9 @@ impl<'a> Builder<'a> {
             output_digest,
             overlay_pictures,
             overlay_sources,
+            visual_meshes,
+            world_lights,
+            has_environment_shell,
             name: sequence.name.clone(),
             width,
             height,

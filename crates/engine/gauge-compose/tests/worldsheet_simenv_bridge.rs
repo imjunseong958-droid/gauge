@@ -1172,3 +1172,293 @@ sequence main rate=24 size=160x90 audio=48000
         "trackless World+OutputGraph audio mix must be finite"
     );
 }
+
+fn write_test_glb_quad(path: &std::path::Path, base_color: [f32; 4], half: f32) {
+    // Facing +Z in Metric Y-Up (visible from a camera at z > 0 looking along -Z).
+    let positions: [[f32; 3]; 4] = [
+        [-half, -half, 0.0],
+        [half, -half, 0.0],
+        [half, half, 0.0],
+        [-half, half, 0.0],
+    ];
+    let normals: [[f32; 3]; 4] = [[0.0, 0.0, 1.0]; 4];
+    let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+    let mut bin = Vec::new();
+    for p in positions {
+        for c in p {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let norm_off = bin.len();
+    for n in normals {
+        for c in n {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let idx_off = bin.len();
+    for i in indices {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let json_str = format!(
+        r#"{{"asset":{{"version":"2.0"}},"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"materials":[{{"doubleSided":true,"pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},{}],"metallicFactor":0.0,"roughnessFactor":0.6}}}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}},"indices":2,"material":0}}]}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":48}},{{"buffer":0,"byteOffset":{},"byteLength":48}},{{"buffer":0,"byteOffset":{},"byteLength":12}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[{},{},0],"max":[{},{},0]}},{{"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":2,"componentType":5123,"count":6,"type":"SCALAR"}}]}}"#,
+        base_color[0],
+        base_color[1],
+        base_color[2],
+        base_color[3],
+        bin.len(),
+        norm_off,
+        idx_off,
+        -half,
+        -half,
+        half,
+        half,
+    );
+    let mut json = json_str.into_bytes();
+    while !json.len().is_multiple_of(4) {
+        json.push(b' ');
+    }
+    let total = (12 + 8 + json.len() + 8 + bin.len()) as u32;
+    let mut glb = Vec::with_capacity(total as usize);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&total.to_le_bytes());
+    glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    glb.extend_from_slice(b"JSON");
+    glb.extend_from_slice(&json);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(b"BIN\0");
+    glb.extend_from_slice(&bin);
+    std::fs::write(path, glb).expect("write test glb");
+}
+
+#[test]
+fn trackless_visual_mesh_glb_geo_shell_lights_shadows_and_aovs() {
+    use gauge_geom::lie::Quat;
+    use gauge_model::time::FLICKS_PER_SECOND;
+    use gauge_model::world::{LightDecl, LightKind, ObserverCut, OutputGraph};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let glb_path = dir.path().join("crimson_card.glb");
+    write_test_glb_quad(&glb_path, [0.92, 0.08, 0.08, 1.0], 0.35);
+
+    let box_graph = GeoGraphSpec {
+        nodes: vec![GeoNode {
+            id: "wall".to_owned(),
+            op: GeoOp::SeedBox {
+                size: [3.2, 2.2, 0.15],
+                divs: [1, 1, 1],
+            },
+        }],
+        output: "wall".to_owned(),
+    };
+
+    let build_project = |shadow: bool, shell: bool, spot_yaw_rad: f64| {
+        let doc = "gauge 1\n\nproject name=\"VisualMeshWorld\"\n\nsequence main rate=24 size=128x96 audio=48000\n";
+        let mut proj = gauge_lang::parse_document(doc, Catalog::builtin())
+            .expect("parse empty seq")
+            .project;
+        assert!(proj.sequences[0].tracks.is_empty());
+
+        let mut phys = PhysicsSystem {
+            gravity: [0.0, 0.0, 0.0],
+            ground_y: None,
+            substeps: 2,
+            ..PhysicsSystem::default()
+        };
+        // Procedural geo_graph white wall at z = -1.5 (front face at z = -1.425, behind foreground props).
+        phys.domains.push(PhysicsDomainSpec::VisualMesh {
+            id: "geo_wall".to_owned(),
+            asset_path: None,
+            geo_graph: Some(box_graph.clone()),
+            pose: Se3::from_translation([0.0, 0.0, -1.5]),
+            scale: [1.0, 1.0, 1.0],
+            is_environment_shell: shell,
+            material_override: Some("matte".to_owned()),
+        });
+        // GLB crimson card on the left at z = 0.0 (3.0m in front of camera; casts diagonal shadow onto wall center).
+        phys.domains.push(PhysicsDomainSpec::VisualMesh {
+            id: "glb_card".to_owned(),
+            asset_path: Some(glb_path.to_string_lossy().into_owned()),
+            geo_graph: None,
+            pose: Se3::from_translation([-0.65, 0.0, 0.0]),
+            scale: [1.0, 1.0, 1.0],
+            is_environment_shell: false,
+            material_override: None,
+        });
+        // SimEnv green rigid body on the right at z = 0.0 (Z-occludes geo_wall).
+        phys.domains.push(PhysicsDomainSpec::RigidBody {
+            id: "sim_cube".to_owned(),
+            collider: ColliderDecl::Box {
+                half_extents: [0.35, 0.35, 0.35],
+            },
+            mass: 0.0,
+            pose: Se3::from_translation([0.75, 0.0, 0.0]),
+            linear_vel: [0.0; 3],
+            angular_vel: [0.0; 3],
+            friction: 0.5,
+            restitution: 0.1,
+            color: [0.1, 0.85, 0.2],
+            is_static: true,
+        });
+        // Camera at z = +3.0 looking along -Z (`SensorKind::Camera` forward is local `-Z`).
+        phys.sensors.push(SensorDecl {
+            id: "cam_main".to_owned(),
+            kind: SensorKind::Camera,
+            pose: Se3::from_translation([0.0, 0.0, 3.0]),
+            mount_domain: None,
+            width: Some(128),
+            height: Some(96),
+            fov_y_deg: Some(50.0),
+        });
+        // Diagonal directional key light from (-0.75, 0, +1.5) so glb_card casts a shadow onto geo_wall center (0, 0, -1.425).
+        phys.lights.push(LightDecl {
+            id: "key_dir".to_owned(),
+            kind: LightKind::Directional,
+            pose: Se3::from_translation([-0.75, 0.0, 1.5]),
+            color_rgb: [0.95, 0.95, 0.95],
+            intensity: 1.2,
+            radius_m: None,
+            spot_cone_deg: None,
+            shadow,
+            environment_path: None,
+        });
+        // Spot light at z = +2.0 aimed along -Z when spot_yaw_rad = 0 (since LightDecl forward is +Z).
+        phys.lights.push(LightDecl {
+            id: "hero_spot".to_owned(),
+            kind: LightKind::Spot,
+            pose: Se3::new(
+                Quat::from_axis_angle([0.0, 1.0, 0.0], std::f64::consts::PI + spot_yaw_rad),
+                [0.0, 0.0, 2.0],
+            ),
+            color_rgb: [1.0, 1.0, 1.0],
+            intensity: 1.8,
+            radius_m: None,
+            spot_cone_deg: Some(24.0),
+            shadow: false,
+            environment_path: None,
+        });
+        phys.lights.push(LightDecl {
+            id: "env_amb".to_owned(),
+            kind: LightKind::EnvironmentIbl,
+            pose: Se3::IDENTITY,
+            color_rgb: [0.08, 0.08, 0.10],
+            intensity: 1.0,
+            radius_m: None,
+            spot_cone_deg: None,
+            shadow: false,
+            environment_path: None,
+        });
+
+        let world = World {
+            frame: SpatialFrame::MetricYUp,
+            fps: Some(24.0),
+            seconds: Some(1.0),
+            physics: Some(Box::new(phys)),
+            output: Some(Box::new(OutputGraph {
+                cuts: vec![ObserverCut {
+                    id: "main_cut".to_owned(),
+                    observer_id: "cam_main".to_owned(),
+                    out_start_flicks: 0,
+                    duration_flicks: FLICKS_PER_SECOND,
+                    world_start_flicks: 0,
+                    ..ObserverCut::default()
+                }],
+                ..OutputGraph::default()
+            })),
+            ..World::default()
+        };
+        proj.sequences[0].world = Some(world);
+        proj
+    };
+
+    let t = Time::from_seconds(0.25).unwrap();
+    let render_pass = |proj: &Project, pass: Pass| {
+        let ws = CompiledWorldsheet::compile(proj, Catalog::builtin(), Some("main"))
+            .expect("compile VisualMesh world");
+        let opts = ComposeOptions {
+            sequence: Some("main".to_owned()),
+            pass,
+            accel: gauge_compose::Accel::Never,
+            ..ComposeOptions::default()
+        };
+        let comp = Compositor::from_worldsheet(&ws, &opts).expect("compositor");
+        (comp.frame(t, 1.0), comp.ids(), comp.mesh_aovs(t, 1.0))
+    };
+
+    let proj_lit = build_project(true, false, 0.0);
+    let (pic_lit, ids, aovs) = render_pass(&proj_lit, Pass::Picture);
+    // 1) GLB crimson card renders on the left side (x ~ 42, y = 48).
+    let glb_px = pixel_rgb(&pic_lit, 42, 48);
+    assert!(
+        glb_px[0] > 120 && glb_px[0] > glb_px[1].saturating_add(60),
+        "GLB crimson VisualMesh must render red on left, got {glb_px:?}"
+    );
+    // 2) SimEnv green cube renders on the right side (x ~ 90, y = 48) in front of geo_wall.
+    let sim_px = pixel_rgb(&pic_lit, 90, 48);
+    assert!(
+        sim_px[1] > 80 && sim_px[1] > sim_px[0].saturating_add(30),
+        "SimEnv green RigidBody must Z-occlude geo_wall on right, got {sim_px:?}"
+    );
+    // 3) Spot cone brightens center of geo_wall (x=64, y=48) when aimed straight vs rotated away.
+    let center_spot_on = pixel_rgb(&pic_lit, 64, 48);
+    let proj_spot_away = build_project(true, false, 1.3);
+    let (pic_spot_away, _, _) = render_pass(&proj_spot_away, Pass::Picture);
+    let center_spot_off = pixel_rgb(&pic_spot_away, 64, 48);
+    assert!(
+        center_spot_on[0] > center_spot_off[0].saturating_add(20),
+        "Spot cone must brighten center when aimed straight vs rotated away: on={center_spot_on:?} off={center_spot_off:?}"
+    );
+    // 4) Raytraced shadow from glb_card darkens geo_wall center (with spot rotated away).
+    let proj_no_shadow = build_project(false, false, 1.3);
+    let (pic_no_shadow, _, _) = render_pass(&proj_no_shadow, Pass::Picture);
+    let center_unshadowed = pixel_rgb(&pic_no_shadow, 64, 48);
+    assert!(
+        center_unshadowed[0] > center_spot_off[0].saturating_add(30),
+        "GLB VisualMesh must cast raytraced shadow onto geo_wall center: unshadowed={center_unshadowed:?} shadowed={center_spot_off:?}"
+    );
+
+    // 5) Environment shell suppresses procedural blue sky on top-left corner pixel (0, 0).
+    let sky_without_shell = pixel_rgb(&pic_lit, 0, 0);
+    let proj_shell = build_project(true, true, 0.0);
+    let (pic_shell, _, _) = render_pass(&proj_shell, Pass::Picture);
+    let sky_with_shell = pixel_rgb(&pic_shell, 0, 0);
+    assert!(
+        sky_without_shell[2] > 60 && sky_with_shell[2] < 10,
+        "is_environment_shell must suppress procedural sky: without={sky_without_shell:?} with={sky_with_shell:?}"
+    );
+
+    // 6) Multi-pass coverage (Depth, Normals, Motion, Ids, Clay, Cue) + Compositor::ids parity.
+    assert!(ids.iter().any(|(name, _)| name == "glb_card"));
+    assert!(ids.iter().any(|(name, _)| name == "geo_wall"));
+    for pass in [
+        Pass::Depth,
+        Pass::Normals,
+        Pass::Motion,
+        Pass::Ids,
+        Pass::Clay,
+        Pass::Cue,
+    ] {
+        let (f, _, _) = render_pass(&proj_lit, pass);
+        let center_px = pixel_rgb(&f, 42, 48);
+        assert!(
+            center_px != [0, 0, 0] || pass == Pass::Motion,
+            "pass {pass:?} must cover GLB VisualMesh at (42, 48), got {center_px:?}"
+        );
+    }
+
+    // 7) Lossless mesh_aovs includes VisualMesh clips and valid positive metric depth (~3.0m).
+    assert!(
+        aovs.clips.iter().any(|c| c == "glb_card") && aovs.clips.iter().any(|c| c == "geo_wall"),
+        "mesh_aovs must include VisualMesh ids, got {:?}",
+        aovs.clips
+    );
+    let sp = aovs.pixels.at(42, 48);
+    assert!(
+        sp.depth.is_finite() && sp.depth > 2.5 && sp.depth < 3.5,
+        "mesh_aovs metric depth at GLB card (z=0 from cam z=+3 -> 3.0m) expected ~3.0m, got {}",
+        sp.depth
+    );
+}

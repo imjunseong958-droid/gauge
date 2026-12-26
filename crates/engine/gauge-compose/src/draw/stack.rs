@@ -214,14 +214,23 @@ impl Drawing {
             has_3d_tracks,
         );
         let draw_sky = self.current_pass() == Pass::Picture;
-        Some(three_d::physics::env_cache::render_sim_env_pass(
-            &sample,
-            cam,
-            size,
-            self.current_pass(),
-            plan.metres_per_frame_height,
-            gpu,
-            draw_sky,
+        let id_color = |id: &Id| {
+            let [r, g, b, _] = self.id_color(id);
+            [r, g, b]
+        };
+        Some(three_d::world_scene::render_world_view_rendered(
+            three_d::world_scene::WorldView {
+                plan,
+                sample: &sample,
+                cam,
+                world_at,
+                step: self.step,
+                size,
+                pass: self.current_pass(),
+                gpu,
+                draw_sky,
+                id_color: &id_color,
+            },
         ))
     }
 
@@ -1342,7 +1351,7 @@ impl Drawing {
                 );
                 three_d::mesh::Shade::Moving(
                     &next.0,
-                    &next.1,
+                    Some(&next.1),
                     size.1 as f64 * self.kept,
                     self.step.seconds(),
                 )

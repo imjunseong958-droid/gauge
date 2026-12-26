@@ -378,14 +378,14 @@ impl SimEnvTimelineCache {
     }
 
     /// Snapshot unified geometry soup for `plan` at `world_at`, automatically hiding proxy boxes
-    /// for props already rendered as active 3D mesh clips at observer time `obs_at`.
+    /// for props already rendered as active 3D mesh clips or Layer-P `VisualMesh` domains.
     pub(in crate::draw) fn sample_frame_for_plan(
         &mut self,
         plan: &SequencePlan,
         obs_at: Time,
         world_at: Time,
     ) -> Option<SimEnvFrameSample> {
-        let active_mesh_ids: std::collections::HashSet<&str> = plan
+        let mut active_mesh_ids: std::collections::HashSet<&str> = plan
             .tracks
             .iter()
             .filter(|t| t.shows)
@@ -397,6 +397,9 @@ impl SimEnvTimelineCache {
             })
             .map(|s| s.plan.clip.id.as_str())
             .collect();
+        for vm in &plan.visual_meshes {
+            active_mesh_ids.insert(vm.raw_id.as_str());
+        }
         self.sample_frame_excluding(world_at, &active_mesh_ids)
     }
 
@@ -588,12 +591,13 @@ impl SimEnvTimelineCache {
             .unwrap_or(0)
     }
 
-    /// Snapshot unified Layer-P geometry soup, volumes, lighting, and the exact [`MetricCam`]
-    /// (`pose`, `prev_pose`, `fov_y_deg`) for a named camera observer `observer_id` at `world_at`.
-    pub(in crate::draw) fn sample_frame_for_observer(
+    /// Snapshot unified Layer-P geometry soup (excluding proxy primitive triangles for props in
+    /// `hidden_prop_names`), volumes, lighting, and the exact [`MetricCam`] for `observer_id`.
+    pub(in crate::draw) fn sample_frame_for_observer_excluding(
         &mut self,
         world_at: Time,
         observer_id: &str,
+        hidden_prop_names: &std::collections::HashSet<&str>,
     ) -> Option<(SimEnvFrameSample, MetricCam)> {
         let cam_idx = self.camera_index_for(observer_id);
         let tick = self.tick_for(world_at);
@@ -603,7 +607,7 @@ impl SimEnvTimelineCache {
         } else {
             None
         };
-        let sample = self.sample_frame(world_at)?;
+        let sample = self.sample_frame_excluding(world_at, hidden_prop_names)?;
         let (pose, fov_y_deg) = if cam_idx == 0 {
             (sample.default_camera_pose, sample.default_fov_y_deg)
         } else if let Some(env) = self.env_at_tick(tick) {

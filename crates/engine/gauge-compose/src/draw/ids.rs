@@ -246,6 +246,14 @@ pub(super) fn told_ids(sequences: &[SequencePlan]) -> Vec<(Id, Rgba)> {
             ids.push((id.clone(), id_color(ids.len())));
         }
     }
+    for vm in sequences
+        .iter()
+        .flat_map(|sequence| &sequence.visual_meshes)
+    {
+        if told.insert(&vm.id) {
+            ids.push((vm.id.clone(), id_color(ids.len())));
+        }
+    }
     ids
 }
 

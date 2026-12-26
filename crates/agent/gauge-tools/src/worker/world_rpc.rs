@@ -507,7 +507,8 @@ fn extract_world_graph_and_wrangle(
             | PhysicsDomainSpec::AcousticCavity { .. }
             | PhysicsDomainSpec::ChipCochainField { .. }
             | PhysicsDomainSpec::AcousticBody { .. }
-            | PhysicsDomainSpec::AnalogCircuit { .. } => {}
+            | PhysicsDomainSpec::AnalogCircuit { .. }
+            | PhysicsDomainSpec::VisualText { .. } => {}
         }
     }
     (None, None)
@@ -1052,6 +1053,7 @@ pub(super) fn handle_world_export_dataset(
             mount_articulation: 0,
             mount_link: None,
             mount_offset: Default::default(),
+            pose: None,
         });
     }
 

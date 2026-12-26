@@ -7,7 +7,6 @@ use super::physics::env_cache::{
 };
 use super::*;
 use gauge_geom::lie::Se3;
-use gauge_model::world::{LightDecl, LightKind};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
@@ -364,6 +363,8 @@ pub(super) struct EvaluatedVisualMesh {
     pub raw_id: String,
     pub is_environment_shell: bool,
     pub material: Material,
+    pub opacity: f32,
+    pub surface_shader: Option<String>,
     pub mesh: mesh::Mesh,
     pub space: Affine3,
     pub points: Vec<Vector>,
@@ -411,11 +412,48 @@ fn eval_geo_graph_cached(
 /// Evaluate one [`VisualMeshPlan`] at `time_s` (`None` = rest pose for canonical AOVs).
 pub(super) fn eval_visual_mesh(
     vm: &VisualMeshPlan,
+    state: Option<&super::world::DomainState>,
     time_s: Option<f64>,
     mpfh: f64,
     h: usize,
 ) -> Option<EvaluatedVisualMesh> {
-    let (material, color, unlit_override) = material_from_override(vm.material_override.as_deref());
+    let p = vm.props.as_ref();
+    let enabled = state.map_or_else(|| p.and_then(|x| x.enabled).unwrap_or(true), |s| s.enabled);
+    if !enabled {
+        return None;
+    }
+    let pose_metric = state.map_or(vm.pose_metric, |s| s.pose_metric);
+    let scale = state.map_or(vm.scale, |s| s.scale);
+    let opacity = state.map_or_else(
+        || p.and_then(|x| x.opacity).unwrap_or(1.0).clamp(0.0, 1.0) as f32,
+        |s| s.opacity,
+    );
+    let (mut material, mut color, mut unlit_override) =
+        material_from_override(vm.material_override.as_deref());
+    let mut fit_height = None;
+    let mut surface_shader = None;
+    if let Some(p) = p {
+        if let Some(u) = p.unlit {
+            unlit_override = Some(u);
+        }
+        if let Some([r, g, b]) = p.color_rgb {
+            color = [r as f32, g as f32, b as f32];
+        }
+        if let Some(r) = p.roughness {
+            material.roughness = r.clamp(0.045, 1.0) as f32;
+        }
+        if let Some(m) = p.metallic {
+            material.metallic = m.clamp(0.0, 1.0) as f32;
+        }
+        if let Some(e) = p.emissive {
+            material.emissive = e.max(0.0) as f32;
+        }
+        fit_height = p.fit_height;
+        surface_shader = p.surface_shader.clone();
+    }
+    let handles = state
+        .and_then(|s| s.handles.as_deref())
+        .or_else(|| p.and_then(|x| x.handles.as_deref()));
     let mesh = if let Some(spec) = vm.geo_graph.as_ref() {
         let (geo, open_sheet) = eval_geo_graph_cached(spec, time_s.unwrap_or(0.0))?;
         mesh::Mesh::from_geo_table(&geo, color, unlit_override, open_sheet)
@@ -426,12 +464,12 @@ pub(super) fn eval_visual_mesh(
             .map(str::trim)
             .filter(|s| !s.is_empty())?;
         let read = mesh::loaded(path).ok()?;
-        mesh::Mesh::from_gltf_metric(&read, time_s, color, unlit_override)
+        super::world::gltf_metric_mesh(&read, time_s, color, unlit_override, fit_height, handles)
     };
     if mesh.tris().is_empty() {
         return None;
     }
-    let space = visual_mesh_world_transform(vm.pose_metric, vm.scale, mpfh, h);
+    let space = visual_mesh_world_transform(pose_metric, scale, mpfh, h);
     let points = mesh::in_world(&mesh, &space);
     let normals = mesh::normals_in_world(&mesh, &space);
     Some(EvaluatedVisualMesh {
@@ -439,160 +477,13 @@ pub(super) fn eval_visual_mesh(
         raw_id: vm.raw_id.clone(),
         is_environment_shell: vm.is_environment_shell,
         material,
+        opacity,
+        surface_shader,
         mesh,
         space,
         points,
         normals,
     })
-}
-
-/// Load and cache a panorama [`Irradiance`] map from an image path on disk for `EnvironmentIbl`.
-fn load_ibl_irradiance(path: &str) -> Option<Arc<Irradiance>> {
-    type Kept = (u64, Option<std::time::SystemTime>, Arc<Irradiance>);
-    static IBLS: Mutex<Vec<(String, Kept)>> = Mutex::new(Vec::new());
-    let meta = std::fs::metadata(path).ok()?;
-    let now = (meta.len(), meta.modified().ok());
-    if let Ok(guard) = IBLS.lock()
-        && let Some((_, (len, mtime, irr))) = guard.iter().find(|(p, _)| p == path)
-        && (*len, *mtime) == now
-    {
-        return Some(Arc::clone(irr));
-    }
-    let bytes = std::fs::read(path).ok()?;
-    let (w, h, rgba) = gauge_decode::decode_image_rgba(&bytes).ok()?;
-    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
-        return None;
-    }
-    let table = gauge_draw::color::decode_table();
-    let mut img = Image::new(w, h);
-    for i in 0..(w * h) {
-        let a = f32::from(rgba[4 * i + 3]) * (1.0 / 255.0);
-        img.px[4 * i] = table[rgba[4 * i] as usize] * a;
-        img.px[4 * i + 1] = table[rgba[4 * i + 1] as usize] * a;
-        img.px[4 * i + 2] = table[rgba[4 * i + 2] as usize] * a;
-        img.px[4 * i + 3] = a;
-    }
-    let irr = Arc::new(Irradiance::of(&img));
-    if let Ok(mut guard) = IBLS.lock() {
-        guard.retain(|(p, _)| p != path);
-        guard.push((path.to_owned(), (now.0, now.1, Arc::clone(&irr))));
-    }
-    Some(irr)
-}
-
-/// Convert Metric Y-Up "toward-light" direction `to_light_m` into `Light::Directional`'s photon
-/// travel direction in compositor pixel axes (`way_px = -C * unit(to_light_m)`).
-fn directional_way_from_metric_to_light(to_light_m: Vector) -> Vector {
-    let dir = unit(to_light_m);
-    if dot(dir, dir) < 1e-12 {
-        [0.0, 0.0, 1.0]
-    } else {
-        times(flip_yz(dir), -1.0)
-    }
-}
-
-/// Lower Layer-P [`LightDecl`]s (already lifted to Metric Y-Up SI meters) into `three_d::Light`s
-/// in compositor pixel space, falling back to `SimEnvFrameSample`'s default key + ambient light
-/// when `world_lights` is empty.
-pub(super) fn lower_world_lights(
-    world_lights: &[LightDecl],
-    sample: Option<&SimEnvFrameSample>,
-    mpfh: f64,
-    h: usize,
-) -> Vec<Light> {
-    let s = px_per_metre(h, mpfh);
-    let mut lights = Vec::with_capacity(world_lights.len().max(2));
-    for decl in world_lights {
-        let intensity = if decl.intensity.is_finite() {
-            decl.intensity.max(0.0)
-        } else {
-            1.0
-        };
-        let color = [
-            (decl.color_rgb[0].max(0.0) * intensity) as f32,
-            (decl.color_rgb[1].max(0.0) * intensity) as f32,
-            (decl.color_rgb[2].max(0.0) * intensity) as f32,
-        ];
-        let shadow = if decl.shadow { 1.0f32 } else { 0.0f32 };
-        match decl.kind {
-            LightKind::Directional => {
-                let pos = decl.pose.trans;
-                let fwd = decl.pose.rot.rotate_vec([0.0, 0.0, 1.0]);
-                let to_light = if dot(pos, pos) > 1e-12 {
-                    pos
-                } else if dot(fwd, fwd) > 1e-12 {
-                    fwd
-                } else {
-                    [0.45, 0.82, 0.35]
-                };
-                let spread = decl.radius_m.unwrap_or(0.0).clamp(0.0, 1.0);
-                lights.push(Light::Directional(
-                    directional_way_from_metric_to_light(to_light),
-                    color,
-                    shadow,
-                    spread,
-                ));
-            }
-            LightKind::Point => {
-                let place = times(flip_yz(decl.pose.trans), s);
-                let radius = decl.radius_m.unwrap_or(0.0).max(0.0) * s;
-                lights.push(Light::Point(place, color, shadow, radius));
-            }
-            LightKind::Area => {
-                let place = times(flip_yz(decl.pose.trans), s);
-                let radius = decl.radius_m.unwrap_or(0.25).max(0.0) * s;
-                lights.push(Light::Point(place, color, shadow, radius));
-            }
-            LightKind::Spot => {
-                let place = times(flip_yz(decl.pose.trans), s);
-                let aim_m = unit(decl.pose.rot.rotate_vec([0.0, 0.0, 1.0]));
-                let aim = flip_yz(if dot(aim_m, aim_m) > 1e-12 {
-                    aim_m
-                } else {
-                    [0.0, 0.0, 1.0]
-                });
-                let radius = decl.radius_m.unwrap_or(0.0).max(0.0) * s;
-                let half_outer =
-                    (decl.spot_cone_deg.unwrap_or(45.0).clamp(1.0, 179.0) * 0.5).to_radians();
-                let cos_outer = half_outer.cos() as f32;
-                let cos_inner = (half_outer * 0.8).cos() as f32;
-                lights.push(Light::Spot {
-                    place,
-                    aim,
-                    color,
-                    shadow,
-                    radius,
-                    cos_inner,
-                    cos_outer,
-                });
-            }
-            LightKind::EnvironmentIbl => {
-                if let Some(path) = decl
-                    .environment_path
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    && let Some(irr) = load_ibl_irradiance(path)
-                {
-                    lights.push(Light::Environment(color, path.to_owned(), Some(irr)));
-                } else {
-                    lights.push(Light::Ambient(color));
-                }
-            }
-        }
-    }
-    if lights.is_empty()
-        && let Some(sample) = sample
-    {
-        lights.push(Light::Directional(
-            directional_way_from_metric_to_light(sample.light_dir),
-            sample.light_color,
-            0.0,
-            0.0,
-        ));
-        lights.push(Light::Ambient(sample.ambient));
-    }
-    lights
 }
 
 /// Convert `SimEnv`'s metric triangle soup into a compositor-pixel shadow-caster BVH so dynamic
@@ -629,13 +520,21 @@ pub(super) fn build_world_scene(
     plan: &SequencePlan,
     sample: Option<&SimEnvFrameSample>,
     cam: MetricCam,
+    (world_at, span_flicks): (Time, i64),
     size: (usize, usize),
     evaluated: &[EvaluatedVisualMesh],
     need_shadows: bool,
 ) -> Scene {
     let mpfh = plan.metres_per_frame_height;
     let camera = metric_camera_to_scene(cam, mpfh, size);
-    let lights = lower_world_lights(&plan.world_lights, sample, mpfh, size.1);
+    let (lights, indirect) = super::world::lower_world_lights(
+        &plan.world_lights,
+        &plan.world_annotations,
+        (world_at, span_flicks),
+        sample,
+        mpfh,
+        size.1,
+    );
     let mut materials = HashMap::with_capacity(evaluated.len());
     for vm in evaluated {
         if !vm.material.is_legacy() {
@@ -659,7 +558,7 @@ pub(super) fn build_world_scene(
                     vm.id.clone(),
                     &vm.mesh,
                     &vm.points,
-                    1.0,
+                    vm.opacity,
                 ));
             }
         }
@@ -672,7 +571,7 @@ pub(super) fn build_world_scene(
     } else {
         mesh::InTheWay::default()
     };
-    Scene::from_world_parts(camera, lights, standing, materials, Indirect::default())
+    Scene::from_world_parts(camera, lights, standing, materials, indirect)
 }
 
 impl Plane {
@@ -767,19 +666,33 @@ fn render_backdrop_plates(
     plate_sky
 }
 
-/// Rasterize one active Layer-P `VideoScreen` onto a full-frame [`Layer`] with exact shared pixel
-/// depth (`d_px = d_m * h / mpfh`) across every compositor [`Pass`].
-fn render_video_screen(
+struct MetricCard<'a> {
+    id: &'a Id,
+    pose_metric: Se3,
+    size_m: [f64; 2],
+    decoded: &'a Image,
+    opacity: f32,
+}
+
+/// Rasterize one active Layer-P 3D card (`VideoScreen` or `VisualText`) onto a full-frame
+/// [`Layer`] with exact shared pixel depth (`d_px = d_m * h / mpfh`) across every [`Pass`].
+fn render_metric_card(
     (scene, next_scene): (&Scene, Option<&Scene>),
-    wm: &WorldMediaPlan,
-    decoded: &Image,
+    card: MetricCard<'_>,
     mpfh: f64,
     (w, h): (usize, usize),
     pass: Pass,
     id_color: &dyn Fn(&Id) -> [f32; 3],
 ) -> Layer {
+    let MetricCard {
+        id,
+        pose_metric,
+        size_m,
+        decoded,
+        opacity,
+    } = card;
     let (pw, ph) = (decoded.w as f64, decoded.h as f64);
-    let plane = Plane::from_metric_screen(wm.pose_metric, wm.size_m, (pw, ph), mpfh, h);
+    let plane = Plane::from_metric_screen(pose_metric, size_m, (pw, ph), mpfh, h);
     let (source, by) = match read_smaller(scene, &plane, (pw, ph)) {
         Some(by) => {
             let (sw, sh) = smaller_size((pw, ph), by);
@@ -793,7 +706,7 @@ fn render_video_screen(
     let mut pic = spare::clear(w, h);
     let mut depth = vec![f32::INFINITY; w * h];
     let id_lin = if matches!(pass, Pass::Ids | Pass::Cue) {
-        id_color(&wm.id)
+        id_color(id)
     } else {
         [0.0; 3]
     };
@@ -873,7 +786,7 @@ fn render_video_screen(
         picture: pic,
         within: Within::all((w, h)),
         depth,
-        opacity: 1.0,
+        opacity,
         blend: Blend::Normal,
         clears: false,
         hides: false,
@@ -896,9 +809,8 @@ pub(in crate::draw) struct WorldView<'a> {
 }
 
 /// Render a unified Layer-P world view (`SimEnv` physics/volumes + textured/PBR/procedural
-/// `VisualMesh` domains + `VideoScreen`/`BackdropPlate` media + full `LightDecl`s + raytraced
-/// shadows) across every compositor [`Pass`], Z-composited in exact shared pixel-depth units
-/// (`d_px = d_m * h / mpfh`).
+/// `VisualMesh` domains + `VisualText` 3D cards + `VideoScreen`/`BackdropPlate` media + full
+/// `LightDecl`s + raytraced shadows + Toric camera framing) across every compositor [`Pass`].
 pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvRendered {
     let WorldView {
         plan,
@@ -914,6 +826,33 @@ pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvR
         id_color,
     } = req;
     let (w, h) = size;
+    let time_s = world_at.seconds();
+    let mpfh = plan.metres_per_frame_height;
+    let span_flicks = step.flicks().max(1);
+    let states = super::world::resolve_domain_states(
+        plan,
+        Some(&sample.prop_poses),
+        world_at,
+        span_flicks,
+        false,
+    );
+    let evaluated: Vec<EvaluatedVisualMesh> = if w > 0 && h > 0 {
+        plan.visual_meshes
+            .iter()
+            .filter_map(|vm| eval_visual_mesh(vm, states.get(&vm.raw_id), Some(time_s), mpfh, h))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let cam = super::world::apply_toric_camera(
+        plan,
+        cam,
+        size,
+        &states,
+        Some(&sample.prop_poses),
+        &evaluated,
+    );
+
     let backdrop_sky = if pass == Pass::Picture && !plan.world_media.is_empty() {
         render_backdrop_plates(plan, pictures, world_at, size)
     } else {
@@ -955,17 +894,13 @@ pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvR
     if let Some(plate) = backdrop_sky {
         env_rendered.sky = Some(plate);
     }
-    if (plan.visual_meshes.is_empty() && plan.world_media.is_empty()) || w == 0 || h == 0 {
+    if (evaluated.is_empty() && plan.world_media.is_empty() && plan.visual_texts.is_empty())
+        || w == 0
+        || h == 0
+    {
         return env_rendered;
     }
 
-    let time_s = world_at.seconds();
-    let mpfh = plan.metres_per_frame_height;
-    let evaluated: Vec<EvaluatedVisualMesh> = plan
-        .visual_meshes
-        .iter()
-        .filter_map(|vm| eval_visual_mesh(vm, Some(time_s), mpfh, h))
-        .collect();
     let active_screens: Vec<(&WorldMediaPlan, Arc<Image>)> = plan
         .world_media
         .iter()
@@ -977,7 +912,19 @@ pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvR
             (decoded.w > 0 && decoded.h > 0).then_some((wm, decoded))
         })
         .collect();
-    if evaluated.is_empty() && active_screens.is_empty() {
+    let active_texts: Vec<(&VisualTextPlan, &super::world::DomainState, Image, [f64; 2])> = plan
+        .visual_texts
+        .iter()
+        .filter_map(|vt| {
+            let st = states.get(&vt.raw_id)?;
+            if !st.enabled || st.opacity <= 0.0 {
+                return None;
+            }
+            let (img, size_m) = super::world::rasterize_visual_text(vt, st.scale, mpfh, h)?;
+            Some((vt, st, img, size_m))
+        })
+        .collect();
+    if evaluated.is_empty() && active_screens.is_empty() && active_texts.is_empty() {
         return env_rendered;
     }
 
@@ -985,6 +932,7 @@ pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvR
         plan,
         Some(sample),
         cam,
+        (world_at, span_flicks),
         size,
         &evaluated,
         pass == Pass::Picture && !evaluated.is_empty(),
@@ -999,23 +947,34 @@ pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvR
             HashMap::new(),
             Indirect::default(),
         );
-        let later_s = (world_at + step).seconds();
+        let later_at = world_at + step;
+        let later_s = later_at.seconds();
+        let later_states = super::world::resolve_domain_states(
+            plan,
+            Some(&sample.prop_poses),
+            later_at,
+            span_flicks,
+            false,
+        );
         let later_pts: Vec<Option<Vec<Vector>>> = plan
             .visual_meshes
             .iter()
             .filter_map(|vm| {
-                // Keep alignment with `evaluated`: only emit for meshes that evaluated at `time_s`.
                 let cur_ok = evaluated.iter().any(|e| e.raw_id == vm.raw_id);
                 if !cur_ok {
                     return None;
                 }
-                Some(eval_visual_mesh(vm, Some(later_s), mpfh, h).map(|later| later.points))
+                Some(
+                    eval_visual_mesh(vm, later_states.get(&vm.raw_id), Some(later_s), mpfh, h)
+                        .map(|later| later.points),
+                )
             })
             .collect();
         (next_scene, later_pts)
     });
 
-    let mut layers: Vec<Layer> = Vec::with_capacity(evaluated.len() + active_screens.len() + 1);
+    let mut layers: Vec<Layer> =
+        Vec::with_capacity(evaluated.len() + active_screens.len() + active_texts.len() + 1);
     let env_has_coverage = env_rendered
         .depth_px
         .iter()
@@ -1040,6 +999,21 @@ pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvR
                 mesh::Shade::Moving(next_scene, None, h as f64, step.seconds())
             }
         };
+        let surf_colors = if pass == Pass::Picture
+            && let Some(shader) = vm.surface_shader.as_deref()
+        {
+            super::surface::evaluate_mesh_surface_code(
+                &scene,
+                vm.material,
+                &vm.mesh,
+                (&vm.points, &vm.normals),
+                shader,
+                time_s as f32,
+                gpu,
+            )
+        } else {
+            None
+        };
         let later = motion_next.as_ref().map(|(next_scene, pts)| {
             let later_slice = pts
                 .get(idx)
@@ -1053,7 +1027,7 @@ pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvR
             space: &vm.space,
             points: &vm.points,
             normals: &vm.normals,
-            surface_colors: None,
+            surface_colors: surf_colors.as_deref(),
             later,
             analytical_motion: None,
             spread: None,
@@ -1068,7 +1042,7 @@ pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvR
             picture: pic,
             within,
             depth,
-            opacity: 1.0,
+            opacity: vm.opacity,
             blend: Blend::Normal,
             clears: false,
             hides: false,
@@ -1076,10 +1050,38 @@ pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvR
     }
 
     for (wm, decoded) in &active_screens {
-        let layer = render_video_screen(
+        let layer = render_metric_card(
             (&scene, motion_next.as_ref().map(|(ns, _)| ns)),
-            wm,
-            decoded,
+            MetricCard {
+                id: &wm.id,
+                pose_metric: wm.pose_metric,
+                size_m: wm.size_m,
+                decoded,
+                opacity: 1.0,
+            },
+            mpfh,
+            size,
+            pass,
+            id_color,
+        );
+        for (dst, &src_d) in combined_depth.iter_mut().zip(&layer.depth) {
+            if src_d.is_finite() && src_d < *dst {
+                *dst = src_d;
+            }
+        }
+        layers.push(layer);
+    }
+
+    for (vt, st, img, size_m) in &active_texts {
+        let layer = render_metric_card(
+            (&scene, motion_next.as_ref().map(|(ns, _)| ns)),
+            MetricCard {
+                id: &vt.id,
+                pose_metric: st.pose_metric,
+                size_m: *size_m,
+                decoded: img,
+                opacity: st.opacity,
+            },
             mpfh,
             size,
             pass,
@@ -1109,19 +1111,26 @@ pub(super) fn pack_visual_meshes_for_aovs(
     scene: &Scene,
     last_scene: Option<&Scene>,
     plan: &SequencePlan,
-    world_at: Time,
-    before_world_at: Option<Time>,
+    sample: Option<&SimEnvFrameSample>,
+    (world_at, before_world_at, span_flicks): (Time, Option<Time>, i64),
     size: (usize, usize),
     clips: &mut Vec<String>,
 ) -> mesh::PackedMeshTris {
     let mpfh = plan.metres_per_frame_height;
     let h = size.1;
     let time_s = world_at.seconds();
+    let props_map = sample.map(|s| &s.prop_poses);
+    let states = super::world::resolve_domain_states(plan, props_map, world_at, span_flicks, false);
     let evaluated: Vec<(usize, EvaluatedVisualMesh)> = plan
         .visual_meshes
         .iter()
         .enumerate()
-        .filter_map(|(i, vm)| Some((i, eval_visual_mesh(vm, Some(time_s), mpfh, h)?)))
+        .filter_map(|(i, vm)| {
+            Some((
+                i,
+                eval_visual_mesh(vm, states.get(&vm.raw_id), Some(time_s), mpfh, h)?,
+            ))
+        })
         .collect();
     if evaluated.is_empty() {
         return mesh::pack_gpu_tris_direct(scene, &[], size, last_scene, true);
@@ -1130,24 +1139,42 @@ pub(super) fn pack_visual_meshes_for_aovs(
         .iter()
         .map(|(i, cur)| {
             let vm = &plan.visual_meshes[*i];
-            let rest = eval_visual_mesh(vm, None, mpfh, h)?;
+            let rest = eval_visual_mesh(vm, None, None, mpfh, h)?;
             (rest.points.len() == cur.points.len()).then_some(rest.points)
         })
         .collect();
     let earliers: Vec<Option<Vec<Vector>>> = match (last_scene, before_world_at) {
         (Some(_), Some(before_t)) => {
             let before_s = before_t.seconds();
+            let prev_states =
+                super::world::resolve_domain_states(plan, props_map, before_t, span_flicks, true);
             evaluated
                 .iter()
                 .map(|(i, cur)| {
                     let vm = &plan.visual_meshes[*i];
-                    let prev = eval_visual_mesh(vm, Some(before_s), mpfh, h)?;
+                    let prev =
+                        eval_visual_mesh(vm, prev_states.get(&vm.raw_id), Some(before_s), mpfh, h)?;
                     (prev.points.len() == cur.points.len()).then_some(prev.points)
                 })
                 .collect()
         }
         _ => vec![None; evaluated.len()],
     };
+    let surface_cols: Vec<Option<Vec<[f32; 3]>>> = evaluated
+        .iter()
+        .map(|(_, ev)| {
+            let shader = ev.surface_shader.as_deref()?;
+            super::surface::evaluate_mesh_surface_code(
+                scene,
+                ev.material,
+                &ev.mesh,
+                (&ev.points, &ev.normals),
+                shader,
+                time_s as f32,
+                None,
+            )
+        })
+        .collect();
     let mut clip_ids = Vec::with_capacity(evaluated.len());
     for (_, ev) in &evaluated {
         clip_ids.push(clips.len() as u32);
@@ -1162,7 +1189,7 @@ pub(super) fn pack_visual_meshes_for_aovs(
             points: &ev.points,
             normals: &ev.normals,
             rest_points: rests[k].as_deref(),
-            surface_colors: None,
+            surface_colors: surface_cols[k].as_deref(),
             later_points: earliers[k].as_deref().or(Some(&ev.points)),
             clip_mat: ev.material,
             clip_id: clip_ids[k],
@@ -1252,7 +1279,11 @@ pub(in crate::draw) fn resolve_world_scene_at(
     at: Time,
     size: (usize, usize),
 ) -> Option<(crate::SceneCamera, Option<String>, Vec<crate::SceneLight>)> {
-    if plan.env_cache.is_none() && plan.world_lights.is_empty() && plan.visual_meshes.is_empty() {
+    if plan.env_cache.is_none()
+        && plan.world_lights.is_empty()
+        && plan.visual_meshes.is_empty()
+        && plan.visual_texts.is_empty()
+    {
         return None;
     }
     let (active_cut, world_at, _) = resolve_world_time_and_cut(plan, at);
@@ -1281,19 +1312,30 @@ pub(in crate::draw) fn resolve_world_scene_at(
                 pose: Se3::IDENTITY,
                 prev_pose: Se3::IDENTITY,
                 fov_y_deg: 50.0,
+                camera_index: 0,
             };
             let clip_name = (!obs_id.is_empty()).then(|| obs_id.to_owned());
             (fallback, None, clip_name)
         }
     };
+    let span_flicks = plan.rate.frame_duration().flicks().max(1);
+    let states = super::world::resolve_domain_states(plan, None, world_at, span_flicks, false);
+    let cam = super::world::apply_toric_camera(plan, cam, size, &states, None, &[]);
     let mpfh = plan.metres_per_frame_height;
     let scene_cam = metric_camera_to_scene(cam, mpfh, size);
-    let mut lights = lower_world_lights(&plan.world_lights, None, mpfh, size.1);
+    let (mut lights, indirect) = super::world::lower_world_lights(
+        &plan.world_lights,
+        &plan.world_annotations,
+        (world_at, span_flicks),
+        None,
+        mpfh,
+        size.1,
+    );
     if lights.is_empty()
         && let Some((light_dir, light_color, ambient)) = default_lights
     {
         lights.push(Light::Directional(
-            directional_way_from_metric_to_light(light_dir),
+            super::world::directional_way_from_metric_to_light(light_dir),
             light_color,
             0.0,
             0.0,
@@ -1305,7 +1347,7 @@ pub(in crate::draw) fn resolve_world_scene_at(
         lights,
         mesh::InTheWay::default(),
         HashMap::new(),
-        Indirect::default(),
+        indirect,
     );
     let (camera, scene_lights) = scene_at_in_frame(&scene, plan.frame, mpfh);
     Some((camera, camera_clip, scene_lights))
@@ -1322,7 +1364,7 @@ pub(in crate::draw) fn visual_mesh_rest_box(
         .iter()
         .find(|vm| vm.raw_id == id || vm.id.as_str() == id)?;
     let mpfh = safe_mpfh(plan.metres_per_frame_height);
-    let ev = eval_visual_mesh(vm, None, mpfh, 1)?;
+    let ev = eval_visual_mesh(vm, None, None, mpfh, 1)?;
     if ev.points.is_empty() {
         return None;
     }
@@ -1382,26 +1424,31 @@ pub(in crate::draw) fn render_world_radiance_images(
         }
         None => (None, None),
     };
-    let cam = sampled_env.as_ref().map_or(
+    let raw_cam = sampled_env.as_ref().map_or(
         MetricCam {
             pose: Se3::IDENTITY,
             prev_pose: Se3::IDENTITY,
             fov_y_deg: 50.0,
+            camera_index: 0,
         },
         |(_, c)| *c,
     );
     let mpfh = plan.metres_per_frame_height;
     let time_s = world_at.seconds();
+    let span_flicks = plan.rate.frame_duration().flicks().max(1);
+    let props_map = sampled_env.as_ref().map(|(s, _)| &s.prop_poses);
+    let states = super::world::resolve_domain_states(plan, props_map, world_at, span_flicks, false);
     let evaluated: Vec<EvaluatedVisualMesh> = plan
         .visual_meshes
         .iter()
-        .filter_map(|vm| eval_visual_mesh(vm, Some(time_s), mpfh, h))
+        .filter_map(|vm| eval_visual_mesh(vm, states.get(&vm.raw_id), Some(time_s), mpfh, h))
         .collect();
-    let env_layers = sampled_env.as_ref().map(|(sample, cam)| {
+    let cam = super::world::apply_toric_camera(plan, raw_cam, size, &states, props_map, &evaluated);
+    let env_layers = sampled_env.as_ref().map(|(sample, _)| {
         env_cache::render_sim_env_radiance_layers(
             sample,
             transport.as_ref(),
-            *cam,
+            cam,
             size,
             parts,
             mpfh,
@@ -1413,6 +1460,7 @@ pub(in crate::draw) fn render_world_radiance_images(
             plan,
             sampled_env.as_ref().map(|(s, _)| s),
             cam,
+            (world_at, span_flicks),
             size,
             &evaluated,
             true,
@@ -1436,12 +1484,23 @@ pub(in crate::draw) fn render_world_radiance_images(
         }
         if let Some(sc) = scene.as_ref() {
             for vm in &evaluated {
+                let surf_colors = vm.surface_shader.as_deref().and_then(|shader| {
+                    super::surface::evaluate_mesh_surface_code(
+                        sc,
+                        vm.material,
+                        &vm.mesh,
+                        (&vm.points, &vm.normals),
+                        shader,
+                        time_s as f32,
+                        gpu,
+                    )
+                });
                 let input = mesh::DirectMesh {
                     mesh: &vm.mesh,
                     space: &vm.space,
                     points: &vm.points,
                     normals: &vm.normals,
-                    surface_colors: None,
+                    surface_colors: surf_colors.as_deref(),
                     later: None,
                     analytical_motion: None,
                     spread: None,
@@ -1452,7 +1511,7 @@ pub(in crate::draw) fn render_world_radiance_images(
                     picture: pic,
                     within,
                     depth,
-                    opacity: 1.0,
+                    opacity: vm.opacity,
                     blend: Blend::Normal,
                     clears: false,
                     hides: false,
@@ -1481,6 +1540,7 @@ mod tests {
             pose: cam_pose,
             prev_pose: cam_pose,
             fov_y_deg: 55.0,
+            camera_index: 0,
         };
         let mpfh = 2.5;
         let (w, h) = (320usize, 180usize);
@@ -1553,6 +1613,7 @@ mod tests {
             pose: cam_pose,
             prev_pose: cam_pose,
             fov_y_deg: 50.0,
+            camera_index: 0,
         };
         let mpfh = 2.0;
         let (w, h) = (160usize, 96usize);

@@ -113,8 +113,24 @@ impl Drawing {
             }
         });
 
-        let (scene, last) = if pure_layer_p && let Some((_, cam)) = sampled_env.as_ref() {
-            let cur_cam = world_scene::metric_camera_to_scene(*cam, mpfh, size);
+        let (scene, last) = if pure_layer_p && let Some((sample, cam)) = sampled_env.as_ref() {
+            let span_flicks = self.step.flicks().max(1);
+            let states = super::world::resolve_domain_states(
+                sequence,
+                Some(&sample.prop_poses),
+                world_at,
+                span_flicks,
+                false,
+            );
+            let cam = super::world::apply_toric_camera(
+                sequence,
+                *cam,
+                size,
+                &states,
+                Some(&sample.prop_poses),
+                &[],
+            );
+            let cur_cam = world_scene::metric_camera_to_scene(cam, mpfh, size);
             let cur_scene = Scene::from_world_parts(
                 cur_cam,
                 Vec::new(),
@@ -164,8 +180,8 @@ impl Drawing {
                 &scene,
                 last.as_ref(),
                 sequence,
-                world_at,
-                before_world_at,
+                sampled_env.as_ref().map(|(s, _)| s),
+                (world_at, before_world_at, self.step.flicks().max(1)),
                 size,
                 &mut clips,
             )

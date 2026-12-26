@@ -314,11 +314,45 @@ impl PhysicsSystem {
                         format!("tet_fem `{id}` requires damping >= 0"),
                     );
                 }
-                PhysicsDomainSpec::VisualMesh { id, scale, .. } => {
+                PhysicsDomainSpec::VisualMesh {
+                    id, scale, props, ..
+                } => {
                     req(
                         !id.trim().is_empty() && scale.iter().copied().all(pos),
                         "world.physics.visual_mesh",
                         format!("visual_mesh `{id}` requires non-empty id and positive scale"),
+                    );
+                    if let Some(p) = props {
+                        req(
+                            p.fit_height.is_none_or(pos),
+                            "world.physics.visual_mesh",
+                            format!("visual_mesh `{id}` requires fit_height > 0"),
+                        );
+                        req(
+                            p.opacity
+                                .is_none_or(|o| o.is_finite() && (0.0..=1.0).contains(&o)),
+                            "world.physics.visual_mesh",
+                            format!("visual_mesh `{id}` requires opacity in [0, 1]"),
+                        );
+                    }
+                }
+                PhysicsDomainSpec::VisualText {
+                    id,
+                    scale,
+                    size_m,
+                    opacity,
+                    ..
+                } => {
+                    req(
+                        !id.trim().is_empty()
+                            && scale.iter().copied().all(pos)
+                            && pos(*size_m)
+                            && opacity.is_finite()
+                            && (0.0..=1.0).contains(opacity),
+                        "world.physics.visual_text",
+                        format!(
+                            "visual_text `{id}` requires non-empty id, positive scale/size_m, opacity in [0, 1]"
+                        ),
                     );
                 }
                 _ => {}
@@ -340,6 +374,12 @@ impl PhysicsSystem {
                     .is_none_or(|d| d.is_finite() && d > 0.0 && d <= 180.0),
                 "world.physics.light",
                 format!("light `{}` requires spot_cone_deg in (0, 180]", l.id),
+            );
+            req(
+                l.shadow_strength
+                    .is_none_or(|s| s.is_finite() && (0.0..=1.0).contains(&s)),
+                "world.physics.light",
+                format!("light `{}` requires shadow_strength in [0, 1]", l.id),
             );
         }
         for ms in &self.media_sources {
@@ -453,6 +493,10 @@ impl PhysicsSystem {
         for s in &self.sensors {
             push_se3(&mut out, &s.pose);
             out.extend(s.fov_y_deg);
+            if let Some(t) = &s.toric {
+                out.extend(t.headroom);
+                out.extend(t.frame_x);
+            }
         }
         for e in &self.emitters {
             out.extend(e.position);
@@ -467,6 +511,10 @@ impl PhysicsSystem {
             out.push(l.intensity);
             out.extend(l.radius_m);
             out.extend(l.spot_cone_deg);
+            out.extend(l.shadow_strength);
+            if let Some(sh) = &l.sh_coeffs {
+                out.extend(sh);
+            }
         }
         for ms in &self.media_sources {
             push_se3(&mut out, &ms.pose);
@@ -742,7 +790,45 @@ pub enum PhysicsDomainSpec {
         scale: [f64; 3],
         is_environment_shell: bool,
         material_override: Option<String>,
+        props: Option<Box<VisualMeshProps>>,
     },
+    /// 3D world-anchored text card placed in Right-Handed Y-up SI meters ($SE(3)$).
+    VisualText {
+        id: String,
+        text: String,
+        pose: Se3,
+        scale: [f64; 3],
+        parent: Option<String>,
+        font: Option<String>,
+        size_m: f64,
+        color_rgb: [f64; 3],
+        opacity: f64,
+        enabled: bool,
+    },
+}
+
+/// Optional hierarchy, height-fitting, PBR, visibility, rig-handle, and surface-shader properties
+/// for [`PhysicsDomainSpec::VisualMesh`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VisualMeshProps {
+    pub parent: Option<String>,
+    pub fit_height: Option<f64>,
+    pub unlit: Option<bool>,
+    pub color_rgb: Option<[f64; 3]>,
+    pub roughness: Option<f64>,
+    pub metallic: Option<f64>,
+    pub emissive: Option<f64>,
+    pub opacity: Option<f64>,
+    pub enabled: Option<bool>,
+    pub role: Option<String>,
+    pub handles: Option<String>,
+    pub surface_shader: Option<String>,
+}
+
+impl VisualMeshProps {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl PhysicsDomainSpec {
@@ -760,7 +846,8 @@ impl PhysicsDomainSpec {
             | Self::ChipCochainField { id, .. }
             | Self::AcousticBody { id, .. }
             | Self::AnalogCircuit { id, .. }
-            | Self::VisualMesh { id, .. } => id,
+            | Self::VisualMesh { id, .. }
+            | Self::VisualText { id, .. } => id,
         }
     }
 
@@ -941,9 +1028,35 @@ impl PhysicsDomainSpec {
             Self::AcousticBody { pose, .. } | Self::AnalogCircuit { pose, .. } => {
                 push_se3(out, pose);
             }
-            Self::VisualMesh { pose, scale, .. } => {
+            Self::VisualMesh {
+                pose, scale, props, ..
+            } => {
                 push_se3(out, pose);
                 out.extend(scale);
+                if let Some(p) = props {
+                    out.extend(p.fit_height);
+                    if let Some(rgb) = p.color_rgb {
+                        out.extend(rgb);
+                    }
+                    out.extend(p.roughness);
+                    out.extend(p.metallic);
+                    out.extend(p.emissive);
+                    out.extend(p.opacity);
+                }
+            }
+            Self::VisualText {
+                pose,
+                scale,
+                size_m,
+                color_rgb,
+                opacity,
+                ..
+            } => {
+                push_se3(out, pose);
+                out.extend(scale);
+                out.push(*size_m);
+                out.extend(color_rgb);
+                out.push(*opacity);
             }
         }
     }
@@ -976,14 +1089,25 @@ pub struct DiracPortDecl {
 }
 
 /// Virtual sensor modality attached to a [`PhysicsSystem`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SensorKind {
+    #[default]
     Camera,
     Lidar,
     ForceTorque,
     Tactile,
     Imu,
     AcousticMic,
+}
+
+/// Declarative projective Toric camera framing attached to a [`SensorKind::Camera`] sensor.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToricFramingDecl {
+    pub look_at: String,
+    pub framing: Option<String>,
+    pub headroom: Option<f64>,
+    pub frame_x: Option<f64>,
+    pub avoid: Option<String>,
 }
 
 /// Declarative virtual sensor placed in Right-Handed Y-up SI meters.
@@ -996,6 +1120,22 @@ pub struct SensorDecl {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub fov_y_deg: Option<f64>,
+    pub toric: Option<ToricFramingDecl>,
+}
+
+impl Default for SensorDecl {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: SensorKind::Camera,
+            pose: Se3::IDENTITY,
+            mount_domain: None,
+            width: None,
+            height: None,
+            fov_y_deg: None,
+            toric: None,
+        }
+    }
 }
 
 /// Physical emitter modality attached to a [`PhysicsSystem`].
@@ -1018,13 +1158,17 @@ pub struct EmitterDecl {
 }
 
 /// Physically-based light source type anchored in Layer-P world space.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LightKind {
+    #[default]
     Directional,
     Point,
     Spot,
     Area,
     EnvironmentIbl,
+    Ambient,
+    Sh,
+    Bounce,
 }
 
 impl LightKind {
@@ -1035,6 +1179,9 @@ impl LightKind {
             Self::Spot => "spot",
             Self::Area => "area",
             Self::EnvironmentIbl => "environment_ibl",
+            Self::Ambient => "ambient",
+            Self::Sh => "sh",
+            Self::Bounce => "bounce",
         }
     }
 
@@ -1044,7 +1191,10 @@ impl LightKind {
             "point" => Some(Self::Point),
             "spot" => Some(Self::Spot),
             "area" => Some(Self::Area),
-            "environment_ibl" | "ibl" => Some(Self::EnvironmentIbl),
+            "environment_ibl" | "ibl" | "environment" => Some(Self::EnvironmentIbl),
+            "ambient" => Some(Self::Ambient),
+            "sh" => Some(Self::Sh),
+            "bounce" => Some(Self::Bounce),
             _ => None,
         }
     }
@@ -1061,7 +1211,37 @@ pub struct LightDecl {
     pub radius_m: Option<f64>,
     pub spot_cone_deg: Option<f64>,
     pub shadow: bool,
+    /// Optional continuous shadow softness/strength in `[0, 1]`; overrides boolean `shadow` when `Some`.
+    pub shadow_strength: Option<f64>,
     pub environment_path: Option<String>,
+    /// Optional 2nd-order spherical harmonics coefficients (`3 x 9 = 27`, R0..R8, G0..G8, B0..B8).
+    pub sh_coeffs: Option<[f64; 27]>,
+}
+
+impl LightDecl {
+    pub fn effective_shadow(&self) -> f32 {
+        self.shadow_strength
+            .map(|s| s.clamp(0.0, 1.0) as f32)
+            .unwrap_or(if self.shadow { 1.0 } else { 0.0 })
+    }
+}
+
+impl Default for LightDecl {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: LightKind::Directional,
+            pose: Se3::IDENTITY,
+            color_rgb: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            radius_m: None,
+            spot_cone_deg: None,
+            shadow: true,
+            shadow_strength: None,
+            environment_path: None,
+            sh_coeffs: None,
+        }
+    }
 }
 
 /// Modality of an in-world recorded media source anchored in Layer-P spacetime.
@@ -1561,6 +1741,7 @@ mod tests {
             scale: [1.0, 1.0, 1.0],
             is_environment_shell: true,
             material_override: None,
+            props: None,
         });
         sys.lights.push(LightDecl {
             id: "sun".to_owned(),
@@ -1568,10 +1749,8 @@ mod tests {
             pose: Se3::from_translation([0.0, 10.0, 4.0]),
             color_rgb: [1.0, 0.96, 0.9],
             intensity: 3.5,
-            radius_m: None,
-            spot_cone_deg: None,
             shadow: true,
-            environment_path: None,
+            ..Default::default()
         });
         sys.media_sources.push(MediaSourceDecl {
             id: "screen0".to_owned(),

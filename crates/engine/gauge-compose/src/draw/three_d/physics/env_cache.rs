@@ -45,6 +45,8 @@ pub(in crate::draw) struct SimEnvFrameSample {
     pub default_camera_pose: Se3,
     pub default_prev_camera_pose: Se3,
     pub default_fov_y_deg: f64,
+    /// Current and previous metric world poses of named SimEnv rigid-body props.
+    pub prop_poses: std::collections::HashMap<String, (Se3, Se3)>,
 }
 
 /// Lightweight camera + default directional/ambient lighting snapshot for `scene_at`/`camera_at`.
@@ -536,10 +538,12 @@ impl SimEnvTimelineCache {
             ambient,
             cam_pose,
             default_fov_y_deg,
+            prop_poses,
         ) = {
             let env = self.env_at_tick(tick)?;
             let soup = env.build_scene_soup().ok()?;
             let (fluids, mpm_densities) = env.extract_volume_fields();
+            let prop_poses = env.prop_world_poses();
             let cam_pose = env
                 .resolved_camera_poses()
                 .first()
@@ -568,6 +572,7 @@ impl SimEnvTimelineCache {
                 ambient,
                 cam_pose,
                 default_fov_y_deg,
+                prop_poses,
             )
         };
         let default_prev_camera_pose = if tick > 0 {
@@ -586,6 +591,7 @@ impl SimEnvTimelineCache {
             default_camera_pose: cam_pose,
             default_prev_camera_pose,
             default_fov_y_deg,
+            prop_poses,
         })
     }
 
@@ -639,6 +645,7 @@ impl SimEnvTimelineCache {
                 pose
             }),
             fov_y_deg,
+            camera_index: cam_idx,
         };
         Some((sample, cam))
     }
@@ -689,6 +696,7 @@ impl SimEnvTimelineCache {
                 pose,
                 prev_pose: pose,
                 fov_y_deg,
+                camera_index: cam_idx,
             },
             light_dir,
             light_color,
@@ -953,12 +961,13 @@ fn legacy_camera_to_metric(
     (Se3::new(rot, eye_m), fov_y_deg)
 }
 
-/// Resolved Metric Y-Up camera parameters (`pose`, `prev_pose`, `fov_y_deg`).
+/// Resolved Metric Y-Up camera parameters (`pose`, `prev_pose`, `fov_y_deg`, `camera_index`).
 #[derive(Clone, Copy, Debug)]
 pub(in crate::draw) struct MetricCam {
     pub pose: Se3,
     pub prev_pose: Se3,
     pub fov_y_deg: f64,
+    pub camera_index: usize,
 }
 
 /// Resolve the active Metric Y-Up camera for rendering `sample` on `sequence` at `at`:
@@ -990,6 +999,7 @@ pub(in crate::draw) fn resolve_env_camera(
             pose,
             prev_pose,
             fov_y_deg,
+            camera_index: 0,
         };
     }
     let _ = sequence.frame == SpatialFrame::MetricYUp;
@@ -997,6 +1007,7 @@ pub(in crate::draw) fn resolve_env_camera(
         pose: sample.default_camera_pose,
         prev_pose: sample.default_prev_camera_pose,
         fov_y_deg: sample.default_fov_y_deg,
+        camera_index: 0,
     }
 }
 

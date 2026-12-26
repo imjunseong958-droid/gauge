@@ -873,6 +873,7 @@ mod geo_spreadsheet_tests {
                     scale: [1.0, 1.0, 1.0],
                     is_environment_shell: false,
                     material_override: None,
+                    props: None,
                 },
                 PhysicsDomainSpec::Cloth {
                     id: "cape_cloth".into(),

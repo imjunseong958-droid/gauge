@@ -235,7 +235,10 @@ impl<'a> Builder<'a> {
             }
         }
         let mut visual_meshes = Vec::new();
+        let mut visual_texts = Vec::new();
         let mut world_lights = Vec::new();
+        let mut world_sensors = Vec::new();
+        let mut world_annotations = Vec::new();
         let mut world_media = Vec::new();
         let mut has_environment_shell = false;
         if let Some(world) = sequence.world.as_ref()
@@ -256,33 +259,87 @@ impl<'a> Builder<'a> {
                     gauge_geom::space::legacy_world_to_metric_se3(t, metres_per_frame_height)
                 }
             };
+            let length_scale = if is_metric {
+                1.0
+            } else {
+                metres_per_frame_height
+            };
             for (idx, domain) in phys.domains.iter().enumerate() {
-                if let gauge_model::world::PhysicsDomainSpec::VisualMesh {
-                    id,
-                    asset_path,
-                    geo_graph,
-                    pose,
-                    scale,
-                    is_environment_shell,
-                    material_override,
-                } = domain
-                {
-                    if *is_environment_shell {
-                        has_environment_shell = true;
+                match domain {
+                    gauge_model::world::PhysicsDomainSpec::VisualMesh {
+                        id,
+                        asset_path,
+                        geo_graph,
+                        pose,
+                        scale,
+                        is_environment_shell,
+                        material_override,
+                        props,
+                    } => {
+                        let mut lifted_props = props.as_deref().cloned();
+                        if let Some(p) = lifted_props.as_mut()
+                            && let Some(fh) = p.fit_height.as_mut()
+                        {
+                            *fh *= length_scale;
+                        }
+                        let is_shell = *is_environment_shell
+                            || lifted_props
+                                .as_ref()
+                                .and_then(|p| p.role.as_deref())
+                                .is_some_and(|r| r == "shell");
+                        if is_shell
+                            && lifted_props
+                                .as_ref()
+                                .and_then(|p| p.enabled)
+                                .unwrap_or(true)
+                        {
+                            has_environment_shell = true;
+                        }
+                        let model_id = Id::new(id.as_str()).unwrap_or_else(|_| {
+                            Id::new(format!("vm_{idx}")).expect("valid synthetic visual mesh id")
+                        });
+                        visual_meshes.push(VisualMeshPlan {
+                            id: model_id,
+                            raw_id: id.clone(),
+                            asset_path: asset_path.clone(),
+                            geo_graph: geo_graph.clone(),
+                            pose_metric: lift_se3(*pose),
+                            scale: *scale,
+                            is_environment_shell: is_shell,
+                            material_override: material_override.clone(),
+                            props: lifted_props,
+                        });
                     }
-                    let model_id = Id::new(id.as_str()).unwrap_or_else(|_| {
-                        Id::new(format!("vm_{idx}")).expect("valid synthetic visual mesh id")
-                    });
-                    visual_meshes.push(VisualMeshPlan {
-                        id: model_id,
-                        raw_id: id.clone(),
-                        asset_path: asset_path.clone(),
-                        geo_graph: geo_graph.clone(),
-                        pose_metric: lift_se3(*pose),
-                        scale: *scale,
-                        is_environment_shell: *is_environment_shell,
-                        material_override: material_override.clone(),
-                    });
+                    gauge_model::world::PhysicsDomainSpec::VisualText {
+                        id,
+                        text,
+                        pose,
+                        scale,
+                        parent,
+                        font,
+                        size_m,
+                        color_rgb,
+                        opacity,
+                        enabled,
+                    } => {
+                        let model_id = Id::new(id.as_str()).unwrap_or_else(|_| {
+                            Id::new(format!("vt_{idx}")).expect("valid synthetic visual text id")
+                        });
+                        visual_texts.push(VisualTextPlan {
+                            id: model_id,
+                            raw_id: id.clone(),
+                            text: text.clone(),
+                            pose_metric: lift_se3(*pose),
+                            scale: *scale,
+                            parent: parent.clone(),
+                            font: font.clone(),
+                            size_m: *size_m * length_scale,
+                            color_rgb: *color_rgb,
+                            opacity: *opacity,
+                            enabled: *enabled,
+                        });
+                    }
+                    _ => {}
                 }
             }
             world_lights = phys
@@ -291,6 +348,31 @@ impl<'a> Builder<'a> {
                 .map(|light| {
                     let mut lifted = light.clone();
                     lifted.pose = lift_se3(light.pose);
+                    lifted
+                })
+                .collect();
+            world_sensors = phys
+                .sensors
+                .iter()
+                .map(|sensor| {
+                    let mut lifted = sensor.clone();
+                    lifted.pose = lift_se3(sensor.pose);
+                    lifted
+                })
+                .collect();
+            world_annotations = phys
+                .annotations
+                .iter()
+                .map(|ann| {
+                    let mut lifted = ann.clone();
+                    if !is_metric
+                        && let gauge_model::world::AnnotationValue::Se3Spline(pts) =
+                            &mut lifted.value
+                    {
+                        for (_, p) in pts.iter_mut() {
+                            *p = lift_se3(*p);
+                        }
+                    }
                     lifted
                 })
                 .collect();
@@ -437,7 +519,10 @@ impl<'a> Builder<'a> {
             overlay_pictures,
             overlay_sources,
             visual_meshes,
+            visual_texts,
             world_lights,
+            world_sensors,
+            world_annotations,
             has_environment_shell,
             world_media,
             name: sequence.name.clone(),

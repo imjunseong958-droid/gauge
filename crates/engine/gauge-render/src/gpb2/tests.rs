@@ -1864,6 +1864,7 @@ fn trackless_metric_world_gpb2_packets_units_entities_and_without_foreground() {
         scale: [1.0, 1.0, 1.0],
         is_environment_shell: false,
         material_override: Some("plastic".to_owned()),
+        props: None,
     });
     phys.domains.push(PhysicsDomainSpec::VisualMesh {
         id: "room_shell".to_owned(),
@@ -1873,6 +1874,7 @@ fn trackless_metric_world_gpb2_packets_units_entities_and_without_foreground() {
         scale: [1.0, 1.0, 1.0],
         is_environment_shell: true,
         material_override: Some("matte".to_owned()),
+        props: None,
     });
     phys.lights.push(LightDecl {
         id: "key".to_owned(),
@@ -1884,6 +1886,7 @@ fn trackless_metric_world_gpb2_packets_units_entities_and_without_foreground() {
         spot_cone_deg: None,
         environment_path: None,
         shadow: false,
+        ..Default::default()
     });
     phys.sensors.push(SensorDecl {
         id: "cam_a".to_owned(),
@@ -1893,6 +1896,7 @@ fn trackless_metric_world_gpb2_packets_units_entities_and_without_foreground() {
         width: Some(64),
         height: Some(48),
         fov_y_deg: Some(50.0),
+        toric: None,
     });
     phys.sensors.push(SensorDecl {
         id: "cam_b".to_owned(),
@@ -1902,6 +1906,7 @@ fn trackless_metric_world_gpb2_packets_units_entities_and_without_foreground() {
         width: Some(64),
         height: Some(48),
         fov_y_deg: Some(50.0),
+        toric: None,
     });
     let frame_flicks = FLICKS_PER_SECOND / 24;
     let output = OutputGraph {

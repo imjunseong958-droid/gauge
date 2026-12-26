@@ -20,7 +20,7 @@ pub use physics::{
     EmitterDecl, EmitterKind, EvaluatedAnnotation, FluidAdvectionDecl, FluidMultiphaseDecl,
     FluidTurbulenceDecl, GeoGraphSpec, LightDecl, LightKind, MediaSourceDecl, MediaSourceKind,
     MpmIntegratorDecl, MpmMaterialDecl, MultirateClockStrata, PhysicsDomainSpec, PhysicsSystem,
-    Quat, Se3, SensorDecl, SensorKind, SpatialFrame,
+    Quat, Se3, SensorDecl, SensorKind, SpatialFrame, ToricFramingDecl, VisualMeshProps,
 };
 pub use recent::Recent;
 pub use time::{

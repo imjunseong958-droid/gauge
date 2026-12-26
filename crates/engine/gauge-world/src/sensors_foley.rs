@@ -43,30 +43,32 @@ pub fn stereo_camera_pair(
 ) -> [EnvCameraSpec; 2] {
     let [width, height] = resolution;
     let half = 0.5 * baseline_m.abs();
+    let mk = |side: &str, eye: [f64; 3], target: [f64; 3], mount_offset: Se3| EnvCameraSpec {
+        name: format!("{name_prefix}_{side}"),
+        width,
+        height,
+        fov_y_deg,
+        eye,
+        target,
+        mount_articulation: 0,
+        mount_link,
+        mount_offset,
+        pose: None,
+    };
     if mount_link.is_some() {
         [
-            EnvCameraSpec {
-                name: format!("{name_prefix}_left"),
-                width,
-                height,
-                fov_y_deg,
+            mk(
+                "left",
                 eye,
                 target,
-                mount_articulation: 0,
-                mount_link,
-                mount_offset: Se3::from_translation([-half, 0.0, 0.0]),
-            },
-            EnvCameraSpec {
-                name: format!("{name_prefix}_right"),
-                width,
-                height,
-                fov_y_deg,
+                Se3::from_translation([-half, 0.0, 0.0]),
+            ),
+            mk(
+                "right",
                 eye,
                 target,
-                mount_articulation: 0,
-                mount_link,
-                mount_offset: Se3::from_translation([half, 0.0, 0.0]),
-            },
+                Se3::from_translation([half, 0.0, 0.0]),
+            ),
         ]
     } else {
         // Compute right axis perpendicular to forward and world +Y.
@@ -80,28 +82,18 @@ pub fn stereo_camera_pair(
         };
         let shift = |s: f64, p: [f64; 3]| [p[0] + s * right[0], p[1], p[2] + s * right[2]];
         [
-            EnvCameraSpec {
-                name: format!("{name_prefix}_left"),
-                width,
-                height,
-                fov_y_deg,
-                eye: shift(-half, eye),
-                target: shift(-half, target),
-                mount_articulation: 0,
-                mount_link: None,
-                mount_offset: Se3::IDENTITY,
-            },
-            EnvCameraSpec {
-                name: format!("{name_prefix}_right"),
-                width,
-                height,
-                fov_y_deg,
-                eye: shift(half, eye),
-                target: shift(half, target),
-                mount_articulation: 0,
-                mount_link: None,
-                mount_offset: Se3::IDENTITY,
-            },
+            mk(
+                "left",
+                shift(-half, eye),
+                shift(-half, target),
+                Se3::IDENTITY,
+            ),
+            mk(
+                "right",
+                shift(half, eye),
+                shift(half, target),
+                Se3::IDENTITY,
+            ),
         ]
     }
 }
@@ -2041,6 +2033,7 @@ mod tests {
             mount_articulation: 0,
             mount_link: None,
             mount_offset: Se3::IDENTITY,
+            pose: None,
         }];
         spec.props = vec![
             make_box(
@@ -2243,6 +2236,7 @@ mod tests {
                 width: Some(32),
                 height: Some(24),
                 fov_y_deg: Some(50.0),
+                toric: None,
             }],
             emitters: Vec::new(),
             lights: Vec::new(),

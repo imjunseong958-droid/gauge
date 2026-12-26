@@ -1014,6 +1014,7 @@ mod tests {
                 width: None,
                 height: None,
                 fov_y_deg: None,
+                toric: None,
             });
             w.add_media_source(MediaSourceDecl {
                 id: "stem0".into(),

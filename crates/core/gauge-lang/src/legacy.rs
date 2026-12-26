@@ -1085,6 +1085,7 @@ fn physics_domain_json(domain: &PhysicsDomainSpec) -> Json {
             scale,
             is_environment_shell,
             material_override,
+            props,
         } => {
             m.insert("kind".into(), "visual_mesh".into());
             m.insert("id".into(), id.as_str().into());
@@ -1110,6 +1111,55 @@ fn physics_domain_json(domain: &PhysicsDomainSpec) -> Json {
                     serde_json::to_value(g).unwrap_or_else(|_| json!({})),
                 );
             }
+            if let Some(p) = props.as_deref() {
+                if let Some(parent) = &p.parent {
+                    m.insert("parent".into(), parent.as_str().into());
+                }
+                if let Some(h) = p.fit_height {
+                    m.insert("fit_height".into(), json!(h));
+                }
+                if let Some(u) = p.unlit {
+                    m.insert("unlit".into(), u.into());
+                }
+                if let Some(role) = &p.role {
+                    m.insert("role".into(), role.as_str().into());
+                }
+                if let Some(en) = p.enabled {
+                    m.insert("enabled".into(), en.into());
+                }
+            }
+        }
+        PhysicsDomainSpec::VisualText {
+            id,
+            text,
+            pose,
+            scale,
+            parent,
+            font,
+            size_m,
+            color_rgb,
+            opacity,
+            enabled,
+        } => {
+            m.insert("kind".into(), "visual_text".into());
+            m.insert("id".into(), id.as_str().into());
+            m.insert("text".into(), text.as_str().into());
+            m.insert("pos".into(), json!(pose.trans));
+            m.insert(
+                "q_wxyz".into(),
+                json!([pose.rot.w, pose.rot.x, pose.rot.y, pose.rot.z]),
+            );
+            m.insert("scale".into(), json!(scale));
+            if let Some(p) = parent {
+                m.insert("parent".into(), p.as_str().into());
+            }
+            if let Some(f) = font {
+                m.insert("font".into(), f.as_str().into());
+            }
+            m.insert("size_m".into(), json!(size_m));
+            m.insert("color_rgb".into(), json!(color_rgb));
+            m.insert("opacity".into(), json!(opacity));
+            m.insert("enabled".into(), (*enabled).into());
         }
     }
     Json::Object(m)
@@ -1352,6 +1402,7 @@ mod tests {
                 width: Some(320),
                 height: Some(180),
                 fov_y_deg: Some(45.0),
+                toric: None,
             }],
             emitters: vec![EmitterDecl {
                 id: "hum".into(),

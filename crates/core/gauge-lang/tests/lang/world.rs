@@ -664,6 +664,7 @@ fn physics_system_round_trips_losslessly_in_gauge_document() {
             width: Some(64),
             height: Some(48),
             fov_y_deg: Some(50.0),
+            toric: None,
         }],
         emitters: vec![EmitterDecl {
             id: "hum".to_owned(),
@@ -980,6 +981,7 @@ fn unified_layer_p_and_layer_e_output_graph_round_trip() {
         spot_cone_deg: None,
         shadow: true,
         environment_path: None,
+        ..Default::default()
     })
     .add_media_source(MediaSourceDecl {
         id: "screen0".into(),
@@ -1144,4 +1146,143 @@ fn unified_layer_p_and_layer_e_output_graph_round_trip() {
         .unwrap();
     assert!(out.audio_ops[0].enabled);
     assert!(out.overlays.is_empty());
+}
+
+#[test]
+fn layer_p_completeness_visual_mesh_props_visual_text_toric_and_lights_round_trip() {
+    use gauge_model::world::physics::{Quat, Se3};
+    use gauge_model::world::{
+        LightDecl, LightKind, PhysicsDomainSpec, SensorDecl, SensorKind, ToricFramingDecl,
+        VisualMeshProps,
+    };
+
+    let mut project = read(WORLD);
+    let mut w = gauge_model::World::metric_y_up();
+    w.physics_mut().domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "hero".into(),
+        asset_path: Some("assets/hero.glb".into()),
+        geo_graph: None,
+        pose: Se3::new(
+            Quat::from_axis_angle([0.0, 1.0, 0.0], 0.5),
+            [1.0, 0.25, -2.0],
+        ),
+        scale: [1.2, 1.0, 1.2],
+        is_environment_shell: false,
+        material_override: Some("plastic".into()),
+        props: Some(Box::new(VisualMeshProps {
+            parent: Some("rig_root".into()),
+            fit_height: Some(1.75),
+            unlit: Some(false),
+            color_rgb: Some([0.9, 0.4, 0.2]),
+            roughness: Some(0.35),
+            metallic: Some(0.15),
+            emissive: Some(0.4),
+            opacity: Some(0.85),
+            enabled: Some(true),
+            role: Some("foreground".into()),
+            handles: Some("head=0,1.6,0".into()),
+            surface_shader: Some("vec4(0.9, 0.2, 0.1, 1.0)".into()),
+        })),
+    });
+    w.physics_mut().domains.push(PhysicsDomainSpec::VisualText {
+        id: "label_3d".into(),
+        text: "HELLO 4D".into(),
+        pose: Se3::from_translation([0.0, 1.8, -1.5]),
+        scale: [1.0, 1.0, 1.0],
+        parent: Some("hero".into()),
+        font: Some("Inter".into()),
+        size_m: 0.28,
+        color_rgb: [0.95, 0.9, 0.2],
+        opacity: 0.9,
+        enabled: true,
+    });
+    w.physics_mut().sensors.push(SensorDecl {
+        id: "cam_toric".into(),
+        kind: SensorKind::Camera,
+        pose: Se3::from_translation([0.0, 1.2, 3.5]),
+        mount_domain: None,
+        width: Some(1920),
+        height: Some(1080),
+        fov_y_deg: Some(45.0),
+        toric: Some(ToricFramingDecl {
+            look_at: "hero".into(),
+            framing: Some("medium".into()),
+            headroom: Some(0.12),
+            frame_x: Some(0.15),
+            avoid: Some("bottom,subtitle".into()),
+        }),
+    });
+    let mut sh = [0.0; 27];
+    sh[0] = 0.6;
+    sh[9] = 0.5;
+    sh[18] = 0.4;
+    sh[2] = 0.25;
+    w.add_light(LightDecl {
+        id: "key_soft".into(),
+        kind: LightKind::Directional,
+        pose: Se3::from_translation([2.0, 5.0, 3.0]),
+        color_rgb: [1.0, 0.98, 0.94],
+        intensity: 2.5,
+        shadow: true,
+        shadow_strength: Some(0.65),
+        ..Default::default()
+    })
+    .add_light(LightDecl {
+        id: "amb0".into(),
+        kind: LightKind::Ambient,
+        color_rgb: [0.1, 0.12, 0.15],
+        intensity: 0.4,
+        ..Default::default()
+    })
+    .add_light(LightDecl {
+        id: "probe_sh".into(),
+        kind: LightKind::Sh,
+        color_rgb: [1.0, 1.0, 1.0],
+        intensity: 1.0,
+        sh_coeffs: Some(sh),
+        ..Default::default()
+    })
+    .add_light(LightDecl {
+        id: "bounce0".into(),
+        kind: LightKind::Bounce,
+        intensity: 0.35,
+        radius_m: Some(0.05),
+        ..Default::default()
+    });
+
+    let d0 = w.physics_digest();
+    project.sequences[0].world = Some(w.clone());
+    let text = printed(&project);
+    assert!(text.contains("parent=rig_root"));
+    assert!(text.contains("fit_height=1.75"));
+    assert!(text.contains("surface="));
+    assert!(text.contains("visual_text label_3d"));
+    assert!(text.contains("look_at=hero"));
+    assert!(text.contains("framing=medium"));
+    assert!(text.contains("shadow=0.65"));
+    assert!(text.contains("kind=ambient"));
+    assert!(text.contains("kind=sh"));
+    assert!(text.contains("kind=bounce"));
+    let parsed = read(&text);
+    assert_eq!(parsed, project);
+    assert_eq!(printed(&parsed), text);
+
+    // Mutating any new Layer-P field must change World::physics_digest().
+    let mut w_toric = w.clone();
+    w_toric.physics_mut().sensors[0]
+        .toric
+        .as_mut()
+        .unwrap()
+        .frame_x = Some(-0.2);
+    assert_ne!(d0, w_toric.physics_digest());
+
+    let mut w_sh = w.clone();
+    w_sh.physics_mut().lights[2].sh_coeffs.as_mut().unwrap()[2] = 0.8;
+    assert_ne!(d0, w_sh.physics_digest());
+
+    let mut w_txt = w;
+    if let PhysicsDomainSpec::VisualText { text, .. } = &mut w_txt.physics_mut().domains[1] {
+        *text = "UPDATED".into();
+    }
+    assert_ne!(d0, w_txt.physics_digest());
 }

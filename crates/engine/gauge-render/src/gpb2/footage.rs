@@ -202,15 +202,19 @@ pub(super) fn world_entities(sequence: &Sequence) -> Vec<(String, &'static str)>
                 PhysicsDomainSpec::VisualMesh {
                     id,
                     is_environment_shell,
+                    props,
                     ..
-                } => push(
-                    id,
-                    if *is_environment_shell {
-                        "shell"
-                    } else {
-                        "foreground"
-                    },
-                ),
+                } => {
+                    let role = match props.as_deref().and_then(|p| p.role.as_deref()) {
+                        Some("shell") => "shell",
+                        Some("plate") => "plate",
+                        Some("foreground") => "foreground",
+                        _ if *is_environment_shell => "shell",
+                        _ => "foreground",
+                    };
+                    push(id, role);
+                }
+                PhysicsDomainSpec::VisualText { id, .. } => push(id, "foreground"),
                 PhysicsDomainSpec::RigidBody { id, is_static, .. } => {
                     push(id, if *is_static { "shell" } else { "foreground" });
                 }
@@ -234,9 +238,29 @@ pub(super) fn world_entities(sequence: &Sequence) -> Vec<(String, &'static str)>
     out
 }
 
+fn is_layer_p_background_mesh(d: &gauge_model::world::PhysicsDomainSpec) -> bool {
+    let gauge_model::world::PhysicsDomainSpec::VisualMesh {
+        is_environment_shell,
+        props,
+        ..
+    } = d
+    else {
+        return false;
+    };
+    if props.as_deref().and_then(|p| p.enabled) == Some(false) {
+        return false;
+    }
+    *is_environment_shell
+        || props
+            .as_deref()
+            .and_then(|p| p.role.as_deref())
+            .is_some_and(|r| matches!(r, "shell" | "plate"))
+}
+
 /// `project` with the foreground meshes of `sequence` taken off, where anything is left to see.
 /// What is background to the world (`role=shell|plate`, Layer-P `VisualMesh` with
-/// `is_environment_shell = true`, and enabled Layer-P `BackdropPlate`s) stays, as do the lights.
+/// `is_environment_shell = true` or `role=shell|plate`, and enabled Layer-P `BackdropPlate`s)
+/// stays, as do the lights.
 ///
 /// It is a whole project because a [`Compositor`] draws one: it has no way to leave clips out.
 pub fn without_foreground(project: &Project, sequence: &Sequence) -> Option<Project> {
@@ -259,18 +283,10 @@ pub fn without_foreground(project: &Project, sequence: &Sequence) -> Option<Proj
         .as_ref()
         .and_then(|w| w.physics.as_deref())
         .is_some_and(|phys| {
-            phys.domains.iter().any(|d| {
-                matches!(
-                    d,
-                    gauge_model::world::PhysicsDomainSpec::VisualMesh {
-                        is_environment_shell: true,
-                        ..
-                    }
-                )
-            }) || phys
-                .media_sources
-                .iter()
-                .any(|m| m.enabled && m.kind == gauge_model::world::MediaSourceKind::BackdropPlate)
+            phys.domains.iter().any(is_layer_p_background_mesh)
+                || phys.media_sources.iter().any(|m| {
+                    m.enabled && m.kind == gauge_model::world::MediaSourceKind::BackdropPlate
+                })
         });
     if !track_background && !world_background {
         return None;
@@ -287,15 +303,7 @@ pub fn without_foreground(project: &Project, sequence: &Sequence) -> Option<Proj
         if let Some(world) = held.world.as_mut()
             && let Some(phys) = world.physics.as_deref_mut()
         {
-            phys.domains.retain(|d| {
-                matches!(
-                    d,
-                    gauge_model::world::PhysicsDomainSpec::VisualMesh {
-                        is_environment_shell: true,
-                        ..
-                    }
-                )
-            });
+            phys.domains.retain(is_layer_p_background_mesh);
             phys.media_sources.retain(|m| {
                 m.enabled && m.kind == gauge_model::world::MediaSourceKind::BackdropPlate
             });

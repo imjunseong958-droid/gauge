@@ -165,6 +165,7 @@ fn build_unified_metric_project() -> (Project, World) {
                 width: Some(160),
                 height: Some(90),
                 fov_y_deg: Some(48.0),
+                toric: None,
             },
             SensorDecl {
                 id: "wrist_ft".to_owned(),
@@ -174,6 +175,7 @@ fn build_unified_metric_project() -> (Project, World) {
                 width: None,
                 height: None,
                 fov_y_deg: None,
+                toric: None,
             },
             SensorDecl {
                 id: "top_lidar".to_owned(),
@@ -183,6 +185,7 @@ fn build_unified_metric_project() -> (Project, World) {
                 width: Some(16),
                 height: Some(4),
                 fov_y_deg: Some(90.0),
+                toric: None,
             },
             SensorDecl {
                 id: "base_imu".to_owned(),
@@ -192,6 +195,7 @@ fn build_unified_metric_project() -> (Project, World) {
                 width: None,
                 height: None,
                 fov_y_deg: None,
+                toric: None,
             },
             SensorDecl {
                 id: "room_mic".to_owned(),
@@ -201,6 +205,7 @@ fn build_unified_metric_project() -> (Project, World) {
                 width: None,
                 height: None,
                 fov_y_deg: None,
+                toric: None,
             },
         ],
         emitters: vec![
@@ -800,6 +805,7 @@ sequence main rate=24 size=128x72 audio=48000
             width: None,
             height: None,
             fov_y_deg: None,
+            toric: None,
         }],
         emitters: vec![EmitterDecl {
             id: "hum".to_owned(),
@@ -992,6 +998,7 @@ sequence main rate=24 size=160x90 audio=48000
             width: Some(160),
             height: Some(90),
             fov_y_deg: Some(65.0),
+            toric: None,
         });
     }
 
@@ -1277,6 +1284,7 @@ fn trackless_visual_mesh_glb_geo_shell_lights_shadows_and_aovs() {
             scale: [1.0, 1.0, 1.0],
             is_environment_shell: shell,
             material_override: Some("matte".to_owned()),
+            props: None,
         });
         // GLB crimson card on the left at z = 0.0 (3.0m in front of camera; casts diagonal shadow onto wall center).
         phys.domains.push(PhysicsDomainSpec::VisualMesh {
@@ -1287,6 +1295,7 @@ fn trackless_visual_mesh_glb_geo_shell_lights_shadows_and_aovs() {
             scale: [1.0, 1.0, 1.0],
             is_environment_shell: false,
             material_override: None,
+            props: None,
         });
         // SimEnv green rigid body on the right at z = 0.0 (Z-occludes geo_wall).
         phys.domains.push(PhysicsDomainSpec::RigidBody {
@@ -1312,6 +1321,7 @@ fn trackless_visual_mesh_glb_geo_shell_lights_shadows_and_aovs() {
             width: Some(128),
             height: Some(96),
             fov_y_deg: Some(50.0),
+            toric: None,
         });
         // Diagonal directional key light from (-0.75, 0, +1.5) so glb_card casts a shadow onto geo_wall center (0, 0, -1.425).
         phys.lights.push(LightDecl {
@@ -1324,6 +1334,7 @@ fn trackless_visual_mesh_glb_geo_shell_lights_shadows_and_aovs() {
             spot_cone_deg: None,
             shadow,
             environment_path: None,
+            ..Default::default()
         });
         // Spot light at z = +2.0 aimed along -Z when spot_yaw_rad = 0 (since LightDecl forward is +Z).
         phys.lights.push(LightDecl {
@@ -1339,6 +1350,7 @@ fn trackless_visual_mesh_glb_geo_shell_lights_shadows_and_aovs() {
             spot_cone_deg: Some(24.0),
             shadow: false,
             environment_path: None,
+            ..Default::default()
         });
         phys.lights.push(LightDecl {
             id: "env_amb".to_owned(),
@@ -1350,6 +1362,7 @@ fn trackless_visual_mesh_glb_geo_shell_lights_shadows_and_aovs() {
             spot_cone_deg: None,
             shadow: false,
             environment_path: None,
+            ..Default::default()
         });
 
         let world = World {
@@ -1573,6 +1586,7 @@ fn trackless_world_backdrop_plate_and_video_screen_z_occlusion_and_timing() {
             width: Some(128),
             height: Some(96),
             fov_y_deg: Some(50.0),
+            toric: None,
         });
         // Camera-plane BackdropPlate covering whole 1s window.
         phys.media_sources.push(MediaSourceDecl {
@@ -1756,6 +1770,7 @@ fn trackless_output_graph_gpu_matches_cpu_across_cuts_transitions_filters_masks_
         width: Some(128),
         height: Some(96),
         fov_y_deg: Some(50.0),
+        toric: None,
     });
     phys.sensors.push(SensorDecl {
         id: "cam_b".to_owned(),
@@ -1765,6 +1780,7 @@ fn trackless_output_graph_gpu_matches_cpu_across_cuts_transitions_filters_masks_
         width: Some(128),
         height: Some(96),
         fov_y_deg: Some(50.0),
+        toric: None,
     });
 
     let mut solid_params = gauge_model::Params::new();
@@ -1978,6 +1994,7 @@ fn trackless_world_ids_palette_radiance_scene_at_and_twists_parity() {
         scale: [1.0, 1.0, 1.0],
         is_environment_shell: false,
         material_override: Some("plastic".to_owned()),
+        props: None,
     });
     phys.lights.push(LightDecl {
         id: "key_point".to_owned(),
@@ -1989,6 +2006,7 @@ fn trackless_world_ids_palette_radiance_scene_at_and_twists_parity() {
         spot_cone_deg: None,
         environment_path: None,
         shadow: false,
+        ..Default::default()
     });
     phys.sensors.push(SensorDecl {
         id: "cam_a".to_owned(),
@@ -1998,6 +2016,7 @@ fn trackless_world_ids_palette_radiance_scene_at_and_twists_parity() {
         width: Some(128),
         height: Some(96),
         fov_y_deg: Some(50.0),
+        toric: None,
     });
     phys.sensors.push(SensorDecl {
         id: "cam_b".to_owned(),
@@ -2007,6 +2026,7 @@ fn trackless_world_ids_palette_radiance_scene_at_and_twists_parity() {
         width: Some(128),
         height: Some(96),
         fov_y_deg: Some(50.0),
+        toric: None,
     });
 
     let output = OutputGraph {
@@ -2155,5 +2175,399 @@ fn trackless_world_ids_palette_radiance_scene_at_and_twists_parity() {
         aovs.clips.iter().any(|c| c == "moving_box") && aovs.clips.iter().any(|c| c == "hero_mesh"),
         "mesh_aovs.clips must use canonical domain names, got {:?}",
         aovs.clips
+    );
+}
+
+#[test]
+fn wave3c_1a_layer_p_visual_mesh_props_toric_visual_text_lights_and_parent_hierarchy() {
+    use gauge_geom::graph::{GeoGraphSpec, GeoNode, GeoOp};
+    use gauge_model::time::FLICKS_PER_SECOND;
+    use gauge_model::world::{
+        AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ControlAnnotation, LightDecl,
+        LightKind, ObserverCut, OutputGraph, ToricFramingDecl, VisualMeshProps,
+    };
+    use std::collections::BTreeMap;
+
+    let box_graph = |size: [f64; 3]| GeoGraphSpec {
+        nodes: vec![GeoNode {
+            id: "b".to_owned(),
+            op: GeoOp::SeedBox {
+                size,
+                divs: [1, 1, 1],
+            },
+        }],
+        output: "b".to_owned(),
+    };
+
+    // Part A: Parent-child SE(3) composition + dynamic SimEnv prop coupling + enabled=false +
+    // opacity + surface_shader + Ambient/SH/Bounce lights + animated light intensity + VisualText.
+    let doc = "gauge 1\n\nproject name=\"Wave3C1AComplete\"\n\nsequence main rate=24 size=160x120 audio=48000\n";
+    let mut proj = gauge_lang::parse_document(doc, Catalog::builtin())
+        .expect("parse empty seq")
+        .project;
+    assert!(proj.sequences[0].tracks.is_empty());
+
+    let mut phys = PhysicsSystem {
+        gravity: [0.0, 0.0, 0.0],
+        ground_y: None,
+        substeps: 2,
+        ..PhysicsSystem::default()
+    };
+    // Moving RigidBody paired with same-ID VisualMesh (`parent_pod`) drifting right at vx = +1.0 m/s.
+    phys.domains.push(PhysicsDomainSpec::RigidBody {
+        id: "parent_pod".into(),
+        collider: ColliderDecl::Box {
+            half_extents: [0.22, 0.22, 0.22],
+        },
+        mass: 1.0,
+        pose: Se3::from_translation([-0.55, 0.0, 0.0]),
+        linear_vel: [1.0, 0.0, 0.0],
+        angular_vel: [0.0; 3],
+        friction: 0.4,
+        restitution: 0.1,
+        color: [0.2, 0.2, 0.2],
+        is_static: false,
+    });
+    // High-res VisualMesh coupled to `parent_pod` with custom bright red surface_shader.
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "parent_pod".into(),
+        asset_path: None,
+        geo_graph: Some(box_graph([0.44, 0.44, 0.44])),
+        pose: Se3::from_translation([-0.55, 0.0, 0.0]),
+        scale: [1.0, 1.0, 1.0],
+        is_environment_shell: false,
+        material_override: None,
+        props: Some(Box::new(VisualMeshProps {
+            color_rgb: Some([0.05, 0.05, 0.95]),
+            emissive: Some(0.9),
+            surface_shader: Some("vec4(0.95, 0.05, 0.05, 1.0)".into()),
+            ..Default::default()
+        })),
+    });
+    // Child mesh parented to `parent_pod` at local +0.65m Y (bright emissive green) -> follows dynamic parent!
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "child_beacon".into(),
+        asset_path: None,
+        geo_graph: Some(box_graph([0.36, 0.36, 0.36])),
+        pose: Se3::from_translation([0.0, 0.65, 0.0]),
+        scale: [1.0, 1.0, 1.0],
+        is_environment_shell: false,
+        material_override: None,
+        props: Some(Box::new(VisualMeshProps {
+            parent: Some("parent_pod".into()),
+            color_rgb: Some([0.1, 0.95, 0.2]),
+            emissive: Some(1.0),
+            ..Default::default()
+        })),
+    });
+    // Disabled mesh right at camera center: must NOT render!
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "hidden_blocker".into(),
+        asset_path: None,
+        geo_graph: Some(box_graph([2.0, 2.0, 0.2])),
+        pose: Se3::from_translation([0.0, 0.0, 1.2]),
+        scale: [1.0, 1.0, 1.0],
+        is_environment_shell: false,
+        material_override: None,
+        props: Some(Box::new(VisualMeshProps {
+            color_rgb: Some([0.9, 0.9, 0.9]),
+            emissive: Some(1.0),
+            enabled: Some(false),
+            ..Default::default()
+        })),
+    });
+    // Relightable white slab on the right (+0.75, 0.0, 0.0) lit by SH + animated directional light.
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "lit_slab".into(),
+        asset_path: None,
+        geo_graph: Some(box_graph([0.5, 0.5, 0.2])),
+        pose: Se3::from_translation([0.75, 0.0, 0.0]),
+        scale: [1.0, 1.0, 1.0],
+        is_environment_shell: false,
+        material_override: Some("matte".into()),
+        props: Some(Box::new(VisualMeshProps {
+            color_rgb: Some([0.9, 0.9, 0.9]),
+            roughness: Some(0.9),
+            ..Default::default()
+        })),
+    });
+    // 3D VisualText banner in the lower half of the frame (`y = -0.65`, bright yellow).
+    phys.domains.push(PhysicsDomainSpec::VisualText {
+        id: "banner_txt".into(),
+        text: "GAUGE".into(),
+        pose: Se3::from_translation([0.0, -0.65, 0.2]),
+        scale: [1.0, 1.0, 1.0],
+        parent: None,
+        font: None,
+        size_m: 0.42,
+        color_rgb: [1.0, 0.95, 0.1],
+        opacity: 1.0,
+        enabled: true,
+    });
+    // Camera at z = +3.2 looking along -Z.
+    phys.sensors.push(SensorDecl {
+        id: "cam0".into(),
+        kind: SensorKind::Camera,
+        pose: Se3::from_translation([0.0, 0.0, 3.2]),
+        mount_domain: None,
+        width: Some(160),
+        height: Some(120),
+        fov_y_deg: Some(50.0),
+        toric: None,
+    });
+    let mut sh = [0.0; 27];
+    sh[0] = 0.08;
+    sh[9] = 0.08;
+    sh[18] = 0.12;
+    phys.lights.push(LightDecl {
+        id: "key_anim".into(),
+        kind: LightKind::Directional,
+        pose: Se3::from_translation([0.5, 1.0, 2.5]),
+        color_rgb: [1.0, 1.0, 1.0],
+        intensity: 0.2,
+        shadow: true,
+        shadow_strength: Some(0.5),
+        ..Default::default()
+    });
+    phys.lights.push(LightDecl {
+        id: "probe_sh".into(),
+        kind: LightKind::Sh,
+        color_rgb: [1.0, 1.0, 1.0],
+        intensity: 1.0,
+        sh_coeffs: Some(sh),
+        ..Default::default()
+    });
+    phys.lights.push(LightDecl {
+        id: "amb_fill".into(),
+        kind: LightKind::Ambient,
+        color_rgb: [0.04, 0.04, 0.05],
+        intensity: 1.0,
+        ..Default::default()
+    });
+    phys.lights.push(LightDecl {
+        id: "bounce_gi".into(),
+        kind: LightKind::Bounce,
+        intensity: 0.25,
+        ..Default::default()
+    });
+    // Animate key_anim intensity from 0.2 at t=0s to 2.2 at t=0.5s.
+    phys.annotations.push(ControlAnnotation {
+        id: "key_ramp".into(),
+        domain: "key_anim".into(),
+        port: "intensity".into(),
+        t_flicks: 0,
+        duration_flicks: Some(FLICKS_PER_SECOND),
+        value: AnnotationValue::Curve(vec![(0, vec![0.2]), (FLICKS_PER_SECOND / 2, vec![2.2])]),
+        interpolation: AnnotationInterpolation::Linear,
+        origin: AnnotationOrigin::UserControl,
+        tags: BTreeMap::new(),
+    });
+
+    proj.sequences[0].world = Some(World {
+        frame: SpatialFrame::MetricYUp,
+        fps: Some(24.0),
+        seconds: Some(1.0),
+        physics: Some(Box::new(phys)),
+        output: Some(Box::new(OutputGraph {
+            cuts: vec![ObserverCut {
+                id: "c0".into(),
+                observer_id: "cam0".into(),
+                out_start_flicks: 0,
+                duration_flicks: FLICKS_PER_SECOND,
+                world_start_flicks: 0,
+                ..ObserverCut::default()
+            }],
+            ..OutputGraph::default()
+        })),
+        ..World::default()
+    });
+
+    let ws = CompiledWorldsheet::compile(&proj, Catalog::builtin(), Some("main"))
+        .expect("compile Wave 3C 1A world");
+    let comp_pic = Compositor::from_worldsheet(
+        &ws,
+        &ComposeOptions {
+            sequence: Some("main".into()),
+            pass: Pass::Picture,
+            accel: gauge_compose::Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .expect("picture compositor");
+    let comp_ids = Compositor::from_worldsheet(
+        &ws,
+        &ComposeOptions {
+            sequence: Some("main".into()),
+            pass: Pass::Ids,
+            accel: gauge_compose::Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .expect("ids compositor");
+
+    let f0 = comp_pic.frame(Time::ZERO, 1.0);
+    let f_mid = comp_pic.frame(Time::from_seconds(0.5).unwrap(), 1.0);
+
+    // 1) Hidden blocker is NOT drawn, and surface_shader red parent_pod moves right with SimEnv RigidBody.
+    let red_centroid_x = |frame: &gauge_compose::Frame| -> f64 {
+        let (mut sum_x, mut count) = (0.0, 0usize);
+        for y in 40..80 {
+            for x in 10..150 {
+                let px = pixel_rgb(frame, x, y);
+                if px[0] > 200
+                    && px[0] > px[1].saturating_add(100)
+                    && px[0] > px[2].saturating_add(100)
+                {
+                    sum_x += x as f64;
+                    count += 1;
+                }
+            }
+        }
+        assert!(
+            count > 10,
+            "expected surface_shader red parent_pod pixels (got count={count})"
+        );
+        sum_x / count as f64
+    };
+    let green_centroid_x = |frame: &gauge_compose::Frame| -> f64 {
+        let (mut sum_x, mut count) = (0.0, 0usize);
+        for y in 5..60 {
+            for x in 10..150 {
+                let px = pixel_rgb(frame, x, y);
+                if px[1] > 200
+                    && px[1] > px[0].saturating_add(60)
+                    && px[1] > px[2].saturating_add(30)
+                {
+                    sum_x += x as f64;
+                    count += 1;
+                }
+            }
+        }
+        assert!(
+            count > 10,
+            "expected emissive green child_beacon pixels (got count={count})"
+        );
+        sum_x / count as f64
+    };
+    let rx0 = red_centroid_x(&f0);
+    let rx1 = red_centroid_x(&f_mid);
+    let gx0 = green_centroid_x(&f0);
+    let gx1 = green_centroid_x(&f_mid);
+    assert!(
+        rx1 > rx0 + 12.0,
+        "coupled VisualMesh parent_pod must move right with RigidBody: x0={rx0:.1} x1={rx1:.1}"
+    );
+    assert!(
+        gx1 > gx0 + 12.0 && (gx1 - rx1).abs() < 4.0,
+        "child_beacon parented to dynamic parent_pod must follow it: gx0={gx0:.1} gx1={gx1:.1} rx1={rx1:.1}"
+    );
+
+    // 2) Animated directional light brightens lit_slab at t=0.5s vs t=0s.
+    let slab_px0 = pixel_rgb(&f0, 112, 60);
+    let slab_px1 = pixel_rgb(&f_mid, 112, 60);
+    assert!(
+        slab_px1[0] > slab_px0[0].saturating_add(40),
+        "animated key_anim intensity must brighten lit_slab: t0={slab_px0:?} t0.5={slab_px1:?}"
+    );
+
+    // 3) VisualText (`banner_txt`) renders bright yellow pixels in lower frame & registers in Compositor::ids().
+    let mut yellow_text_px = 0usize;
+    for y in 75..118 {
+        for x in 20..140 {
+            let px = pixel_rgb(&f0, x, y);
+            if px[0] > 180 && px[1] > 170 && px[2] < 80 {
+                yellow_text_px += 1;
+            }
+        }
+    }
+    assert!(
+        yellow_text_px > 12,
+        "VisualText banner_txt must render bright yellow glyphs in 3D, got {yellow_text_px} px"
+    );
+    assert!(
+        comp_ids.ids().iter().any(|(name, _)| name == "banner_txt"),
+        "Compositor::ids() must register VisualText banner_txt"
+    );
+
+    // Part B: Toric camera framing automatically aims and centers an off-axis target.
+    let mut proj_toric = gauge_lang::parse_document(doc, Catalog::builtin())
+        .expect("parse toric seq")
+        .project;
+    let mut phys_t = PhysicsSystem {
+        gravity: [0.0; 3],
+        ground_y: None,
+        substeps: 1,
+        ..PhysicsSystem::default()
+    };
+    phys_t.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "off_axis_target".into(),
+        asset_path: None,
+        geo_graph: Some(box_graph([0.6, 1.0, 0.6])),
+        pose: Se3::from_translation([5.0, 0.5, -2.0]),
+        scale: [1.0, 1.0, 1.0],
+        is_environment_shell: false,
+        material_override: None,
+        props: Some(Box::new(VisualMeshProps {
+            fit_height: Some(1.0),
+            color_rgb: Some([0.95, 0.15, 0.85]),
+            emissive: Some(1.0),
+            ..Default::default()
+        })),
+    });
+    // Raw camera at origin looking along -Z would completely miss `off_axis_target` at x = +5m,
+    // but Toric `look_at + framing=medium` aims and frames it right in the center!
+    phys_t.sensors.push(SensorDecl {
+        id: "cam_toric".into(),
+        kind: SensorKind::Camera,
+        pose: Se3::from_translation([0.0, 0.5, 3.0]),
+        mount_domain: None,
+        width: Some(160),
+        height: Some(120),
+        fov_y_deg: Some(50.0),
+        toric: Some(ToricFramingDecl {
+            look_at: "off_axis_target".into(),
+            framing: Some("medium".into()),
+            headroom: Some(0.12),
+            frame_x: Some(0.0),
+            avoid: Some("bottom".into()),
+        }),
+    });
+    proj_toric.sequences[0].world = Some(World {
+        frame: SpatialFrame::MetricYUp,
+        fps: Some(24.0),
+        seconds: Some(1.0),
+        physics: Some(Box::new(phys_t)),
+        output: Some(Box::new(OutputGraph {
+            cuts: vec![ObserverCut {
+                id: "c0".into(),
+                observer_id: "cam_toric".into(),
+                out_start_flicks: 0,
+                duration_flicks: FLICKS_PER_SECOND,
+                world_start_flicks: 0,
+                ..ObserverCut::default()
+            }],
+            ..OutputGraph::default()
+        })),
+        ..World::default()
+    });
+    let ws_t = CompiledWorldsheet::compile(&proj_toric, Catalog::builtin(), Some("main"))
+        .expect("compile Toric world");
+    let comp_t = Compositor::from_worldsheet(
+        &ws_t,
+        &ComposeOptions {
+            sequence: Some("main".into()),
+            accel: gauge_compose::Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .expect("toric compositor");
+    let ft = comp_t.frame(Time::ZERO, 1.0);
+    let center_t = pixel_rgb(&ft, 80, 60);
+    assert!(
+        center_t[0] > 200
+            && center_t[2] > 200
+            && center_t[0] > center_t[1].saturating_add(80)
+            && center_t[2] > center_t[1].saturating_add(80),
+        "Toric framing must center off-axis magenta target in frame center, got {center_t:?}"
     );
 }

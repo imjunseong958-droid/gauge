@@ -8,7 +8,7 @@ use gauge_model::world::{
     ControlAnnotation, DiracCouplingKind, DiracPortDecl, EmitterDecl, EmitterKind,
     FluidAdvectionDecl, FluidMultiphaseDecl, FluidTurbulenceDecl, LightDecl, LightKind,
     MediaSourceDecl, MediaSourceKind, MpmIntegratorDecl, MpmMaterialDecl, PhysicsDomainSpec as D,
-    PhysicsSystem, SensorDecl, SensorKind,
+    PhysicsSystem, SensorDecl, SensorKind, ToricFramingDecl, VisualMeshProps,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -411,6 +411,7 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
                 scale,
                 is_environment_shell,
                 material_override,
+                props,
             } => {
                 let _ = write!(out, "{p2}visual_mesh {} {}", name(id), fmt_pose(pose));
                 if *scale != [1.0, 1.0, 1.0] {
@@ -425,8 +426,84 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
                 if let Some(mat) = material_override {
                     let _ = write!(out, " material={}", quote(mat));
                 }
+                if let Some(p) = props.as_deref() {
+                    if let Some(parent) = &p.parent {
+                        let _ = write!(out, " parent={}", name(parent));
+                    }
+                    if let Some(fh) = p.fit_height {
+                        let _ = write!(out, " fit_height={}", number(fh));
+                    }
+                    if let Some(u) = p.unlit {
+                        let _ = write!(out, " unlit={u}");
+                    }
+                    if let Some(rgb) = p.color_rgb {
+                        let _ = write!(out, " color={}", numbers(&rgb));
+                    }
+                    if let Some(r) = p.roughness {
+                        let _ = write!(out, " roughness={}", number(r));
+                    }
+                    if let Some(m) = p.metallic {
+                        let _ = write!(out, " metallic={}", number(m));
+                    }
+                    if let Some(e) = p.emissive {
+                        let _ = write!(out, " emissive={}", number(e));
+                    }
+                    if let Some(o) = p.opacity {
+                        let _ = write!(out, " opacity={}", number(o));
+                    }
+                    if let Some(en) = p.enabled {
+                        let _ = write!(out, " enabled={en}");
+                    }
+                    if let Some(role) = &p.role {
+                        let _ = write!(out, " role={}", name(role));
+                    }
+                    if let Some(handles) = &p.handles {
+                        let _ = write!(out, " handles={}", quote(handles));
+                    }
+                    if let Some(surf) = &p.surface_shader {
+                        let _ = write!(out, " surface={}", quote(surf));
+                    }
+                }
                 if let Some(g) = geo_graph {
                     let _ = write!(out, " graph={}", gj(g));
+                }
+                out.push('\n');
+            }
+            D::VisualText {
+                id,
+                text,
+                pose,
+                scale,
+                parent,
+                font,
+                size_m,
+                color_rgb,
+                opacity,
+                enabled,
+            } => {
+                let _ = write!(
+                    out,
+                    "{p2}visual_text {} {} text={} size={} color={}",
+                    name(id),
+                    fmt_pose(pose),
+                    quote(text),
+                    number(*size_m),
+                    numbers(color_rgb)
+                );
+                if *scale != [1.0, 1.0, 1.0] {
+                    let _ = write!(out, " scale={}", numbers(scale));
+                }
+                if let Some(p) = parent {
+                    let _ = write!(out, " parent={}", name(p));
+                }
+                if let Some(f) = font {
+                    let _ = write!(out, " font={}", quote(f));
+                }
+                if (*opacity - 1.0).abs() > 0.0 {
+                    let _ = write!(out, " opacity={}", number(*opacity));
+                }
+                if !*enabled {
+                    let _ = write!(out, " enabled=false");
                 }
                 out.push('\n');
             }
@@ -464,6 +541,21 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
         if let Some(fov) = s.fov_y_deg {
             let _ = write!(out, " fov={}", number(fov));
         }
+        if let Some(t) = &s.toric {
+            let _ = write!(out, " look_at={}", name(&t.look_at));
+            if let Some(fr) = &t.framing {
+                let _ = write!(out, " framing={}", name(fr));
+            }
+            if let Some(hr) = t.headroom {
+                let _ = write!(out, " headroom={}", number(hr));
+            }
+            if let Some(fx) = t.frame_x {
+                let _ = write!(out, " frame_x={}", number(fx));
+            }
+            if let Some(av) = &t.avoid {
+                let _ = write!(out, " avoid={}", quote(av));
+            }
+        }
         out.push('\n');
     }
     for e in &phys.emitters {
@@ -500,11 +592,16 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
         if let Some(deg) = l.spot_cone_deg {
             let _ = write!(out, " cone={}", number(deg));
         }
-        if !l.shadow {
+        if let Some(st) = l.shadow_strength {
+            let _ = write!(out, " shadow={}", number(st));
+        } else if !l.shadow {
             let _ = write!(out, " shadow=false");
         }
         if let Some(env_path) = &l.environment_path {
             let _ = write!(out, " env={}", quote(env_path));
+        }
+        if let Some(sh) = &l.sh_coeffs {
+            let _ = write!(out, " sh={}", numbers(sh));
         }
         out.push('\n');
     }
@@ -899,6 +996,18 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
             let is_environment_shell = f.take_text("shell")?.is_some_and(|s| s == "true");
             let asset_path = f.take_text("asset")?.map(str::to_owned);
             let material_override = f.take_text("material")?.map(str::to_owned);
+            let parent = f.take_text("parent")?.map(str::to_owned);
+            let fit_height = f.take_with("fit_height", read_number)?;
+            let unlit = f.take_text("unlit")?.map(|s| s == "true");
+            let color_rgb = f.take_with("color", places::<3>)?;
+            let roughness = f.take_with("roughness", read_number)?;
+            let metallic = f.take_with("metallic", read_number)?;
+            let emissive = f.take_with("emissive", read_number)?;
+            let opacity = f.take_with("opacity", read_number)?;
+            let enabled = f.take_text("enabled")?.map(|s| s != "false");
+            let role = f.take_text("role")?.map(str::to_owned);
+            let handles = f.take_text("handles")?.map(str::to_owned);
+            let surface_shader = f.take_text("surface")?.map(str::to_owned);
             let geo_graph = match f.take_text("graph")? {
                 Some(raw) => Some(
                     serde_json::from_str(raw)
@@ -907,6 +1016,21 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
                 None => None,
             };
             f.finish(2)?;
+            let raw_props = VisualMeshProps {
+                parent,
+                fit_height,
+                unlit,
+                color_rgb,
+                roughness,
+                metallic,
+                emissive,
+                opacity,
+                enabled,
+                role,
+                handles,
+                surface_shader,
+            };
+            let props = (!raw_props.is_empty()).then(|| Box::new(raw_props));
             phys.domains.push(D::VisualMesh {
                 id,
                 asset_path,
@@ -915,6 +1039,38 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
                 scale,
                 is_environment_shell,
                 material_override,
+                props,
+            });
+        }
+        "visual_text" => {
+            let pose = read_pose(&mut f)?;
+            let text = f
+                .take_text("text")?
+                .ok_or_else(|| line.error(1, "visual_text requires `text=`"))?
+                .to_owned();
+            let size_m = f.take_with("size", read_number)?.unwrap_or(0.1);
+            let color_rgb = f
+                .take_with("color", places::<3>)?
+                .unwrap_or([1.0, 1.0, 1.0]);
+            let scale = f
+                .take_with("scale", places::<3>)?
+                .unwrap_or([1.0, 1.0, 1.0]);
+            let parent = f.take_text("parent")?.map(str::to_owned);
+            let font = f.take_text("font")?.map(str::to_owned);
+            let opacity = f.take_with("opacity", read_number)?.unwrap_or(1.0);
+            let enabled = f.take_text("enabled")?.is_none_or(|s| s != "false");
+            f.finish(2)?;
+            phys.domains.push(D::VisualText {
+                id,
+                text,
+                pose,
+                scale,
+                parent,
+                font,
+                size_m,
+                color_rgb,
+                opacity,
+                enabled,
             });
         }
         "light" => {
@@ -928,8 +1084,23 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
             let intensity = f.take_with("intensity", read_number)?.unwrap_or(1.0);
             let radius_m = f.take_with("radius", read_number)?;
             let spot_cone_deg = f.take_with("cone", read_number)?;
-            let shadow = f.take_text("shadow")?.is_none_or(|s| s != "false");
+            let (shadow, shadow_strength) = match f.take_text("shadow")? {
+                None | Some("true") => (true, None),
+                Some("false") => (false, None),
+                Some(raw) => {
+                    let v = read_number(raw)
+                        .map_err(|e| line.error(1, e))?
+                        .clamp(0.0, 1.0);
+                    (v > 0.0, Some(v))
+                }
+            };
             let environment_path = f.take_text("env")?.map(str::to_owned);
+            let sh_coeffs = match f.take_with("sh", read_numbers)? {
+                Some(v) => Some(<[f64; 27]>::try_from(v.as_slice()).map_err(|_| {
+                    line.error(1, format!("light `sh=` expects 27 floats, got {}", v.len()))
+                })?),
+                None => None,
+            };
             f.finish(2)?;
             phys.lights.push(LightDecl {
                 id,
@@ -940,7 +1111,9 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
                 radius_m,
                 spot_cone_deg,
                 shadow,
+                shadow_strength,
                 environment_path,
+                sh_coeffs,
             });
         }
         "media_source" => {
@@ -1022,6 +1195,18 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
                 None => (None, None),
             };
             let fov_y_deg = f.take_with("fov", read_number)?;
+            let look_at = f.take_text("look_at")?.map(str::to_owned);
+            let framing = f.take_text("framing")?.map(str::to_owned);
+            let headroom = f.take_with("headroom", read_number)?;
+            let frame_x = f.take_with("frame_x", read_number)?;
+            let avoid = f.take_text("avoid")?.map(str::to_owned);
+            let toric = look_at.map(|look_at| ToricFramingDecl {
+                look_at,
+                framing,
+                headroom,
+                frame_x,
+                avoid,
+            });
             f.finish(2)?;
             phys.sensors.push(SensorDecl {
                 id,
@@ -1031,6 +1216,7 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
                 width,
                 height,
                 fov_y_deg,
+                toric,
             });
         }
         "emitter" => {

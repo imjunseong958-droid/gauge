@@ -622,7 +622,7 @@ impl Building<'_> {
         })
     }
 
-    /// The node of a signal clip a `generate` line names.
+    /// The node of a signal clip or Layer-P/E control annotation a `generate` line names.
     fn signal(&mut self, clip: &str) -> String {
         self.read(format!("signal:{clip}"), |building| {
             let project = building.project;
@@ -630,10 +630,95 @@ impl Building<'_> {
                 clip: clip.to_owned(),
                 ..SignalNode::default()
             };
+            let collect_sounds = |sequence: &gauge_model::Sequence| -> Vec<Sound> {
+                let mut sounds: Vec<Sound> = Vec::new();
+                if let Some(phys) = sequence.world.as_ref().and_then(|w| w.physics.as_ref()) {
+                    for src in &phys.media_sources {
+                        let is_audio = matches!(
+                            src.kind,
+                            gauge_model::world::MediaSourceKind::AudioBed
+                                | gauge_model::world::MediaSourceKind::AcousticTransducer
+                        ) || project
+                            .media(&src.media_path)
+                            .is_some_and(|m| m.audio.is_some());
+                        if is_audio {
+                            sounds.push(Sound {
+                                clip: src.id.clone(),
+                                name: src.id.clone(),
+                            });
+                        }
+                    }
+                    for dom in &phys.domains {
+                        if let gauge_model::world::PhysicsDomainSpec::AcousticBody { id, .. }
+                        | gauge_model::world::PhysicsDomainSpec::AcousticCavity {
+                            id, ..
+                        } = dom
+                        {
+                            sounds.push(Sound {
+                                clip: id.clone(),
+                                name: id.clone(),
+                            });
+                        }
+                    }
+                }
+                for heard in sequence.tracks.iter().flat_map(|track| &track.clips) {
+                    let plays = match &heard.content {
+                        Content::Media { media, .. } => project
+                            .media(media.as_str())
+                            .is_some_and(|media| media.audio.is_some()),
+                        _ => false,
+                    };
+                    let track_of = sequence
+                        .tracks
+                        .iter()
+                        .find(|track| track.clips.iter().any(|clip| clip.id == heard.id));
+                    let on_sound =
+                        track_of.is_some_and(|track| track.kind == gauge_model::TrackKind::Audio);
+                    if plays && on_sound && !sounds.iter().any(|s| s.clip == heard.id.as_str()) {
+                        sounds.push(Sound {
+                            clip: heard.id.to_string(),
+                            name: heard.name.clone().unwrap_or_else(|| heard.id.to_string()),
+                        });
+                    }
+                }
+                sounds
+            };
+            let world_seq = project.sequences.iter().find(|seq| {
+                seq.world.as_ref().is_some_and(|w| {
+                    w.physics
+                        .as_ref()
+                        .is_some_and(|p| p.annotations.iter().any(|a| a.id == clip))
+                        || w.output
+                            .as_ref()
+                            .is_some_and(|o| o.annotations.iter().any(|a| a.id == clip))
+                })
+            });
             let at = project.locate(clip);
             let read = Signal::read(project, clip);
-            let detail = match (&read, at) {
-                (Ok(_), Some(at)) => {
+            let detail = match (&read, world_seq, at) {
+                (Ok(sig), Some(sequence), _) => {
+                    let rate = sequence.rate;
+                    let frames = sig.values.len().max(1) as i64;
+                    let step = (frames as usize).div_ceil(POINTS).max(1);
+                    let mut values: Vec<f64> = sig.values.iter().step_by(step).copied().collect();
+                    if let Some(&last) = sig.values.last()
+                        && (frames - 1) % step as i64 != 0
+                    {
+                        values.push(last);
+                    }
+                    said.sequence = Some(sequence.id.to_string());
+                    said.frames = Some(frames);
+                    said.fps = Some(rate.fps());
+                    said.values = Some(values);
+                    said.there = true;
+                    said.sounds = Some(collect_sounds(sequence));
+                    format!(
+                        "{} · {frames} frames at {}",
+                        sequence.id,
+                        super::plain(rate.fps())
+                    )
+                }
+                (Ok(_), None, Some(at)) => {
                     let sequence = &project.sequences[at.sequence];
                     let found = project.clip_at(at);
                     let rate = sequence.rate;
@@ -661,39 +746,15 @@ impl Building<'_> {
                     said.fps = Some(rate.fps());
                     said.values = Some(values);
                     said.there = true;
-                    // The clips of its sequence that play a sound, whose moments its keys
-                    // can be read from: each once, by its id and the name it shows.
-                    let mut sounds: Vec<Sound> = Vec::new();
-                    for heard in sequence.tracks.iter().flat_map(|track| &track.clips) {
-                        let plays = match &heard.content {
-                            Content::Media { media, .. } => project
-                                .media(media.as_str())
-                                .is_some_and(|media| media.audio.is_some()),
-                            _ => false,
-                        };
-                        // A picture and its sound are two clips of one recording: its sound's.
-                        let track_of = sequence
-                            .tracks
-                            .iter()
-                            .find(|track| track.clips.iter().any(|clip| clip.id == heard.id));
-                        let on_sound = track_of
-                            .is_some_and(|track| track.kind == gauge_model::TrackKind::Audio);
-                        if plays && on_sound {
-                            sounds.push(Sound {
-                                clip: heard.id.to_string(),
-                                name: heard.name.clone().unwrap_or_else(|| heard.id.to_string()),
-                            });
-                        }
-                    }
-                    said.sounds = Some(sounds);
+                    said.sounds = Some(collect_sounds(sequence));
                     format!(
                         "{} · {frames} frames at {}",
                         sequence.id,
                         super::plain(rate.fps())
                     )
                 }
-                (Err(why), _) => why.clone(),
-                (Ok(_), None) => unreachable!("a signal that reads is a clip"),
+                (Err(why), _, _) => why.clone(),
+                (Ok(_), None, None) => unreachable!("a signal that reads is an annotation or clip"),
             };
             Node {
                 id: format!("signal:{clip}"),
@@ -708,18 +769,45 @@ impl Building<'_> {
         })
     }
 
-    /// The node of a clip whose way across the frame a `generate` line hands over.
+    /// The node of a clip or Layer-P/E entity whose way across the frame a `generate` line hands over.
     fn moves(&mut self, clip: &str) -> String {
         self.read(format!("moves:{clip}"), |building| {
             let project = building.project;
+            let world_seq = project.sequences.iter().find(|sequence| {
+                sequence.world.as_ref().is_some_and(|w| {
+                    w.physics.as_ref().is_some_and(|p| {
+                        p.domains.iter().any(|d| d.id() == clip)
+                            || p.media_sources.iter().any(|m| m.id == clip)
+                    }) || w
+                        .output
+                        .as_ref()
+                        .is_some_and(|o| o.overlays.iter().any(|ov| ov.id == clip))
+                })
+            });
             let at = project.locate(clip);
             let mut said = MovesNode {
                 clip: clip.to_owned(),
-                there: at.is_some(),
+                there: world_seq.is_some() || at.is_some(),
                 ..MovesNode::default()
             };
-            let detail = match at {
-                Some(at) => {
+            let detail = match (world_seq, at) {
+                (Some(sequence), _) => {
+                    said.sequence = Some(sequence.id.to_string());
+                    said.aspect =
+                        Some(f64::from(sequence.width) / f64::from(sequence.height.max(1)));
+                    if let Some(phys) = sequence.world.as_ref().and_then(|w| w.physics.as_ref())
+                        && let Some(path) = phys.annotations.iter().find_map(|a| {
+                            (a.domain == clip)
+                                .then(|| a.tags.get("path"))
+                                .flatten()
+                                .filter(|p| !p.trim().is_empty())
+                        })
+                    {
+                        said.path = Some(path.clone());
+                    }
+                    format!("where it goes in {}", sequence.id)
+                }
+                (None, Some(at)) => {
                     let sequence = &project.sequences[at.sequence];
                     let found = project.clip_at(at);
                     said.sequence = Some(sequence.id.to_string());
@@ -734,7 +822,7 @@ impl Building<'_> {
                     }
                     format!("where it goes in {}", sequence.id)
                 }
-                None => project.no_clip(clip),
+                (None, None) => project.no_clip(clip),
             };
             Node {
                 id: format!("moves:{clip}"),

@@ -282,6 +282,17 @@ pub(super) fn told_ids(sequences: &[SequencePlan]) -> Vec<(Id, Rgba)> {
             }
         }
     }
+    for ov in sequences
+        .iter()
+        .filter_map(|sequence| sequence.output.as_ref())
+        .flat_map(|graph| &graph.overlays)
+    {
+        if let Ok(id) = Id::new(&ov.id)
+            && told.insert(id.clone())
+        {
+            ids.push((id, id_color(ids.len())));
+        }
+    }
     ids
 }
 

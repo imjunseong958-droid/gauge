@@ -44,6 +44,57 @@ impl Signal {
     /// The signal clip `id` of `project` is. What is wrong is said as a
     /// `generate` line's `signal=` is read.
     pub fn read(project: &Project, id: &str) -> std::result::Result<Self, String> {
+        for sequence in &project.sequences {
+            let Some(world) = &sequence.world else {
+                continue;
+            };
+            let from_physics = world
+                .physics
+                .as_ref()
+                .and_then(|p| p.annotations.iter().find(|a| a.id == id));
+            let from_output = world
+                .output
+                .as_ref()
+                .and_then(|o| o.annotations.iter().find(|a| a.id == id));
+            if let Some((ann, is_physics)) = from_physics
+                .map(|a| (a, true))
+                .or_else(|| from_output.map(|a| (a, false)))
+            {
+                let rate = sequence.rate;
+                let dt = rate.frame_duration().flicks().max(1);
+                let frames = rate.frames_round(sequence.duration()).max(0);
+                let values = (0..frames)
+                    .map(|frame| {
+                        let out_t = rate.time_of(frame).flicks();
+                        let eval_t = if is_physics
+                            && let Some(out) = &world.output
+                            && let Some(cut) = out
+                                .cuts
+                                .iter()
+                                .filter(|c| c.contains_out_flicks(out_t))
+                                .max_by_key(|c| c.layer)
+                        {
+                            cut.out_to_world_flicks(out_t)
+                        } else {
+                            out_t
+                        };
+                        let read =
+                            gauge_model::world::evaluate_annotation_at_flicks(ann, eval_t, dt)
+                                .map_or(0.0, |ev| ev.as_scalar());
+                        if read.is_finite() {
+                            (read.clamp(0.0, 1.0) * 1e4).round() / 1e4
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect();
+                return Ok(Self {
+                    name: id.to_owned(),
+                    rate: rate.fps(),
+                    values,
+                });
+            }
+        }
         let at = project
             .locate(id)
             .ok_or_else(|| format!("`signal={id}`: {}", project.no_clip(id)))?;

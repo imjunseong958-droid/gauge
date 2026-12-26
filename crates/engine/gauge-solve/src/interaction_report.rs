@@ -333,6 +333,23 @@ pub fn report_project_with_catalog(
     let aspect = target.width.max(1) as f64 / target.height.max(1) as f64;
     let fallback_cam = resting_scene_camera();
 
+    let is_metric_yup = target
+        .world
+        .as_ref()
+        .is_some_and(|w| w.frame == gauge_model::world::SpatialFrame::MetricYUp);
+    let inv_mpfh = 1.0 / target.metres_per_frame_height().max(1e-6);
+    let to_frame_heights = |mut cam: SceneCamera| -> SceneCamera {
+        if is_metric_yup {
+            let flip = |[x, y, z]: [f64; 3]| [x, -y, -z];
+            let e = flip(cam.eye);
+            cam.eye = [e[0] * inv_mpfh, e[1] * inv_mpfh, e[2] * inv_mpfh];
+            cam.right = flip(cam.right);
+            cam.down = flip(cam.down);
+            cam.forward = flip(cam.forward);
+        }
+        cam
+    };
+
     let effective_warp = options.warp.as_ref().or(target.warp.as_ref());
     let snapshots: Vec<FrameSnapshot> = frames
         .par_iter()
@@ -342,7 +359,10 @@ pub fn report_project_with_catalog(
                 Some(warp) => warp.eval(obs_t).max(Time::ZERO),
                 None => obs_t,
             };
-            let cam = compositor.camera_at(obs_t).unwrap_or(fallback_cam);
+            let cam = compositor
+                .camera_at(obs_t)
+                .map(&to_frame_heights)
+                .unwrap_or(fallback_cam);
             let world = compositor.in_depth(eval_t);
             let entities = world
                 .clips
@@ -1058,6 +1078,122 @@ sequence main rate=24 size=1280x720
             .iter()
             .find(|o| o.a == "back" && o.b == "front")
             .expect("front ball crosses in front of back box");
+        assert_eq!(ov.front, "front");
+        assert!(!ov.is_3d_contact);
+    }
+
+    #[test]
+    fn report_project_analyzes_trackless_layer_p_visual_meshes() {
+        use gauge_geom::graph::{GeoGraphSpec, GeoNode, GeoOp};
+        use gauge_model::time::FLICKS_PER_SECOND;
+        use gauge_model::world::{
+            AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ControlAnnotation,
+            ObserverCut, OutputGraph, PhysicsDomainSpec, PhysicsSystem, SensorDecl, SensorKind,
+            World,
+        };
+        use gauge_model::{ColorSpace, Id, Rate, Sequence};
+
+        let unit_box = |size: [f64; 3]| {
+            Some(GeoGraphSpec {
+                nodes: vec![GeoNode {
+                    id: "seed".to_owned(),
+                    op: GeoOp::SeedBox {
+                        size,
+                        divs: [1, 1, 1],
+                    },
+                }],
+                output: "seed".to_owned(),
+            })
+        };
+
+        let mut phys = PhysicsSystem::default();
+        phys.domains.push(PhysicsDomainSpec::VisualMesh {
+            id: "back".into(),
+            asset_path: None,
+            geo_graph: unit_box([0.8, 0.8, 0.4]),
+            pose: gauge_geom::lie::Se3::from_translation([0.0, 0.0, -3.5]),
+            scale: [1.0, 1.0, 1.0],
+            is_environment_shell: false,
+            material_override: None,
+            props: None,
+        });
+        phys.domains.push(PhysicsDomainSpec::VisualMesh {
+            id: "front".into(),
+            asset_path: None,
+            geo_graph: unit_box([0.5, 0.5, 0.5]),
+            pose: gauge_geom::lie::Se3::from_translation([-1.2, 0.0, -1.5]),
+            scale: [1.0, 1.0, 1.0],
+            is_environment_shell: false,
+            material_override: None,
+            props: None,
+        });
+        phys.sensors.push(SensorDecl {
+            id: "cam0".into(),
+            kind: SensorKind::Camera,
+            pose: gauge_geom::lie::Se3::from_translation([0.0, 0.0, 2.0]),
+            mount_domain: None,
+            width: Some(1280),
+            height: Some(720),
+            fov_y_deg: Some(45.0),
+            toric: None,
+        });
+        phys.annotations.push(ControlAnnotation {
+            id: "front_slide".into(),
+            domain: "front".into(),
+            port: "pose".into(),
+            t_flicks: 0,
+            duration_flicks: Some(FLICKS_PER_SECOND),
+            value: AnnotationValue::Se3Spline(vec![
+                (0, gauge_geom::lie::Se3::from_translation([-1.2, 0.0, -1.5])),
+                (
+                    FLICKS_PER_SECOND,
+                    gauge_geom::lie::Se3::from_translation([1.2, 0.0, -1.5]),
+                ),
+            ]),
+            interpolation: AnnotationInterpolation::Linear,
+            origin: AnnotationOrigin::UserControl,
+            tags: Default::default(),
+        });
+        let mut out = OutputGraph::default();
+        out.cuts.push(ObserverCut {
+            id: "c0".into(),
+            observer_id: "cam0".into(),
+            out_start_flicks: 0,
+            world_start_flicks: 0,
+            duration_flicks: FLICKS_PER_SECOND,
+            ..ObserverCut::default()
+        });
+        let mut world = World::metric_y_up();
+        world.physics = Some(Box::new(phys));
+        world.output = Some(Box::new(out));
+        let seq = Sequence {
+            id: Id::new("main").unwrap(),
+            name: "main".into(),
+            rate: Rate::new(24, 1).unwrap(),
+            drop_frame: false,
+            width: 1280,
+            height: 720,
+            sample_rate: 48_000,
+            color: ColorSpace::Rec709,
+            start: Time::ZERO,
+            metres: None,
+            tracks: Vec::new(),
+            markers: Vec::new(),
+            warp: None,
+            world: Some(world),
+        };
+        let mut project = Project::default();
+        project.sequences.push(seq);
+
+        let report = report_project(&project, Some("main"), &ReportOptions::default())
+            .expect("trackless layer-p interaction report");
+        assert!(report.sample_count >= 20);
+        assert_eq!(report.entities, vec!["back".to_owned(), "front".to_owned()]);
+        let ov = report
+            .overlaps
+            .iter()
+            .find(|o| o.a == "back" && o.b == "front")
+            .expect("front box overlaps back box on screen");
         assert_eq!(ov.front, "front");
         assert!(!ov.is_3d_contact);
     }

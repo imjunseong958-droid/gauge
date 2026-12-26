@@ -249,6 +249,7 @@ fn does_nothing(sequence: &Sequence, findings: &mut Vec<Finding>) {
             _ => {}
         }
     }
+    crate::qc::world_does_nothing(sequence, NO_EFFECT, findings);
 }
 
 /// What [`does_nothing`] calls what it finds.
@@ -356,18 +357,15 @@ fn picture(
 ) -> Vec<(Time, Time)> {
     let mut said = Vec::new();
     let duration = sequence.duration();
-    if duration <= Time::ZERO
-        || !sequence
-            .tracks
-            .iter()
-            .any(|track| track.kind == TrackKind::Video)
-    {
+    let has_video_track = sequence.tracks.iter().any(|t| t.kind == TrackKind::Video);
+    let world_pictured = crate::qc::world_pictured_spans(sequence, duration);
+    if duration <= Time::ZERO || (!has_video_track && world_pictured.is_empty()) {
         return said;
     }
     let clock = Clock::of_sequence(sequence);
     let shown: Vec<&Clip> = pictures(project, sequence).collect();
     let span = |clip: &&Clip| (clip.start, clip.end());
-    let pictured = union(shown.iter().map(span));
+    let pictured = union(shown.iter().map(span).chain(world_pictured));
     for (from, to) in complement(&pictured, duration) {
         said.push((from, to));
         findings.push(
@@ -550,30 +548,40 @@ fn placed_over(
 
 fn flash_frames(sequence: &Sequence, findings: &mut Vec<Finding>) {
     let rate = sequence.rate;
+    let mut check = |id: &str, label: String, start: Time, dur: Time| {
+        let frames = rate.frames_round(dur);
+        if frames < FLASH_FRAMES {
+            findings.push(
+                finding(
+                    "clip.flash",
+                    id,
+                    format!(
+                        "{label} is {frames} frame{} long",
+                        if frames == 1 { "" } else { "s" }
+                    ),
+                )
+                .during(sequence, start, start + dur),
+            );
+        }
+    };
+    for (id, label, start, dur) in crate::qc::world_flash_spans(sequence) {
+        check(&id, label, start, dur);
+    }
     for track in sequence
         .tracks
         .iter()
-        .filter(|track| track.kind != TrackKind::Subtitle)
+        .filter(|t| t.kind != TrackKind::Subtitle)
     {
         for clip in &track.clips {
-            let frames = rate.frames_round(clip.duration);
             if matches!(
                 clip.content,
                 Content::Media { .. } | Content::Sequence { .. }
-            ) && frames < FLASH_FRAMES
-            {
-                findings.push(
-                    finding(
-                        "clip.flash",
-                        clip.id.as_str(),
-                        format!(
-                            "clip `{}` on {} is {frames} frame{} long",
-                            clip.id,
-                            track.id,
-                            if frames == 1 { "" } else { "s" }
-                        ),
-                    )
-                    .during(sequence, clip.start, clip.end()),
+            ) {
+                check(
+                    clip.id.as_str(),
+                    format!("clip `{}` on {}", clip.id, track.id),
+                    clip.start,
+                    clip.duration,
                 );
             }
         }
@@ -1496,7 +1504,7 @@ fn cuts_in_sound(
     findings: &mut Vec<Finding>,
 ) {
     // For each media, the clips with a cut nothing heard, how many such cuts, and the first.
-    let mut unheard: Vec<(&Id, Vec<&Id>, usize, Time)> = Vec::new();
+    let mut unheard: Vec<(&Id, Vec<&str>, usize, Time)> = Vec::new();
     let frame = sequence.rate.frame_duration();
     for cut in cuts::sound_cuts(project, sequence) {
         let (clip, media, end) = (cut.clip, cut.media, cut.end.verb());
@@ -1510,10 +1518,9 @@ fn cuts_in_sound(
             findings.push(
                 finding(
                     CUT_IN_WORD,
-                    clip.id.as_str(),
+                    clip,
                     format!(
-                        "clip `{}` {end} inside the word \"{}\" ({}–{} of `{}`, by its transcript)",
-                        clip.id,
+                        "clip `{clip}` {end} inside the word \"{}\" ({}–{} of `{}`, by its transcript)",
                         word.text.trim(),
                         position(word.start),
                         position(word.end),
@@ -1527,12 +1534,11 @@ fn cuts_in_sound(
         {
             let mut finding = finding(
                 CUT_IN_SOUND,
-                clip.id.as_str(),
+                clip,
                 format!(
-                    "clip `{}` {end} in the middle of a sound{}: {:.0} dB at {} of `{}`, which speaks at \
+                    "clip `{clip}` {end} in the middle of a sound{}: {:.0} dB at {} of `{}`, which speaks at \
                      {:.0} dB and pauses under {:.0} dB; trim it with snap=pause to move the cut into \
                      the pause beside it",
-                    clip.id,
                     if judged.transcribed {
                         " its transcript has no word for"
                     } else {
@@ -1554,13 +1560,12 @@ fn cuts_in_sound(
             // cut, or from before it, into what the cut left out.
             let mut finding = finding(
                 CUT_FADE_IN_SOUND,
-                clip.id.as_str(),
+                clip,
                 format!(
-                    "the transition where clip `{}` {end} plays {:.2} s {} the cut, at {} of `{}`, \
+                    "the transition where clip `{clip}` {end} plays {:.2} s {} the cut, at {} of `{}`, \
                      into a sound at {:.0} dB, where `{}` speaks at {:.0} dB: what the cut left out \
                      is heard fading {}; shorten the transition, put it on the cut's other side \
                      with align=, or move the cut",
-                    clip.id,
                     fade.seconds,
                     if cut.end == cuts::End::Ends { "past" } else { "before" },
                     position(cut.source.seconds()),
@@ -1579,12 +1584,12 @@ fn cuts_in_sound(
             // Nothing heard the media here: the cut is not checked, and that is said.
             match unheard.iter_mut().find(|(id, ..)| *id == &media.id) {
                 Some((_, clips, cuts, _)) => {
-                    if !clips.contains(&&clip.id) {
-                        clips.push(&clip.id);
+                    if !clips.contains(&clip) {
+                        clips.push(clip);
                     }
                     *cuts += 1;
                 }
-                None => unheard.push((&media.id, vec![&clip.id], 1, cut.frame)),
+                None => unheard.push((&media.id, vec![clip], 1, cut.frame)),
             }
         }
     }
@@ -1667,10 +1672,10 @@ fn leftovers(
                     if pause.at_cut() {
                         format!(
                             "across the cut from `{}` to `{}`",
-                            pause.after.clip.id, pause.before.clip.id
+                            pause.after.clip, pause.before.clip
                         )
                     } else {
-                        format!("in `{}`", pause.after.clip.id)
+                        format!("in `{}`", pause.after.clip)
                     },
                 )
             })
@@ -1706,14 +1711,14 @@ fn leftovers(
             Finding::new(
                 Severity::Info,
                 WORD_REPEATED,
-                Some(last.clip.id.as_str()),
+                Some(last.clip),
                 format!(
                     "\"{}\" is said twice in a row at {}, across the cut from `{}` to `{}`: the cut \
                      may have kept two takes of it",
                     repeat.text(),
                     at(first.start),
-                    first.clip.id,
-                    last.clip.id,
+                    first.clip,
+                    last.clip,
                 ),
             )
             .during(sequence, first.start, last.end),
@@ -1728,7 +1733,7 @@ fn leftovers(
                     "\"{}\" at {} in `{}`",
                     repeat.text(),
                     at(repeat.words[0].start),
-                    repeat.words[0].clip.id
+                    repeat.words[0].clip
                 )
             })
             .collect();
@@ -1771,15 +1776,15 @@ fn leftovers(
             Finding::new(
                 Severity::Info,
                 PHRASE_RESTARTED,
-                Some(last.clip.id.as_str()),
+                Some(last.clip),
                 format!(
                     "\"{}\" is said at {} and taken again at {}, across the cut from `{}` to `{}`: \
                      the cut may have kept two takes of it",
                     quoted(restart.first),
                     at(first.start),
                     at(restart.second[0].start),
-                    first.clip.id,
-                    last.clip.id,
+                    first.clip,
+                    last.clip,
                 ),
             )
             .during(sequence, first.start, last.end),
@@ -1794,7 +1799,7 @@ fn leftovers(
                     "\"{}\" at {} in `{}`",
                     quoted(restart.first),
                     at(restart.first[0].start),
-                    restart.first[0].clip.id
+                    restart.first[0].clip
                 )
             })
             .collect();
@@ -1833,13 +1838,13 @@ fn leftovers(
             out.as_ref().map(|took| {
                 format!(
                     "\"{took}\" with it, the end of what `{}` was saying",
-                    join.from.id
+                    join.from
                 )
             }),
             into.as_ref().map(|took| {
                 format!(
                     "\"{took}\", the start of the take `{}` goes on with",
-                    join.to.id
+                    join.to
                 )
             }),
         ]
@@ -1850,9 +1855,9 @@ fn leftovers(
             continue;
         }
         let trims = match (out, into) {
-            (Some(_), Some(_)) => format!("`{}` out and `{}` in", join.from.id, join.to.id),
-            (Some(_), None) => format!("`{}` out", join.from.id),
-            _ => format!("`{}` in", join.to.id),
+            (Some(_), Some(_)) => format!("`{}` out and `{}` in", join.from, join.to),
+            (Some(_), None) => format!("`{}` out", join.from),
+            _ => format!("`{}` in", join.to),
         };
         let one = out
             .iter()
@@ -1865,22 +1870,22 @@ fn leftovers(
             Finding::new(
                 Severity::Info,
                 CUT_TOOK_MORE,
-                Some(join.to.id.as_str()),
+                Some(join.to),
                 format!(
                     "the cut from `{}` to `{}` at {} took a restart out and {}, which nothing \
                      beside the cut says again: it plays \"{}\"; if the sentence needs {it}, trim \
                      {trims} to play {it}",
-                    join.from.id,
-                    join.to.id,
-                    at(join.to.start),
+                    join.from,
+                    join.to,
+                    at(join.at),
                     ends.join(" and "),
                     join.plays(),
                 ),
             )
             .during(
                 sequence,
-                join.before.first().map_or(join.to.start, |word| word.start),
-                join.after.last().map_or(join.to.start, |word| word.end),
+                join.before.first().map_or(join.at, |word| word.start),
+                join.after.last().map_or(join.at, |word| word.end),
             ),
         );
     }
@@ -1892,7 +1897,7 @@ pub(crate) const SPEECH_UNHEARD: &str = "speech.unheard";
 /// How much of such a stretch a clip has to play for it to be said, in seconds.
 const UNHEARD_PLAYED: f64 = 1.0;
 
-/// Sound clips that play a stretch of their media that sounds like speech and that its
+/// Sound spans that play a stretch of their media that sounds like speech and that its
 /// transcripts have no words for: what a caption or a cut made from the transcript would miss.
 fn speech_unheard(
     project: &Project,
@@ -1903,56 +1908,42 @@ fn speech_unheard(
     let mut known: std::collections::HashMap<Id, Vec<(f64, f64)>> =
         std::collections::HashMap::new();
     let clock = Clock::of_sequence(sequence);
-    for track in sequence
-        .tracks
-        .iter()
-        .filter(|track| track.kind == TrackKind::Audio && track.enabled && !track.muted)
-    {
-        for clip in track.clips.iter().filter(|clip| clip.enabled) {
-            let Content::Media { media, speed, .. } = &clip.content else {
-                continue;
-            };
-            let (Some(media), Some((source_in, source_out))) =
-                (project.media(media.as_str()), clip.source_range())
-            else {
-                continue;
-            };
-            if speed.is_reverse() {
+    for span in cuts::sound_spans(project, sequence) {
+        let unheard = known
+            .entry(span.media.id.clone())
+            .or_insert_with(|| facts.unheard(span.media));
+        for (from, to) in unheard.iter() {
+            let (from, to) = (
+                from.max(span.source_in.seconds()),
+                to.min(span.source_out.seconds()),
+            );
+            if to - from < UNHEARD_PLAYED {
                 continue;
             }
-            let unheard = known
-                .entry(media.id.clone())
-                .or_insert_with(|| facts.unheard(media));
-            for (from, to) in unheard.iter() {
-                let (from, to) = (from.max(source_in.seconds()), to.min(source_out.seconds()));
-                if to - from < UNHEARD_PLAYED {
-                    continue;
-                }
-                let at = |seconds: f64| {
-                    let source = Time::from_seconds(seconds).unwrap_or(source_in);
-                    sequence
-                        .rate
-                        .round(clip.played_at(source).unwrap_or(clip.start))
-                };
-                let (start, end) = (at(from), at(to));
-                let mut finding = Finding::new(
-                    Severity::Info,
-                    SPEECH_UNHEARD,
-                    Some(clip.id.as_str()),
-                    format!(
-                        "clip `{}` sounds like speech from {} to {} and the transcript of `{}` has no words there; \
-                         the transcriber may have missed it, so listen before trusting captions or cuts made from it",
-                        clip.id,
-                        clock.print_position(start),
-                        clock.print_position(end),
-                        media.id,
-                    ),
-                )
-                .during(sequence, start, end);
-                finding.value = Some(((to - from) * 10.0).round() / 10.0);
-                finding.unit = Some("s".to_owned());
-                findings.push(finding);
-            }
+            let at = |seconds: f64| {
+                let source = Time::from_seconds(seconds).unwrap_or(span.source_in);
+                sequence
+                    .rate
+                    .round(span.played_at(source).unwrap_or(span.start))
+            };
+            let (start, end) = (at(from), at(to));
+            let mut finding = Finding::new(
+                Severity::Info,
+                SPEECH_UNHEARD,
+                Some(span.id),
+                format!(
+                    "clip `{}` sounds like speech from {} to {} and the transcript of `{}` has no words there; \
+                     the transcriber may have missed it, so listen before trusting captions or cuts made from it",
+                    span.id,
+                    clock.print_position(start),
+                    clock.print_position(end),
+                    span.media.id,
+                ),
+            )
+            .during(sequence, start, end);
+            finding.value = Some(((to - from) * 10.0).round() / 10.0);
+            finding.unit = Some("s".to_owned());
+            findings.push(finding);
         }
     }
 }

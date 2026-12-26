@@ -713,7 +713,7 @@ fn renderable_cached(
     result
 }
 
-/// Put a finding about a clip where the clip is, when nothing placed it.
+/// Put a finding about a clip or Layer-P/E entity where it lies, when nothing placed it.
 fn place(project: &Project, finding: &mut Finding) {
     if finding.at.is_some() {
         return;
@@ -721,28 +721,265 @@ fn place(project: &Project, finding: &mut Finding) {
     let Some(entity) = finding.entity.as_deref() else {
         return;
     };
-    let found = project.sequences.iter().find_map(|sequence| {
-        sequence
-            .tracks
-            .iter()
-            .find_map(|track| track.clip(entity))
-            .map(|clip| (sequence, clip))
-    });
-    if let Some((sequence, clip)) = found {
-        let placed = finding.clone().during(sequence, clip.start, clip.end());
-        *finding = placed;
+    for sequence in &project.sequences {
+        if let Some(world) = &sequence.world {
+            if let Some(out) = &world.output {
+                if let Some(cut) = out.cuts.iter().find(|c| c.id == entity) {
+                    *finding = finding.clone().during(
+                        sequence,
+                        Time::from_flicks(cut.out_start_flicks),
+                        Time::from_flicks(cut.out_end_flicks()),
+                    );
+                    return;
+                }
+                if let Some(ov) = out.overlays.iter().find(|o| o.id == entity) {
+                    *finding = finding.clone().during(
+                        sequence,
+                        Time::from_flicks(ov.start_flicks),
+                        Time::from_flicks(ov.end_flicks()),
+                    );
+                    return;
+                }
+                if let Some(op) = out
+                    .optical_ops
+                    .iter()
+                    .chain(&out.audio_ops)
+                    .find(|o| o.id == entity)
+                {
+                    let start = Time::from_flicks(op.start_flicks.unwrap_or(0));
+                    let end = op
+                        .end_flicks()
+                        .map(Time::from_flicks)
+                        .unwrap_or_else(|| sequence.duration());
+                    *finding = finding.clone().during(sequence, start, end);
+                    return;
+                }
+                if let Some(ann) = out.annotations.iter().find(|a| a.id == entity) {
+                    let start = Time::from_flicks(ann.t_flicks);
+                    let end = ann
+                        .duration_flicks
+                        .map(|d| Time::from_flicks(ann.t_flicks.saturating_add(d)))
+                        .unwrap_or_else(|| sequence.duration());
+                    *finding = finding.clone().during(sequence, start, end);
+                    return;
+                }
+            }
+            if let Some(phys) = &world.physics {
+                if let Some(src) = phys.media_sources.iter().find(|m| m.id == entity) {
+                    let start = Time::from_flicks(src.start_flicks);
+                    let end = src
+                        .duration_flicks
+                        .map(|d| Time::from_flicks(src.start_flicks.saturating_add(d)))
+                        .unwrap_or_else(|| sequence.duration());
+                    *finding = finding.clone().during(sequence, start, end);
+                    return;
+                }
+                if let Some(ann) = phys.annotations.iter().find(|a| a.id == entity) {
+                    let start = Time::from_flicks(ann.t_flicks);
+                    let end = ann
+                        .duration_flicks
+                        .map(|d| Time::from_flicks(ann.t_flicks.saturating_add(d)))
+                        .unwrap_or_else(|| sequence.duration());
+                    *finding = finding.clone().during(sequence, start, end);
+                    return;
+                }
+                if phys.domains.iter().any(|d| d.id() == entity)
+                    || phys.lights.iter().any(|l| l.id == entity)
+                    || phys.sensors.iter().any(|s| s.id == entity)
+                {
+                    *finding = finding
+                        .clone()
+                        .during(sequence, Time::ZERO, sequence.duration());
+                    return;
+                }
+            }
+        }
+        if let Some(clip) = sequence.tracks.iter().find_map(|track| track.clip(entity)) {
+            let placed = finding.clone().during(sequence, clip.start, clip.end());
+            *finding = placed;
+            return;
+        }
     }
 }
 
-/// Media that some clip uses.
+/// Media that some clip or Layer-P/E entity uses.
 pub fn used_media(project: &Project) -> impl Iterator<Item = &Media> {
     project.media.iter().filter(|media| {
         project.sequences.iter().any(|sequence| {
-            sequence.tracks.iter().any(|track| {
+            let in_tracks = sequence.tracks.iter().any(|track| {
                 track.clips.iter().any(|clip| {
                     matches!(&clip.content, Content::Media { media: id, .. } if *id == media.id)
                 })
-            })
+            });
+            let in_world = sequence.world.as_ref().is_some_and(|w| {
+                let in_phys = w.physics.as_ref().is_some_and(|p| {
+                    p.media_sources
+                        .iter()
+                        .any(|m| m.media_path == media.id.as_str() || m.media_path == media.path)
+                        || p.domains.iter().any(|d| {
+                            matches!(
+                                d,
+                                gauge_model::world::PhysicsDomainSpec::VisualMesh {
+                                    asset_path: Some(path),
+                                    ..
+                                } if *path == media.path
+                            )
+                        })
+                        || p.lights
+                            .iter()
+                            .any(|l| l.environment_path.as_deref() == Some(media.path.as_str()))
+                });
+                let in_out = w.output.as_ref().is_some_and(|o| {
+                    o.referenced_files()
+                        .into_iter()
+                        .any(|p| p == media.path.as_str() || p == media.id.as_str())
+                });
+                in_phys || in_out
+            });
+            in_tracks || in_world
         })
     })
+}
+
+/// Layer-P/E no-effect findings (zero-intensity lights, zero-opacity overlays, zero-mix ops).
+pub(crate) fn world_does_nothing(
+    sequence: &Sequence,
+    code: &'static str,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(world) = &sequence.world else {
+        return;
+    };
+    let seq_end = sequence.duration();
+    let mut push = |id: &str, msg: &str, start: Time, end: Time| {
+        findings.push(
+            Finding::new(Severity::Info, code, Some(id), format!("`{id}`: {msg}"))
+                .during(sequence, start, end),
+        );
+    };
+    if let Some(phys) = &world.physics {
+        for light in phys.lights.iter().filter(|l| l.intensity <= 0.0) {
+            push(
+                &light.id,
+                "intensity is 0, so it lights nothing",
+                Time::ZERO,
+                seq_end,
+            );
+        }
+    }
+    if let Some(out) = &world.output {
+        for ov in out
+            .overlays
+            .iter()
+            .filter(|ov| ov.enabled && ov.opacity <= 0.0)
+        {
+            push(
+                &ov.id,
+                "opacity is 0, so it draws nothing",
+                Time::from_flicks(ov.start_flicks),
+                Time::from_flicks(ov.end_flicks()),
+            );
+        }
+        for op in out
+            .optical_ops
+            .iter()
+            .chain(&out.audio_ops)
+            .filter(|op| op.enabled && (op.mix <= 0.0 || op.opacity <= 0.0))
+        {
+            let start = Time::from_flicks(op.start_flicks.unwrap_or(0));
+            let end = op.end_flicks().map(Time::from_flicks).unwrap_or(seq_end);
+            push(
+                &op.id,
+                "mix or opacity is 0, so it changes nothing",
+                start,
+                end,
+            );
+        }
+    }
+}
+
+/// Pictured time spans contributed by Layer-P visual domains/media and Layer-E cuts/overlays.
+pub(crate) fn world_pictured_spans(sequence: &Sequence, duration: Time) -> Vec<(Time, Time)> {
+    use gauge_model::world::{MediaSourceKind as MK, PhysicsDomainSpec as PD};
+    let Some(world) = &sequence.world else {
+        return Vec::new();
+    };
+    let mut spans = Vec::new();
+    let phys_visual = world.physics.as_ref().is_some_and(|p| {
+        p.domains.iter().any(|d| match d {
+            PD::VisualMesh { props, .. } => {
+                props.as_deref().and_then(|pr| pr.enabled).unwrap_or(true)
+                    && props.as_deref().and_then(|pr| pr.opacity).unwrap_or(1.0) > 0.0
+            }
+            PD::VisualText {
+                enabled, opacity, ..
+            } => *enabled && *opacity > 0.0,
+            _ => false,
+        }) || p
+            .media_sources
+            .iter()
+            .any(|m| m.enabled && matches!(m.kind, MK::VideoScreen | MK::BackdropPlate))
+    });
+    if phys_visual {
+        let cuts = world
+            .output
+            .as_ref()
+            .map(|o| o.cuts.as_slice())
+            .unwrap_or(&[]);
+        if !cuts.is_empty() {
+            spans.extend(cuts.iter().filter(|c| c.duration_flicks > 0).map(|c| {
+                (
+                    Time::from_flicks(c.out_start_flicks),
+                    Time::from_flicks(c.out_end_flicks()),
+                )
+            }));
+        } else {
+            spans.push((Time::ZERO, duration));
+        }
+    }
+    if let Some(out) = &world.output {
+        spans.extend(
+            out.overlays
+                .iter()
+                .filter(|ov| ov.enabled && ov.opacity > 0.0 && ov.duration_flicks > 0)
+                .map(|ov| {
+                    (
+                        Time::from_flicks(ov.start_flicks),
+                        Time::from_flicks(ov.end_flicks()),
+                    )
+                }),
+        );
+    }
+    spans
+}
+
+/// Flash-frame spans from Layer-E observer cuts and Layer-P media sources.
+pub(crate) fn world_flash_spans(sequence: &Sequence) -> Vec<(String, String, Time, Time)> {
+    let Some(world) = &sequence.world else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(graph) = &world.output {
+        for cut in &graph.cuts {
+            out.push((
+                cut.id.clone(),
+                format!("cut `{}`", cut.id),
+                Time::from_flicks(cut.out_start_flicks),
+                Time::from_flicks(cut.duration_flicks.max(0)),
+            ));
+        }
+    }
+    if let Some(phys) = &world.physics {
+        for src in phys.media_sources.iter().filter(|m| m.enabled) {
+            if let Some(dur_flicks) = src.duration_flicks {
+                out.push((
+                    src.id.clone(),
+                    format!("media source `{}`", src.id),
+                    Time::from_flicks(src.start_flicks),
+                    Time::from_flicks(dur_flicks.max(0)),
+                ));
+            }
+        }
+    }
+    out
 }

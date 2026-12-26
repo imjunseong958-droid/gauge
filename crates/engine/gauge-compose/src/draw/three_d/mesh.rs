@@ -509,7 +509,7 @@ impl Mesh {
 
     /// Whether its surface closes round it: a file's mesh none of whose edges is open, or a
     /// procedural solid mesh (all seeds except open `grid`), unless degenerate along an axis.
-    fn closed(&self) -> bool {
+    pub(super) fn closed(&self) -> bool {
         if self.open_sheet {
             return false;
         }
@@ -521,6 +521,10 @@ impl Mesh {
                     > along.fold(f64::INFINITY, f64::min)
             }),
         }
+    }
+
+    pub(super) fn is_convex_primitive(&self) -> bool {
+        self.file.is_none() && !self.open_sheet
     }
 
     /// Triangle index slice, borrowing `file.triangles` without cloning when backed by a glTF.

@@ -803,7 +803,8 @@ fn delta_bounds(seq: &Sequence, number: &ClipNumber) -> (f64, f64) {
 /// has).
 fn movable(seq: &Sequence, number: &ClipNumber) -> bool {
     let Some(clip) = clip_of(seq, &number.clip) else {
-        return false;
+        return crate::proxy::world_param_movable(seq, &number.clip, &number.param)
+            .unwrap_or(false);
     };
     let found = if is_camera_param(&number.param) {
         match &clip.content {
@@ -833,8 +834,15 @@ fn apply_param_delta(key: &str, value: &mut f64, delta: f64) {
 /// Move `number` of the sequence `seq_id` of `project` by `delta`: every key of a keyed one, the
 /// value of a still one, the default of one the clip does not say.
 fn shift(project: &mut Project, seq_id: &str, number: &ClipNumber, delta: f64) -> Result<()> {
-    let clip = clip_mut(project, seq_id, &number.clip)?;
     let key = number.param.as_str();
+    if let Some(seq) = project.sequences.iter_mut().find(|s| s.id == seq_id)
+        && clip_of(seq, &number.clip).is_none()
+        && let Some(res) =
+            crate::proxy::shift_world_param(seq, &number.clip, key, delta, param_bounds(key))
+    {
+        return res;
+    }
+    let clip = clip_mut(project, seq_id, &number.clip)?;
     let param = if is_camera_param(key) {
         if let Content::Generator { fx, params, .. } = &mut clip.content
             && fx == "camera"
@@ -895,6 +903,16 @@ struct Stance {
 /// How `clip` stands: its `height` (which it must have), `scale` and `anchor_y` at rest.
 fn stance_of(seq: &Sequence, clip: &str) -> Result<Stance> {
     let found = clip_of(seq, clip);
+    if found.is_none()
+        && let Some((height, scale)) = crate::proxy::world_stance_height_scale(seq, clip)
+    {
+        return Ok(Stance {
+            clip: clip.to_owned(),
+            height,
+            scale,
+            lift: 0.5,
+        });
+    }
     let number = |key: &str| {
         found
             .and_then(|c| param_of(c, key))
@@ -975,13 +993,17 @@ pub fn check_numbers(numbers: &[ClipNumber], seq: &Sequence) -> std::result::Res
                 FITTABLE.join(", ")
             ));
         }
-        let Some(clip) = clip_of(seq, &number.clip) else {
+        let is_cam = if let Some(clip) = clip_of(seq, &number.clip) {
+            is_camera_clip(clip)
+        } else if crate::proxy::world_entity_exists(seq, &number.clip) {
+            crate::proxy::is_world_camera(seq, &number.clip)
+        } else {
             return Err(format!(
                 "no clip `{}` in sequence `{}`",
                 number.clip, seq.id
             ));
         };
-        if is_camera_param(&number.param) && !is_camera_clip(clip) {
+        if is_camera_param(&number.param) && !is_cam {
             return Err(format!(
                 "`{}` only applies to a `camera` clip, not `{}`",
                 number.param, number.clip
@@ -1245,13 +1267,17 @@ pub fn unconstrained(
                 FITTABLE.join(", ")
             )));
         }
-        let Some(clip) = clip_of(seq, &number.clip) else {
+        let is_cam = if let Some(clip) = clip_of(seq, &number.clip) {
+            is_camera_clip(clip)
+        } else if crate::proxy::world_entity_exists(seq, &number.clip) {
+            crate::proxy::is_world_camera(seq, &number.clip)
+        } else {
             return Err(EngineError::msg(format!(
                 "no clip `{}` in sequence `{}`",
                 number.clip, seq.id
             )));
         };
-        if is_camera_param(&number.param) && !is_camera_clip(clip) {
+        if is_camera_param(&number.param) && !is_cam {
             return Err(EngineError::msg(format!(
                 "`{}` only applies to a `camera` clip, not `{}`",
                 number.param, number.clip
@@ -1280,7 +1306,7 @@ const SCENE_NEAR: f64 = 1e-3;
 /// preferred over a valid observation.
 const MISSING_PHOTO_PENALTY: f64 = 6.0;
 
-/// Transitively close `direct` clip IDs downward over `clip.parent` links in `seq`.
+/// Transitively close `direct` clip and Layer-P entity IDs downward over parent links in `seq`.
 fn affected_clip_ids<'a>(seq: &'a Sequence, direct: &BTreeSet<&'a str>) -> BTreeSet<&'a str> {
     let mut affected = direct.clone();
     loop {
@@ -1299,6 +1325,7 @@ fn affected_clip_ids<'a>(seq: &'a Sequence, direct: &BTreeSet<&'a str>) -> BTree
             break;
         }
     }
+    crate::proxy::collect_world_descendants(seq, &mut affected);
     affected
 }
 
@@ -1495,7 +1522,7 @@ fn unproject_scene_ray(
 /// centroids with BVH occlusion gating. Returns mean Charbonnier difference in normalized-luma
 /// units, or `None` when fewer than 4 mutually visible interior material pairs are observed.
 fn photo_consistency_cost(
-    compositor: &Compositor,
+    (seq, compositor): (&Sequence, &Compositor),
     reference: &Reference,
     times: &[Time],
     clip_ids: &[String],
@@ -1511,7 +1538,14 @@ fn photo_consistency_cost(
         return None;
     }
     let worlds: Vec<_> = times.iter().map(|t| compositor.in_depth(*t)).collect();
-    let cams: Vec<Option<SceneCamera>> = times.iter().map(|t| compositor.camera_at(*t)).collect();
+    let cams: Vec<Option<SceneCamera>> = times
+        .iter()
+        .map(|t| {
+            compositor
+                .camera_at(*t)
+                .map(|c| crate::proxy::scene_camera_in_frame_heights(seq, c))
+        })
+        .collect();
     const EPS: f64 = 0.05;
     let mut sum = 0.0f64;
     let mut count = 0usize;
@@ -1939,9 +1973,9 @@ pub fn fit_scene_with_options(
     let times: Vec<Time> = reference.frames.iter().map(|f| f.at).collect();
     let direct_clips: BTreeSet<&str> = numbers.iter().map(|n| n.clip.as_str()).collect();
     let target_clips = affected_clip_ids(seq, &direct_clips);
-    let moves_camera = target_clips
-        .iter()
-        .any(|id| clip_of(seq, id).is_some_and(is_camera_clip));
+    let moves_camera = target_clips.iter().any(|id| {
+        clip_of(seq, id).is_some_and(is_camera_clip) || crate::proxy::is_world_camera(seq, id)
+    });
     let use_photo = photo_weight > 0.0 && times.len() >= 2;
     let evaluations = std::cell::Cell::new(0usize);
     let held = |deltas: &[f64]| -> f64 {
@@ -1968,7 +2002,7 @@ pub fn fit_scene_with_options(
         let pixels: usize = labels.iter().map(Vec::len).sum();
         let raw_photo = if use_photo {
             photo_consistency_cost(
-                &comp,
+                (seq, &comp),
                 reference,
                 &times,
                 &clip_ids,
@@ -2153,7 +2187,7 @@ pub fn fit_scene_with_options(
         let (ids, labels, comp) = drawn.regions_with_compositor(&fitted, &times)?;
         check_size(reference, &labels)?;
         photo_consistency_cost(
-            &comp,
+            (seq, &comp),
             reference,
             &times,
             &ids,
@@ -2220,11 +2254,20 @@ fn edit_script(project: &Project, seq_id: &str, numbers: &[ClipNumber]) -> Resul
         .ok_or_else(|| EngineError::msg(format!("no sequence `{seq_id}`")))?;
     let mut lines: Vec<String> = Vec::new();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut emitted_world = false;
     for clip_id in numbers.iter().map(|n| n.clip.as_str()) {
         if !seen.insert(clip_id) {
             continue;
         }
         let Some(clip) = clip_of(seq, clip_id) else {
+            if !emitted_world && crate::proxy::world_entity_exists(seq, clip_id) {
+                emitted_world = true;
+                let op = gauge_model::Op::SetWorld {
+                    sequence: seq.id.clone(),
+                    world: seq.world.clone(),
+                };
+                lines.push(gauge_lang::print_op(project, Catalog::builtin(), &op));
+            }
             continue;
         };
         let mut said: BTreeSet<&str> = BTreeSet::new();

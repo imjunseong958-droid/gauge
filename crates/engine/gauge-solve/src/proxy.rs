@@ -28,6 +28,14 @@ use gauge_model::{
 };
 use gauge_track::roto::matting::squared_distance_1d;
 
+mod world;
+pub(crate) use world::{
+    active_world_camera_fov, collect_world_descendants, collect_world_shot_cuts, has_world_mesh,
+    hide_world_entity, is_world_camera, load_world_mesh_spec, read_world_mesh_pose7,
+    scene_camera_in_frame_heights, shift_world_param, world_entity_exists, world_param_movable,
+    world_stance_height_scale,
+};
+
 /// Small-frame height used for fast silhouette & coverage analysis.
 const ANALYSIS_HEIGHT: f64 = 180.0;
 /// Smaller height for rapid Bilevel optimization inner evaluations.
@@ -619,22 +627,23 @@ fn eval_camera_clip_se3(clip: &Clip, at: Time, aspect: f64) -> (gauge_geom::lie:
 }
 
 fn eval_active_camera_se3(seq: &Sequence, at: Time, aspect: f64) -> (gauge_geom::lie::Se3, f64) {
-    match active_camera_clip(seq, at) {
-        Some(cam) => eval_camera_clip_se3(cam, at, aspect),
-        None => {
-            let resting = gauge_geom::place::Lens {
-                at: [0.0, 0.0, 0.0],
-                tilt: 0.0,
-                pan: 0.0,
-                roll: 0.0,
-                fov: gauge_geom::place::Camera::RESTING_FOV,
-            };
-            (
-                gauge_geom::lie::Se3::from_lens(&resting, (aspect, 1.0)),
-                gauge_geom::place::Camera::RESTING_FOV,
-            )
-        }
+    if let Some(cam) = active_camera_clip(seq, at) {
+        return eval_camera_clip_se3(cam, at, aspect);
     }
+    if let Some(world_cam) = world::eval_world_camera_se3(seq, at) {
+        return world_cam;
+    }
+    let resting = gauge_geom::place::Lens {
+        at: [0.0, 0.0, 0.0],
+        tilt: 0.0,
+        pan: 0.0,
+        roll: 0.0,
+        fov: gauge_geom::place::Camera::RESTING_FOV,
+    };
+    (
+        gauge_geom::lie::Se3::from_lens(&resting, (aspect, 1.0)),
+        gauge_geom::place::Camera::RESTING_FOV,
+    )
 }
 
 /// Build a cloned project whose active camera at `at` is replaced by a perturbed novel camera
@@ -688,6 +697,8 @@ fn project_with_perturbed_camera(
     let new_pan = look[0].atan2(look[2]).to_degrees();
     let new_tilt = (-look[1]).atan2(horiz).to_degrees();
 
+    let world_perturbed =
+        world::perturb_world_camera(seq, new_eye_h, new_pan, new_tilt, broll, bfov);
     // Remove existing camera clips and drop non-3D flat sky backdrops (which otherwise trivially
     // cover 100% of every angle and mask missing 3D set geometry!).
     for track in &mut seq.tracks {
@@ -696,39 +707,42 @@ fn project_with_perturbed_camera(
             !is_cam && c.in_depth()
         });
     }
-    let dur = seq.duration().max(seq.rate.time_of(1));
-    let mut cam = Clip::new(
-        Id::new("__probe_cam").expect("valid id"),
-        Content::Generator {
-            fx: Id::new("camera").expect("valid id"),
-            version: 1,
-            params: Default::default(),
-        },
-        Time::ZERO,
-        dur,
-    );
-    for (k, v) in [
-        ("x", new_eye_h[0] / aspect),
-        ("y", new_eye_h[1]),
-        ("z", new_eye_h[2] + z_rest),
-    ] {
-        cam.props
-            .insert(k.to_owned(), Param::Static(Value::Number(v)));
-    }
-    if let Content::Generator { params, .. } = &mut cam.content {
+    let has_legacy_3d = seq.tracks.iter().any(|t| !t.clips.is_empty());
+    if !world_perturbed || has_legacy_3d {
+        let dur = seq.duration().max(seq.rate.time_of(1));
+        let mut cam = Clip::new(
+            Id::new("__probe_cam").expect("valid id"),
+            Content::Generator {
+                fx: Id::new("camera").expect("valid id"),
+                version: 1,
+                params: Default::default(),
+            },
+            Time::ZERO,
+            dur,
+        );
         for (k, v) in [
-            ("pan", new_pan),
-            ("tilt", new_tilt),
-            ("roll", broll),
-            ("fov", bfov),
+            ("x", new_eye_h[0] / aspect),
+            ("y", new_eye_h[1]),
+            ("z", new_eye_h[2] + z_rest),
         ] {
-            params.insert(k.to_owned(), Param::Static(Value::Number(v)));
+            cam.props
+                .insert(k.to_owned(), Param::Static(Value::Number(v)));
         }
+        if let Content::Generator { params, .. } = &mut cam.content {
+            for (k, v) in [
+                ("pan", new_pan),
+                ("tilt", new_tilt),
+                ("roll", broll),
+                ("fov", bfov),
+            ] {
+                params.insert(k.to_owned(), Param::Static(Value::Number(v)));
+            }
+        }
+        let track_id = Id::new("__V_probe").expect("valid id");
+        let mut track = Track::new(track_id, TrackKind::Video);
+        track.clips.push(cam);
+        seq.tracks.push(track);
     }
-    let track_id = Id::new("__V_probe").expect("valid id");
-    let mut track = Track::new(track_id, TrackKind::Video);
-    track.clips.push(cam);
-    seq.tracks.push(track);
     Some(cloned)
 }
 
@@ -839,7 +853,7 @@ fn set_clip_pose(project: &mut Project, seq_id: &str, clip_id: &str, p: [f64; 5]
             }
         }
     }
-    false
+    world::set_world_mesh_pose5(seq, clip_id, p)
 }
 
 /// Bilevel inner numerical solver: refines a coarsely placed 3D proxy clip `(x, y, z, scale,
@@ -862,23 +876,27 @@ pub fn fit_proxy_masks(
     let started = Instant::now();
     let target_seq = gauge_model::program::program_sequence(project, sequence)?;
     let seq_id = target_seq.id.as_str();
-    let clip = target_seq
+    let init = if let Some(clip) = target_seq
         .tracks
         .iter()
         .flat_map(|t| &t.clips)
         .find(|c| c.id.as_str() == clip_id)
-        .ok_or_else(|| {
-            EngineError::msg(format!("clip `{clip_id}` not found in sequence `{seq_id}`"))
-        })?;
-
-    let t0 = clip.time_at(targets[0].0);
-    let init = [
-        static_num(clip, "x", t0, 0.0),
-        static_num(clip, "y", t0, 0.0),
-        static_num(clip, "z", t0, 2.0),
-        static_num(clip, "scale", t0, 1.0).max(0.05),
-        static_num(clip, "rotate_y", t0, 0.0),
-    ];
+    {
+        let t0 = clip.time_at(targets[0].0);
+        [
+            static_num(clip, "x", t0, 0.0),
+            static_num(clip, "y", t0, 0.0),
+            static_num(clip, "z", t0, 2.0),
+            static_num(clip, "scale", t0, 1.0).max(0.05),
+            static_num(clip, "rotate_y", t0, 0.0),
+        ]
+    } else if let Some(pose5) = world::read_world_mesh_pose5(target_seq, clip_id, targets[0].0) {
+        pose5
+    } else {
+        return Err(EngineError::msg(format!(
+            "clip `{clip_id}` not found in sequence `{seq_id}`"
+        )));
+    };
 
     // Precompute target boundary EDT once for every target frame (eliminates half the EDT cost!).
     struct TargetEdt {
@@ -2134,7 +2152,18 @@ fn set_clip_track(
             }
         }
     }
-    false
+    world::set_world_mesh_track(
+        seq,
+        clip_id,
+        &world::WorldTrackKnots {
+            times: knots.times,
+            xs: knots.xs,
+            y: knots.y,
+            zs: knots.zs,
+            scale: knots.scale,
+            rots: knots.rots,
+        },
+    )
 }
 
 /// The one move of a tracked clip that no silhouette sees: growing it about the camera's eye,
@@ -2192,10 +2221,11 @@ impl DepthGauge {
             );
             Compositor::new(&posed, Catalog::builtin(), &options).ok()
         };
+        let seq = project.sequences.iter().find(|s| s.id.as_str() == seq_id)?;
         let here = compositor(from)?;
         let (width, height) = here.size();
         let gauge = Self {
-            eye: here.camera_at(targets.first()?.0)?.eye,
+            eye: scene_camera_in_frame_heights(seq, here.camera_at(targets.first()?.0)?).eye,
             aspect: f64::from(width.max(1)) / f64::from(height.max(1)),
             knots: knot_times.len(),
         };
@@ -2219,7 +2249,7 @@ impl DepthGauge {
         for (at, _) in targets {
             // A camera the clip carries moves with it.
             for compositor in [&here, &grown] {
-                let eye = compositor.camera_at(*at)?.eye;
+                let eye = scene_camera_in_frame_heights(seq, compositor.camera_at(*at)?).eye;
                 if (0..3).any(|k| (eye[k] - gauge.eye[k]).abs() > 1e-9 * reach) {
                     return None;
                 }
@@ -2308,14 +2338,16 @@ pub fn fit_proxy_track_masks(
     let started = Instant::now();
     let seq = gauge_model::program::program_sequence(project, sequence)?;
     let seq_id = seq.id.as_str();
-    let clip = seq
+    let legacy_clip = seq
         .tracks
         .iter()
         .flat_map(|t| &t.clips)
-        .find(|c| c.id.as_str() == clip_id)
-        .ok_or_else(|| {
-            EngineError::msg(format!("clip `{clip_id}` not found in sequence `{seq_id}`"))
-        })?;
+        .find(|c| c.id.as_str() == clip_id);
+    if legacy_clip.is_none() && !world::has_world_mesh(seq, clip_id) {
+        return Err(EngineError::msg(format!(
+            "clip `{clip_id}` not found in sequence `{seq_id}`"
+        )));
+    }
 
     let m = num_knots.clamp(2, 6).min(targets.len());
     let knot_times: Vec<Time> = (0..m)
@@ -2330,19 +2362,30 @@ pub fn fit_proxy_track_masks(
         .collect();
 
     // Parameter vector layout: [y, scale, x_0..x_{m-1}, z_0..z_{m-1}, rot_0..rot_{m-1}].
-    let t0 = clip.time_at(knot_times[0]);
+    let poses: Vec<[f64; 5]> = knot_times
+        .iter()
+        .map(|&kt| match legacy_clip {
+            Some(clip) => {
+                let t = clip.time_at(kt);
+                [
+                    static_num(clip, "x", t, 0.0),
+                    static_num(clip, "y", t, 0.0),
+                    static_num(clip, "z", t, 2.0),
+                    static_num(clip, "scale", t, 1.0).max(0.05),
+                    static_num(clip, "rotate_y", t, 0.0),
+                ]
+            }
+            None => {
+                world::read_world_mesh_pose5(seq, clip_id, kt).unwrap_or([0.0, 0.0, 2.0, 1.0, 0.0])
+            }
+        })
+        .collect();
     let mut init = Vec::with_capacity(2 + 3 * m);
-    init.push(static_num(clip, "y", t0, 0.0));
-    init.push(static_num(clip, "scale", t0, 1.0).max(0.05));
-    for &kt in &knot_times {
-        init.push(static_num(clip, "x", clip.time_at(kt), 0.0));
-    }
-    for &kt in &knot_times {
-        init.push(static_num(clip, "z", clip.time_at(kt), 2.0));
-    }
-    for &kt in &knot_times {
-        init.push(static_num(clip, "rotate_y", clip.time_at(kt), 0.0));
-    }
+    init.push(poses[0][1]);
+    init.push(poses[0][3].max(0.05));
+    init.extend(poses.iter().map(|p| p[0]));
+    init.extend(poses.iter().map(|p| p[2]));
+    init.extend(poses.iter().map(|p| p[4]));
     let gauge = DepthGauge::certified(project, (seq_id, clip_id), targets, &knot_times, &init)
         .and_then(|gauge| Some((gauge.depth(&init)?, gauge)));
 

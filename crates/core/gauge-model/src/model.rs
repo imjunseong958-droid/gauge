@@ -207,18 +207,46 @@ impl Sequence {
     }
 
     /// Whether a guide of only what a model films has anything of it to draw: a clip of a
-    /// picture track that shows which is on, draws, and which a model films.
+    /// picture track that shows which is on, draws, and which a model films, or an enabled
+    /// Layer-P `VisualMesh` marked `filmed=true` (or tagged `filmed=true` via annotation).
     pub fn draws_filmed(&self) -> bool {
-        self.tracks
+        let track_filmed = self
+            .tracks
             .iter()
             .filter(|track| track.kind == TrackKind::Video && track.enabled)
             .flat_map(|track| &track.clips)
-            .any(|clip| clip.enabled && clip.draws() && clip.filmed())
+            .any(|clip| clip.enabled && clip.draws() && clip.filmed());
+        if track_filmed {
+            return true;
+        }
+        let Some(phys) = self.world.as_ref().and_then(|w| w.physics.as_deref()) else {
+            return false;
+        };
+        let tagged_filmed = |id: &str| {
+            phys.annotations
+                .iter()
+                .any(|a| a.domain == id && a.tags.get("filmed").is_some_and(|v| v == "true"))
+        };
+        phys.domains.iter().any(|d| match d {
+            crate::world::PhysicsDomainSpec::VisualMesh { id, props, .. } => {
+                let enabled = props.as_deref().and_then(|p| p.enabled).unwrap_or(true);
+                let filmed =
+                    props.as_deref().and_then(|p| p.filmed).unwrap_or(false) || tagged_filmed(id);
+                enabled && filmed
+            }
+            crate::world::PhysicsDomainSpec::VisualText { id, enabled, .. } => {
+                *enabled && tagged_filmed(id)
+            }
+            _ => false,
+        }) || phys
+            .media_sources
+            .iter()
+            .any(|ms| ms.enabled && tagged_filmed(&ms.id))
     }
 
     /// The sequence as a guide of only what a model films is drawn from (`only=filmed`):
-    /// without the clips such a guide leaves out, but for one a clip that stays moves with,
-    /// which places it. What changes in a clip left out changes nothing of the guide.
+    /// without the clips/domains such a guide leaves out, but for one a clip/domain that stays
+    /// moves with, which places it. What changes in what is left out changes nothing of the guide.
     pub fn only_filmed(&self) -> Self {
         let mut out: std::collections::HashSet<&Id> =
             self.left_out_of_filmed().map(|clip| &clip.id).collect();
@@ -250,6 +278,90 @@ impl Sequence {
         let mut sequence = self.clone();
         for track in &mut sequence.tracks {
             track.clips.retain(|clip| !out.contains(&clip.id));
+        }
+        if let Some(world) = sequence.world.as_mut() {
+            if let Some(phys) = world.physics.as_deref_mut() {
+                use crate::world::PhysicsDomainSpec as D;
+                let tagged_filmed: std::collections::HashSet<String> = phys
+                    .annotations
+                    .iter()
+                    .filter(|a| a.tags.get("filmed").is_some_and(|v| v == "true"))
+                    .map(|a| a.domain.clone())
+                    .collect();
+                let mut parent_map: std::collections::HashMap<String, String> =
+                    std::collections::HashMap::new();
+                let mut filmed_ids: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for d in &phys.domains {
+                    match d {
+                        D::VisualMesh { id, props, .. } => {
+                            if let Some(p) = props.as_deref().and_then(|p| p.parent.as_ref()) {
+                                parent_map.insert(id.clone(), p.clone());
+                            }
+                            if props.as_deref().and_then(|p| p.filmed).unwrap_or(false)
+                                || tagged_filmed.contains(id)
+                            {
+                                filmed_ids.insert(id.clone());
+                            }
+                        }
+                        D::VisualText { id, parent, .. } => {
+                            if let Some(p) = parent {
+                                parent_map.insert(id.clone(), p.clone());
+                            }
+                            if tagged_filmed.contains(id) {
+                                filmed_ids.insert(id.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut keep_parents: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for id in &filmed_ids {
+                    let mut cur = parent_map.get(id);
+                    let mut seen = 0usize;
+                    while let Some(p) = cur {
+                        if seen >= 16 || !keep_parents.insert(p.clone()) {
+                            break;
+                        }
+                        seen += 1;
+                        cur = parent_map.get(p);
+                    }
+                }
+                phys.domains.retain_mut(|d| match d {
+                    D::VisualMesh { id, props, .. } => {
+                        if filmed_ids.contains(id) {
+                            true
+                        } else if keep_parents.contains(id) {
+                            props.get_or_insert_with(Default::default).opacity = Some(0.0);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    D::VisualText { id, opacity, .. } => {
+                        if filmed_ids.contains(id) {
+                            true
+                        } else if keep_parents.contains(id) {
+                            *opacity = 0.0;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => true,
+                });
+                phys.media_sources.retain(|ms| {
+                    matches!(
+                        ms.kind,
+                        crate::world::MediaSourceKind::AudioBed
+                            | crate::world::MediaSourceKind::AcousticTransducer
+                    ) || tagged_filmed.contains(&ms.id)
+                });
+            }
+            if let Some(graph) = world.output.as_deref_mut() {
+                graph.overlays.clear();
+            }
         }
         sequence
     }

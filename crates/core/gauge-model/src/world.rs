@@ -1306,6 +1306,14 @@ fn hash_physics_domain(h: &mut WorldDigest, d: &PhysicsDomainSpec) {
                     h.opt_str(p.role.as_deref());
                     h.opt_str(p.handles.as_deref());
                     h.opt_str(p.surface_shader.as_deref());
+                    match p.filmed {
+                        Some(b) => {
+                            h.u8(1);
+                            h.bool(b);
+                        }
+                        None => h.u8(0),
+                    }
+                    h.opt_str(p.prompt.as_deref());
                 }
                 None => h.u8(0),
             }

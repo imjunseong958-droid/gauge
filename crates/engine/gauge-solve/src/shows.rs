@@ -112,9 +112,9 @@ fn compositor(project: &Project, catalog: &Catalog, sequence: &str) -> Result<Co
     )?)
 }
 
-/// `project` with the clips of its sequence `id` that `which` picks made clear:
+/// `project` with the clips or world entities of its sequence `id` that `which` picks made clear:
 /// they draw nothing, and still move what is parented to them.
-fn with_clear(project: &Project, id: &str, which: impl Fn(&gauge_model::Clip) -> bool) -> Project {
+fn with_clear(project: &Project, id: &str, which: impl Fn(&str) -> bool) -> Project {
     let mut cleared = project.clone();
     let own = cleared
         .sequences
@@ -125,10 +125,43 @@ fn with_clear(project: &Project, id: &str, which: impl Fn(&gauge_model::Clip) ->
         .tracks
         .iter_mut()
         .flat_map(|track| &mut track.clips)
-        .filter(|clip| which(clip))
+        .filter(|clip| which(clip.id.as_str()))
     {
         clip.props
             .insert("opacity".to_owned(), Param::Static(Value::Number(0.0)));
+    }
+    if let Some(world) = own.world.as_mut() {
+        if let Some(phys) = world.physics.as_deref_mut() {
+            for dom in &mut phys.domains {
+                match dom {
+                    gauge_model::world::PhysicsDomainSpec::VisualMesh { id, props, .. }
+                        if which(id.as_str()) =>
+                    {
+                        props.get_or_insert_with(Box::default).opacity = Some(0.0);
+                    }
+                    gauge_model::world::PhysicsDomainSpec::VisualText { id, opacity, .. }
+                        if which(id.as_str()) =>
+                    {
+                        *opacity = 0.0;
+                    }
+                    _ => {}
+                }
+            }
+            for src in &mut phys.media_sources {
+                if which(src.id.as_str()) {
+                    src.enabled = false;
+                }
+            }
+            phys.annotations
+                .retain(|a| !(which(a.domain.as_str()) && a.port == "opacity"));
+        }
+        if let Some(out) = world.output.as_deref_mut() {
+            for ov in &mut out.overlays {
+                if which(ov.id.as_str()) {
+                    ov.opacity = 0.0;
+                }
+            }
+        }
     }
     cleared
 }
@@ -321,9 +354,14 @@ pub fn showing_with_catalog(
     let colors = whole.ids();
     let scale = (HEIGHT / f64::from(target.height.max(1))).min(1.0);
 
-    // The clips of the sequence that draw now, from the lowest track up, each
-    // with its place among the colors.
-    let drawing: Vec<(&gauge_model::Clip, usize)> = target
+    // The clips and Layer-P/E entities of the sequence that draw now, from the lowest track up,
+    // each with its place among the colors and optional non-opaque opacity.
+    struct DrawItem {
+        id: String,
+        place: usize,
+        opacity: Option<f64>,
+    }
+    let mut drawing: Vec<DrawItem> = target
         .tracks
         .iter()
         .filter(|track| track.enabled)
@@ -332,22 +370,45 @@ pub fn showing_with_catalog(
         .filter_map(|clip| {
             let place = colors
                 .iter()
-                .position(|(told, _)| *told == clip.id.as_str());
-            place.map(|place| (clip, place))
+                .position(|(told, _)| *told == clip.id.as_str())?;
+            let opacity = clip
+                .props
+                .get("opacity")
+                .and_then(|opacity| opacity.value_at(clip.time_at(at)).as_number())
+                .filter(|opacity| *opacity < 0.999);
+            Some(DrawItem {
+                id: clip.id.to_string(),
+                place,
+                opacity,
+            })
         })
         .collect();
+    for name in whole.showing(at) {
+        if drawing.iter().any(|item| item.id == name) {
+            continue;
+        }
+        let Some(place) = colors.iter().position(|(told, _)| *told == name.as_str()) else {
+            continue;
+        };
+        let opacity = world_entity_opacity(target, &name).filter(|o| *o < 0.999);
+        drawing.push(DrawItem {
+            id: name,
+            place,
+            opacity,
+        });
+    }
     // Those read, taken from the highest track down: as many as are read at
     // most, each with a color no clip above it has. Two of one color are one
     // clip to a frame, so the lower is left out, of the frame as well.
     let (mut read, mut unread) = (Vec::new(), Vec::new());
-    for (clip, place) in drawing.into_iter().rev() {
+    for item in drawing.into_iter().rev() {
         let its_own = read
             .iter()
-            .all(|(_, taken): &(_, usize)| !is(&colors[*taken].1, &colors[place].1));
+            .all(|taken: &DrawItem| !is(&colors[taken.place].1, &colors[item.place].1));
         if read.len() < MOST_CLIPS && its_own {
-            read.push((clip, place));
+            read.push(item);
         } else {
-            unread.push(clip);
+            unread.push(item);
         }
     }
     read.reverse();
@@ -355,15 +416,15 @@ pub fn showing_with_catalog(
     let whole = if unread.is_empty() {
         whole
     } else {
-        let out = |clip: &gauge_model::Clip| unread.iter().any(|left| left.id == clip.id);
+        let out = |entity: &str| unread.iter().any(|left| left.id == entity);
         compositor(&with_clear(project, &id, out), catalog, &id)?
     };
 
-    let one = |(clip, place): &(&gauge_model::Clip, usize)| -> Result<Alone> {
+    let one = |item: &DrawItem| -> Result<Alone> {
         // The frame with the others clear: they still move what is parented to them.
-        let others_clear = with_clear(project, &id, |other| other.id != clip.id);
+        let others_clear = with_clear(project, &id, |other| other != item.id.as_str());
         let there = compositor(&others_clear, catalog, &id)?.frame(at, scale);
-        Ok(Alone::read(&there, *place, &colors[*place].1))
+        Ok(Alone::read(&there, item.place, &colors[item.place].1))
     };
     // Each clip alone is a frame of its own that waits on no other, so they are
     // drawn side by side, and beside the frame of them all, which the first
@@ -384,10 +445,10 @@ pub fn showing_with_catalog(
         let mut alone = Vec::new();
         loop {
             let index = next.fetch_add(1, Ordering::Relaxed);
-            let Some(clip) = read.get(index) else {
+            let Some(item) = read.get(index) else {
                 return (frame, alone);
             };
-            alone.push((index, one(clip)));
+            alone.push((index, one(item)));
         }
     };
     type Drawn = (Option<Frame>, Vec<(usize, Result<Alone>)>);
@@ -502,8 +563,7 @@ pub fn showing_with_catalog(
 
     let (w, h) = (frame.width.max(1) as f64, frame.height.max(1) as f64);
     let mut clips = Vec::with_capacity(read.len());
-    for ((((clip, _), alone), seen), hidden_by) in read.iter().zip(&alone).zip(seen).zip(hidden_by)
-    {
+    for (((item, alone), seen), hidden_by) in read.iter().zip(&alone).zip(seen).zip(hidden_by) {
         let area: f64 = alone.cover.iter().map(|cover| f64::from(*cover)).sum();
         let share = |count: f64| rounded(count / pixels as f64);
         let of_it = |count: f64| {
@@ -520,11 +580,7 @@ pub fn showing_with_catalog(
             .map(|(other, count)| (colors[other].0.clone(), of_it(*count)))
             .collect();
         by.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let opacity = clip
-            .props
-            .get("opacity")
-            .and_then(|opacity| opacity.value_at(clip.time_at(at)).as_number())
-            .filter(|opacity| *opacity < 0.999);
+        let opacity = item.opacity;
         let mut edges = Vec::new();
         if let Some([left, top, right, bottom]) = alone.reach {
             for (reached, name) in [
@@ -539,7 +595,7 @@ pub fn showing_with_catalog(
             }
         }
         clips.push(Shown {
-            clip: clip.id.to_string(),
+            clip: item.id.clone(),
             at: alone.reach.map(|[left, top, right, bottom]| {
                 [
                     rounded(left as f64 / w),
@@ -559,8 +615,35 @@ pub fn showing_with_catalog(
     Ok(Showing {
         clips,
         empty: rounded(empty as f64 / pixels as f64),
-        unread: unread.iter().map(|clip| clip.id.to_string()).collect(),
+        unread: unread.into_iter().map(|item| item.id).collect(),
     })
+}
+
+fn world_entity_opacity(seq: &gauge_model::Sequence, id: &str) -> Option<f64> {
+    let world = seq.world.as_ref()?;
+    if let Some(phys) = world.physics.as_deref() {
+        for dom in &phys.domains {
+            match dom {
+                gauge_model::world::PhysicsDomainSpec::VisualMesh { id: did, props, .. }
+                    if did == id =>
+                {
+                    return props.as_deref().and_then(|p| p.opacity);
+                }
+                gauge_model::world::PhysicsDomainSpec::VisualText {
+                    id: did, opacity, ..
+                } if did == id => {
+                    return Some(*opacity);
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(out) = world.output.as_deref()
+        && let Some(ov) = out.overlays.iter().find(|ov| ov.id == id)
+    {
+        return Some(ov.opacity);
+    }
+    None
 }
 
 /// Semantic framing & collision report for one frame, solving LLM "blind framing".
@@ -769,6 +852,7 @@ pub fn analyze_showing(seq: &gauge_model::Sequence, shown: &Showing, at: Time) -
             .flat_map(|t| &t.clips)
             .find(|c| c.id.as_str() == entry.clip)
             .map(clip_role)
+            .or_else(|| world_entity_role(seq, &entry.clip))
             .unwrap_or("clip");
         let off_frame = entry.at.is_none() || entry.area <= 0.0;
         let (head_bbox, headroom, frame_fill_h) = if role == "mesh" {
@@ -860,6 +944,45 @@ pub fn analyze_showing(seq: &gauge_model::Sequence, shown: &Showing, at: Time) -
         });
     }
 
+    // Active Layer-E subtitle overlays not already captured by the ID pass.
+    if let Some(out) = seq.world.as_ref().and_then(|w| w.output.as_deref()) {
+        for ov in &out.overlays {
+            if !ov.enabled
+                || ov.opacity <= 0.0
+                || ov.kind != gauge_model::world::OverlayKind::Subtitle
+                || !ov.is_active_at(at.flicks())
+                || inspected.iter().any(|c| c.clip == ov.id)
+            {
+                continue;
+            }
+            let bbox = if ov.rect_norm == [0.0, 0.0, 1.0, 1.0] {
+                [0.10, 0.78, 0.90, 0.94]
+            } else {
+                [
+                    ov.rect_norm[0].clamp(0.0, 1.0),
+                    ov.rect_norm[1].clamp(0.0, 1.0),
+                    (ov.rect_norm[0] + ov.rect_norm[2]).clamp(0.0, 1.0),
+                    (ov.rect_norm[1] + ov.rect_norm[3]).clamp(0.0, 1.0),
+                ]
+            };
+            let area = rounded(rect_area(bbox));
+            inspected.push(InspectedClip {
+                clip: ov.id.clone(),
+                role: "caption",
+                bbox: Some(bbox),
+                head_bbox: None,
+                headroom: None,
+                frame_fill_h: None,
+                area,
+                shows: area,
+                hidden: 0.0,
+                clipped_edges: Vec::new(),
+                off_frame: false,
+                occluded_by: Vec::new(),
+            });
+        }
+    }
+
     // Active subtitle-track captions (drawn in standard lower-third band `[0.10, 0.78, 0.90, 0.94]`).
     for track in &seq.tracks {
         if track.kind != gauge_model::TrackKind::Subtitle || !track.enabled {
@@ -897,6 +1020,41 @@ pub fn analyze_showing(seq: &gauge_model::Sequence, shown: &Showing, at: Time) -
         clips: inspected,
         issues,
     }
+}
+
+fn world_entity_role(seq: &gauge_model::Sequence, id: &str) -> Option<&'static str> {
+    use gauge_model::world::{OverlayKind, PhysicsDomainSpec as PD};
+    let world = seq.world.as_ref()?;
+    if let Some(phys) = world.physics.as_deref() {
+        for dom in &phys.domains {
+            if dom.id() == id {
+                return Some(match dom {
+                    PD::VisualText { .. } => "title",
+                    _ => "mesh",
+                });
+            }
+        }
+        if phys.media_sources.iter().any(|m| m.id == id) {
+            return Some("media");
+        }
+    }
+    if let Some(out) = world.output.as_deref()
+        && let Some(ov) = out.overlays.iter().find(|ov| ov.id == id)
+    {
+        return Some(match ov.kind {
+            OverlayKind::Title => "title",
+            OverlayKind::Subtitle => "caption",
+            OverlayKind::Shape => "shape",
+            OverlayKind::Particles => "particles",
+            OverlayKind::Hud
+            | OverlayKind::Graphic
+            | OverlayKind::Vector
+            | OverlayKind::SoundViz
+            | OverlayKind::Solid
+            | OverlayKind::Mask => "media",
+        });
+    }
+    None
 }
 
 fn append_text_subject_issues(
@@ -963,5 +1121,151 @@ fn append_text_subject_issues(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gauge_geom::graph::{GeoGraphSpec, GeoNode, GeoOp};
+    use gauge_geom::lie::Se3;
+    use gauge_model::time::FLICKS_PER_SECOND;
+    use gauge_model::world::{
+        ObserverCut, OutputGraph, OutputOverlay, OverlayKind, PhysicsDomainSpec, PhysicsSystem,
+        SensorDecl, SensorKind, World,
+    };
+    use gauge_model::{ColorSpace, Id, Rate, Sequence};
+
+    fn trackless_layer_p_project() -> Project {
+        let box_geo = |size: [f64; 3]| {
+            Some(GeoGraphSpec {
+                nodes: vec![GeoNode {
+                    id: "seed".to_owned(),
+                    op: GeoOp::SeedBox {
+                        size,
+                        divs: [1, 1, 1],
+                    },
+                }],
+                output: "seed".to_owned(),
+            })
+        };
+        let mut phys = PhysicsSystem::default();
+        phys.domains.push(PhysicsDomainSpec::VisualMesh {
+            id: "floor".into(),
+            asset_path: None,
+            geo_graph: box_geo([4.0, 0.2, 4.0]),
+            pose: Se3::from_translation([0.0, -0.6, -2.5]),
+            scale: [1.0, 1.0, 1.0],
+            is_environment_shell: false,
+            material_override: None,
+            props: None,
+        });
+        phys.domains.push(PhysicsDomainSpec::VisualMesh {
+            id: "hero".into(),
+            asset_path: None,
+            geo_graph: box_geo([0.6, 0.6, 0.6]),
+            pose: Se3::from_translation([0.0, -0.2, -2.5]),
+            scale: [1.0, 1.0, 1.0],
+            is_environment_shell: false,
+            material_override: None,
+            props: None,
+        });
+        phys.sensors.push(SensorDecl {
+            id: "cam0".into(),
+            kind: SensorKind::Camera,
+            pose: Se3::from_translation([0.0, 0.2, 1.5]),
+            mount_domain: None,
+            width: Some(640),
+            height: Some(360),
+            fov_y_deg: Some(45.0),
+            toric: None,
+        });
+        let mut out = OutputGraph::default();
+        out.cuts.push(ObserverCut {
+            id: "c0".into(),
+            observer_id: "cam0".into(),
+            out_start_flicks: 0,
+            world_start_flicks: 0,
+            duration_flicks: FLICKS_PER_SECOND,
+            ..ObserverCut::default()
+        });
+        out.overlays.push(OutputOverlay {
+            id: "sub0".into(),
+            kind: OverlayKind::Subtitle,
+            start_flicks: 0,
+            duration_flicks: FLICKS_PER_SECOND,
+            text: Some("Hello world".into()),
+            ..OutputOverlay::default()
+        });
+        let mut world = World::metric_y_up();
+        world.physics = Some(Box::new(phys));
+        world.output = Some(Box::new(out));
+        let seq = Sequence {
+            id: Id::new("main").unwrap(),
+            name: "main".into(),
+            rate: Rate::new(24, 1).unwrap(),
+            drop_frame: false,
+            width: 640,
+            height: 360,
+            sample_rate: 48_000,
+            color: ColorSpace::Rec709,
+            start: Time::ZERO,
+            metres: None,
+            tracks: Vec::new(),
+            markers: Vec::new(),
+            warp: None,
+            world: Some(world),
+        };
+        Project {
+            name: "trackless".into(),
+            media: Vec::new(),
+            sequences: vec![seq],
+            retired: Default::default(),
+        }
+    }
+
+    #[test]
+    fn trackless_layer_p_world_works_across_shows_stands_proxy_and_scene_match() {
+        let proj = trackless_layer_p_project();
+        let insp = inspect_frame(&proj, Some("main"), Time::ZERO).expect("inspect_frame");
+        assert!(insp
+            .clips
+            .iter()
+            .any(|c| c.clip == "hero" && c.role == "mesh"));
+        assert!(insp
+            .clips
+            .iter()
+            .any(|c| c.clip == "floor" && c.role == "mesh"));
+        assert!(insp
+            .clips
+            .iter()
+            .any(|c| c.clip == "sub0" && c.role == "caption"));
+
+        let stood = crate::stands::standing(&proj, Some("main"), &[Time::ZERO]).expect("standing");
+        assert_eq!(stood.ground.as_deref(), Some("floor"));
+        let hero = stood
+            .clips
+            .iter()
+            .find(|c| c.clip == "hero")
+            .expect("hero stood");
+        assert_eq!(hero.runs[0].how, crate::stands::How::Rests);
+        assert_eq!(hero.runs[0].on.as_deref(), Some("floor"));
+
+        let cov = crate::proxy::novel_coverage(&proj, Some("main"), Time::ZERO, 2.5)
+            .expect("novel_coverage");
+        assert_eq!(cov.views.len(), 5);
+        assert!(cov.views[0].covered > 0.05);
+
+        let nums = vec![
+            crate::scene_match::ClipNumber {
+                clip: "hero".into(),
+                param: "x".into(),
+            },
+            crate::scene_match::ClipNumber {
+                clip: "cam0".into(),
+                param: "fov".into(),
+            },
+        ];
+        crate::scene_match::check_numbers(&nums, &proj.sequences[0]).expect("check_numbers");
     }
 }

@@ -80,55 +80,129 @@ enum Kind {
     Title,
 }
 
-/// A clip that puts text on the picture.
+#[derive(Clone, Copy)]
+enum TextSource<'a> {
+    Legacy(&'a Clip),
+    Overlay(&'a gauge_model::world::OutputOverlay),
+}
+
+/// A clip or Layer-E overlay that puts text on the picture.
 struct Shown<'a> {
-    clip: &'a Clip,
+    source: TextSource<'a>,
+    id: &'a str,
+    start: Time,
+    duration: Time,
     kind: Kind,
     text: &'a str,
 }
 
 impl Shown<'_> {
+    fn end(&self) -> Time {
+        self.start + self.duration
+    }
+
+    fn time_at(&self, at: Time) -> Time {
+        match self.source {
+            TextSource::Legacy(clip) => clip.time_at(at),
+            TextSource::Overlay(ov) => Time::from_flicks((at.flicks() - ov.start_flicks).max(0)),
+        }
+    }
+
     fn describe(&self) -> String {
         let kind = match self.kind {
             Kind::Caption => "caption",
             Kind::Title => "title",
         };
-        match &self.clip.name {
-            Some(name) if !name.trim().is_empty() => {
-                format!("{kind} \"{}\" (`{}`)", name.trim(), self.clip.id)
-            }
-            _ => format!("{kind} `{}`", self.clip.id),
+        if let TextSource::Legacy(clip) = self.source
+            && let Some(name) = &clip.name
+            && !name.trim().is_empty()
+        {
+            return format!("{kind} \"{}\" (`{}`)", name.trim(), self.id);
         }
+        format!("{kind} `{}`", self.id)
     }
 
-    /// Whether the box moves or changes size while the clip plays.
+    /// Whether the box moves or changes size while the item plays.
     fn animated(&self) -> bool {
-        self.kind == Kind::Title
-            && (GEOMETRY
-                .iter()
-                .any(|name| self.clip.props.get(*name).is_some_and(Param::varies))
-                || axes_keyed(self.clip))
+        if self.kind != Kind::Title {
+            return false;
+        }
+        match self.source {
+            TextSource::Legacy(clip) => {
+                GEOMETRY
+                    .iter()
+                    .any(|name| clip.props.get(*name).is_some_and(Param::varies))
+                    || axes_keyed(clip)
+            }
+            TextSource::Overlay(ov) => {
+                GEOMETRY
+                    .iter()
+                    .any(|name| ov.params.get(*name).is_some_and(Param::varies))
+                    || overlay_axes(ov).any(|(_, p)| p.varies())
+            }
+        }
     }
 
     /// The box at sequence time `at`, in pixels of the frame:
     /// `[left, top, right, bottom]`.
     fn bounds(&self, sequence: &Sequence, at: Time) -> Option<[f64; 4]> {
-        match self.kind {
-            Kind::Caption => caption_box(sequence, self.text),
-            Kind::Title => title_box(sequence, self.clip, self.clip.time_at(at)),
+        match (self.kind, self.source) {
+            (Kind::Caption, _) => caption_box(sequence, self.text),
+            (Kind::Title, TextSource::Legacy(clip)) => title_box(sequence, clip, clip.time_at(at)),
+            (Kind::Title, TextSource::Overlay(ov)) => {
+                overlay_title_box(sequence, ov, self.time_at(at))
+            }
+        }
+    }
+
+    fn font_and_style(&self) -> (String, String) {
+        match (self.kind, self.source) {
+            (Kind::Caption, _) => ("sans-serif".to_owned(), String::new()),
+            (Kind::Title, TextSource::Legacy(clip)) => title_font(clip),
+            (Kind::Title, TextSource::Overlay(ov)) => overlay_font(ov),
         }
     }
 }
 
-/// The clips of `sequence` whose text shows, in track order: captions on
-/// enabled subtitle tracks and titles on enabled picture tracks.
+/// The clips and Layer-E overlays of `sequence` whose text shows.
 fn shown(sequence: &Sequence) -> Vec<Shown<'_>> {
     let mut shown = Vec::new();
+    if let Some(out) = sequence.world.as_ref().and_then(|w| w.output.as_ref()) {
+        for ov in out
+            .overlays
+            .iter()
+            .filter(|ov| ov.enabled && ov.opacity > 0.0)
+        {
+            let text = ov.text.as_deref().or_else(|| match ov.params.get("text") {
+                Some(Param::Static(Value::Text(t))) => Some(t.as_str()),
+                _ => None,
+            });
+            let Some(text) = text.filter(|t| !t.trim().is_empty()) else {
+                continue;
+            };
+            let kind = match ov.kind {
+                gauge_model::world::OverlayKind::Subtitle => Kind::Caption,
+                gauge_model::world::OverlayKind::Title => Kind::Title,
+                _ => continue,
+            };
+            shown.push(Shown {
+                source: TextSource::Overlay(ov),
+                id: ov.id.as_str(),
+                start: Time::from_flicks(ov.start_flicks),
+                duration: Time::from_flicks(ov.duration_flicks.max(0)),
+                kind,
+                text,
+            });
+        }
+    }
     for track in sequence.tracks.iter().filter(|track| track.enabled) {
         for clip in track.clips.iter().filter(|clip| clip.enabled) {
             let item = match (&track.kind, &clip.content) {
                 (TrackKind::Subtitle, Content::Caption { text }) => Shown {
-                    clip,
+                    source: TextSource::Legacy(clip),
+                    id: clip.id.as_str(),
+                    start: clip.start,
+                    duration: clip.duration,
                     kind: Kind::Caption,
                     text,
                 },
@@ -143,7 +217,10 @@ fn shown(sequence: &Sequence) -> Vec<Shown<'_>> {
                         continue;
                     }
                     Shown {
-                        clip,
+                        source: TextSource::Legacy(clip),
+                        id: clip.id.as_str(),
+                        start: clip.start,
+                        duration: clip.duration,
                         kind: Kind::Title,
                         text,
                     }
@@ -167,6 +244,13 @@ fn title_axes(clip: &Clip) -> impl Iterator<Item = ([u8; 4], &Param)> {
     gauge_model::TITLE_AXES.iter().filter_map(move |tag| {
         let name = std::str::from_utf8(tag).ok()?;
         Some((*tag, params?.get(name)?))
+    })
+}
+
+fn overlay_axes(ov: &gauge_model::world::OutputOverlay) -> impl Iterator<Item = ([u8; 4], &Param)> {
+    gauge_model::TITLE_AXES.iter().filter_map(move |tag| {
+        let name = std::str::from_utf8(tag).ok()?;
+        Some((*tag, ov.params.get(name)?))
     })
 }
 
@@ -388,6 +472,160 @@ fn title_box(sequence: &Sequence, clip: &Clip, at: Time) -> Option<[f64; 4]> {
     (placed[2] > placed[0] && placed[3] > placed[1]).then_some(placed)
 }
 
+fn overlay_font(ov: &gauge_model::world::OutputOverlay) -> (String, String) {
+    let text = |name: &str| {
+        ov.style
+            .get(name)
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .or_else(|| match ov.params.get(name) {
+                Some(Param::Static(Value::Text(t))) if !t.trim().is_empty() => Some(t.clone()),
+                _ => None,
+            })
+    };
+    let weight = ov
+        .style
+        .get("weight")
+        .and_then(|s| s.parse::<f64>().ok())
+        .or_else(|| match ov.params.get("weight") {
+            Some(Param::Static(Value::Number(w))) => Some(*w),
+            _ => None,
+        })
+        .unwrap_or(0.0);
+    let style = gauge_model::title_face(text("style").as_deref().unwrap_or(""), weight);
+    (
+        text("font").unwrap_or_else(|| "sans-serif".to_owned()),
+        style,
+    )
+}
+
+fn overlay_title_box(
+    sequence: &Sequence,
+    ov: &gauge_model::world::OutputOverlay,
+    at: Time,
+) -> Option<[f64; 4]> {
+    let text = ov.text.as_deref().or_else(|| match ov.params.get("text") {
+        Some(Param::Static(Value::Text(t))) => Some(t.as_str()),
+        _ => None,
+    })?;
+    let (font, style) = overlay_font(ov);
+    let size = ov
+        .style
+        .get("size")
+        .and_then(|s| s.parse::<f64>().ok())
+        .or_else(|| {
+            ov.params
+                .get("size")
+                .and_then(|p| p.value_at(at).as_number())
+        })
+        .unwrap_or(0.08);
+    let align_str = ov
+        .style
+        .get("align")
+        .map(String::as_str)
+        .or_else(|| match ov.params.get("align") {
+            Some(Param::Static(Value::Enum(a) | Value::Text(a))) => Some(a.as_str()),
+            _ => None,
+        })
+        .unwrap_or("center");
+    let align = match align_str {
+        "left" => Align::Left,
+        "right" => Align::Right,
+        _ => Align::Center,
+    };
+    let axes = overlay_axes(ov)
+        .map(|(tag, param)| {
+            let value = param.value_at(at).as_number().unwrap_or(0.0);
+            (tag, value as f32)
+        })
+        .filter(|(_, value)| *value != 0.0)
+        .collect();
+    let features = ov
+        .style
+        .get("features")
+        .map(String::as_str)
+        .or_else(|| match ov.params.get("features") {
+            Some(Param::Static(Value::Text(f))) => Some(f.as_str()),
+            _ => None,
+        })
+        .and_then(|f| gauge_model::parse_features(f).ok())
+        .unwrap_or_default();
+    let (cw, ch) = canvas(sequence);
+    let [rx, ry, rw, rh] = ov.rect_norm;
+    let cx = (rx + rw * 0.5) * cw;
+    let cy = (ry + rh * 0.5) * ch;
+    let laid = laid_box(
+        text,
+        (&font, &style, axes, features),
+        (size * ch).max(1.0),
+        align,
+        [cx, cy],
+        0.5,
+    )?;
+    let num = |name: &str| {
+        ov.params
+            .get(name)
+            .and_then(|p| p.value_at(at).as_number())
+            .unwrap_or_else(|| {
+                Catalog::builtin()
+                    .prop(Domain::Video, name)
+                    .and_then(|d| d.default.as_number())
+                    .unwrap_or(0.0)
+            })
+    };
+    let [l, r, t, b, s, sx, sy, rotation, ax, ay, x, y, skew, skew_axis] = GEOMETRY.map(num);
+    let (width, height) = (cw * (1.0 - l - r), ch * (1.0 - t - b));
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let kept = [
+        laid[0].max(cw * l),
+        laid[1].max(ch * t),
+        laid[2].min(cw * (1.0 - r)),
+        laid[3].min(ch * (1.0 - b)),
+    ];
+    if kept[2] <= kept[0] || kept[3] <= kept[1] {
+        return None;
+    }
+    let position = (
+        cw / 2.0 + x * cw + ax * width,
+        ch / 2.0 + y * ch + ay * height,
+    );
+    let anchor = (cw * l + width * (0.5 + ax), ch * t + height * (0.5 + ay));
+    let (sin, cos) = rotation.to_radians().sin_cos();
+    let (axis_sin, axis_cos) = skew_axis.to_radians().sin_cos();
+    let lean = skew.to_radians().tan();
+    let slant = |dx: f64, dy: f64| {
+        let (u, v) = (
+            axis_cos * dx + axis_sin * dy,
+            -axis_sin * dx + axis_cos * dy,
+        );
+        let u = u + lean * v;
+        (axis_cos * u - axis_sin * v, axis_sin * u + axis_cos * v)
+    };
+    let (kx, ky) = (s * sx, s * sy);
+    let mut placed = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    for (px, py) in [
+        (kept[0], kept[1]),
+        (kept[2], kept[1]),
+        (kept[0], kept[3]),
+        (kept[2], kept[3]),
+    ] {
+        let (dx, dy) = slant((px - anchor.0) * kx, (py - anchor.1) * ky);
+        let (qx, qy) = (
+            position.0 + cos * dx - sin * dy,
+            position.1 + sin * dx + cos * dy,
+        );
+        placed = [
+            placed[0].min(qx),
+            placed[1].min(qy),
+            placed[2].max(qx),
+            placed[3].max(qy),
+        ];
+    }
+    (placed[2] > placed[0] && placed[3] > placed[1]).then_some(placed)
+}
+
 /// Sequence times to look at the text of `items` in `from`–`to`: the first
 /// frame, or every frame (up to [`MAX_SAMPLES`], evenly spread) when a box
 /// moves.
@@ -502,63 +740,121 @@ fn reading(
     })
 }
 
-/// `project` with the clip `id` of `sequence` left out.
-fn without_clip(project: &Project, sequence: &str, id: &gauge_model::Id) -> Project {
+/// `project` with the clip or Layer-E overlay `id` of `sequence` left out.
+fn without_clip(project: &Project, sequence: &str, id: &str) -> Project {
     let mut project = project.clone();
-    project
+    for seq in project
         .sequences
         .iter_mut()
         .filter(|found| found.id.as_str() == sequence)
-        .flat_map(|found| &mut found.tracks)
-        .flat_map(|track| &mut track.clips)
-        .filter(|clip| clip.id == *id)
-        .for_each(|clip| clip.enabled = false);
-    project
-}
-
-/// `project` with only the clip `id` of `sequence`, white and whole on nothing: where its glyphs are,
-/// whatever colour they are.
-fn only_glyphs(project: &Project, sequence: &str, id: &gauge_model::Id) -> Project {
-    let mut project = project.clone();
-    for clip in project
-        .sequences
-        .iter_mut()
-        .filter(|found| found.id.as_str() == sequence)
-        .flat_map(|found| &mut found.tracks)
-        .flat_map(|track| &mut track.clips)
     {
-        if clip.id != *id {
+        for clip in seq
+            .tracks
+            .iter_mut()
+            .flat_map(|track| &mut track.clips)
+            .filter(|clip| clip.id.as_str() == id)
+        {
             clip.enabled = false;
-            continue;
         }
-        clip.props.remove("opacity");
-        if let Content::Generator { params, .. } = &mut clip.content {
-            params.insert("color".into(), Param::Static(Value::Color(Rgba::WHITE)));
+        if let Some(out) = seq.world.as_mut().and_then(|w| w.output.as_mut()) {
+            for ov in out.overlays.iter_mut().filter(|ov| ov.id == id) {
+                ov.enabled = false;
+            }
         }
     }
     project
 }
 
-/// The moments of `clip`'s `CONTRAST_MOMENTS` to read it at, where it has come in as far as it does: not
+/// `project` with only the clip or Layer-E overlay `id` of `sequence`, white and whole on nothing:
+/// where its glyphs are, whatever colour they are.
+fn only_glyphs(project: &Project, sequence: &str, id: &str) -> Project {
+    let mut project = project.clone();
+    for seq in project
+        .sequences
+        .iter_mut()
+        .filter(|found| found.id.as_str() == sequence)
+    {
+        for clip in seq.tracks.iter_mut().flat_map(|track| &mut track.clips) {
+            if clip.id.as_str() != id {
+                clip.enabled = false;
+                continue;
+            }
+            clip.props.remove("opacity");
+            if let Content::Generator { params, .. } = &mut clip.content {
+                params.insert("color".into(), Param::Static(Value::Color(Rgba::WHITE)));
+            }
+        }
+        if let Some(world) = &mut seq.world {
+            if let Some(phys) = &mut world.physics {
+                for dom in &mut phys.domains {
+                    match dom {
+                        gauge_model::world::PhysicsDomainSpec::VisualMesh { props, .. } => {
+                            props.get_or_insert_with(Default::default).enabled = Some(false);
+                        }
+                        gauge_model::world::PhysicsDomainSpec::VisualText { enabled, .. } => {
+                            *enabled = false;
+                        }
+                        _ => {}
+                    }
+                }
+                for src in &mut phys.media_sources {
+                    src.enabled = false;
+                }
+            }
+            if let Some(out) = &mut world.output {
+                for ov in &mut out.overlays {
+                    if ov.id != id {
+                        ov.enabled = false;
+                        continue;
+                    }
+                    ov.opacity = 1.0;
+                    ov.params.remove("opacity");
+                    ov.style.insert("color".into(), "#ffffff".into());
+                    ov.params
+                        .insert("color".into(), Param::Static(Value::Color(Rgba::WHITE)));
+                }
+            }
+        }
+    }
+    project
+}
+
+/// The moments of `item`'s `CONTRAST_MOMENTS` to read it at, where it has come in as far as it does: not
 /// while it fades in or reveals itself, which is meant to be faint.
-fn steady_moments(clip: &Clip) -> Vec<Time> {
+fn steady_moments(item: &Shown<'_>) -> Vec<Time> {
     let at = |step: usize, of: usize| {
-        clip.start + Time::from_flicks(clip.duration.flicks() * step as i64 / of as i64)
+        item.start + Time::from_flicks(item.duration.flicks() * step as i64 / of as i64)
     };
-    let level = |moment: Time| {
-        let opacity = clip
-            .props
-            .get("opacity")
-            .and_then(|param| param.value_at(clip.time_at(moment)).as_number())
-            .unwrap_or(1.0);
-        let reveal = match &clip.content {
-            Content::Generator { params, .. } => params
-                .get("reveal")
+    let level = |moment: Time| match item.source {
+        TextSource::Legacy(clip) => {
+            let opacity = clip
+                .props
+                .get("opacity")
                 .and_then(|param| param.value_at(clip.time_at(moment)).as_number())
-                .unwrap_or(1.0),
-            _ => 1.0,
-        };
-        opacity * reveal
+                .unwrap_or(1.0);
+            let reveal = match &clip.content {
+                Content::Generator { params, .. } => params
+                    .get("reveal")
+                    .and_then(|param| param.value_at(clip.time_at(moment)).as_number())
+                    .unwrap_or(1.0),
+                _ => 1.0,
+            };
+            opacity * reveal
+        }
+        TextSource::Overlay(ov) => {
+            let local = item.time_at(moment);
+            let opacity = ov
+                .params
+                .get("opacity")
+                .and_then(|param| param.value_at(local).as_number())
+                .unwrap_or(ov.opacity);
+            let reveal = ov
+                .params
+                .get("reveal")
+                .and_then(|param| param.value_at(local).as_number())
+                .unwrap_or(1.0);
+            opacity * reveal
+        }
     };
     let candidates: Vec<Time> = (1..=11).map(|step| at(step, 12)).collect();
     let most = candidates
@@ -621,7 +917,7 @@ const CROP_LEAVES: f64 = 0.99;
 fn contrast_frames(sequence: &Sequence, (from, to): (Time, Time)) -> usize {
     let of = shown(sequence)
         .iter()
-        .filter(|item| item.clip.start < to && item.clip.end() > from)
+        .filter(|item| item.start < to && item.end() > from)
         .count();
     (of * 3 * CONTRAST_MOMENTS).min(MOST_CONTRAST_FRAMES)
 }
@@ -647,28 +943,43 @@ fn cut_by_frame(glyphs: &Drawn, bounds: [f64; 4], scale: f64) -> bool {
         || (past[3] && (0..w).any(|x| ink(x, h - 1)))
 }
 
-/// `project` with the clip `id` of `sequence` uncropped, for what a crop takes off it.
-fn uncropped(mut project: Project, sequence: &str, id: &gauge_model::Id) -> Project {
-    project
+/// `project` with the clip or overlay `id` of `sequence` uncropped, for what a crop takes off it.
+fn uncropped(mut project: Project, sequence: &str, id: &str) -> Project {
+    for seq in project
         .sequences
         .iter_mut()
         .filter(|found| found.id.as_str() == sequence)
-        .flat_map(|found| &mut found.tracks)
-        .flat_map(|track| &mut track.clips)
-        .filter(|clip| clip.id == *id)
-        .for_each(|clip| {
+    {
+        for clip in seq
+            .tracks
+            .iter_mut()
+            .flat_map(|track| &mut track.clips)
+            .filter(|clip| clip.id.as_str() == id)
+        {
             for name in CROPS {
                 clip.props.remove(name);
             }
-        });
+        }
+        if let Some(out) = seq.world.as_mut().and_then(|w| w.output.as_mut()) {
+            for ov in out.overlays.iter_mut().filter(|ov| ov.id == id) {
+                for name in CROPS {
+                    ov.params.remove(name);
+                }
+            }
+        }
+    }
     project
 }
 
-/// Whether a crop that does not move takes anything off a clip, which a crop that moves is meant to, as
+/// Whether a crop that does not move takes anything off a text item, which a crop that moves is meant to, as
 /// a reveal.
-fn cropped_still(clip: &Clip) -> bool {
+fn cropped_still(item: &Shown<'_>) -> bool {
+    let props = match item.source {
+        TextSource::Legacy(clip) => &clip.props,
+        TextSource::Overlay(ov) => &ov.params,
+    };
     let at_all = CROPS.iter().any(|name| {
-        clip.props
+        props
             .get(*name)
             .and_then(|param| param.value_at(Time::ZERO).as_number())
             .is_some_and(|value| value > 0.0)
@@ -676,7 +987,7 @@ fn cropped_still(clip: &Clip) -> bool {
     at_all
         && !CROPS
             .iter()
-            .any(|name| clip.props.get(*name).is_some_and(Param::varies))
+            .any(|name| props.get(*name).is_some_and(Param::varies))
 }
 
 /// Whether `cropped` has fewer of a text's glyphs than `whole`. By how much ink, not by where, since a crop
@@ -715,10 +1026,10 @@ fn furthest_past(
         let by = (-left).max(-top).max(right - w).max(bottom - h);
         (by > 0.0).then_some(by)
     };
-    // On the frames the clip has, which what keys it goes by.
+    // On the frames the item has, which what keys it goes by.
     let frame = sequence.rate.frame_duration().flicks().max(1);
-    let into = item.clip.time_at(from).flicks() / frame + 1;
-    let first = item.clip.start + Time::from_flicks(frame * into);
+    let into = item.time_at(from).flicks() / frame + 1;
+    let first = item.start + Time::from_flicks(frame * into);
     samples(sequence, &[item], first, to)
         .into_iter()
         .filter_map(|at| Some((at, past(at)?)))
@@ -741,7 +1052,7 @@ pub(crate) fn contrast(
 ) -> (usize, usize) {
     let shown: Vec<Shown> = shown(sequence)
         .into_iter()
-        .filter(|item| item.clip.start < to && item.clip.end() > from)
+        .filter(|item| item.start < to && item.end() > from)
         .collect();
     let clock = Clock::of_sequence(sequence);
     let id = sequence.id.as_str();
@@ -754,13 +1065,13 @@ pub(crate) fn contrast(
     };
     for item in &picked {
         let (behind, alone) = (
-            without_clip(project, id, &item.clip.id),
-            only_glyphs(project, id, &item.clip.id),
+            without_clip(project, id, item.id),
+            only_glyphs(project, id, item.id),
         );
         let mut worst: Option<(Reading, Time)> = None;
         let mut cut: Option<Time> = None;
         let mut cropped: Option<(Drawn, Time)> = None;
-        let moments = steady_moments(item.clip);
+        let moments = steady_moments(item);
         for moment in moments.iter().copied() {
             let frames = draw(project, moment)
                 .and_then(|with| Some((with, draw(&behind, moment)?, draw(&alone, moment)?)));
@@ -778,7 +1089,7 @@ pub(crate) fn contrast(
             if cut.is_none() && cut_by_frame(&glyphs, bounds, scale) {
                 cut = Some(moment);
             }
-            if cropped.is_none() && cropped_still(item.clip) {
+            if cropped.is_none() && cropped_still(item) {
                 cropped = Some((glyphs.clone(), moment));
             }
             let margin = CONTRAST_MARGIN * f64::from(sequence.height);
@@ -822,27 +1133,27 @@ pub(crate) fn contrast(
             findings.push(
                 Finding::warning(
                     "text.clipped",
-                    item.clip.id.as_str(),
+                    item.id,
                     format!(
                         "{} is cut off by the edge of the frame at {place}",
                         item.describe()
                     ),
                 )
-                .during(sequence, item.clip.start, item.clip.end()),
+                .during(sequence, item.start, item.end()),
             );
         }
         // A crop that does not move: one frame of its glyphs whole says what it takes off.
         if let Some((glyphs, when)) = cropped {
-            let whole = uncropped(alone.clone(), id, &item.clip.id);
+            let whole = uncropped(alone.clone(), id, item.id);
             if draw(&whole, when).is_some_and(|whole| crop_cuts(&whole, &glyphs)) {
                 let place = clock.print_position(clock.rate.round(when));
                 findings.push(
                     Finding::warning(
                         "text.clipped",
-                        item.clip.id.as_str(),
+                        item.id,
                         format!("{} is cut off by its crop at {place}", item.describe()),
                     )
-                    .during(sequence, item.clip.start, item.clip.end()),
+                    .during(sequence, item.start, item.end()),
                 );
             }
         }
@@ -872,8 +1183,8 @@ pub(crate) fn contrast(
             1.0
         };
         findings.push(
-            Finding::warning("text.contrast", item.clip.id.as_str(), message)
-                .during(sequence, item.clip.start, item.clip.end())
+            Finding::warning("text.contrast", item.id, message)
+                .during(sequence, item.start, item.end())
                 .measured((ratio * 100.0).round() / 100.0, LEAST_CONTRAST, ":1"),
         );
     }
@@ -889,9 +1200,8 @@ pub(crate) fn text(sequence: &Sequence, findings: &mut Vec<Finding>) {
     let inset = (1.0 - TITLE_SAFE) / 2.0;
     let safe = [w * inset, h * inset, w * (1.0 - inset), h * (1.0 - inset)];
     for item in &shown {
-        let clip = item.clip;
         let mut worst: Option<(f64, [f64; 4])> = None;
-        for at in samples(sequence, &[item], clip.start, clip.end()) {
+        for at in samples(sequence, &[item], item.start, item.end()) {
             let Some(bounds) = item.bounds(sequence, at) else {
                 continue;
             };
@@ -914,26 +1224,26 @@ pub(crate) fn text(sequence: &Sequence, findings: &mut Vec<Finding>) {
         findings.push(
             Finding::warning(
                 "text.safe_area",
-                clip.id.as_str(),
+                item.id,
                 format!(
                     "{} reaches {pixels} px outside title safe ({}% of the {}x{} frame) from {} to {}",
                     item.describe(),
                     (TITLE_SAFE * 100.0).round(),
                     sequence.width,
                     sequence.height,
-                    clock.print_position(clip.start),
-                    clock.print_position(clip.end()),
+                    clock.print_position(item.start),
+                    clock.print_position(item.end()),
                 ),
             )
-            .during(sequence, clip.start, clip.end())
+            .during(sequence, item.start, item.end())
             .measured(pixels, 0.0, "px")
             .on(normalised(sequence, bounds)),
         );
     }
     for (index, first) in shown.iter().enumerate() {
         for second in &shown[index + 1..] {
-            let from = first.clip.start.max(second.clip.start);
-            let to = first.clip.end().min(second.clip.end());
+            let from = first.start.max(second.start);
+            let to = first.end().min(second.end());
             if from >= to {
                 continue;
             }
@@ -970,7 +1280,7 @@ pub(crate) fn text(sequence: &Sequence, findings: &mut Vec<Finding>) {
             findings.push(
                 Finding::warning(
                     "text.overlap",
-                    subject.clip.id.as_str(),
+                    subject.id,
                     format!(
                         "{} overlaps {} by {pixels} px from {} to {}",
                         subject.describe(),
@@ -1061,15 +1371,12 @@ pub(crate) fn missing_glyphs(text: &str, font: &str, style: &str) -> Vec<char> {
     missing
 }
 
-/// Titles and captions with characters no font installed here draws, which show as empty boxes:
-/// emoji with no emoji font, a script with no font for it.
+/// Titles, captions, and Layer-P 3D texts with characters no font installed here draws,
+/// which show as empty boxes: emoji with no emoji font, a script with no font for it.
 pub(crate) fn undrawable(sequence: &Sequence, findings: &mut Vec<Finding>) {
     const LISTED: usize = 6;
     for item in shown(sequence) {
-        let (font, style) = match item.kind {
-            Kind::Caption => ("sans-serif".to_owned(), String::new()),
-            Kind::Title => title_font(item.clip),
-        };
+        let (font, style) = item.font_and_style();
         let missing = missing_glyphs(item.text, &font, &style);
         if missing.is_empty() {
             continue;
@@ -1089,15 +1396,57 @@ pub(crate) fn undrawable(sequence: &Sequence, findings: &mut Vec<Finding>) {
         findings.push(
             Finding::warning(
                 MISSING_GLYPHS,
-                item.clip.id.as_str(),
+                item.id,
                 format!(
                     "{}: no font here draws {}, which show as empty boxes; {remedy}",
                     item.describe(),
                     listed.join(", "),
                 ),
             )
-            .during(sequence, item.clip.start, item.clip.end()),
+            .during(sequence, item.start, item.end()),
         );
+    }
+    if let Some(phys) = sequence.world.as_ref().and_then(|w| w.physics.as_ref()) {
+        let seq_end = sequence.duration();
+        for dom in &phys.domains {
+            let gauge_model::world::PhysicsDomainSpec::VisualText {
+                id,
+                text,
+                font,
+                opacity,
+                enabled,
+                ..
+            } = dom
+            else {
+                continue;
+            };
+            if !*enabled || *opacity <= 0.0 || text.trim().is_empty() {
+                continue;
+            }
+            let missing = missing_glyphs(text, font.as_deref().unwrap_or("sans-serif"), "");
+            if missing.is_empty() {
+                continue;
+            }
+            let mut listed: Vec<String> = missing
+                .iter()
+                .take(LISTED)
+                .map(|c| format!("\"{c}\" (U+{:04X})", *c as u32))
+                .collect();
+            if missing.len() > LISTED {
+                listed.push(format!("{} more", missing.len() - LISTED));
+            }
+            findings.push(
+                Finding::warning(
+                    MISSING_GLYPHS,
+                    id.as_str(),
+                    format!(
+                        "title `{id}`: no font here draws {}, which show as empty boxes; set `font` to one that has them (`look` with `font`), or take them out",
+                        listed.join(", "),
+                    ),
+                )
+                .during(sequence, Time::ZERO, seq_end),
+            );
+        }
     }
 }
 
@@ -1108,27 +1457,15 @@ pub(crate) fn captions(sequence: &Sequence, findings: &mut Vec<Finding>) {
     let clock = Clock::of_sequence(sequence);
     let second = Time::from_seconds(1.0).unwrap_or(Time::ZERO);
     let shortest = Time::from_flicks(second.flicks() * SHORT_CAPTION_SIXTHS / 6);
-    for track in sequence
-        .tracks
-        .iter()
-        .filter(|track| track.kind == TrackKind::Subtitle && track.enabled)
-    {
-        let captions: Vec<(&Clip, &str)> = track
-            .clips
-            .iter()
-            .filter(|clip| clip.enabled)
-            .filter_map(|clip| match &clip.content {
-                Content::Caption { text } if !text.trim().is_empty() => Some((clip, text.as_str())),
-                _ => None,
-            })
-            .collect();
-        for (clip, text) in &captions {
-            let seconds = clip.duration.seconds();
+    let mut check_lane = |captions: &[(&str, Time, Time, &str)]| {
+        for &(id, start, duration, text) in captions {
+            let end = start + duration;
+            let seconds = duration.seconds();
             let span = || {
                 format!(
                     "from {} to {}",
-                    clock.print_position(clip.start),
-                    clock.print_position(clip.end())
+                    clock.print_position(start),
+                    clock.print_position(end)
                 )
             };
             if seconds > 0.0 {
@@ -1138,60 +1475,94 @@ pub(crate) fn captions(sequence: &Sequence, findings: &mut Vec<Finding>) {
                     findings.push(
                         Finding::warning(
                             "caption.reading_speed",
-                            clip.id.as_str(),
+                            id,
                             format!(
-                                "caption `{}` asks for {shown} characters a second, more than {READING_SPEED} ({} characters in {:.2} s, {})",
-                                clip.id,
+                                "caption `{id}` asks for {shown} characters a second, more than {READING_SPEED} ({} characters in {:.2} s, {})",
                                 characters(text),
                                 seconds,
                                 span(),
                             ),
                         )
-                        .during(sequence, clip.start, clip.end())
+                        .during(sequence, start, end)
                         .measured(shown, READING_SPEED, "cps"),
                     );
                 }
             }
-            if clip.duration < shortest {
+            if duration < shortest {
                 let shown = (seconds * 1000.0).round() / 1000.0;
                 findings.push(
                     Finding::warning(
                         "caption.short",
-                        clip.id.as_str(),
+                        id,
                         format!(
-                            "caption `{}` is up for {} ({seconds:.2} s), less than 5/6 of a second, {}",
-                            clip.id,
-                            clock.print_duration(clip.duration),
+                            "caption `{id}` is up for {} ({seconds:.2} s), less than 5/6 of a second, {}",
+                            clock.print_duration(duration),
                             span(),
                         ),
                     )
-                    .during(sequence, clip.start, clip.end())
+                    .during(sequence, start, end)
                     .measured(shown, (shortest.seconds() * 1000.0).round() / 1000.0, "s"),
                 );
             }
         }
         for pair in captions.windows(2) {
-            let ((before, _), (after, _)) = (pair[0], pair[1]);
-            let gap = after.start - before.end();
+            let ((before_id, before_start, before_dur, _), (after_id, after_start, _, _)) =
+                (pair[0], pair[1]);
+            let before_end = before_start + before_dur;
+            let gap = after_start - before_end;
             let frames = rate.frames_round(gap);
             if gap > Time::ZERO && frames < CAPTION_GAP_FRAMES {
                 findings.push(
                     Finding::warning(
                         "caption.gap",
-                        after.id.as_str(),
+                        after_id,
                         format!(
-                            "caption `{}` follows `{}` after {frames} frame{} at {}; leave {CAPTION_GAP_FRAMES} frames or none",
-                            after.id,
-                            before.id,
+                            "caption `{after_id}` follows `{before_id}` after {frames} frame{} at {}; leave {CAPTION_GAP_FRAMES} frames or none",
                             if frames == 1 { "" } else { "s" },
-                            clock.print_position(rate.round(before.end())),
+                            clock.print_position(rate.round(before_end)),
                         ),
                     )
-                    .during(sequence, before.end(), after.start)
+                    .during(sequence, before_end, after_start)
                     .measured(frames as f64, CAPTION_GAP_FRAMES as f64, "frames"),
                 );
             }
         }
+    };
+    if let Some(out) = sequence.world.as_ref().and_then(|w| w.output.as_ref()) {
+        let mut world_caps: Vec<(&str, Time, Time, &str)> = out
+            .overlays
+            .iter()
+            .filter(|ov| ov.enabled && ov.kind == gauge_model::world::OverlayKind::Subtitle)
+            .filter_map(|ov| {
+                let text = ov.text.as_deref().filter(|t| !t.trim().is_empty())?;
+                Some((
+                    ov.id.as_str(),
+                    Time::from_flicks(ov.start_flicks),
+                    Time::from_flicks(ov.duration_flicks.max(0)),
+                    text,
+                ))
+            })
+            .collect();
+        world_caps.sort_by_key(|(_, start, _, _)| *start);
+        check_lane(&world_caps);
+    }
+    for track in sequence
+        .tracks
+        .iter()
+        .filter(|track| track.kind == TrackKind::Subtitle && track.enabled)
+    {
+        let captions: Vec<(&str, Time, Time, &str)> = track
+            .clips
+            .iter()
+            .filter(|clip| clip.enabled)
+            .filter_map(|clip| match &clip.content {
+                Content::Caption { text } if !text.trim().is_empty() => {
+                    Some((clip.id.as_str(), clip.start, clip.duration, text.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        check_lane(&captions);
     }
 }
 

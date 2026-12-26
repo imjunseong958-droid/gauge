@@ -150,11 +150,16 @@ pub fn sheet_of_at(
         Some(id) => project.sequences.iter().position(|s| s.id.as_str() == id),
         None => (!project.sequences.is_empty()).then_some(0),
     };
-    let Some(index) = index
-        .filter(|&index| clips_of(&project.sequences[index]).any(|(clip, _)| is_world_clip(clip)))
-    else {
+    let Some(index) = index else {
         return Ok(None);
     };
+    let has_clips = clips_of(&project.sequences[index]).any(|(clip, _)| is_world_clip(clip));
+    if !has_clips {
+        if has_layer_p_world(&project.sequences[index]) {
+            return layer_p_sheet(&project.sequences[index], folder, at).map(Some);
+        }
+        return Ok(None);
+    }
     // A world of before is read as the world its anchor says, its anchor clip no object of it.
     let mut lifted = None;
     let mut anchor_missing = false;
@@ -911,6 +916,445 @@ fn json_chunk(file: &mut impl Read, length: u64) -> std::result::Result<Vec<u8>,
     Ok(json)
 }
 
+fn has_layer_p_world(sequence: &Sequence) -> bool {
+    use gauge_model::world::{PhysicsDomainSpec as D, SensorKind};
+    let Some(phys) = sequence.world.as_ref().and_then(|w| w.physics.as_deref()) else {
+        return false;
+    };
+    !phys.lights.is_empty()
+        || phys.sensors.iter().any(|s| s.kind == SensorKind::Camera)
+        || phys.domains.iter().any(|d| {
+            matches!(
+                d,
+                D::VisualMesh { .. }
+                    | D::VisualText { .. }
+                    | D::RigidBody { .. }
+                    | D::Articulation { .. }
+                    | D::Cloth { .. }
+                    | D::Fracture { .. }
+                    | D::TetFem { .. }
+                    | D::Mpm { .. }
+                    | D::Fluid { .. }
+                    | D::CosseratRod { .. }
+            )
+        })
+}
+
+fn hex_color(rgb: [f64; 3]) -> String {
+    let ch = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", ch(rgb[0]), ch(rgb[1]), ch(rgb[2]))
+}
+
+fn layer_p_sheet(sequence: &Sequence, folder: &Path, at: Time) -> Result<Value> {
+    use gauge_model::world::{
+        evaluate_annotation_at_flicks, AnnotationValue, EvaluatedAnnotation, LightKind,
+        PhysicsDomainSpec as D, SensorKind,
+    };
+
+    let world = sequence
+        .world
+        .as_ref()
+        .ok_or_else(|| EngineError::msg("sequence has no Layer-P world"))?;
+    let phys = world
+        .physics
+        .as_deref()
+        .ok_or_else(|| EngineError::msg("world has no physics system"))?;
+
+    let active_cut = world.output.as_deref().and_then(|g| {
+        g.cuts
+            .iter()
+            .filter(|c| c.contains_out_flicks(at.flicks()))
+            .max_by_key(|c| c.layer)
+    });
+    let world_at = active_cut.map_or(at, |c| {
+        Time::from_flicks(c.out_to_world_flicks(at.flicks()))
+    });
+    let obs_id = active_cut.map(|c| c.observer_id.as_str());
+    let span_flicks = sequence.rate.frame_duration().flicks().max(1);
+
+    let fps = world.fps.unwrap_or_else(|| sequence.rate.fps());
+    let duration_s = world
+        .seconds
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or_else(|| sequence.duration().seconds());
+
+    // 1. Camera (t0 and optional at).
+    let default_cam = phys
+        .sensors
+        .iter()
+        .find(|s| s.kind == SensorKind::Camera && s.id == "cam")
+        .or_else(|| phys.sensors.iter().find(|s| s.kind == SensorKind::Camera));
+    let active_cam = obs_id
+        .and_then(|oid| {
+            phys.sensors
+                .iter()
+                .find(|s| s.kind == SensorKind::Camera && s.id == oid)
+        })
+        .or(default_cam);
+
+    let eval_cam = |cam: Option<&gauge_model::world::SensorDecl>, t_flicks: i64| -> (Se3, f64) {
+        let Some(cam) = cam else {
+            return (Se3::IDENTITY, 50.0);
+        };
+        let mut pose = cam.pose;
+        let mut fov = cam.fov_y_deg.unwrap_or(50.0);
+        for ann in phys.annotations.iter().filter(|a| a.domain == cam.id) {
+            let Some(ev) = evaluate_annotation_at_flicks(ann, t_flicks, span_flicks) else {
+                continue;
+            };
+            match ann.port.as_str() {
+                "se3_pose" | "pose" => {
+                    if let EvaluatedAnnotation::Se3 { pose: p, .. } = ev {
+                        pose = p;
+                    }
+                }
+                "fov" | "fov_y" | "fov_y_deg" => {
+                    let v = ev.as_scalar();
+                    if v.is_finite() && v > 1.0 && v < 175.0 {
+                        fov = v;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (pose, fov)
+    };
+    let cam_pose_obj = |(pose, fov): (Se3, f64)| {
+        let (tilt, pan, roll) = pose.rot.to_euler_yxz_deg();
+        json!({
+            "x": rounded(pose.trans[0], 3),
+            "y": rounded(pose.trans[1], 3),
+            "z": rounded(pose.trans[2], 3),
+            "pan": rounded(pan, 2),
+            "tilt": rounded(tilt, 2),
+            "roll": rounded(roll, 2),
+            "fov": rounded(fov, 2),
+            "eye": places(pose.trans),
+        })
+    };
+    let key_count = default_cam
+        .map(|cam| {
+            phys.annotations
+                .iter()
+                .filter(|a| a.domain == cam.id)
+                .map(|a| match &a.value {
+                    AnnotationValue::Se3Spline(pts) => pts.len(),
+                    AnnotationValue::Curve(pts) => pts.len(),
+                    AnnotationValue::BezierCurve(keys) => keys.len(),
+                    _ => 1,
+                })
+                .max()
+                .unwrap_or(1)
+        })
+        .unwrap_or(1);
+    let mut cam_map = Map::new();
+    cam_map.insert("keys".into(), json!(key_count));
+    cam_map.insert("delta_applied".into(), json!(!world.base_camera.is_empty()));
+    cam_map.insert("t0".into(), cam_pose_obj(eval_cam(default_cam, 0)));
+    if at != Time::ZERO {
+        let mut at_obj = cam_pose_obj(eval_cam(active_cam, world_at.flicks()));
+        if let (Some(def), Some(act)) = (default_cam, active_cam)
+            && def.id != act.id
+        {
+            at_obj["clip"] = json!(act.id);
+        }
+        cam_map.insert("at".into(), at_obj);
+    }
+
+    // 2. Objects (VisualMesh, VisualText, and standalone RigidBody/Cloth domains).
+    let mut phys_modes: HashMap<&str, &str> = HashMap::new();
+    for d in &phys.domains {
+        match d {
+            D::RigidBody { id, is_static, .. } => {
+                phys_modes.insert(id.as_str(), if *is_static { "static" } else { "dynamic" });
+            }
+            D::Cloth { id, .. } => {
+                phys_modes.insert(id.as_str(), "cloth");
+            }
+            _ => {}
+        }
+    }
+
+    struct RawObj<'a> {
+        id: &'a str,
+        kind: &'static str,
+        pose: Se3,
+        scale_y: f64,
+        visible: bool,
+        parent: Option<&'a str>,
+        height: f64,
+        unlit: bool,
+        physics: &'static str,
+        asset_path: Option<&'a str>,
+    }
+    let mut order: Vec<&str> = Vec::new();
+    let mut raw_objs: HashMap<&str, RawObj<'_>> = HashMap::new();
+    for d in &phys.domains {
+        match d {
+            D::VisualMesh {
+                id,
+                asset_path,
+                pose,
+                scale,
+                material_override,
+                props,
+                ..
+            } => {
+                let p = props.as_deref();
+                let visible = p.and_then(|x| x.enabled).unwrap_or(true);
+                let unlit = p
+                    .and_then(|x| x.unlit)
+                    .unwrap_or_else(|| material_override.as_deref() == Some("unlit"));
+                let height = p.and_then(|x| x.fit_height).unwrap_or(1.0);
+                let physics = phys_modes.get(id.as_str()).copied().unwrap_or("none");
+                order.push(id.as_str());
+                raw_objs.insert(
+                    id.as_str(),
+                    RawObj {
+                        id: id.as_str(),
+                        kind: "python_3d",
+                        pose: *pose,
+                        scale_y: scale[1],
+                        visible,
+                        parent: p.and_then(|x| x.parent.as_deref()),
+                        height,
+                        unlit,
+                        physics,
+                        asset_path: asset_path.as_deref(),
+                    },
+                );
+            }
+            D::VisualText {
+                id,
+                pose,
+                scale,
+                parent,
+                size_m,
+                enabled,
+                ..
+            } => {
+                order.push(id.as_str());
+                raw_objs.insert(
+                    id.as_str(),
+                    RawObj {
+                        id: id.as_str(),
+                        kind: "title_3d",
+                        pose: *pose,
+                        scale_y: scale[1],
+                        visible: *enabled,
+                        parent: parent.as_deref(),
+                        height: *size_m,
+                        unlit: true,
+                        physics: "none",
+                        asset_path: None,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+    for d in &phys.domains {
+        if let D::RigidBody {
+            id,
+            pose,
+            is_static,
+            ..
+        } = d
+            && !raw_objs.contains_key(id.as_str())
+        {
+            order.push(id.as_str());
+            raw_objs.insert(
+                id.as_str(),
+                RawObj {
+                    id: id.as_str(),
+                    kind: "python_3d",
+                    pose: *pose,
+                    scale_y: 1.0,
+                    visible: true,
+                    parent: None,
+                    height: 1.0,
+                    unlit: false,
+                    physics: if *is_static { "static" } else { "dynamic" },
+                    asset_path: None,
+                },
+            );
+        }
+    }
+
+    let flicks = world_at.flicks();
+    for ann in &phys.annotations {
+        let Some(obj) = raw_objs.get_mut(ann.domain.as_str()) else {
+            continue;
+        };
+        let Some(ev) = evaluate_annotation_at_flicks(ann, flicks, span_flicks) else {
+            continue;
+        };
+        match ann.port.as_str() {
+            "se3_pose" | "pose" => {
+                if let EvaluatedAnnotation::Se3 { pose, .. } = ev {
+                    obj.pose = pose;
+                }
+            }
+            "scale" => match ev {
+                EvaluatedAnnotation::Scalar(s) if s.is_finite() && s > 0.0 => obj.scale_y = s,
+                EvaluatedAnnotation::Vec(v) if v.len() >= 2 && v[1].is_finite() && v[1] > 0.0 => {
+                    obj.scale_y = v[1];
+                }
+                _ => {}
+            },
+            "visible" | "enabled" => match ev {
+                EvaluatedAnnotation::Bool(b) => obj.visible = b,
+                other => {
+                    let v = other.as_scalar();
+                    if v.is_finite() {
+                        obj.visible = v > 0.5;
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+
+    let mut objects = Vec::with_capacity(order.len());
+    for id in &order {
+        let obj = &raw_objs[id];
+        let missing = match obj.asset_path.filter(|p| !p.trim().is_empty()) {
+            None => false,
+            Some(rel) => {
+                let path = folder.join(rel);
+                if has_extension(&path, "gltf") {
+                    !path.is_file()
+                } else {
+                    match read_glb(&path)? {
+                        None => true,
+                        Some(gltf) if gltf.gauge(FOOTAGE_OBJECT_SCHEMA).is_some() => {
+                            return Err(EngineError::msg(format!(
+                                "`{}` is an object an earlier Gauge made from footage (`{}`, \
+                                 `{FOOTAGE_OBJECT_SCHEMA}`). Gauge now authors worlds and no longer reads \
+                                 those: author it again, or read this world with the Gauge that saved it",
+                                obj.id,
+                                path.file_name().unwrap_or_default().to_string_lossy()
+                            )));
+                        }
+                        Some(_) => false,
+                    }
+                }
+            }
+        };
+        let mut pose = obj.pose;
+        let mut parent = obj.parent;
+        let mut seen = std::collections::HashSet::from([obj.id]);
+        for _ in 0..16 {
+            let Some(pid) = parent else { break };
+            if !seen.insert(pid) {
+                break;
+            }
+            let Some(p_obj) = raw_objs.get(pid) else {
+                break;
+            };
+            pose = p_obj.pose.compose(&pose);
+            parent = p_obj.parent;
+        }
+        let (rx, ry, rz) = pose.rot.to_euler_yxz_deg();
+        let mut entry = Map::new();
+        entry.insert("id".into(), json!(obj.id));
+        entry.insert("kind".into(), json!(obj.kind));
+        entry.insert("visible".into(), json!(obj.visible));
+        entry.insert("origin".into(), places(pose.trans));
+        entry.insert(
+            "rot_deg".into(),
+            json!([rounded(rx, 2), rounded(ry, 2), rounded(rz, 2)]),
+        );
+        entry.insert("height".into(), json!(rounded(obj.height * obj.scale_y, 3)));
+        entry.insert(
+            "material".into(),
+            json!(if obj.unlit {
+                "unlit_footage"
+            } else {
+                "relightable_pbr"
+            }),
+        );
+        entry.insert("physics".into(), json!(obj.physics));
+        if let Some(p) = obj.parent {
+            entry.insert("parent".into(), json!(p));
+        }
+        if missing {
+            entry.insert("missing".into(), json!(true));
+        }
+        objects.push(Value::Object(entry));
+    }
+
+    // 3. Lights.
+    let mut lights = Vec::with_capacity(phys.lights.len());
+    for l in &phys.lights {
+        let mut pose = l.pose;
+        let mut rgb = l.color_rgb;
+        let mut intensity = l.intensity;
+        let mut shadow = f64::from(l.effective_shadow());
+        for ann in phys.annotations.iter().filter(|a| a.domain == l.id) {
+            let Some(ev) = evaluate_annotation_at_flicks(ann, flicks, span_flicks) else {
+                continue;
+            };
+            match ann.port.as_str() {
+                "intensity" => {
+                    let v = ev.as_scalar();
+                    if v.is_finite() {
+                        intensity = v.max(0.0);
+                    }
+                }
+                "color" => match ev {
+                    EvaluatedAnnotation::Color(c) => rgb = [c[0], c[1], c[2]],
+                    EvaluatedAnnotation::Vec(v) if v.len() >= 3 => rgb = [v[0], v[1], v[2]],
+                    _ => {}
+                },
+                "se3_pose" | "pose" => {
+                    if let EvaluatedAnnotation::Se3 { pose: p, .. } = ev {
+                        pose = p;
+                    }
+                }
+                "shadow" => match ev {
+                    EvaluatedAnnotation::Bool(b) => shadow = if b { 1.0 } else { 0.0 },
+                    other => {
+                        let v = other.as_scalar();
+                        if v.is_finite() {
+                            shadow = v.clamp(0.0, 1.0);
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+        let kind_str = match l.kind {
+            LightKind::EnvironmentIbl => "environment",
+            other => other.id(),
+        };
+        let mut light = Map::new();
+        light.insert("id".into(), json!(l.id));
+        light.insert("pos".into(), places(pose.trans));
+        light.insert("color".into(), json!(hex_color(rgb)));
+        light.insert("intensity".into(), json!(rounded(intensity, 3)));
+        light.insert("shadow".into(), json!(rounded(shadow, 2)));
+        if l.kind == LightKind::Sh && l.sh_coeffs.is_some() {
+            light.insert("sh_order".into(), json!(2));
+        }
+        light.insert("kind".into(), json!(kind_str));
+        lights.push(Value::Object(light));
+    }
+
+    let mut sheet = Map::new();
+    sheet.insert("schema".into(), json!(SCHEMA));
+    sheet.insert("size".into(), json!([sequence.width, sequence.height]));
+    sheet.insert("fps".into(), json!(rounded(fps, 3)));
+    sheet.insert("duration_s".into(), json!(rounded(duration_s, 3)));
+    if at != Time::ZERO {
+        sheet.insert("at_s".into(), json!(rounded(at.seconds(), 3)));
+    }
+    sheet.insert("camera".into(), Value::Object(cam_map));
+    sheet.insert("objects".into(), Value::Array(objects));
+    sheet.insert("lights".into(), Value::Array(lights));
+    Ok(Value::Object(sheet))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1039,5 +1483,144 @@ mod tests {
             }
         }
         assert!(read_whole > 0, "no file was read at all");
+    }
+
+    #[test]
+    fn layer_p_trackless_world_sheet_reports_camera_hierarchy_physics_and_lights() {
+        use gauge_model::time::FLICKS_PER_SECOND;
+        use gauge_model::world::physics::Se3;
+        use gauge_model::world::{
+            AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ColliderDecl,
+            ControlAnnotation, LightDecl, LightKind, ObserverCut, OutputGraph, PhysicsDomainSpec,
+            PhysicsSystem, SensorDecl, SensorKind, SpatialFrame, VisualMeshProps, World,
+        };
+        use std::collections::BTreeMap;
+
+        let doc = "gauge 1\n\nproject name=\"TracklessSheet\"\n\nsequence main rate=24 size=1280x720 audio=48000\n";
+        let mut proj = gauge_lang::parse_document(doc, gauge_model::Catalog::builtin())
+            .expect("parse seq")
+            .project;
+        let mut phys = PhysicsSystem::default();
+        phys.domains.push(PhysicsDomainSpec::RigidBody {
+            id: "base".into(),
+            collider: ColliderDecl::Box {
+                half_extents: [0.5, 0.5, 0.5],
+            },
+            mass: 2.0,
+            pose: Se3::from_translation([1.0, 0.0, 0.0]),
+            linear_vel: [0.0; 3],
+            angular_vel: [0.0; 3],
+            friction: 0.5,
+            restitution: 0.1,
+            color: [0.5, 0.5, 0.5],
+            is_static: false,
+        });
+        phys.domains.push(PhysicsDomainSpec::VisualMesh {
+            id: "base".into(),
+            asset_path: None,
+            geo_graph: None,
+            pose: Se3::from_translation([1.0, 0.0, 0.0]),
+            scale: [1.0, 1.0, 1.0],
+            is_environment_shell: false,
+            material_override: None,
+            props: Some(Box::new(VisualMeshProps {
+                fit_height: Some(1.2),
+                ..Default::default()
+            })),
+        });
+        phys.domains.push(PhysicsDomainSpec::VisualText {
+            id: "tag".into(),
+            text: "TOP".into(),
+            pose: Se3::from_translation([0.0, 1.5, 0.0]),
+            scale: [1.0, 1.0, 1.0],
+            parent: Some("base".into()),
+            font: None,
+            size_m: 0.3,
+            color_rgb: [1.0, 1.0, 1.0],
+            opacity: 1.0,
+            enabled: true,
+        });
+        phys.sensors.push(SensorDecl {
+            id: "cam0".into(),
+            kind: SensorKind::Camera,
+            pose: Se3::from_translation([0.0, 1.0, 4.0]),
+            mount_domain: None,
+            width: Some(1280),
+            height: Some(720),
+            fov_y_deg: Some(45.0),
+            toric: None,
+        });
+        phys.lights.push(LightDecl {
+            id: "key".into(),
+            kind: LightKind::Directional,
+            pose: Se3::from_translation([2.0, 5.0, 3.0]),
+            color_rgb: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            shadow: true,
+            shadow_strength: Some(0.6),
+            ..Default::default()
+        });
+        phys.lights.push(LightDecl {
+            id: "sh0".into(),
+            kind: LightKind::Sh,
+            color_rgb: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            sh_coeffs: Some([0.1; 27]),
+            ..Default::default()
+        });
+        phys.annotations.push(ControlAnnotation {
+            id: "key_i".into(),
+            domain: "key".into(),
+            port: "intensity".into(),
+            t_flicks: 0,
+            duration_flicks: Some(FLICKS_PER_SECOND),
+            value: AnnotationValue::Curve(vec![(0, vec![1.0]), (FLICKS_PER_SECOND / 2, vec![3.0])]),
+            interpolation: AnnotationInterpolation::Linear,
+            origin: AnnotationOrigin::UserControl,
+            tags: BTreeMap::new(),
+        });
+        proj.sequences[0].world = Some(World {
+            frame: SpatialFrame::MetricYUp,
+            fps: Some(24.0),
+            seconds: Some(1.0),
+            physics: Some(Box::new(phys)),
+            output: Some(Box::new(OutputGraph {
+                cuts: vec![ObserverCut {
+                    id: "c0".into(),
+                    observer_id: "cam0".into(),
+                    out_start_flicks: 0,
+                    duration_flicks: FLICKS_PER_SECOND,
+                    world_start_flicks: 0,
+                    ..ObserverCut::default()
+                }],
+                ..OutputGraph::default()
+            })),
+            ..Default::default()
+        });
+
+        let sheet = sheet_of_at(
+            &proj,
+            Path::new("."),
+            Some("main"),
+            Time::from_seconds(0.5).unwrap(),
+        )
+        .expect("layer_p world_sheet")
+        .expect("sheet present");
+        assert_eq!(sheet["schema"], SCHEMA);
+        assert_eq!(sheet["camera"]["t0"]["z"], 4.0);
+        let objs = sheet["objects"].as_array().unwrap();
+        assert_eq!(objs.len(), 2);
+        assert_eq!(objs[0]["id"], "base");
+        assert_eq!(objs[0]["physics"], "dynamic");
+        assert_eq!(objs[1]["id"], "tag");
+        assert_eq!(objs[1]["kind"], "title_3d");
+        assert_eq!(objs[1]["parent"], "base");
+        // Child origin must include parent's translation [1.0, 0.0, 0.0] + local [0.0, 1.5, 0.0].
+        assert_eq!(objs[1]["origin"], json!([1.0, 1.5, 0.0]));
+        let lights = sheet["lights"].as_array().unwrap();
+        assert_eq!(lights[0]["intensity"], 3.0);
+        assert_eq!(lights[0]["shadow"], 0.6);
+        assert_eq!(lights[1]["kind"], "sh");
+        assert_eq!(lights[1]["sh_order"], 2);
     }
 }

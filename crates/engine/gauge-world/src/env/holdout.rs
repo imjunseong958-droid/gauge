@@ -857,7 +857,7 @@ pub(super) fn apply_annotation_controls(
             && let EvaluatedAnnotation::Se3 { pose, .. } = ev
         {
             if let Some(ci) = env.spec.cameras.iter().position(|c| c.name == ann.domain) {
-                env.camera_pose_overrides[ci] = Some(pose);
+                env.camera_pose_overrides[ci] = Some(super::gl_pose_to_opencv_cam(pose));
             } else if let Some(ref mut rig) = env.sensor_rig {
                 rig.sensor_pose_overrides.insert(ann.domain.clone(), pose);
             }

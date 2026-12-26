@@ -1521,6 +1521,7 @@ pub fn run_control_annotation_optimize_for_world_with_oracles(
             mount_articulation: 0,
             mount_link: None,
             mount_offset: Default::default(),
+            pose: None,
         });
     }
     if needs_audio_wave {
@@ -1784,6 +1785,7 @@ mod coupled_opt_tests {
                     width: Some(16),
                     height: Some(12),
                     fov_y_deg: Some(45.0),
+                    toric: None,
                 }],
                 ..Default::default()
             }));

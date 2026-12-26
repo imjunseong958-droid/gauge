@@ -344,6 +344,62 @@ pub(super) fn evaluate_mesh_surface(
     }
 
     let batches = fuse_surface_effects(&active, time, scene.audio(), scene.onset())?;
+    eval_surface_batches(
+        scene,
+        scene.material(&plan.clip.id),
+        mesh,
+        points,
+        normals,
+        &batches,
+        gpu,
+    )
+}
+
+/// Evaluate a declarative Layer-P `VisualMesh` surface shader (`code` or `surface.*` stdlib id)
+/// directly on `(mesh, points, normals)` without requiring a legacy `ClipPlan`.
+pub(super) fn evaluate_mesh_surface_code(
+    scene: &Scene,
+    clip_mat: super::Material,
+    mesh: &Mesh,
+    (points, normals): (&[Vector], &[Vector]),
+    shader: &str,
+    time_s: f32,
+    gpu: Option<&Gpu>,
+) -> Option<Vec<[f32; 3]>> {
+    let trimmed = shader.trim();
+    if points.is_empty() || trimmed.is_empty() {
+        return None;
+    }
+    let src = stdlib::get(trimmed)
+        .filter(|def| def.kind == StdlibKind::Surface)
+        .map_or_else(|| trimmed.to_owned(), |def| def.code.to_owned());
+    let program = compile_surface_cached(std::slice::from_ref(&src)).ok()?;
+    let uniforms = ProgramUniforms {
+        time: time_s,
+        audio: scene.audio(),
+        onset: scene.onset(),
+        ..ProgramUniforms::default()
+    };
+    eval_surface_batches(
+        scene,
+        clip_mat,
+        mesh,
+        points,
+        normals,
+        &[SurfaceBatch { program, uniforms }],
+        gpu,
+    )
+}
+
+fn eval_surface_batches(
+    scene: &Scene,
+    clip_mat: super::Material,
+    mesh: &Mesh,
+    points: &[Vector],
+    normals: &[Vector],
+    batches: &[SurfaceBatch],
+    gpu: Option<&Gpu>,
+) -> Option<Vec<[f32; 3]>> {
     let needs_curvature = batches
         .iter()
         .any(|b| b.program.inputs().contains(InputMask::CURVATURE));
@@ -359,7 +415,6 @@ pub(super) fn evaluate_mesh_surface(
         Vec::new()
     };
 
-    let clip_mat = scene.material(&plan.clip.id);
     let seeds = mesh.surface_vertex_seeds(clip_mat);
     let mut surface_pts: Vec<SurfacePoint> = Vec::with_capacity(points.len());
     for v in 0..points.len() {
@@ -380,7 +435,7 @@ pub(super) fn evaluate_mesh_surface(
     }
 
     let use_gpu = gpu.filter(|_| surface_pts.len() >= SURFACE_GPU_MIN_POINTS);
-    for batch in &batches {
+    for batch in batches {
         let out = use_gpu
             .and_then(|g| eval_surface_batch_gpu(g, &batch.program, &batch.uniforms, &surface_pts))
             .unwrap_or_else(|| {

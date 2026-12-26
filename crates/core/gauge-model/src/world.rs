@@ -30,7 +30,7 @@ pub use physics::{
     EmitterDecl, EmitterKind, EvaluatedAnnotation, FluidAdvectionDecl, FluidMultiphaseDecl,
     FluidTurbulenceDecl, LightDecl, LightKind, MediaSourceDecl, MediaSourceKind, MpmIntegratorDecl,
     MpmMaterialDecl, MultirateClockStrata, PhysicsDomainSpec, PhysicsSystem, SensorDecl,
-    SensorKind, SpatialFrame,
+    SensorKind, SpatialFrame, ToricFramingDecl, VisualMeshProps,
 };
 
 use sha2::{Digest, Sha256};
@@ -288,6 +288,7 @@ impl World {
             scale: [1.0, 1.0, 1.0],
             is_environment_shell,
             material_override: None,
+            props: None,
         })
     }
 
@@ -915,6 +916,17 @@ fn hash_physics_system(h: &mut WorldDigest, p: &PhysicsSystem) {
         h.opt_u32(s.width);
         h.opt_u32(s.height);
         h.opt_f64(s.fov_y_deg);
+        match &s.toric {
+            Some(t) => {
+                h.u8(1);
+                h.str(&t.look_at);
+                h.opt_str(t.framing.as_deref());
+                h.opt_f64(t.headroom);
+                h.opt_f64(t.frame_x);
+                h.opt_str(t.avoid.as_deref());
+            }
+            None => h.u8(0),
+        }
     }
     h.usize(p.emitters.len());
     for e in &p.emitters {
@@ -936,7 +948,15 @@ fn hash_physics_system(h: &mut WorldDigest, p: &PhysicsSystem) {
         h.opt_f64(l.radius_m);
         h.opt_f64(l.spot_cone_deg);
         h.bool(l.shadow);
+        h.opt_f64(l.shadow_strength);
         h.opt_str(l.environment_path.as_deref());
+        match &l.sh_coeffs {
+            Some(sh) => {
+                h.u8(1);
+                h.f64_arr(sh);
+            }
+            None => h.u8(0),
+        }
     }
     h.usize(p.media_sources.len());
     for ms in &p.media_sources {
@@ -1237,6 +1257,7 @@ fn hash_physics_domain(h: &mut WorldDigest, d: &PhysicsDomainSpec) {
             scale,
             is_environment_shell,
             material_override,
+            props,
         } => {
             h.u8(12);
             h.str(id);
@@ -1252,6 +1273,66 @@ fn hash_physics_domain(h: &mut WorldDigest, d: &PhysicsDomainSpec) {
             h.f64_arr(scale);
             h.bool(*is_environment_shell);
             h.opt_str(material_override.as_deref());
+            match props.as_deref().filter(|p| !p.is_empty()) {
+                Some(p) => {
+                    h.u8(1);
+                    h.opt_str(p.parent.as_deref());
+                    h.opt_f64(p.fit_height);
+                    match p.unlit {
+                        Some(b) => {
+                            h.u8(1);
+                            h.bool(b);
+                        }
+                        None => h.u8(0),
+                    }
+                    match p.color_rgb {
+                        Some(rgb) => {
+                            h.u8(1);
+                            h.f64_arr(&rgb);
+                        }
+                        None => h.u8(0),
+                    }
+                    h.opt_f64(p.roughness);
+                    h.opt_f64(p.metallic);
+                    h.opt_f64(p.emissive);
+                    h.opt_f64(p.opacity);
+                    match p.enabled {
+                        Some(b) => {
+                            h.u8(1);
+                            h.bool(b);
+                        }
+                        None => h.u8(0),
+                    }
+                    h.opt_str(p.role.as_deref());
+                    h.opt_str(p.handles.as_deref());
+                    h.opt_str(p.surface_shader.as_deref());
+                }
+                None => h.u8(0),
+            }
+        }
+        PhysicsDomainSpec::VisualText {
+            id,
+            text,
+            pose,
+            scale,
+            parent,
+            font,
+            size_m,
+            color_rgb,
+            opacity,
+            enabled,
+        } => {
+            h.u8(13);
+            h.str(id);
+            h.str(text);
+            h.se3(pose);
+            h.f64_arr(scale);
+            h.opt_str(parent.as_deref());
+            h.opt_str(font.as_deref());
+            h.f64(*size_m);
+            h.f64_arr(color_rgb);
+            h.f64(*opacity);
+            h.bool(*enabled);
         }
     }
 }
@@ -1535,10 +1616,8 @@ mod tests {
                 pose: physics::Se3::from_translation([0.0, 5.0, 2.0]),
                 color_rgb: [1.0, 0.95, 0.9],
                 intensity: 3.0,
-                radius_m: None,
-                spot_cone_deg: None,
                 shadow: true,
-                environment_path: None,
+                ..Default::default()
             })
             .add_media_source(MediaSourceDecl {
                 id: "screen".into(),

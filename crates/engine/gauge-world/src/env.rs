@@ -245,6 +245,9 @@ pub struct EnvCameraSpec {
     /// Local pose offset relative to `mount_link` when mounted.
     #[serde(default)]
     pub mount_offset: Se3,
+    /// Optional explicit OpenCV camera pose (`+X` right, `+Y` down, `+Z` forward), preserving roll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pose: Option<Se3>,
 }
 
 /// Control interface for [`SimEnv::step`].
@@ -743,7 +746,7 @@ pub struct SimEnv {
     camera_offsets: Vec<[f64; 3]>,
     pub(crate) prev_link_poses: Vec<Se3>,
     extra_prev_link_poses: Vec<Vec<Se3>>,
-    prev_prop_poses: Vec<Se3>,
+    pub(crate) prev_prop_poses: Vec<Se3>,
     pub(crate) prev_cam_poses: Vec<Se3>,
     pub(crate) camera_pose_overrides: Vec<Option<Se3>>,
     pub(crate) annotation_overrides: holdout::EnvAnnotationOverrides,
@@ -1706,9 +1709,10 @@ impl SimEnv {
                 {
                     let mounted = link_pose.compose(&cam.mount_offset);
                     Se3::new(mounted.rot, add3(mounted.trans, jitter))
+                } else if let Some(p) = cam.pose {
+                    Se3::new(p.rot, add3(p.trans, jitter))
                 } else {
-                    let eye = add3(cam.eye, jitter);
-                    look_at_yup(eye, cam.target)
+                    crate::backend::look_at_yup(add3(cam.eye, jitter), cam.target)
                 }
             })
             .collect()
@@ -2490,14 +2494,9 @@ fn normalize_or(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
     }
 }
 
-/// Right-handed camera pose (`+X` right, `+Y` down in image space, `+Z` forward) for Y-up worlds
-/// (`world_up = [0, 1, 0]`, so row `py = 0` looks upward toward sky and `py = h - 1` toward ground).
-fn look_at_yup(eye: [f64; 3], target: [f64; 3]) -> Se3 {
-    let forward = normalize_or(sub3(target, eye), [0.0, 0.0, -1.0]);
-    let world_up = [0.0, 1.0, 0.0];
-    let right = normalize_or(cross3(forward, world_up), [1.0, 0.0, 0.0]);
-    let down = normalize_or(cross3(forward, right), [0.0, -1.0, 0.0]);
-    Se3::new(Quat::from_basis(right, down, forward), eye)
+#[inline]
+pub fn gl_pose_to_opencv_cam(pose: Se3) -> Se3 {
+    Se3::new(pose.rot * Quat::new(0.0, 1.0, 0.0, 0.0), pose.trans)
 }
 
 #[cfg(test)]
@@ -2579,6 +2578,7 @@ mod tests {
                 mount_articulation: 0,
                 mount_link: None,
                 mount_offset: Se3::IDENTITY,
+                pose: None,
             }],
             light_dir: [0.4, 0.8, 0.4],
             light_color: [1.0, 0.98, 0.94],
@@ -3179,6 +3179,7 @@ mod tests {
             mount_articulation: 0,
             mount_link: None,
             mount_offset: Se3::IDENTITY,
+            pose: None,
         }];
         spec.props = vec![
             EnvPropSpec {

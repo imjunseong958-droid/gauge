@@ -19,6 +19,7 @@ use gauge_model::world::{
 use gauge_sim::articulation::{ArticulationConfig, ArticulationState};
 use gauge_sim::coupling::{CoupledMultiphysicsWorld, NamedDomain};
 use gauge_sim::mpm::MpmMaterial;
+use gauge_sim::sensors::{ForceTorqueSpec, ImuSpec, LidarSpec, TactileArraySpec};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -988,8 +989,9 @@ impl EnvSpec {
             spec.annotations = phys.annotations.clone();
 
             let mut set_primary_light = false;
+            use gauge_model::world::LightKind as LK;
             for light in &phys.lights {
-                if light.kind == gauge_model::world::LightKind::EnvironmentIbl {
+                if matches!(light.kind, LK::EnvironmentIbl | LK::Ambient) {
                     spec.ambient = light.color_rgb.map(|c| (c * light.intensity).max(0.0));
                 } else if !set_primary_light {
                     set_primary_light = true;
@@ -1408,15 +1410,18 @@ impl EnvSpec {
                         scale,
                         is_environment_shell,
                         material_override,
+                        props,
                         ..
                     } => {
                         if !*is_environment_shell
+                            && props.as_deref().and_then(|p| p.enabled) != Some(false)
+                            && !phys.domains.iter().any(|d| {
+                                matches!(d, PhysicsDomainSpec::RigidBody { id: r, .. } if r == id)
+                            })
                             && let Some(g) = geo_graph
                             && let Some(half) = crate::geo_graph::geo_graph_half_extents(g, *scale)
                         {
-                            let mat = material_override
-                                .clone()
-                                .unwrap_or_else(|| "concrete".to_owned());
+                            let mat = material_override.as_deref().unwrap_or("concrete").to_owned();
                             spec.props.push(make_prop(
                                 id.clone(),
                                 1000 + idx as u32,
@@ -1429,23 +1434,24 @@ impl EnvSpec {
                             ));
                         }
                     }
+                    PhysicsDomainSpec::VisualText { .. } => {}
                 }
             }
             if !has_ground {
                 spec.ground_y = f64::NEG_INFINITY;
             }
             for em in &fluid_emitters {
-                let mut matched = false;
+                let mut any = false;
                 for f in &mut spec.fluids {
                     if emitter_inside_fluid(em, &f.domain) {
                         f.domain.emitters.push(em.clone());
-                        matched = true;
+                        any = true;
                     }
                 }
-                if !matched {
-                    for f in &mut spec.fluids {
-                        f.domain.emitters.push(em.clone());
-                    }
+                if !any {
+                    spec.fluids
+                        .iter_mut()
+                        .for_each(|f| f.domain.emitters.push(em.clone()));
                 }
             }
 
@@ -1515,13 +1521,12 @@ impl EnvSpec {
                         target: add3(pose.trans, pose.rot.rotate_vec([0.0, 0.0, -1.0])),
                         mount_articulation: mount_art,
                         mount_link,
-                        mount_offset: if mount_link.is_some() {
-                            pose
-                        } else {
-                            Se3::IDENTITY
-                        },
+                        mount_offset: mount_link.map_or(Se3::IDENTITY, |_| pose),
+                        pose: mount_link
+                            .is_none()
+                            .then(|| super::gl_pose_to_opencv_cam(pose)),
                     }),
-                    SensorKind::Lidar => spec.sensors.lidars.push(gauge_sim::sensors::LidarSpec {
+                    SensorKind::Lidar => spec.sensors.lidars.push(LidarSpec {
                         name: sensor.id.clone(),
                         articulation_index: mount_art,
                         mount_link,
@@ -1534,33 +1539,25 @@ impl EnvSpec {
                         max_range: 20.0,
                         range_noise_std: 0.0,
                     }),
-                    SensorKind::ForceTorque => {
-                        spec.sensors
-                            .force_torque
-                            .push(gauge_sim::sensors::ForceTorqueSpec {
-                                name: sensor.id.clone(),
-                                articulation_index: mount_art,
-                                link_index: mount_link.unwrap_or(0),
-                                local_pose: pose,
-                                force_noise_std: 0.0,
-                                torque_noise_std: 0.0,
-                            });
-                    }
-                    SensorKind::Tactile => {
-                        spec.sensors
-                            .tactile
-                            .push(gauge_sim::sensors::TactileArraySpec {
-                                name: sensor.id.clone(),
-                                articulation_index: mount_art,
-                                link_index: mount_link.unwrap_or(0),
-                                local_pose: pose,
-                                rows: sensor.height.unwrap_or(4).max(1) as usize,
-                                cols: sensor.width.unwrap_or(4).max(1) as usize,
-                                size: [0.04, 0.04],
-                                kernel_sigma: 0.02,
-                            });
-                    }
-                    SensorKind::Imu => spec.sensors.imus.push(gauge_sim::sensors::ImuSpec {
+                    SensorKind::ForceTorque => spec.sensors.force_torque.push(ForceTorqueSpec {
+                        name: sensor.id.clone(),
+                        articulation_index: mount_art,
+                        link_index: mount_link.unwrap_or(0),
+                        local_pose: pose,
+                        force_noise_std: 0.0,
+                        torque_noise_std: 0.0,
+                    }),
+                    SensorKind::Tactile => spec.sensors.tactile.push(TactileArraySpec {
+                        name: sensor.id.clone(),
+                        articulation_index: mount_art,
+                        link_index: mount_link.unwrap_or(0),
+                        local_pose: pose,
+                        rows: sensor.height.unwrap_or(4).max(1) as usize,
+                        cols: sensor.width.unwrap_or(4).max(1) as usize,
+                        size: [0.04, 0.04],
+                        kernel_sigma: 0.02,
+                    }),
+                    SensorKind::Imu => spec.sensors.imus.push(ImuSpec {
                         name: sensor.id.clone(),
                         articulation_index: mount_art,
                         link_index: mount_link.unwrap_or(0),
@@ -1594,6 +1591,7 @@ impl EnvSpec {
                 mount_articulation: 0,
                 mount_link: None,
                 mount_offset: Se3::IDENTITY,
+                pose: None,
             });
         }
         if spec.articulations.is_empty() {
@@ -1610,13 +1608,12 @@ impl EnvSpec {
 
     /// Deterministic 64-bit FNV-1a content digest of this [`EnvSpec`] for timeline cache keying.
     pub fn content_digest(&self) -> u64 {
-        let bytes = serde_json::to_vec(self).unwrap_or_default();
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-        h
+        serde_json::to_vec(self)
+            .unwrap_or_default()
+            .into_iter()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            })
     }
 }
 
@@ -1811,6 +1808,7 @@ mod tests {
                 width: Some(32),
                 height: Some(24),
                 fov_y_deg: Some(48.0),
+                toric: None,
             }],
             emitters: vec![
                 EmitterDecl {
@@ -2521,6 +2519,7 @@ mod tests {
                     width: Some(16),
                     height: Some(16),
                     fov_y_deg: Some(50.0),
+                    toric: None,
                 },
                 SensorDecl {
                     id: "unmatched_room_cam".to_owned(),
@@ -2530,6 +2529,7 @@ mod tests {
                     width: Some(16),
                     height: Some(16),
                     fov_y_deg: Some(50.0),
+                    toric: None,
                 },
                 SensorDecl {
                     id: "ft_b".to_owned(),
@@ -2539,6 +2539,7 @@ mod tests {
                     width: None,
                     height: None,
                     fov_y_deg: None,
+                    toric: None,
                 },
                 SensorDecl {
                     id: "mic".to_owned(),
@@ -2548,6 +2549,7 @@ mod tests {
                     width: None,
                     height: None,
                     fov_y_deg: None,
+                    toric: None,
                 },
             ],
             ..Default::default()
@@ -3123,6 +3125,7 @@ mod tests {
                     width: Some(32),
                     height: Some(24),
                     fov_y_deg: Some(50.0),
+                    toric: None,
                 },
                 SensorDecl {
                     id: "boom_mic".to_owned(),
@@ -3132,6 +3135,7 @@ mod tests {
                     width: None,
                     height: None,
                     fov_y_deg: None,
+                    toric: None,
                 },
             ],
             emitters: Vec::new(),
@@ -3520,6 +3524,7 @@ mod tests {
                 spot_cone_deg: None,
                 shadow: true,
                 environment_path: None,
+                ..Default::default()
             })
             .add_light(LightDecl {
                 id: "sky".into(),
@@ -3531,6 +3536,7 @@ mod tests {
                 spot_cone_deg: None,
                 shadow: false,
                 environment_path: None,
+                ..Default::default()
             })
             .add_media_source(MediaSourceDecl {
                 id: "pa_speaker".into(),
@@ -3591,5 +3597,112 @@ mod tests {
         let json = serde_json::to_string(&spec).expect("serialize EnvSpec");
         let rt: EnvSpec = serde_json::from_str(&json).expect("deserialize EnvSpec");
         assert_eq!(rt.annotations, spec.annotations);
+    }
+
+    #[test]
+    fn camera_static_roll_and_animated_se3_pose_preserve_gltf_to_opencv_basis() {
+        use gauge_geom::lie::{Quat, Se3};
+        use gauge_model::time::FLICKS_PER_SECOND;
+        use gauge_model::world::{
+            AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ColliderDecl,
+            ControlAnnotation, PhysicsDomainSpec, PhysicsSystem, SensorDecl, SensorKind,
+            SpatialFrame, World,
+        };
+        use std::collections::BTreeMap;
+
+        let roll_45 = Quat::from_axis_angle([0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_4);
+        let roll_90 = Quat::from_axis_angle([0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_2);
+        let static_gl = Se3::new(roll_45, [0.0, 1.0, 3.0]);
+        let anim_gl = Se3::new(roll_90, [1.5, 1.0, 3.0]);
+
+        let phys = PhysicsSystem {
+            gravity: [0.0, -9.81, 0.0],
+            ground_y: None,
+            substeps: 2,
+            domains: vec![PhysicsDomainSpec::RigidBody {
+                id: "falling_cube".into(),
+                collider: ColliderDecl::Box {
+                    half_extents: [0.2, 0.2, 0.2],
+                },
+                mass: 1.0,
+                pose: Se3::from_translation([0.0, 2.0, 0.0]),
+                linear_vel: [0.0; 3],
+                angular_vel: [0.0; 3],
+                friction: 0.5,
+                restitution: 0.2,
+                color: [0.8, 0.3, 0.2],
+                is_static: false,
+            }],
+            sensors: vec![SensorDecl {
+                id: "cam0".into(),
+                kind: SensorKind::Camera,
+                pose: static_gl,
+                mount_domain: None,
+                width: Some(32),
+                height: Some(24),
+                fov_y_deg: Some(50.0),
+                toric: None,
+            }],
+            annotations: vec![ControlAnnotation {
+                id: "cam_roll_move".into(),
+                domain: "cam0".into(),
+                port: "se3_pose".into(),
+                t_flicks: FLICKS_PER_SECOND / 2,
+                duration_flicks: Some(FLICKS_PER_SECOND),
+                value: AnnotationValue::Se3Spline(vec![
+                    (0, static_gl),
+                    (FLICKS_PER_SECOND / 2, anim_gl),
+                ]),
+                interpolation: AnnotationInterpolation::StepZoh,
+                origin: AnnotationOrigin::UserControl,
+                tags: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let world = World {
+            frame: SpatialFrame::MetricYUp,
+            fps: Some(24.0),
+            seconds: Some(1.0),
+            physics: Some(Box::new(phys)),
+            ..Default::default()
+        };
+
+        let mut env = SimEnv::from_world("cam_roll_test", &world, 1.0, 0).expect("SimEnv");
+        // At t = 0, static camera preserves 45° glTF roll in OpenCV camera basis (+X right, +Y down, +Z forward).
+        let p0 = env.resolved_camera_poses()[0];
+        let expected_p0 = crate::env::gl_pose_to_opencv_cam(static_gl);
+        let right0 = p0.rot.rotate_vec([1.0, 0.0, 0.0]);
+        let exp_right0 = expected_p0.rot.rotate_vec([1.0, 0.0, 0.0]);
+        assert!(
+            (right0[0] - exp_right0[0]).abs() < 1e-6
+                && (right0[1] - exp_right0[1]).abs() < 1e-6
+                && right0[1].abs() > 0.5,
+            "static roll must be preserved in resolved_camera_poses: got {right0:?}, expected {exp_right0:?}"
+        );
+
+        // Step past t = 0.5s: animated se3_pose uses the exact same glTF->OpenCV basis conversion,
+        // and prop_world_poses() reflects the falling dynamic RigidBody.
+        for _ in 0..14 {
+            let _ = env.step(&EnvAction::default()).unwrap();
+        }
+        let p1 = env.resolved_camera_poses()[0];
+        let expected_p1 = crate::env::gl_pose_to_opencv_cam(anim_gl);
+        let right1 = p1.rot.rotate_vec([1.0, 0.0, 0.0]);
+        let exp_right1 = expected_p1.rot.rotate_vec([1.0, 0.0, 0.0]);
+        assert!(
+            (p1.trans[0] - 1.5).abs() < 1e-6
+                && (right1[0] - exp_right1[0]).abs() < 1e-6
+                && (right1[1] - exp_right1[1]).abs() < 1e-6,
+            "animated se3_pose must match gl_pose_to_opencv_cam: got pos={:?} right={right1:?}, exp right={exp_right1:?}",
+            p1.trans
+        );
+        let props = env.prop_world_poses();
+        let (cur_cube, prev_cube) = props["falling_cube"];
+        assert!(
+            cur_cube.trans[1] < 1.5 && cur_cube.trans[1] < prev_cube.trans[1],
+            "prop_world_poses must track live & previous falling RigidBody poses: cur={:?} prev={:?}",
+            cur_cube.trans,
+            prev_cube.trans
+        );
     }
 }

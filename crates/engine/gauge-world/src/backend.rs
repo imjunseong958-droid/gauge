@@ -461,6 +461,47 @@ impl crate::env::SimEnv {
             entity_id: out.entity_id,
         })
     }
+
+    /// Current and previous metric world poses of every named rigid-body prop in `SimEnv`.
+    pub fn prop_world_poses(
+        &self,
+    ) -> std::collections::HashMap<String, (gauge_geom::lie::Se3, gauge_geom::lie::Se3)> {
+        let mut out = std::collections::HashMap::with_capacity(self.props.len());
+        for (pi, body) in self.props.iter().enumerate() {
+            if let Some(spec) = self.spec.props.get(pi) {
+                let prev = self.prev_prop_poses.get(pi).copied().unwrap_or(body.pose);
+                out.insert(spec.name.clone(), (body.pose, prev));
+            }
+        }
+        out
+    }
+}
+
+pub use crate::env::gl_pose_to_opencv_cam;
+
+/// Right-handed camera pose (`+X` right, `+Y` down in image space, `+Z` forward) for Y-up worlds
+/// (`world_up = [0, 1, 0]`, so row `py = 0` looks upward toward sky and `py = h - 1` toward ground).
+pub(crate) fn look_at_yup(eye: [f64; 3], target: [f64; 3]) -> gauge_geom::lie::Se3 {
+    let sub = [target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]];
+    let norm = |v: [f64; 3], fallback: [f64; 3]| {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if l > 1e-12 {
+            [v[0] / l, v[1] / l, v[2] / l]
+        } else {
+            fallback
+        }
+    };
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let forward = norm(sub, [0.0, 0.0, -1.0]);
+    let right = norm(cross(forward, [0.0, 1.0, 0.0]), [1.0, 0.0, 0.0]);
+    let down = norm(cross(forward, right), [0.0, -1.0, 0.0]);
+    gauge_geom::lie::Se3::new(gauge_geom::lie::Quat::from_basis(right, down, forward), eye)
 }
 
 impl crate::env::EnvSpec {

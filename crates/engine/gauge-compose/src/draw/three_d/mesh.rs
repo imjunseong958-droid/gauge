@@ -372,7 +372,7 @@ impl Mesh {
         self
     }
 
-    fn from_gltf_parts(
+    pub(super) fn from_gltf_parts(
         read: &Arc<super::gltf::Read>,
         points: Vec<Vector>,
         normals: Vec<Vector>,
@@ -422,27 +422,9 @@ impl Mesh {
         }
     }
 
-    /// Raw metric glTF mesh (SI meters, no height-normalization or recentering), evaluating its
-    /// primary animation clip at `time_s` when animations are present.
-    pub(super) fn from_gltf_metric(
-        read: &Arc<super::gltf::Read>,
-        time_s: Option<f64>,
-        color: [f32; 3],
-        unlit_override: Option<bool>,
-    ) -> Self {
-        let (points, normals) = match time_s.filter(|_| !read.animations.is_empty()) {
-            Some(t) => {
-                let len = read.animations[0].length;
-                read.posed(Some((0, if len > 1e-9 { t.rem_euclid(len) } else { 0.0 })))
-            }
-            None => (read.points.clone(), read.normals.clone()),
-        };
-        Self::from_gltf_parts(read, points, normals, color, unlit_override)
-    }
-
     /// What was read of a file, about the middle of the box it fills at rest and `height` tall
     /// there, with `color` where a part has no material: at rest, or posed under [`super::gltf::PoseControl`].
-    fn fitted(
+    pub(super) fn fitted(
         read: &Arc<super::gltf::Read>,
         height: f64,
         color: [f32; 3],
@@ -929,7 +911,7 @@ fn with_baked(color: [f32; 3], baked: Option<[f32; 3]>) -> [f32; 3] {
 }
 
 /// The box a file's mesh fills at rest: its middle, its size, and how tall it is taken to be.
-fn fit(read: &super::gltf::Read) -> (Vector, Vector, f64) {
+pub(super) fn fit(read: &super::gltf::Read) -> (Vector, Vector, f64) {
     read.fit_bounds()
 }
 
@@ -1393,7 +1375,7 @@ pub(super) fn cloth_rest_mesh(clip: &Clip) -> Option<ClothRestMesh> {
 /// - Translation `(dx, dy, dz)` is scaled by `inv_scale = tall / height` and conjugated `[dx, -dy, -dz]`.
 /// - Rotation `(rx, ry, rz)` (Gauge YXZ Euler degrees) is conjugated via `C * R * C` into glTF
 ///   Y-up quaternion `[qx, -qy, -qz, qw]`.
-fn parse_handles(text: &str, inv_scale: f64) -> Vec<super::gltf::HandleOverride> {
+pub(super) fn parse_handles(text: &str, inv_scale: f64) -> Vec<super::gltf::HandleOverride> {
     gauge_model::handles::read(text)
         .into_iter()
         .map(|handle| {

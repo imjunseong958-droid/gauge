@@ -182,3 +182,628 @@ fn surface(clip: &Id, corners: &[Vector], triangles: &[[u32; 3]]) -> mesh::Stand
         .collect();
     mesh::Standing::over(clip.clone(), 1.0, corners)
 }
+
+/// Resolved world-space transform, visibility, opacity, and rig handles for a Layer-P visual domain.
+#[derive(Clone, Debug)]
+pub(super) struct DomainState {
+    pub pose_metric: gauge_geom::lie::Se3,
+    pub scale: [f64; 3],
+    pub opacity: f32,
+    pub enabled: bool,
+    pub handles: Option<String>,
+}
+
+struct LocalDomain {
+    pose: gauge_geom::lie::Se3,
+    scale: [f64; 3],
+    opacity: f32,
+    enabled: bool,
+    parent: Option<String>,
+    handles: Option<String>,
+}
+
+/// Resolve world-space poses, scales, opacity, visibility, and rig handles for every Layer-P
+/// `VisualMesh` and `VisualText` at `world_at`, combining:
+/// 1. Static declarations,
+/// 2. Live dynamic `SimEnv` rigid-body prop coupling (`prop_poses`),
+/// 3. Flicks `ControlAnnotation` streams (`se3_pose`/`pose`, `scale`, `opacity`, `visible`/`enabled`, `handles`),
+/// 4. Cycle-safe parent-child rigid $SE(3)$ composition (`parent_world * child_local`).
+pub(super) fn resolve_domain_states(
+    plan: &SequencePlan,
+    prop_poses: Option<&HashMap<String, (gauge_geom::lie::Se3, gauge_geom::lie::Se3)>>,
+    world_at: Time,
+    span_flicks: i64,
+    use_prev_prop: bool,
+) -> HashMap<String, DomainState> {
+    use gauge_model::world::{evaluate_annotation_at_flicks, EvaluatedAnnotation};
+
+    let mut locals: HashMap<String, LocalDomain> =
+        HashMap::with_capacity(plan.visual_meshes.len() + plan.visual_texts.len());
+    for vm in &plan.visual_meshes {
+        let p = vm.props.as_ref();
+        let dyn_pose = prop_poses
+            .and_then(|m| m.get(&vm.raw_id))
+            .map(|(cur, prev)| if use_prev_prop { *prev } else { *cur });
+        locals.insert(
+            vm.raw_id.clone(),
+            LocalDomain {
+                pose: dyn_pose.unwrap_or(vm.pose_metric),
+                scale: vm.scale,
+                opacity: p.and_then(|x| x.opacity).unwrap_or(1.0).clamp(0.0, 1.0) as f32,
+                enabled: p.and_then(|x| x.enabled).unwrap_or(true),
+                parent: p.and_then(|x| x.parent.clone()),
+                handles: p.and_then(|x| x.handles.clone()),
+            },
+        );
+    }
+    for vt in &plan.visual_texts {
+        locals.insert(
+            vt.raw_id.clone(),
+            LocalDomain {
+                pose: vt.pose_metric,
+                scale: vt.scale,
+                opacity: vt.opacity.clamp(0.0, 1.0) as f32,
+                enabled: vt.enabled,
+                parent: vt.parent.clone(),
+                handles: None,
+            },
+        );
+    }
+
+    let flicks = world_at.flicks();
+    for ann in &plan.world_annotations {
+        let Some(entry) = locals.get_mut(&ann.domain) else {
+            continue;
+        };
+        let Some(ev) = evaluate_annotation_at_flicks(ann, flicks, span_flicks) else {
+            continue;
+        };
+        match ann.port.as_str() {
+            "se3_pose" | "pose" => {
+                if let EvaluatedAnnotation::Se3 { pose, .. } = ev {
+                    entry.pose = pose;
+                }
+            }
+            "scale" => match ev {
+                EvaluatedAnnotation::Scalar(s) if s.is_finite() && s > 0.0 => {
+                    entry.scale = [s, s, s];
+                }
+                EvaluatedAnnotation::Vec(v)
+                    if v.len() >= 3 && v[..3].iter().all(|x| x.is_finite() && *x > 0.0) =>
+                {
+                    entry.scale = [v[0], v[1], v[2]];
+                }
+                _ => {}
+            },
+            "opacity" => {
+                let a = ev.as_scalar();
+                if a.is_finite() {
+                    entry.opacity = a.clamp(0.0, 1.0) as f32;
+                }
+            }
+            "visible" | "enabled" => match ev {
+                EvaluatedAnnotation::Bool(b) => entry.enabled = b,
+                other => {
+                    let v = other.as_scalar();
+                    if v.is_finite() {
+                        entry.enabled = v > 0.5;
+                    }
+                }
+            },
+            "handles" => {
+                if let EvaluatedAnnotation::Symbol(s) = ev {
+                    entry.handles = Some(s);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = HashMap::with_capacity(locals.len());
+    for (id, entry) in &locals {
+        let mut world_pose = entry.pose;
+        let mut cur_parent = entry.parent.as_deref();
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(id.as_str());
+        for _ in 0..16 {
+            let Some(pid) = cur_parent else { break };
+            if !seen.insert(pid) {
+                break;
+            }
+            if let Some(p_entry) = locals.get(pid) {
+                world_pose = p_entry.pose.compose(&world_pose);
+                cur_parent = p_entry.parent.as_deref();
+            } else if let Some((cur, prev)) = prop_poses.and_then(|m| m.get(pid)) {
+                let p_pose = if use_prev_prop { *prev } else { *cur };
+                world_pose = p_pose.compose(&world_pose);
+                break;
+            } else {
+                break;
+            }
+        }
+        out.insert(
+            id.clone(),
+            DomainState {
+                pose_metric: world_pose,
+                scale: entry.scale,
+                opacity: entry.opacity,
+                enabled: entry.enabled,
+                handles: entry.handles.clone(),
+            },
+        );
+    }
+    out
+}
+
+/// Apply declarative projective Toric camera framing (`SensorDecl.toric`) to `cam` when the
+/// active Layer-P `SensorKind::Camera` specifies `look_at`, returning the adjusted [`MetricCam`].
+pub(super) fn apply_toric_camera(
+    plan: &SequencePlan,
+    cam: physics::env_cache::MetricCam,
+    size: (usize, usize),
+    domain_states: &HashMap<String, DomainState>,
+    prop_poses: Option<&HashMap<String, (gauge_geom::lie::Se3, gauge_geom::lie::Se3)>>,
+    evaluated: &[world_scene::EvaluatedVisualMesh],
+) -> physics::env_cache::MetricCam {
+    let sensor = plan
+        .world_sensors
+        .iter()
+        .filter(|s| s.kind == gauge_model::world::SensorKind::Camera)
+        .nth(cam.camera_index);
+    let Some(toric) = sensor.and_then(|s| s.toric.as_ref()) else {
+        return cam;
+    };
+    let target_id = toric.look_at.trim();
+    if target_id.is_empty() {
+        return cam;
+    }
+    let mpfh = world_scene::safe_mpfh(plan.metres_per_frame_height);
+    let (w, h) = size;
+    if w == 0 || h == 0 {
+        return cam;
+    }
+    let s = world_scene::px_per_metre(h, mpfh);
+    let (target_pose, target_scale_y) = if let Some(st) = domain_states.get(target_id) {
+        (st.pose_metric, st.scale[1].abs())
+    } else if let Some((cur, _)) = prop_poses.and_then(|m| m.get(target_id)) {
+        (*cur, 1.0)
+    } else {
+        return cam;
+    };
+    let target_world = times(world_scene::flip_yz(target_pose.trans), s);
+    let mut seen_by = world_scene::metric_camera_to_scene(cam, mpfh, size);
+
+    if let Some((sub_frac, desired_fill)) = toric.framing.as_deref().and_then(|f| match f {
+        "ecu" => Some((0.22_f64, 0.72_f64)),
+        "closeup" => Some((0.34_f64, 0.68_f64)),
+        "mcu" => Some((0.50_f64, 0.76_f64)),
+        "medium" => Some((0.65_f64, 0.80_f64)),
+        "full" => Some((1.00_f64, 0.80_f64)),
+        "wide" => Some((1.00_f64, 0.55_f64)),
+        _ => None,
+    }) {
+        let vm_fit_h = plan
+            .visual_meshes
+            .iter()
+            .find(|vm| vm.raw_id == target_id)
+            .and_then(|vm| vm.props.as_ref().and_then(|p| p.fit_height))
+            .map(|fh| fh * target_scale_y * s);
+        let eval_h = evaluated
+            .iter()
+            .find(|ev| ev.raw_id == target_id && !ev.points.is_empty())
+            .map(|ev| {
+                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                for p in &ev.points {
+                    lo = lo.min(p[1]);
+                    hi = hi.max(p[1]);
+                }
+                (hi - lo).abs()
+            });
+        let vt_h = plan
+            .visual_texts
+            .iter()
+            .find(|vt| vt.raw_id == target_id)
+            .map(|vt| vt.size_m * target_scale_y * s);
+        let world_h = vm_fit_h
+            .or(eval_h)
+            .or(vt_h)
+            .unwrap_or(1.0 * target_scale_y * s)
+            .max(1.0);
+
+        let mut headroom = toric.headroom.unwrap_or(0.10).clamp(0.0, 0.45);
+        let mut frame_x = toric.frame_x.unwrap_or(0.0).clamp(-0.45, 0.45);
+        let mut bottom_safe = 0.04_f64;
+        if let Some(avoid_raw) = toric.avoid.as_deref() {
+            for tok in avoid_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                match tok.to_ascii_lowercase().as_str() {
+                    "bottom" => bottom_safe = bottom_safe.max(0.24),
+                    "top" => headroom = headroom.max(0.22),
+                    "left" if frame_x.abs() < 1e-4 => frame_x = 0.16,
+                    "right" if frame_x.abs() < 1e-4 => frame_x = -0.16,
+                    ov_id => {
+                        if let Some(ov) = plan
+                            .output
+                            .as_ref()
+                            .and_then(|g| g.overlays.iter().find(|o| o.id == ov_id))
+                        {
+                            let [ox, oy, ow, oh] = ov.rect_norm;
+                            let cy = (oy + 0.5 * oh).clamp(0.0, 1.0);
+                            let cx = (ox + 0.5 * ow - 0.5).clamp(-0.5, 0.5);
+                            let ov_top = oy.clamp(0.0, 1.0);
+                            let ov_bot = (oy + oh).clamp(0.0, 1.0);
+                            if cy >= 0.55 {
+                                bottom_safe =
+                                    bottom_safe.max((1.0 - ov_top + 0.03).clamp(0.04, 0.45));
+                            } else if cy <= 0.45 {
+                                headroom = headroom.max((ov_bot + 0.03).clamp(0.04, 0.45));
+                            } else if frame_x.abs() < 1e-4 {
+                                frame_x = if cx <= 0.0 { 0.20 } else { -0.20 };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let hf = h as f64;
+        let wf = w as f64;
+        let avail_h = (1.0 - headroom - bottom_safe).max(0.22);
+        let f_fill = if sub_frac >= 0.99 || bottom_safe > 0.05 {
+            desired_fill.min(avail_h)
+        } else {
+            desired_fill
+        };
+        let h_sub = sub_frac * world_h;
+        let dist = (seen_by.focal * h_sub / (hf * f_fill)).max(hf * 0.08);
+        let y_top = target_world[1] - 0.5 * world_h;
+        let world_frame_h = h_sub / f_fill;
+        let y_aim = y_top + (0.5 - headroom) * world_frame_h;
+        let aim_center = [target_world[0], y_aim, target_world[2]];
+        let dx = seen_by.eye[0] - target_world[0];
+        let dz = seen_by.eye[2] - target_world[2];
+        let horiz_len = (dx * dx + dz * dz).sqrt();
+        let to_eye = if horiz_len > 1e-6 {
+            [dx / horiz_len, 0.0, dz / horiz_len]
+        } else {
+            [0.0, 0.0, -1.0]
+        };
+        let base_forward = times(to_eye, -1.0);
+        let right_raw = cross([0.0, 1.0, 0.0], base_forward);
+        let right_len = dot(right_raw, right_raw).sqrt().max(1e-9);
+        let cam_right = times(right_raw, 1.0 / right_len);
+        let world_frame_w = world_frame_h * (wf / hf);
+        let shifted_aim = minus(aim_center, times(cam_right, frame_x * world_frame_w));
+        seen_by.eye = add(shifted_aim, times(to_eye, dist));
+        seen_by = seen_by.aimed(shifted_aim, 0.0, 0.0, 0.0);
+    } else {
+        seen_by = seen_by.aimed(target_world, 0.0, 0.0, 0.0);
+    }
+
+    let inv_s = mpfh / (h as f64);
+    let eye_m = times(world_scene::flip_yz(seen_by.eye), inv_s);
+    let rot_cv = gauge_geom::lie::Quat::from_basis(
+        world_scene::flip_yz(seen_by.right),
+        world_scene::flip_yz(seen_by.down),
+        world_scene::flip_yz(seen_by.forward),
+    );
+    let new_pose = gauge_geom::lie::Se3::new(rot_cv, eye_m);
+    physics::env_cache::MetricCam {
+        pose: new_pose,
+        prev_pose: new_pose,
+        ..cam
+    }
+}
+
+/// Rasterize a Layer-P `VisualText` card into a tight linear premultiplied [`Image`] and its
+/// physical Metric Y-Up `[width_m, height_m]` size for 3D Z-buffered rendering.
+pub(super) fn rasterize_visual_text(
+    vt: &VisualTextPlan,
+    scale: [f64; 3],
+    mpfh: f64,
+    h: usize,
+) -> Option<(Image, [f64; 2])> {
+    let body = vt.text.trim();
+    if body.is_empty() || vt.size_m <= 1e-6 {
+        return None;
+    }
+    let px_size = ((vt.size_m * world_scene::px_per_metre(h, mpfh)).clamp(16.0, 256.0)) as f32;
+    let to_u8 = |c: f64| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let color = Rgba::rgb(
+        to_u8(vt.color_rgb[0]),
+        to_u8(vt.color_rgb[1]),
+        to_u8(vt.color_rgb[2]),
+    );
+    let label = text::Text {
+        text: body,
+        font: vt.font.as_deref().unwrap_or("sans-serif"),
+        style: "",
+        size: px_size,
+        color,
+        justify: text::Justify::Center,
+        outline: None,
+        axes: &[],
+        features: &[],
+        spans: &[],
+    };
+    let [left, top, right, bottom] = text::extent(&label, [0.0, 0.0], 0.5)?;
+    let pad = (px_size * 0.12).ceil().max(2.0);
+    let tw = ((right - left) + 2.0 * pad).ceil().max(4.0) as usize;
+    let th = ((bottom - top) + 2.0 * pad).ceil().max(4.0) as usize;
+    let mut img = Image::new(tw, th);
+    let cx = pad - left;
+    let cy = pad - top;
+    text::draw(&mut img, &label, [cx, cy], 0.5);
+    let ppm = f64::from(px_size) / vt.size_m;
+    let size_m = [
+        (tw as f64 / ppm) * scale[0].abs(),
+        (th as f64 / ppm) * scale[1].abs(),
+    ];
+    Some((img, size_m))
+}
+
+/// Build a metric glTF [`mesh::Mesh`] with optional animation evaluation, `handles` rig overrides,
+/// and `fit_height` centering/normalization.
+pub(super) fn gltf_metric_mesh(
+    read: &Arc<super::gltf::Read>,
+    time_s: Option<f64>,
+    color: [f32; 3],
+    unlit_override: Option<bool>,
+    fit_height: Option<f64>,
+    handles_text: Option<&str>,
+) -> mesh::Mesh {
+    let handles = handles_text
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            let (_, _, tall) = mesh::fit(read);
+            let inv = fit_height.filter(|&h| h > 1e-12).map_or(1.0, |h| tall / h);
+            mesh::parse_handles(s, inv)
+        })
+        .unwrap_or_default();
+    let animation = time_s
+        .filter(|_| !read.animations.is_empty())
+        .map(|t| (0usize, t));
+    let ctrl = (animation.is_some() || !handles.is_empty()).then(|| super::gltf::PoseControl {
+        animation,
+        past_end: PastEnd::Again,
+        parts: Vec::new(),
+        morphs: Vec::new(),
+        handles,
+    });
+    if let Some(h) = fit_height.filter(|h| h.is_finite() && *h > 1e-9) {
+        return mesh::Mesh::fitted(read, h, color, ctrl.as_ref(), unlit_override);
+    }
+    let (points, normals) = ctrl.map_or_else(
+        || (read.points.clone(), read.normals.clone()),
+        |c| read.posed_controlled(&c),
+    );
+    mesh::Mesh::from_gltf_parts(read, points, normals, color, unlit_override)
+}
+
+/// Load and cache a panorama [`Irradiance`] map from an image path on disk for `EnvironmentIbl`.
+fn load_ibl_irradiance(path: &str) -> Option<Arc<Irradiance>> {
+    type Kept = (u64, Option<std::time::SystemTime>, Arc<Irradiance>);
+    static IBLS: std::sync::Mutex<Vec<(String, Kept)>> = std::sync::Mutex::new(Vec::new());
+    let meta = std::fs::metadata(path).ok()?;
+    let now = (meta.len(), meta.modified().ok());
+    if let Ok(guard) = IBLS.lock()
+        && let Some((_, (len, mtime, irr))) = guard.iter().find(|(p, _)| p == path)
+        && (*len, *mtime) == now
+    {
+        return Some(Arc::clone(irr));
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let (w, h, rgba) = gauge_decode::decode_image_rgba(&bytes).ok()?;
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return None;
+    }
+    let table = gauge_draw::color::decode_table();
+    let mut img = Image::new(w, h);
+    for i in 0..(w * h) {
+        let a = f32::from(rgba[4 * i + 3]) * (1.0 / 255.0);
+        img.px[4 * i] = table[rgba[4 * i] as usize] * a;
+        img.px[4 * i + 1] = table[rgba[4 * i + 1] as usize] * a;
+        img.px[4 * i + 2] = table[rgba[4 * i + 2] as usize] * a;
+        img.px[4 * i + 3] = a;
+    }
+    let irr = Arc::new(Irradiance::of(&img));
+    if let Ok(mut guard) = IBLS.lock() {
+        guard.retain(|(p, _)| p != path);
+        guard.push((path.to_owned(), (now.0, now.1, Arc::clone(&irr))));
+    }
+    Some(irr)
+}
+
+/// Convert Metric Y-Up "toward-light" direction `to_light_m` into `Light::Directional`'s photon
+/// travel direction in compositor pixel axes (`way_px = -C * unit(to_light_m)`).
+pub(super) fn directional_way_from_metric_to_light(to_light_m: Vector) -> Vector {
+    let dir = unit(to_light_m);
+    if dot(dir, dir) < 1e-12 {
+        [0.0, 0.0, 1.0]
+    } else {
+        times(world_scene::flip_yz(dir), -1.0)
+    }
+}
+
+/// Lower Layer-P [`gauge_model::world::LightDecl`]s (with optional `ControlAnnotation` overrides
+/// at `world_at`) into `three_d::Light`s and indirect bounce settings in compositor pixel space.
+pub(super) fn lower_world_lights(
+    world_lights: &[gauge_model::world::LightDecl],
+    annotations: &[gauge_model::world::ControlAnnotation],
+    (world_at, span_flicks): (Time, i64),
+    sample: Option<&physics::env_cache::SimEnvFrameSample>,
+    mpfh: f64,
+    h: usize,
+) -> (Vec<Light>, Indirect) {
+    use gauge_model::world::{evaluate_annotation_at_flicks, EvaluatedAnnotation, LightKind};
+
+    let s = world_scene::px_per_metre(h, mpfh);
+    let flicks = world_at.flicks();
+    let mut lights = Vec::with_capacity(world_lights.len().max(2));
+    let mut indirect = Indirect::default();
+    for decl in world_lights {
+        let mut intensity = if decl.intensity.is_finite() {
+            decl.intensity.max(0.0)
+        } else {
+            1.0
+        };
+        let mut rgb = decl.color_rgb;
+        let mut pose = decl.pose;
+        let mut shadow = decl.effective_shadow();
+        let mut radius_m = decl.radius_m;
+        let mut spot_cone_deg = decl.spot_cone_deg;
+        for ann in annotations.iter().filter(|a| a.domain == decl.id) {
+            let Some(ev) = evaluate_annotation_at_flicks(ann, flicks, span_flicks) else {
+                continue;
+            };
+            match ann.port.as_str() {
+                "intensity" => {
+                    let v = ev.as_scalar();
+                    if v.is_finite() {
+                        intensity = v.max(0.0);
+                    }
+                }
+                "color" => match ev {
+                    EvaluatedAnnotation::Color(c) => rgb = [c[0], c[1], c[2]],
+                    EvaluatedAnnotation::Vec(v) if v.len() >= 3 => rgb = [v[0], v[1], v[2]],
+                    _ => {}
+                },
+                "se3_pose" | "pose" => {
+                    if let EvaluatedAnnotation::Se3 { pose: p, .. } = ev {
+                        pose = p;
+                    }
+                }
+                "shadow" => match ev {
+                    EvaluatedAnnotation::Bool(b) => shadow = if b { 1.0 } else { 0.0 },
+                    other => {
+                        let v = other.as_scalar();
+                        if v.is_finite() {
+                            shadow = v.clamp(0.0, 1.0) as f32;
+                        }
+                    }
+                },
+                "radius" | "size" => {
+                    let v = ev.as_scalar();
+                    if v.is_finite() && v >= 0.0 {
+                        radius_m = Some(v);
+                    }
+                }
+                "cone" => {
+                    let v = ev.as_scalar();
+                    if v.is_finite() && v > 0.0 {
+                        spot_cone_deg = Some(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if decl.kind == LightKind::Bounce {
+            indirect.amount = (intensity as f32).clamp(0.0, 1.0);
+            indirect.finest = radius_m.unwrap_or(0.0);
+            continue;
+        }
+        let color = [
+            (rgb[0].max(0.0) * intensity) as f32,
+            (rgb[1].max(0.0) * intensity) as f32,
+            (rgb[2].max(0.0) * intensity) as f32,
+        ];
+        match decl.kind {
+            LightKind::Directional => {
+                let pos = pose.trans;
+                let fwd = pose.rot.rotate_vec([0.0, 0.0, 1.0]);
+                let to_light = if dot(pos, pos) > 1e-12 {
+                    pos
+                } else if dot(fwd, fwd) > 1e-12 {
+                    fwd
+                } else {
+                    [0.45, 0.82, 0.35]
+                };
+                let spread = radius_m.unwrap_or(0.0).clamp(0.0, 1.0);
+                lights.push(Light::Directional(
+                    directional_way_from_metric_to_light(to_light),
+                    color,
+                    shadow,
+                    spread,
+                ));
+            }
+            LightKind::Point => {
+                let place = times(world_scene::flip_yz(pose.trans), s);
+                let radius = radius_m.unwrap_or(0.0).max(0.0) * s;
+                lights.push(Light::Point(place, color, shadow, radius));
+            }
+            LightKind::Area => {
+                let place = times(world_scene::flip_yz(pose.trans), s);
+                let radius = radius_m.unwrap_or(0.25).max(0.0) * s;
+                lights.push(Light::Point(place, color, shadow, radius));
+            }
+            LightKind::Spot => {
+                let place = times(world_scene::flip_yz(pose.trans), s);
+                let aim_m = unit(pose.rot.rotate_vec([0.0, 0.0, 1.0]));
+                let aim = world_scene::flip_yz(if dot(aim_m, aim_m) > 1e-12 {
+                    aim_m
+                } else {
+                    [0.0, 0.0, 1.0]
+                });
+                let radius = radius_m.unwrap_or(0.0).max(0.0) * s;
+                let half_outer =
+                    (spot_cone_deg.unwrap_or(45.0).clamp(1.0, 179.0) * 0.5).to_radians();
+                let cos_outer = half_outer.cos() as f32;
+                let cos_inner = (half_outer * 0.8).cos() as f32;
+                lights.push(Light::Spot {
+                    place,
+                    aim,
+                    color,
+                    shadow,
+                    radius,
+                    cos_inner,
+                    cos_outer,
+                });
+            }
+            LightKind::EnvironmentIbl => {
+                if let Some(path) = decl
+                    .environment_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    && let Some(irr) = load_ibl_irradiance(path)
+                {
+                    lights.push(Light::Environment(color, path.to_owned(), Some(irr)));
+                } else {
+                    lights.push(Light::Ambient(color));
+                }
+            }
+            LightKind::Ambient => lights.push(Light::Ambient(color)),
+            LightKind::Sh => {
+                if let Some(sh) = decl.sh_coeffs {
+                    let mut coeffs = [[0.0f32; 9]; 3];
+                    for c in 0..3 {
+                        for k in 0..9 {
+                            coeffs[c][k] = sh[c * 9 + k] as f32;
+                        }
+                    }
+                    lights.push(Light::Sh {
+                        tint: color,
+                        coeffs,
+                    });
+                } else {
+                    lights.push(Light::Ambient(color));
+                }
+            }
+            LightKind::Bounce => {}
+        }
+    }
+    if lights.is_empty()
+        && let Some(sample) = sample
+    {
+        lights.push(Light::Directional(
+            directional_way_from_metric_to_light(sample.light_dir),
+            sample.light_color,
+            0.0,
+            0.0,
+        ));
+        lights.push(Light::Ambient(sample.ambient));
+    }
+    (lights, indirect)
+}

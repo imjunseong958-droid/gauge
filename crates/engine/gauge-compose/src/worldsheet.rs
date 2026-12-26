@@ -1350,6 +1350,7 @@ sequence main rate=30 size=160x90 audio=48000
                 width: None,
                 height: None,
                 fov_y_deg: None,
+                toric: None,
             }],
             annotations: vec![
                 ControlAnnotation {

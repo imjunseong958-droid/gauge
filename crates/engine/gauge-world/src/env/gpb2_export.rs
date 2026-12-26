@@ -2117,6 +2117,7 @@ mod tests {
                     width: Some(32),
                     height: Some(24),
                     fov_y_deg: Some(48.0),
+                    toric: None,
                 },
                 SensorDecl {
                     id: "mic0".to_owned(),
@@ -2126,6 +2127,7 @@ mod tests {
                     width: None,
                     height: None,
                     fov_y_deg: None,
+                    toric: None,
                 },
             ],
             emitters: vec![EmitterDecl {

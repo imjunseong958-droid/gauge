@@ -49,8 +49,14 @@ pub(super) struct SequencePlan {
     pub(super) overlay_sources: HashMap<String, &'static dyn PictureSource>,
     /// Planned Layer-P `PhysicsDomainSpec::VisualMesh` domains (poses lifted to Metric Y-Up SI m).
     pub(super) visual_meshes: Vec<VisualMeshPlan>,
+    /// Planned Layer-P `PhysicsDomainSpec::VisualText` 3D cards (poses lifted to Metric Y-Up SI m).
+    pub(super) visual_texts: Vec<VisualTextPlan>,
     /// Planned Layer-P `LightDecl`s (poses lifted to Metric Y-Up SI m).
     pub(super) world_lights: Vec<gauge_model::world::LightDecl>,
+    /// Planned Layer-P `SensorDecl`s (poses lifted to Metric Y-Up SI m).
+    pub(super) world_sensors: Vec<gauge_model::world::SensorDecl>,
+    /// Planned Layer-P `ControlAnnotation`s (SE(3) splines lifted to Metric Y-Up SI m).
+    pub(super) world_annotations: Vec<gauge_model::world::ControlAnnotation>,
     /// True when any `VisualMesh` declares `is_environment_shell: true` (suppresses procedural sky).
     pub(super) has_environment_shell: bool,
     /// Planned Layer-P `MediaSourceDecl`s (`VideoScreen` and `BackdropPlate`, poses in Metric Y-Up SI m).
@@ -69,6 +75,23 @@ pub(super) struct VisualMeshPlan {
     pub(super) scale: [f64; 3],
     pub(super) is_environment_shell: bool,
     pub(super) material_override: Option<String>,
+    pub(super) props: Option<gauge_model::world::VisualMeshProps>,
+}
+
+/// Planned Layer-P `PhysicsDomainSpec::VisualText` 3D text card (pose/size in Metric Y-Up SI m).
+#[derive(Clone)]
+pub(super) struct VisualTextPlan {
+    pub(super) id: Id,
+    pub(super) raw_id: String,
+    pub(super) text: String,
+    pub(super) pose_metric: gauge_geom::lie::Se3,
+    pub(super) scale: [f64; 3],
+    pub(super) parent: Option<String>,
+    pub(super) font: Option<String>,
+    pub(super) size_m: f64,
+    pub(super) color_rgb: [f64; 3],
+    pub(super) opacity: f64,
+    pub(super) enabled: bool,
 }
 
 /// Planned Layer-P `MediaSourceDecl` (`VideoScreen` or `BackdropPlate`) backed by `Pictures`.

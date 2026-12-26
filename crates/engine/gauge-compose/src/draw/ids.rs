@@ -254,6 +254,11 @@ pub(super) fn told_ids(sequences: &[SequencePlan]) -> Vec<(Id, Rgba)> {
             ids.push((vm.id.clone(), id_color(ids.len())));
         }
     }
+    for wm in sequences.iter().flat_map(|sequence| &sequence.world_media) {
+        if told.insert(&wm.id) {
+            ids.push((wm.id.clone(), id_color(ids.len())));
+        }
+    }
     ids
 }
 

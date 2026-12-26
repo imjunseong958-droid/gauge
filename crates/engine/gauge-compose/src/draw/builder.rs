@@ -236,8 +236,18 @@ impl<'a> Builder<'a> {
         }
         let mut visual_meshes = Vec::new();
         let mut world_lights = Vec::new();
+        let mut world_media = Vec::new();
         let mut has_environment_shell = false;
-        if let Some(phys) = sequence.world.as_ref().and_then(|w| w.physics.as_deref()) {
+        if let Some(world) = sequence.world.as_ref()
+            && let Some(phys) = world.physics.as_deref()
+        {
+            // Fold Layer-P declarative digest (VisualMesh, LightDecl, MediaSourceDecl, etc.) into
+            // `physics_digest` so edits to visual assets/screens invalidate frame keys without
+            // ever depending on Layer-E `OutputGraph`.
+            let p_bytes = world.physics_digest();
+            let p_u64 = u64::from_le_bytes(p_bytes[..8].try_into().unwrap_or([0; 8]));
+            physics_digest = Some(physics_digest.unwrap_or(0) ^ p_u64);
+
             let is_metric = frame == gauge_model::world::SpatialFrame::MetricYUp;
             let lift_se3 = |t: gauge_geom::lie::Se3| {
                 if is_metric {
@@ -284,6 +294,124 @@ impl<'a> Builder<'a> {
                     lifted
                 })
                 .collect();
+            for (idx, ms) in phys.media_sources.iter().enumerate() {
+                if !ms.enabled {
+                    continue;
+                }
+                if !matches!(
+                    ms.kind,
+                    gauge_model::world::MediaSourceKind::VideoScreen
+                        | gauge_model::world::MediaSourceKind::BackdropPlate
+                ) {
+                    continue;
+                }
+                let raw_path = ms.media_path.trim();
+                if raw_path.is_empty() {
+                    continue;
+                }
+                let matched_media = self
+                    .project
+                    .media(raw_path)
+                    .or_else(|| self.project.media.iter().find(|m| m.path == raw_path));
+                let (src_path, src_rate, src_frames, src_w, src_h, alpha, deep, media_dur_flicks) =
+                    if let Some(media) = matched_media
+                        && let Some(video) = media.video
+                    {
+                        let made = crate::packets::names_packets(&media.path);
+                        let alpha = video.alpha && !made;
+                        let deep = if made {
+                            Some(crate::footage::input_transform(
+                                gauge_model::ColorSpace::Linear709,
+                                self.hdr,
+                            ))
+                        } else {
+                            video
+                                .is_deep()
+                                .then(|| crate::footage::input_transform(video.color, self.hdr))
+                        };
+                        (
+                            media.path.clone(),
+                            media.rate,
+                            frame_count(media.rate, media.duration).max(1),
+                            video.width,
+                            video.height,
+                            alpha,
+                            deep,
+                            Some(media.duration.flicks()),
+                        )
+                    } else {
+                        let is_still = std::path::Path::new(raw_path)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| {
+                                matches!(
+                                    ext.to_ascii_lowercase().as_str(),
+                                    "png"
+                                        | "jpg"
+                                        | "jpeg"
+                                        | "webp"
+                                        | "bmp"
+                                        | "tga"
+                                        | "tif"
+                                        | "tiff"
+                                )
+                            });
+                        let span = ms
+                            .duration_flicks
+                            .filter(|&d| d > 0)
+                            .map(Time::from_flicks)
+                            .unwrap_or_else(|| {
+                                sequence
+                                    .duration()
+                                    .max(Time::from_seconds(1.0).unwrap_or(Time::ZERO))
+                            });
+                        let frames = if is_still {
+                            1
+                        } else {
+                            frame_count(sequence.rate, span).max(1)
+                        };
+                        (
+                            raw_path.to_owned(),
+                            sequence.rate,
+                            frames,
+                            width,
+                            height,
+                            true,
+                            None,
+                            ms.duration_flicks.filter(|&d| d > 0),
+                        )
+                    };
+                let map_span = Time::from_flicks(i64::MAX / 4);
+                self.clips.push(ClipSource {
+                    path: src_path,
+                    rate: src_rate,
+                    frames: src_frames,
+                    width: src_w,
+                    height: src_h,
+                    alpha,
+                    deep,
+                    retime: gauge_model::Retime::Frames,
+                    map: TimeMap::new(Time::ZERO, map_span, Time::ZERO, &gauge_model::Speed::ONE)
+                        .into_owned(),
+                });
+                let model_id = Id::new(ms.id.as_str()).unwrap_or_else(|_| {
+                    Id::new(format!("wm_{idx}")).expect("valid synthetic world media id")
+                });
+                world_media.push(WorldMediaPlan {
+                    id: model_id,
+                    kind: ms.kind,
+                    clip_source_idx: self.clips.len() - 1,
+                    src_size: (src_w, src_h),
+                    pose_metric: lift_se3(ms.pose),
+                    size_m: ms.size_m,
+                    start_flicks: ms.start_flicks,
+                    source_in_flicks: ms.source_in_flicks,
+                    duration_flicks: ms.duration_flicks,
+                    media_duration_flicks: media_dur_flicks,
+                    rate_scale: ms.rate_scale,
+                    loop_media: ms.loop_media,
+                });
+            }
         }
         if (output.is_some() || env_cache.is_some())
             && !sounds.iter().any(|sound| sound.id == "__world_mix")
@@ -311,6 +439,7 @@ impl<'a> Builder<'a> {
             visual_meshes,
             world_lights,
             has_environment_shell,
+            world_media,
             name: sequence.name.clone(),
             width,
             height,

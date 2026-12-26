@@ -1462,3 +1462,253 @@ fn trackless_visual_mesh_glb_geo_shell_lights_shadows_and_aovs() {
         sp.depth
     );
 }
+
+fn write_test_png(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    color: impl Fn(u32, u32) -> [u8; 3],
+) {
+    fn crc(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & (!(crc & 1)).wrapping_add(1));
+            }
+        }
+        !crc
+    }
+    let mut raw = Vec::new();
+    for y in 0..height {
+        raw.push(0);
+        for x in 0..width {
+            raw.extend(color(x, y));
+        }
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in &raw {
+        a = (a + u32::from(*byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    let mut packed = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
+    for (index, block) in blocks.iter().enumerate() {
+        packed.push(u8::from(index + 1 == blocks.len()));
+        packed.extend((block.len() as u16).to_le_bytes());
+        packed.extend((!(block.len() as u16)).to_le_bytes());
+        packed.extend(*block);
+    }
+    packed.extend(((b << 16) | a).to_be_bytes());
+    let mut file = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8; 4], data: &[u8]| {
+        file.extend((data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend(data);
+        file.extend(&body);
+        file.extend(crc(&body).to_be_bytes());
+    };
+    let mut header = Vec::new();
+    header.extend(width.to_be_bytes());
+    header.extend(height.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]);
+    chunk(b"IHDR", &header);
+    chunk(b"IDAT", &packed);
+    chunk(b"IEND", &[]);
+    std::fs::write(path, file).expect("write test png");
+}
+
+#[test]
+fn trackless_world_backdrop_plate_and_video_screen_z_occlusion_and_timing() {
+    use gauge_geom::lie::Quat;
+    use gauge_model::time::FLICKS_PER_SECOND;
+    use gauge_model::world::{MediaSourceDecl, MediaSourceKind, ObserverCut, OutputGraph};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Amber backdrop plate (32x24 -> EWA-scaled to 128x96) and cyan-magenta angled VideoScreen.
+    let plate_path = dir.path().join("plate.png");
+    write_test_png(&plate_path, 32, 24, |_, _| [220, 145, 25]);
+    let screen_path = dir.path().join("screen.png");
+    write_test_png(&screen_path, 32, 24, |x, _| {
+        if x < 16 {
+            [20, 235, 235]
+        } else {
+            [235, 25, 220]
+        }
+    });
+
+    let build_project = |screen_z: f64| {
+        let doc = "gauge 1\n\nproject name=\"WorldMediaScreens\"\n\nsequence main rate=24 size=128x96 audio=48000\n";
+        let mut proj = gauge_lang::parse_document(doc, Catalog::builtin())
+            .expect("parse empty seq")
+            .project;
+        assert!(proj.sequences[0].tracks.is_empty());
+
+        let mut phys = PhysicsSystem {
+            gravity: [0.0, 0.0, 0.0],
+            ground_y: None,
+            substeps: 2,
+            ..PhysicsSystem::default()
+        };
+        // Foreground green RigidBody centered at (0, 0, +0.4) — sits in front of screen_z = -0.3.
+        phys.domains.push(PhysicsDomainSpec::RigidBody {
+            id: "pillar".to_owned(),
+            collider: ColliderDecl::Box {
+                half_extents: [0.18, 0.45, 0.12],
+            },
+            mass: 0.0,
+            pose: Se3::from_translation([0.0, 0.0, 0.4]),
+            linear_vel: [0.0; 3],
+            angular_vel: [0.0; 3],
+            friction: 0.5,
+            restitution: 0.1,
+            color: [0.1, 0.85, 0.2],
+            is_static: true,
+        });
+        phys.sensors.push(SensorDecl {
+            id: "cam_main".to_owned(),
+            kind: SensorKind::Camera,
+            pose: Se3::from_translation([0.0, 0.0, 3.0]),
+            mount_domain: None,
+            width: Some(128),
+            height: Some(96),
+            fov_y_deg: Some(50.0),
+        });
+        // Camera-plane BackdropPlate covering whole 1s window.
+        phys.media_sources.push(MediaSourceDecl {
+            id: "plate_bg".to_owned(),
+            kind: MediaSourceKind::BackdropPlate,
+            media_path: plate_path.to_string_lossy().into_owned(),
+            pose: Se3::IDENTITY,
+            size_m: [1.0, 1.0],
+            start_flicks: 0,
+            source_in_flicks: 0,
+            duration_flicks: Some(FLICKS_PER_SECOND),
+            rate_scale: 1.0,
+            gain_db: 0.0,
+            loop_media: false,
+            enabled: true,
+        });
+        // Angled emissive 3D VideoScreen active only in [0.25s, 0.75s).
+        phys.media_sources.push(MediaSourceDecl {
+            id: "hero_led".to_owned(),
+            kind: MediaSourceKind::VideoScreen,
+            media_path: screen_path.to_string_lossy().into_owned(),
+            pose: Se3::new(
+                Quat::from_axis_angle([0.0, 1.0, 0.0], 0.2),
+                [0.0, 0.0, screen_z],
+            ),
+            size_m: [1.8, 1.0],
+            start_flicks: FLICKS_PER_SECOND / 4,
+            source_in_flicks: 0,
+            duration_flicks: Some(FLICKS_PER_SECOND / 2),
+            rate_scale: 1.0,
+            gain_db: 0.0,
+            loop_media: false,
+            enabled: true,
+        });
+
+        let world = World {
+            frame: SpatialFrame::MetricYUp,
+            fps: Some(24.0),
+            seconds: Some(1.0),
+            physics: Some(Box::new(phys)),
+            output: Some(Box::new(OutputGraph {
+                cuts: vec![ObserverCut {
+                    id: "main_cut".to_owned(),
+                    observer_id: "cam_main".to_owned(),
+                    out_start_flicks: 0,
+                    duration_flicks: FLICKS_PER_SECOND,
+                    world_start_flicks: 0,
+                    ..ObserverCut::default()
+                }],
+                ..OutputGraph::default()
+            })),
+            ..World::default()
+        };
+        proj.sequences[0].world = Some(world);
+        proj
+    };
+
+    let render = |proj: &Project, t_s: f64, pass: Pass| {
+        let ws = CompiledWorldsheet::compile(proj, Catalog::builtin(), Some("main"))
+            .expect("compile WorldMedia world");
+        let opts = ComposeOptions {
+            sequence: Some("main".to_owned()),
+            pass,
+            accel: gauge_compose::Accel::Never,
+            ..ComposeOptions::default()
+        };
+        let comp = Compositor::from_worldsheet(&ws, &opts).expect("compositor");
+        let t = Time::from_seconds(t_s).unwrap();
+        (comp.frame(t, 1.0), comp.ids(), comp.frame_key(t, 1.0))
+    };
+
+    // Screen behind green pillar (screen_z = -0.3 vs pillar z = +0.4).
+    let proj_behind = build_project(-0.3);
+    let (pic_active, ids, key_behind) = render(&proj_behind, 0.5, Pass::Picture);
+
+    // 1) Top-left corner (4, 4) shows EWA-scaled amber BackdropPlate (NOT procedural blue sky!).
+    let corner_px = pixel_rgb(&pic_active, 4, 4);
+    assert!(
+        corner_px[0] > 180 && corner_px[1] > 110 && corner_px[2] < 60,
+        "BackdropPlate must replace procedural sky with amber plate, got {corner_px:?}"
+    );
+    // 2) Left half of angled VideoScreen (x=42, y=48) shows emissive cyan; right half (x=86, y=48) shows magenta.
+    let left_screen = pixel_rgb(&pic_active, 42, 48);
+    let right_screen = pixel_rgb(&pic_active, 86, 48);
+    assert!(
+        left_screen[1] > 180 && left_screen[2] > 180 && left_screen[0] < 60,
+        "VideoScreen left half must render emissive cyan, got {left_screen:?}"
+    );
+    assert!(
+        right_screen[0] > 180 && right_screen[2] > 170 && right_screen[1] < 60,
+        "VideoScreen right half must render emissive magenta, got {right_screen:?}"
+    );
+    // 3) Center (x=64, y=48) is Z-occluded by green RigidBody pillar in front of the screen!
+    let center_behind = pixel_rgb(&pic_active, 64, 48);
+    assert!(
+        center_behind[1] > 80 && center_behind[1] > center_behind[0].saturating_add(30),
+        "RigidBody pillar in front of VideoScreen must Z-occlude center, got {center_behind:?}"
+    );
+
+    // 4) Move VideoScreen in front of pillar (screen_z = +0.9): screen now occludes pillar AND frame_key changes!
+    let proj_front = build_project(0.9);
+    let (pic_front, _, key_front) = render(&proj_front, 0.5, Pass::Picture);
+    assert_ne!(
+        key_front, key_behind,
+        "Moving VideoScreen pose must invalidate Compositor::frame_key"
+    );
+    let center_front = pixel_rgb(&pic_front, 64, 48);
+    assert!(
+        center_front[2] > 170,
+        "VideoScreen moved in front of RigidBody must Z-occlude pillar (cyan/magenta B>170), got {center_front:?}"
+    );
+
+    // 5) Timing window: before start_flicks (t = 0.1s), VideoScreen is inactive and amber BackdropPlate shows through.
+    let (pic_early, _, _) = render(&proj_behind, 0.1, Pass::Picture);
+    let left_early = pixel_rgb(&pic_early, 42, 48);
+    assert!(
+        left_early[0] > 180 && left_early[2] < 60,
+        "Before VideoScreen start_flicks, BackdropPlate amber must show at (42, 48), got {left_early:?}"
+    );
+
+    // 6) Compositor::ids() + multi-pass coverage on VideoScreen pixel (42, 48).
+    assert!(ids.iter().any(|(name, _)| name == "hero_led"));
+    assert!(ids.iter().any(|(name, _)| name == "plate_bg"));
+    for pass in [
+        Pass::Depth,
+        Pass::Normals,
+        Pass::Motion,
+        Pass::Ids,
+        Pass::Clay,
+        Pass::Cue,
+    ] {
+        let (f, _, _) = render(&proj_behind, 0.5, pass);
+        let px = pixel_rgb(&f, 42, 48);
+        assert!(
+            px != [0, 0, 0] || pass == Pass::Motion,
+            "VideoScreen pass {pass:?} must cover (42, 48), got {px:?}"
+        );
+    }
+}

@@ -587,6 +587,211 @@ pub(super) fn build_world_scene(
     Scene::from_world_parts(camera, lights, standing, materials, Indirect::default())
 }
 
+impl Plane {
+    /// Construct a `three_d::Plane` in compositor pixel units for a Layer-P `VideoScreen` placed
+    /// at Metric Y-Up `pose_metric` with physical size `size_m = [width_m, height_m]` displaying a
+    /// source picture of `(pw, ph)` pixels (local `+X` across, local `-Y` down, front normal `+Z`).
+    pub(super) fn from_metric_screen(
+        pose_metric: Se3,
+        size_m: [f64; 2],
+        (pw, ph): (f64, f64),
+        mpfh: f64,
+        h: usize,
+    ) -> Self {
+        let s = px_per_metre(h, mpfh);
+        let width_m = if size_m[0].is_finite() && size_m[0] > 1e-6 {
+            size_m[0]
+        } else {
+            1.0
+        };
+        let height_m = if size_m[1].is_finite() && size_m[1] > 1e-6 {
+            size_m[1]
+        } else {
+            1.0
+        };
+        let pw = pw.max(1.0);
+        let ph = ph.max(1.0);
+        let middle = times(flip_yz(pose_metric.trans), s);
+        let across = times(
+            flip_yz(pose_metric.rot.rotate_vec([1.0, 0.0, 0.0])),
+            (width_m * s) / pw,
+        );
+        let down = times(
+            flip_yz(pose_metric.rot.rotate_vec([0.0, -1.0, 0.0])),
+            (height_m * s) / ph,
+        );
+        let origin = minus(
+            minus(middle, times(across, 0.5 * pw)),
+            times(down, 0.5 * ph),
+        );
+        let perpendicular = cross(across, down);
+        let area = dot(perpendicular, perpendicular).max(1e-18);
+        Self {
+            origin,
+            across,
+            down,
+            perpendicular,
+            area,
+            normal: unit(perpendicular),
+            middle,
+        }
+    }
+}
+
+/// Decode and EWA-scale all active Layer-P `BackdropPlate` sources at `world_at` into a single
+/// camera-plane linear RGBA backdrop image (`None` when no `BackdropPlate` is active).
+fn render_backdrop_plates(
+    plan: &SequencePlan,
+    pictures: &crate::footage::Pictures,
+    world_at: Time,
+    (w, h): (usize, usize),
+) -> Option<Image> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut plate_sky: Option<Image> = None;
+    for wm in &plan.world_media {
+        if wm.kind != gauge_model::world::MediaSourceKind::BackdropPlate {
+            continue;
+        }
+        let Some(src_t) = wm.source_time_at(world_at) else {
+            continue;
+        };
+        let Some(decoded) = pictures.picture(wm.clip_source_idx, src_t, (w as u32, h as u32))
+        else {
+            continue;
+        };
+        if decoded.w == 0 || decoded.h == 0 {
+            continue;
+        }
+        let fitted = if decoded.w == w && decoded.h == h {
+            (*decoded).clone()
+        } else {
+            let sx = w as f64 / decoded.w as f64;
+            let sy = h as f64 / decoded.h as f64;
+            decoded.transformed(w, h, &Affine::scale(sx, sy))
+        };
+        match &mut plate_sky {
+            Some(dst) => composite(dst, &fitted, 1.0, Blend::Normal),
+            None => plate_sky = Some(fitted),
+        }
+    }
+    plate_sky
+}
+
+/// Rasterize one active Layer-P `VideoScreen` onto a full-frame [`Layer`] with exact shared pixel
+/// depth (`d_px = d_m * h / mpfh`) across every compositor [`Pass`].
+fn render_video_screen(
+    (scene, next_scene): (&Scene, Option<&Scene>),
+    wm: &WorldMediaPlan,
+    decoded: &Image,
+    mpfh: f64,
+    (w, h): (usize, usize),
+    pass: Pass,
+    id_color: &dyn Fn(&Id) -> [f32; 3],
+) -> Layer {
+    let (pw, ph) = (decoded.w as f64, decoded.h as f64);
+    let plane = Plane::from_metric_screen(wm.pose_metric, wm.size_m, (pw, ph), mpfh, h);
+    let (source, by) = match read_smaller(scene, &plane, (pw, ph)) {
+        Some(by) => {
+            let (sw, sh) = smaller_size((pw, ph), by);
+            (
+                std::borrow::Cow::Owned(decoded.transformed(sw, sh, &Affine::scale(by, by))),
+                by,
+            )
+        }
+        None => (std::borrow::Cow::Borrowed(decoded), 1.0),
+    };
+    let mut pic = spare::clear(w, h);
+    let mut depth = vec![f32::INFINITY; w * h];
+    let id_lin = if matches!(pass, Pass::Ids | Pass::Cue) {
+        id_color(&wm.id)
+    } else {
+        [0.0; 3]
+    };
+    let hf = h as f64;
+    pic.px
+        .par_chunks_mut(w.max(1) * 4)
+        .zip(depth.par_chunks_mut(w.max(1)))
+        .enumerate()
+        .for_each(|(y, (row, drow))| {
+            for x in 0..w {
+                let Some((hit, ahead)) = scene.meets(&plane, (x as f64 + 0.5, y as f64 + 0.5))
+                else {
+                    continue;
+                };
+                let (u, v) = plane.at(hit);
+                if u < 0.0 || v < 0.0 || u > pw || v > ph {
+                    continue;
+                }
+                let px = source.sample_bilinear((u * by) as f32, (v * by) as f32);
+                let a = px[3].clamp(0.0, 1.0);
+                if a <= 0.0 {
+                    continue;
+                }
+                drow[x] = ahead as f32;
+                let dst = &mut row[x * 4..x * 4 + 4];
+                match pass {
+                    Pass::Picture => dst.copy_from_slice(&px),
+                    Pass::Depth | Pass::Relative => {
+                        let g = gauge_draw::color::to_linear(scene.nearness(ahead)) * a;
+                        dst[0] = g;
+                        dst[1] = g;
+                        dst[2] = g;
+                        dst[3] = a;
+                    }
+                    Pass::Normals => {
+                        let c = scene.facing(hit, plane.normal);
+                        dst[0] = c[0] * a;
+                        dst[1] = c[1] * a;
+                        dst[2] = c[2] * a;
+                        dst[3] = a;
+                    }
+                    Pass::Clay => {
+                        let c = scene.clay(hit, plane.normal);
+                        dst[0] = c[0] * a;
+                        dst[1] = c[1] * a;
+                        dst[2] = c[2] * a;
+                        dst[3] = a;
+                    }
+                    Pass::Ids => {
+                        dst[0] = id_lin[0] * a;
+                        dst[1] = id_lin[1] * a;
+                        dst[2] = id_lin[2] * a;
+                        dst[3] = a;
+                    }
+                    Pass::Cue => {
+                        let c = scene.cue(hit, plane.normal, id_lin);
+                        dst[0] = c[0] * a;
+                        dst[1] = c[1] * a;
+                        dst[2] = c[2] * a;
+                        dst[3] = a;
+                    }
+                    Pass::Motion => {
+                        let moved = next_scene.and_then(|ns| {
+                            let (nx, ny) = ns.on_screen(hit)?;
+                            Some((nx - (x as f64 + 0.5), ny - (y as f64 + 0.5)))
+                        });
+                        let c = motion_color(moved.unwrap_or((0.0, 0.0)), hf);
+                        dst[0] = c[0] * a;
+                        dst[1] = c[1] * a;
+                        dst[2] = c[2] * a;
+                        dst[3] = a;
+                    }
+                }
+            }
+        });
+    Layer {
+        picture: pic,
+        within: Within::all((w, h)),
+        depth,
+        opacity: 1.0,
+        blend: Blend::Normal,
+        clears: false,
+        hides: false,
+    }
+}
+
 /// Bundled render request for [`render_world_view_rendered`].
 pub(in crate::draw) struct WorldView<'a> {
     pub plan: &'a SequencePlan,
@@ -598,12 +803,14 @@ pub(in crate::draw) struct WorldView<'a> {
     pub pass: Pass,
     pub gpu: Option<&'a gauge_gpu::Gpu>,
     pub draw_sky: bool,
+    pub pictures: &'a crate::footage::Pictures,
     pub id_color: &'a dyn Fn(&Id) -> [f32; 3],
 }
 
 /// Render a unified Layer-P world view (`SimEnv` physics/volumes + textured/PBR/procedural
-/// `VisualMesh` domains + full `LightDecl`s + raytraced shadows) across every compositor [`Pass`],
-/// Z-composited in exact shared pixel-depth units (`d_px = d_m * h / mpfh`).
+/// `VisualMesh` domains + `VideoScreen`/`BackdropPlate` media + full `LightDecl`s + raytraced
+/// shadows) across every compositor [`Pass`], Z-composited in exact shared pixel-depth units
+/// (`d_px = d_m * h / mpfh`).
 pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvRendered {
     let WorldView {
         plan,
@@ -615,10 +822,17 @@ pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvR
         pass,
         gpu,
         draw_sky,
+        pictures,
         id_color,
     } = req;
-    let effective_sky = draw_sky && !plan.has_environment_shell;
-    let env_rendered = env_cache::render_sim_env_pass(
+    let (w, h) = size;
+    let backdrop_sky = if pass == Pass::Picture && !plan.world_media.is_empty() {
+        render_backdrop_plates(plan, pictures, world_at, size)
+    } else {
+        None
+    };
+    let effective_sky = draw_sky && !plan.has_environment_shell && backdrop_sky.is_none();
+    let mut env_rendered = env_cache::render_sim_env_pass(
         sample,
         cam,
         size,
@@ -627,8 +841,10 @@ pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvR
         gpu,
         effective_sky,
     );
-    let (w, h) = size;
-    if plan.visual_meshes.is_empty() || w == 0 || h == 0 {
+    if let Some(plate) = backdrop_sky {
+        env_rendered.sky = Some(plate);
+    }
+    if (plan.visual_meshes.is_empty() && plan.world_media.is_empty()) || w == 0 || h == 0 {
         return env_rendered;
     }
 
@@ -639,7 +855,18 @@ pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvR
         .iter()
         .filter_map(|vm| eval_visual_mesh(vm, Some(time_s), mpfh, h))
         .collect();
-    if evaluated.is_empty() {
+    let active_screens: Vec<(&WorldMediaPlan, Arc<Image>)> = plan
+        .world_media
+        .iter()
+        .filter(|wm| wm.kind == gauge_model::world::MediaSourceKind::VideoScreen)
+        .filter_map(|wm| {
+            let src_t = wm.source_time_at(world_at)?;
+            let req_size = (wm.src_size.0.max(1), wm.src_size.1.max(1));
+            let decoded = pictures.picture(wm.clip_source_idx, src_t, req_size)?;
+            (decoded.w > 0 && decoded.h > 0).then_some((wm, decoded))
+        })
+        .collect();
+    if evaluated.is_empty() && active_screens.is_empty() {
         return env_rendered;
     }
 
@@ -649,7 +876,7 @@ pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvR
         cam,
         size,
         &evaluated,
-        pass == Pass::Picture,
+        pass == Pass::Picture && !evaluated.is_empty(),
     );
 
     let motion_next = (pass == Pass::Motion).then(|| {
@@ -677,7 +904,7 @@ pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvR
         (next_scene, later_pts)
     });
 
-    let mut layers: Vec<Layer> = Vec::with_capacity(evaluated.len() + 1);
+    let mut layers: Vec<Layer> = Vec::with_capacity(evaluated.len() + active_screens.len() + 1);
     let env_has_coverage = env_rendered
         .depth_px
         .iter()
@@ -735,6 +962,24 @@ pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvR
             clears: false,
             hides: false,
         });
+    }
+
+    for (wm, decoded) in &active_screens {
+        let layer = render_video_screen(
+            (&scene, motion_next.as_ref().map(|(ns, _)| ns)),
+            wm,
+            decoded,
+            mpfh,
+            size,
+            pass,
+            id_color,
+        );
+        for (dst, &src_d) in combined_depth.iter_mut().zip(&layer.depth) {
+            if src_d.is_finite() && src_d < *dst {
+                *dst = src_d;
+            }
+        }
+        layers.push(layer);
     }
 
     let mut combined_pic = Image::new(w, h);
@@ -889,6 +1134,72 @@ mod tests {
             (dpx - dm * s).abs() < 1e-9,
             "depth_px must match SimEnv d_m * h / mpfh: {dpx} vs {}",
             dm * s
+        );
+    }
+
+    #[test]
+    fn video_screen_plane_matches_metric_corners_and_depth() {
+        let cam_pose = Se3::new(
+            Quat::from_basis([1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]),
+            [0.0, 0.0, 3.0],
+        );
+        let cam = MetricCam {
+            pose: cam_pose,
+            prev_pose: cam_pose,
+            fov_y_deg: 50.0,
+        };
+        let mpfh = 2.0;
+        let (w, h) = (160usize, 96usize);
+        let sc = metric_camera_to_scene(cam, mpfh, (w, h));
+        let screen_pose = Se3::new(
+            Quat::from_axis_angle([0.0, 1.0, 0.0], 0.4),
+            [0.3, -0.2, 0.5],
+        );
+        let size_m = [1.6, 0.9];
+        let (pw, ph) = (64.0, 36.0);
+        let plane = Plane::from_metric_screen(screen_pose, size_m, (pw, ph), mpfh, h);
+        let s = h as f64 / mpfh;
+
+        // Top-left (u=0, v=0) corresponds to local Metric Y-Up (-W/2, +H/2, 0).
+        let tl_m = add(
+            screen_pose
+                .rot
+                .rotate_vec([-0.5 * size_m[0], 0.5 * size_m[1], 0.0]),
+            screen_pose.trans,
+        );
+        let tl_expected_px = times(flip_yz(tl_m), s);
+        let tl_plane_px = plane.point(0.0, 0.0);
+        for axis in 0..3 {
+            assert!(
+                (tl_plane_px[axis] - tl_expected_px[axis]).abs() < 1e-9,
+                "top-left corner axis {axis} mismatch: {} vs {}",
+                tl_plane_px[axis],
+                tl_expected_px[axis]
+            );
+        }
+        // Bottom-right (u=pw, v=ph) corresponds to local Metric Y-Up (+W/2, -H/2, 0).
+        let br_m = add(
+            screen_pose
+                .rot
+                .rotate_vec([0.5 * size_m[0], -0.5 * size_m[1], 0.0]),
+            screen_pose.trans,
+        );
+        let br_expected_px = times(flip_yz(br_m), s);
+        let br_plane_px = plane.point(pw, ph);
+        for axis in 0..3 {
+            assert!(
+                (br_plane_px[axis] - br_expected_px[axis]).abs() < 1e-9,
+                "bottom-right corner axis {axis} mismatch: {} vs {}",
+                br_plane_px[axis],
+                br_expected_px[axis]
+            );
+        }
+        // Camera depth of screen center matches Metric distance * h / mpfh.
+        let center_d_px = dot(minus(plane.middle, sc.eye), sc.forward);
+        let expected_d_px = (3.0 - 0.5) * s;
+        assert!(
+            (center_d_px - expected_d_px).abs() < 1e-9,
+            "screen center depth mismatch: {center_d_px} vs {expected_d_px}"
         );
     }
 }

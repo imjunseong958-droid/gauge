@@ -53,6 +53,8 @@ pub(super) struct SequencePlan {
     pub(super) world_lights: Vec<gauge_model::world::LightDecl>,
     /// True when any `VisualMesh` declares `is_environment_shell: true` (suppresses procedural sky).
     pub(super) has_environment_shell: bool,
+    /// Planned Layer-P `MediaSourceDecl`s (`VideoScreen` and `BackdropPlate`, poses in Metric Y-Up SI m).
+    pub(super) world_media: Vec<WorldMediaPlan>,
 }
 
 /// Planned Layer-P `PhysicsDomainSpec::VisualMesh` ready for direct metric 3D rendering.
@@ -67,6 +69,63 @@ pub(super) struct VisualMeshPlan {
     pub(super) scale: [f64; 3],
     pub(super) is_environment_shell: bool,
     pub(super) material_override: Option<String>,
+}
+
+/// Planned Layer-P `MediaSourceDecl` (`VideoScreen` or `BackdropPlate`) backed by `Pictures`.
+#[derive(Clone)]
+pub(super) struct WorldMediaPlan {
+    pub(super) id: Id,
+    pub(super) kind: gauge_model::world::MediaSourceKind,
+    /// Index into `Drawing.pictures` (`ClipSource` table).
+    pub(super) clip_source_idx: usize,
+    pub(super) src_size: (u32, u32),
+    /// Pose in canonical Metric Y-Up SI meters (already lifted if sequence frame != MetricYUp).
+    pub(super) pose_metric: gauge_geom::lie::Se3,
+    /// Physical `[width_m, height_m]` in SI meters for `VideoScreen`.
+    pub(super) size_m: [f64; 2],
+    pub(super) start_flicks: i64,
+    pub(super) source_in_flicks: i64,
+    pub(super) duration_flicks: Option<i64>,
+    pub(super) media_duration_flicks: Option<i64>,
+    pub(super) rate_scale: f64,
+    pub(super) loop_media: bool,
+}
+
+impl WorldMediaPlan {
+    /// Evaluate the decoded media timestamp for `world_at`, returning `None` outside the active
+    /// playback window `[start_flicks, start_flicks + duration_flicks)`.
+    pub(super) fn source_time_at(&self, world_at: Time) -> Option<Time> {
+        let rel_flicks = world_at.flicks() - self.start_flicks;
+        if rel_flicks < 0 {
+            return None;
+        }
+        if let Some(dur) = self.duration_flicks
+            && (dur <= 0 || rel_flicks >= dur)
+        {
+            return None;
+        }
+        let rate = if self.rate_scale.is_finite() && self.rate_scale > 0.0 {
+            self.rate_scale
+        } else {
+            1.0
+        };
+        let scaled = (rel_flicks as f64 * rate).round() as i64;
+        let offset = if self.loop_media {
+            let period = self
+                .media_duration_flicks
+                .filter(|&d| d > 0)
+                .or_else(|| self.duration_flicks.filter(|&d| d > 0));
+            match period {
+                Some(p) => scaled.rem_euclid(p),
+                None => scaled,
+            }
+        } else {
+            scaled
+        };
+        Some(Time::from_flicks(
+            self.source_in_flicks.saturating_add(offset).max(0),
+        ))
+    }
 }
 
 /// A sound track, for the effects that draw it.

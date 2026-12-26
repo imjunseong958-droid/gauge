@@ -18,8 +18,7 @@ use std::time::Instant;
 
 use gauge_compose::{ComposeOptions, Compositor, Pass};
 use gauge_model::{
-    Catalog, Clip, ColorSpace, Content, Id, Media, Project, Rate, Sequence, Speed, Time, Track,
-    TrackKind,
+    Catalog, Clip, ColorSpace, Content, Id, Media, Project, Rate, Sequence, Time, Track, TrackKind,
 };
 use gauge_track::camera::{
     self,
@@ -1191,48 +1190,49 @@ fn collect_editorial_and_cached_cuts(
         }
     };
 
+    let push_clip_cuts = |clip: &Clip, dest: &mut BTreeSet<i64>| {
+        if let Some(ref cache) = cache
+            && let Content::Media { media, .. } = &clip.content
+            && let Some(m) = project.media(media.as_str())
+            && let Some(index) = cached_media_index(&resolve_media_path(&m.path), cache)
+        {
+            for cut_src_s in index.cuts {
+                if let Some(src_t) = Time::from_seconds(cut_src_s)
+                    && let Some(seq_t) = clip.played_at(src_t)
+                    && seq_t > clip.start
+                    && seq_t < clip.end()
+                {
+                    let cf = time_to_frame(seq_t);
+                    if cf > from_f && cf < to_f {
+                        dest.insert(cf);
+                    }
+                }
+            }
+        }
+    };
+
     if let Some(track) = base_track {
         let mut clips: Vec<&Clip> = track.clips.iter().filter(|c| c.enabled).collect();
         clips.sort_by_key(|c| c.start);
         for (i, clip) in clips.iter().enumerate() {
-            let start_f = time_to_frame(clip.start);
-            let end_f = time_to_frame(clip.end());
-            if start_f > from_f && start_f < to_f {
-                let continuous = i
+            let (start_f, end_f) = (time_to_frame(clip.start), time_to_frame(clip.end()));
+            if start_f > from_f
+                && start_f < to_f
+                && !i
                     .checked_sub(1)
-                    .is_some_and(|pi| clips[pi].plays_on_into(clip));
-                if !continuous {
-                    confirmed.insert(start_f);
-                }
-            }
-            if end_f > from_f && end_f < to_f {
-                let continuous = clips
-                    .get(i + 1)
-                    .is_some_and(|next| clip.plays_on_into(next));
-                if !continuous {
-                    confirmed.insert(end_f);
-                }
-            }
-            if let Some(ref cache) = cache
-                && let Content::Media { media, .. } = &clip.content
-                && let Some(m) = project.media(media.as_str())
-                && let Some(index) = cached_media_index(&resolve_media_path(&m.path), cache)
+                    .is_some_and(|pi| clips[pi].plays_on_into(clip))
             {
-                for cut_src_s in index.cuts {
-                    let Some(src_t) = Time::from_seconds(cut_src_s) else {
-                        continue;
-                    };
-                    let Some(seq_t) = clip.played_at(src_t) else {
-                        continue;
-                    };
-                    if seq_t > clip.start && seq_t < clip.end() {
-                        let cf = time_to_frame(seq_t);
-                        if cf > from_f && cf < to_f {
-                            confirmed.insert(cf);
-                        }
-                    }
-                }
+                confirmed.insert(start_f);
             }
+            if end_f > from_f
+                && end_f < to_f
+                && !clips
+                    .get(i + 1)
+                    .is_some_and(|next| clip.plays_on_into(next))
+            {
+                confirmed.insert(end_f);
+            }
+            push_clip_cuts(clip, &mut confirmed);
         }
     }
 
@@ -1242,37 +1242,67 @@ fn collect_editorial_and_cached_cuts(
         .iter()
         .filter(|t| t.kind == TrackKind::Video && t.enabled && Some(t.id.as_str()) != base_id)
     {
-        for clip in track.clips.iter().filter(|c| c.enabled) {
-            if !matches!(
-                clip.content,
-                Content::Media { .. } | Content::Sequence { .. }
-            ) {
-                continue;
+        for clip in track.clips.iter().filter(|c| {
+            c.enabled && matches!(c.content, Content::Media { .. } | Content::Sequence { .. })
+        }) {
+            for f in [time_to_frame(clip.start), time_to_frame(clip.end())] {
+                if f > from_f && f < to_f {
+                    overlay_candidates.insert(f);
+                }
             }
-            let sf = time_to_frame(clip.start);
-            let ef = time_to_frame(clip.end());
-            if sf > from_f && sf < to_f && !confirmed.contains(&sf) {
-                overlay_candidates.insert(sf);
+            push_clip_cuts(clip, &mut overlay_candidates);
+        }
+    }
+    overlay_candidates.retain(|f| !confirmed.contains(f));
+
+    if let Some(world) = &seq.world {
+        let mut push_f = |flicks: i64| {
+            let f = time_to_frame(Time::from_flicks(flicks));
+            if f > from_f && f < to_f {
+                confirmed.insert(f);
             }
-            if ef > from_f && ef < to_f && !confirmed.contains(&ef) {
-                overlay_candidates.insert(ef);
+        };
+        if let Some(out) = world.output.as_deref() {
+            for cut in out.cuts.iter().filter(|c| c.duration_flicks > 0) {
+                push_f(cut.out_start_flicks);
+                push_f(cut.out_end_flicks());
             }
-            if let Some(ref cache) = cache
-                && let Content::Media { media, .. } = &clip.content
-                && let Some(m) = project.media(media.as_str())
-                && let Some(index) = cached_media_index(&resolve_media_path(&m.path), cache)
+        }
+        if let Some(phys) = world.physics.as_deref() {
+            use gauge_model::world::MediaSourceKind as MK;
+            for ms in phys
+                .media_sources
+                .iter()
+                .filter(|m| m.enabled && matches!(m.kind, MK::BackdropPlate | MK::VideoScreen))
             {
-                for cut_src_s in index.cuts {
-                    let Some(src_t) = Time::from_seconds(cut_src_s) else {
-                        continue;
+                push_f(ms.start_flicks);
+                if let Some(df) = ms.duration_flicks {
+                    push_f(ms.start_flicks.saturating_add(df));
+                }
+                if let Some(ref cache) = cache
+                    && let Some(m) = project
+                        .media(&ms.media_path)
+                        .or_else(|| project.media.iter().find(|m| m.path == ms.media_path))
+                    && let Some(index) = cached_media_index(&resolve_media_path(&m.path), cache)
+                {
+                    let rs = if ms.rate_scale > 0.0 {
+                        ms.rate_scale
+                    } else {
+                        1.0
                     };
-                    let Some(seq_t) = clip.played_at(src_t) else {
-                        continue;
-                    };
-                    if seq_t > clip.start && seq_t < clip.end() {
-                        let cf = time_to_frame(seq_t);
-                        if cf > from_f && cf < to_f && !confirmed.contains(&cf) {
-                            overlay_candidates.insert(cf);
+                    for src_s in index.cuts {
+                        if let Some(src_t) = Time::from_seconds(src_s) {
+                            let rel = src_t.flicks() - ms.source_in_flicks;
+                            let sf = ms
+                                .start_flicks
+                                .saturating_add((rel as f64 / rs).round() as i64);
+                            if rel > 0
+                                && ms
+                                    .duration_flicks
+                                    .is_none_or(|d| sf < ms.start_flicks.saturating_add(d))
+                            {
+                                push_f(sf);
+                            }
                         }
                     }
                 }
@@ -1868,8 +1898,6 @@ pub(crate) fn single_video_project(video_path: &Path) -> Result<Project> {
 
     let media_id = Id::new("m1").expect("valid media id");
     let seq_id = Id::new("s1").expect("valid sequence id");
-    let track_id = Id::new("V1").expect("valid track id");
-    let clip_id = Id::new("c1").expect("valid clip id");
 
     let media = Media {
         id: media_id.clone(),
@@ -1886,17 +1914,37 @@ pub(crate) fn single_video_project(video_path: &Path) -> Result<Project> {
         sync: None,
     };
 
-    let mut track = Track::new(track_id, TrackKind::Video);
-    track.clips.push(Clip::new(
-        clip_id,
-        Content::Media {
-            media: media_id,
-            source_in: Time::ZERO,
-            speed: Speed::ONE,
-        },
-        Time::ZERO,
-        duration,
-    ));
+    let dur_flicks = duration.flicks().max(rate.frame_duration().flicks());
+    let mut phys = gauge_model::world::PhysicsSystem::default();
+    phys.sensors.push(gauge_model::world::SensorDecl {
+        id: "cam".to_owned(),
+        kind: gauge_model::world::SensorKind::Camera,
+        pose: gauge_geom::lie::Se3::IDENTITY,
+        mount_domain: None,
+        width: Some(width),
+        height: Some(height),
+        fov_y_deg: Some(GAUGE_RESTING_FOV_DEG),
+        toric: None,
+    });
+    phys.media_sources
+        .push(gauge_model::world::MediaSourceDecl {
+            id: "c1".to_owned(),
+            kind: gauge_model::world::MediaSourceKind::BackdropPlate,
+            media_path: media_id.to_string(),
+            duration_flicks: Some(dur_flicks),
+            ..Default::default()
+        });
+    let output = gauge_model::world::OutputGraph {
+        cuts: vec![gauge_model::world::ObserverCut {
+            id: "c0".to_owned(),
+            observer_id: "cam".to_owned(),
+            out_start_flicks: 0,
+            duration_flicks: dur_flicks,
+            world_start_flicks: 0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
 
     let sequence = Sequence {
         id: seq_id,
@@ -1909,9 +1957,16 @@ pub(crate) fn single_video_project(video_path: &Path) -> Result<Project> {
         color: ColorSpace::Rec709,
         start: Time::ZERO,
         metres: None,
-        tracks: vec![track],
+        tracks: Vec::new(),
         markers: Vec::new(),
-        world: None,
+        world: Some(gauge_model::World {
+            frame: gauge_model::world::SpatialFrame::MetricYUp,
+            fps: Some(rate.fps()),
+            seconds: Some(duration.seconds()),
+            physics: Some(Box::new(phys)),
+            output: Some(Box::new(output)),
+            ..Default::default()
+        }),
         warp: None,
     };
 

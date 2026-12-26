@@ -65,22 +65,22 @@ impl End {
     }
 }
 
-/// A cut into a media's sound: an end of a clip that is not an end of its
-/// media and that the next clip does not play on from.
+/// A cut into a media's sound: an end of a clip or Layer-P/E sound span that is not an end of
+/// its media and that the next span does not play on from.
 pub struct SoundCut<'a> {
-    pub clip: &'a Clip,
+    pub clip: &'a str,
     pub media: &'a Media,
     pub end: End,
-    /// The position of its media the clip starts at, or stops before.
+    /// The position of its media the span starts at, or stops before.
     pub source: Time,
-    /// The frame of the sequence the clip plays beside the cut: its first,
+    /// The frame of the sequence the span plays beside the cut: its first,
     /// or its last.
     pub frame: Time,
-    /// A transition plays across the cut, or the clip's gain is down by
+    /// A transition plays across the cut, or the gain is down by
     /// [`FADED_GAIN_DB`] or more on its frame beside the cut, which fades
     /// what it goes through.
     pub faded: bool,
-    /// It is the clip's gain that fades it, under hearing: there is no word
+    /// It is the gain that fades it, under hearing: there is no word
     /// for anybody to hear cut, so nothing is left unchecked.
     pub silenced: bool,
     /// What of its media the clip plays past the cut under that transition,
@@ -122,74 +122,244 @@ fn played<'a>(project: &'a Project, clip: &Clip) -> Option<(&'a Media, Time, Tim
     Some((project.media(media.as_str())?, from, to))
 }
 
-/// Whether `next` plays on from where `clip` stops, as the two halves of a
-/// split do: no cut is heard between them.
-fn plays_on(project: &Project, clip: &Clip, next: &Clip) -> bool {
-    match (played(project, clip), played(project, next)) {
-        (Some((media, _, out)), Some((next_media, next_in, _))) => {
-            clip.end() == next.start
-                && media.id == next_media.id
-                && out == next_in
-                && clip.speed() == next.speed()
+/// Unified playable forward audio span backed by either Layer-P `MediaSourceDecl` (optionally
+/// windowed through Layer-E `ObserverCut`s) or a legacy audio track `Clip`.
+#[derive(Clone, Copy)]
+pub(crate) struct SoundSpan<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) media: &'a Media,
+    pub(crate) start: Time,
+    pub(crate) end: Time,
+    pub(crate) source_in: Time,
+    pub(crate) source_out: Time,
+    pub(crate) speed: f64,
+    pub(crate) lane: usize,
+    pub(crate) gain_db: Option<f64>,
+    pub(crate) legacy: Option<(&'a Clip, &'a Track)>,
+}
+
+impl SoundSpan<'_> {
+    pub(crate) fn played_at(&self, source: Time) -> Option<Time> {
+        if let Some((clip, _)) = self.legacy {
+            return clip.played_at(source);
         }
-        _ => false,
+        if self.speed <= 0.0 || !self.speed.is_finite() {
+            return None;
+        }
+        let delta = source.flicks() - self.source_in.flicks();
+        let out = self
+            .start
+            .flicks()
+            .saturating_add((delta as f64 / self.speed).round() as i64);
+        Some(Time::from_flicks(out))
+    }
+
+    fn plays_on_to(&self, next: &Self) -> bool {
+        self.lane == next.lane
+            && self.end == next.start
+            && self.media.id == next.media.id
+            && self.source_out == next.source_in
+            && (self.speed - next.speed).abs() < 1e-9
     }
 }
 
-/// Every cut into a media's sound on the tracks of `sequence` that sound,
-/// in track order and then in time.
-pub fn sound_cuts<'a>(project: &'a Project, sequence: &'a Sequence) -> Vec<SoundCut<'a>> {
-    let frame = sequence.rate.frame_duration();
-    let mut cuts = Vec::new();
-    for track in sounding(sequence) {
-        for (index, clip) in track.clips.iter().enumerate() {
+/// Collect all playable forward sound spans in `sequence` across Layer-P/E and legacy tracks,
+/// grouped by lane and sorted by start time within each lane.
+pub(crate) fn sound_spans<'a>(project: &'a Project, sequence: &'a Sequence) -> Vec<SoundSpan<'a>> {
+    let mut spans = Vec::new();
+    if let Some(world) = &sequence.world
+        && let Some(phys) = &world.physics
+    {
+        let out_cuts = world
+            .output
+            .as_ref()
+            .map(|o| o.cuts.as_slice())
+            .unwrap_or(&[]);
+        for (src_idx, src) in phys.media_sources.iter().enumerate() {
+            if !src.enabled {
+                continue;
+            }
+            let Some(media) = project
+                .media(&src.media_path)
+                .or_else(|| project.media.iter().find(|m| m.path == src.media_path))
+            else {
+                continue;
+            };
+            let is_audio = matches!(
+                src.kind,
+                gauge_model::world::MediaSourceKind::AudioBed
+                    | gauge_model::world::MediaSourceKind::AcousticTransducer
+            ) || media.audio.is_some();
+            if !is_audio {
+                continue;
+            }
+            let src_speed = if src.rate_scale.is_finite() && src.rate_scale > 0.0 {
+                src.rate_scale
+            } else {
+                1.0
+            };
+            let w_start = src.start_flicks;
+            let src_in = src.source_in_flicks.max(0);
+            let w_dur = src.duration_flicks.unwrap_or_else(|| {
+                let rem = (media.duration.flicks() - src_in).max(0);
+                (rem as f64 / src_speed).round() as i64
+            });
+            if w_dur <= 0 {
+                continue;
+            }
+            let w_end = w_start.saturating_add(w_dur);
+            if out_cuts.is_empty() {
+                let src_out = src_in
+                    .saturating_add((w_dur as f64 * src_speed).round() as i64)
+                    .min(media.duration.flicks());
+                if src_out > src_in {
+                    spans.push(SoundSpan {
+                        id: src.id.as_str(),
+                        media,
+                        start: Time::from_flicks(w_start),
+                        end: Time::from_flicks(w_end),
+                        source_in: Time::from_flicks(src_in),
+                        source_out: Time::from_flicks(src_out),
+                        speed: src_speed,
+                        lane: src_idx,
+                        gain_db: Some(src.gain_db),
+                        legacy: None,
+                    });
+                }
+            } else {
+                for cut in out_cuts {
+                    if !(cut.time_scale.is_finite() && cut.time_scale > 0.0)
+                        || cut.duration_flicks <= 0
+                    {
+                        continue;
+                    }
+                    let cw_start = cut.world_start_flicks;
+                    let cw_end = cut.out_to_world_flicks(cut.out_end_flicks());
+                    let iw_start = w_start.max(cw_start);
+                    let iw_end = w_end.min(cw_end);
+                    if iw_end <= iw_start {
+                        continue;
+                    }
+                    let out_s = cut.out_start_flicks.saturating_add(
+                        ((iw_start - cw_start) as f64 / cut.time_scale).round() as i64,
+                    );
+                    let out_e = cut.out_start_flicks.saturating_add(
+                        ((iw_end - cw_start) as f64 / cut.time_scale).round() as i64,
+                    );
+                    let s_in = src_in
+                        .saturating_add(((iw_start - w_start) as f64 * src_speed).round() as i64);
+                    let s_out = src_in
+                        .saturating_add(((iw_end - w_start) as f64 * src_speed).round() as i64)
+                        .min(media.duration.flicks());
+                    if out_e > out_s && s_out > s_in {
+                        spans.push(SoundSpan {
+                            id: src.id.as_str(),
+                            media,
+                            start: Time::from_flicks(out_s),
+                            end: Time::from_flicks(out_e),
+                            source_in: Time::from_flicks(s_in),
+                            source_out: Time::from_flicks(s_out),
+                            speed: src_speed * cut.time_scale,
+                            lane: (cut.layer.max(0) as usize) * 1024 + src_idx,
+                            gain_db: Some(src.gain_db),
+                            legacy: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for (track_idx, track) in sounding(sequence).enumerate() {
+        let lane = 1_000_000 + track_idx;
+        for clip in &track.clips {
             let Some((media, source_in, source_out)) = played(project, clip) else {
                 continue;
             };
-            let before = index.checked_sub(1).map(|index| &track.clips[index]);
-            if source_in > Time::ZERO
-                && !before.is_some_and(|before| plays_on(project, before, clip))
-            {
-                // The part of a transition before the cut plays what comes
-                // before the clip's first frame, fading in.
-                let fade = track.transitions.iter().find(|t| t.to == clip.id);
-                cuts.push(SoundCut {
-                    clip,
-                    media,
-                    end: End::Starts,
-                    source: source_in,
-                    frame: clip.start,
-                    faded: fade.is_some() || faded_by_gain(clip, Time::ZERO),
-                    silenced: faded_by_gain(clip, Time::ZERO),
-                    fade: fade
-                        .map(|fade| fade.split_at_cut(sequence.rate).0)
-                        .filter(|before| before.is_positive())
-                        .and_then(|before| clip.source_at(clip.start - before))
-                        .map(|from| (from.seconds(), source_in.seconds())),
-                });
-            }
-            let after = track.clips.get(index + 1);
-            if source_out < media.duration
-                && !after.is_some_and(|after| plays_on(project, clip, after))
-            {
-                // And the part after it plays on past the clip's last,
-                // fading out.
-                let fade = track.transitions.iter().find(|t| t.from == clip.id);
-                cuts.push(SoundCut {
-                    clip,
-                    media,
-                    end: End::Ends,
-                    source: source_out,
-                    frame: clip.end() - frame,
-                    faded: fade.is_some() || faded_by_gain(clip, clip.duration - frame),
-                    silenced: faded_by_gain(clip, clip.duration - frame),
-                    fade: fade
-                        .map(|fade| fade.split_at_cut(sequence.rate).1)
-                        .filter(|after| after.is_positive())
-                        .and_then(|after| clip.source_at(clip.end() + after))
-                        .map(|to| (source_out.seconds(), to.seconds())),
-                });
-            }
+            spans.push(SoundSpan {
+                id: clip.id.as_str(),
+                media,
+                start: clip.start,
+                end: clip.end(),
+                source_in,
+                source_out,
+                speed: clip.speed().constant().map_or(1.0, |r| r.value()),
+                lane,
+                gain_db: None,
+                legacy: Some((clip, track)),
+            });
+        }
+    }
+    spans.sort_by_key(|s| (s.lane, s.start));
+    spans
+}
+
+/// Every cut into a media's sound across Layer-P/E spans and legacy tracks that sound,
+/// in lane order and then in time.
+pub fn sound_cuts<'a>(project: &'a Project, sequence: &'a Sequence) -> Vec<SoundCut<'a>> {
+    let frame = sequence.rate.frame_duration();
+    let spans = sound_spans(project, sequence);
+    let mut cuts = Vec::new();
+    for (index, span) in spans.iter().enumerate() {
+        let before = index
+            .checked_sub(1)
+            .map(|i| &spans[i])
+            .filter(|b| b.lane == span.lane);
+        if span.source_in > Time::ZERO && !before.is_some_and(|b| b.plays_on_to(span)) {
+            let (faded, silenced, fade) = match span.legacy {
+                Some((clip, track)) => {
+                    let t = track.transitions.iter().find(|t| t.to == clip.id);
+                    let sil = faded_by_gain(clip, Time::ZERO);
+                    let range = t
+                        .map(|f| f.split_at_cut(sequence.rate).0)
+                        .filter(|b| b.is_positive())
+                        .and_then(|b| clip.source_at(clip.start - b))
+                        .map(|from| (from.seconds(), span.source_in.seconds()));
+                    (t.is_some() || sil, sil, range)
+                }
+                None => {
+                    let sil = span.gain_db.is_some_and(|db| db <= FADED_GAIN_DB);
+                    (sil, sil, None)
+                }
+            };
+            cuts.push(SoundCut {
+                clip: span.id,
+                media: span.media,
+                end: End::Starts,
+                source: span.source_in,
+                frame: span.start,
+                faded,
+                silenced,
+                fade,
+            });
+        }
+        let after = spans.get(index + 1).filter(|a| a.lane == span.lane);
+        if span.source_out < span.media.duration && !after.is_some_and(|a| span.plays_on_to(a)) {
+            let (faded, silenced, fade) = match span.legacy {
+                Some((clip, track)) => {
+                    let t = track.transitions.iter().find(|t| t.from == clip.id);
+                    let sil = faded_by_gain(clip, clip.duration - frame);
+                    let range = t
+                        .map(|f| f.split_at_cut(sequence.rate).1)
+                        .filter(|a| a.is_positive())
+                        .and_then(|a| clip.source_at(clip.end() + a))
+                        .map(|to| (span.source_out.seconds(), to.seconds()));
+                    (t.is_some() || sil, sil, range)
+                }
+                None => {
+                    let sil = span.gain_db.is_some_and(|db| db <= FADED_GAIN_DB);
+                    (sil, sil, None)
+                }
+            };
+            cuts.push(SoundCut {
+                clip: span.id,
+                media: span.media,
+                end: End::Ends,
+                source: span.source_out,
+                frame: span.end - frame,
+                faded,
+                silenced,
+                fade,
+            });
         }
     }
     cuts
@@ -213,11 +383,9 @@ impl<'a> Known<'a> {
 
     /// Look up every media the sound of `sequence` plays.
     pub(crate) fn hear(&mut self, project: &Project, sequence: &Sequence) {
-        for clip in sounding(sequence).flat_map(|track| &track.clips) {
-            if let Some((media, ..)) = played(project, clip) {
-                self.speech(media);
-                self.sound(media);
-            }
+        for span in sound_spans(project, sequence) {
+            self.speech(span.media);
+            self.sound(span.media);
         }
     }
 
@@ -330,7 +498,8 @@ pub(crate) fn judge(cut: &SoundCut<'_>, known: &mut Known<'_>) -> Judged {
 
 /// A word as the sequence plays it.
 pub(crate) struct Played<'a> {
-    pub clip: &'a Clip,
+    pub clip: &'a str,
+    pub span_key: (usize, Time),
     pub media: &'a Media,
     pub text: &'a str,
     /// From when to when on the sequence.
@@ -342,40 +511,38 @@ pub(crate) struct Played<'a> {
 
 /// The words the sound of `sequence` plays, in the order it plays them, by
 /// the transcripts `known` has [heard](Known::hear). A word plays where its
-/// middle does, as a caption goes by. Of two heard at once, on two tracks,
+/// middle does, as a caption goes by. Of two heard at once, on two lanes,
 /// the first to start is kept.
 pub(crate) fn played_words<'a>(
     project: &'a Project,
     sequence: &'a Sequence,
     known: &'a Known<'_>,
 ) -> Vec<Played<'a>> {
-    // Each media's words once, however many clips play it.
+    // Each media's words once, however many spans play it.
     let heard: HashMap<&Id, Vec<&Word>> = known
         .speech
         .iter()
         .map(|(media, speech)| (media, speech.heard()))
         .collect();
     let mut words = Vec::new();
-    for clip in sounding(sequence).flat_map(|track| &track.clips) {
-        let Some((media, source_in, source_out)) = played(project, clip) else {
+    for span in sound_spans(project, sequence) {
+        let Some(heard) = heard.get(&span.media.id) else {
             continue;
         };
-        let Some(heard) = heard.get(&media.id) else {
-            continue;
-        };
-        let (from, to) = (source_in.seconds(), source_out.seconds());
+        let (from, to) = (span.source_in.seconds(), span.source_out.seconds());
         for word in heard {
             let middle = (word.start + word.end) / 2.0;
             if middle < from || middle >= to || plain(&word.text).is_empty() {
                 continue;
             }
             let on_sequence = |seconds: f64| {
-                Time::from_seconds(seconds.clamp(from, to)).and_then(|at| clip.played_at(at))
+                Time::from_seconds(seconds.clamp(from, to)).and_then(|at| span.played_at(at))
             };
             if let (Some(start), Some(end)) = (on_sequence(word.start), on_sequence(word.end)) {
                 words.push(Played {
-                    clip,
-                    media,
+                    clip: span.id,
+                    span_key: (span.lane, span.start),
+                    media: span.media,
                     text: word.text.trim(),
                     start,
                     end,
@@ -443,7 +610,7 @@ pub(crate) struct KeptPause<'a> {
 impl KeptPause<'_> {
     /// Whether a cut sits in the pause: it is what the cut left of two.
     pub(crate) fn at_cut(&self) -> bool {
-        !std::ptr::eq(self.after.clip, self.before.clip)
+        self.after.span_key != self.before.span_key
     }
 }
 
@@ -459,7 +626,7 @@ impl Repeat<'_> {
     pub(crate) fn at_cut(&self) -> bool {
         self.words
             .iter()
-            .any(|word| !std::ptr::eq(word.clip, self.words[0].clip))
+            .any(|word| word.span_key != self.words[0].span_key)
     }
 
     pub(crate) fn text(&self) -> String {
@@ -478,8 +645,8 @@ fn quiet_seconds(sound: Option<&Sound>, from: f64, to: f64) -> f64 {
 }
 
 /// The pauses of `least` seconds or more that `words` play between them,
-/// longest first: within one clip, or across the cut between two clips that
-/// play one after the other on one track.
+/// longest first: within one span, or across the cut between two spans that
+/// play one after the other on one lane.
 pub(crate) fn kept_pauses<'a>(
     project: &Project,
     sequence: &Sequence,
@@ -487,14 +654,15 @@ pub(crate) fn kept_pauses<'a>(
     known: &Known<'_>,
     least: f64,
 ) -> Vec<KeptPause<'a>> {
-    let follows = |after: &Clip, before: &Clip| {
-        after.end() == before.start
-            && sounding(sequence).any(|track| {
-                track
-                    .clips
-                    .windows(2)
-                    .any(|pair| std::ptr::eq(&pair[0], after) && std::ptr::eq(&pair[1], before))
-            })
+    let spans = sound_spans(project, sequence);
+    let following_pair = |a_key: (usize, Time), b_key: (usize, Time)| {
+        spans.windows(2).find_map(|pair| {
+            ((pair[0].lane, pair[0].start) == a_key
+                && (pair[1].lane, pair[1].start) == b_key
+                && pair[0].lane == pair[1].lane
+                && pair[0].end == pair[1].start)
+                .then_some((pair[0].source_out, pair[1].source_in))
+        })
     };
     let sound_of = |media: &Media| known.sound.get(&media.id).and_then(Option::as_ref);
     let mut pauses = Vec::new();
@@ -505,14 +673,9 @@ pub(crate) fn kept_pauses<'a>(
             continue;
         }
         // What the sequence plays between the two, as stretches of media.
-        let stretches = if std::ptr::eq(after.clip, before.clip) {
+        let stretches = if after.span_key == before.span_key {
             vec![(after.media, after.source.1, before.source.0)]
-        } else if follows(after.clip, before.clip) {
-            let (Some((_, _, out)), Some((_, into, _))) =
-                (played(project, after.clip), played(project, before.clip))
-            else {
-                continue;
-            };
+        } else if let Some((out, into)) = following_pair(after.span_key, before.span_key) {
             vec![
                 (after.media, after.source.1, out.seconds()),
                 (before.media, into.seconds(), before.source.0),
@@ -593,7 +756,7 @@ impl Restart<'_> {
         self.between
             .iter()
             .chain(self.second)
-            .any(|word| !std::ptr::eq(word.clip, self.first[0].clip))
+            .any(|word| word.span_key != self.first[0].span_key)
     }
 }
 
@@ -699,19 +862,20 @@ pub(crate) fn restarts<'a>(words: &'a [Played<'a>]) -> Vec<Restart<'a>> {
 }
 
 /// Where the sound of a sequence goes from one stretch of footage to
-/// another: two clips that play one after the other on a track, the second
+/// another: two spans that play one after the other on a lane, the second
 /// not playing on from where the first stops.
 pub(crate) struct Join<'a> {
-    pub from: &'a Clip,
-    pub to: &'a Clip,
+    pub from: &'a str,
+    pub to: &'a str,
+    pub at: Time,
     /// The last words the sequence plays before it, and the first after.
     pub before: &'a [Played<'a>],
     pub after: &'a [Played<'a>],
-    /// What the join left out, where both clips play one media and the
+    /// What the join left out, where both spans play one media and the
     /// second starts later in it: the words a transcript has there, and how
     /// long it is, in seconds.
     pub took: Option<(Vec<String>, f64)>,
-    /// How far back in its media the second clip starts from where the
+    /// How far back in its media the second span starts from where the
     /// first stopped, in seconds, where it does: what plays twice.
     pub replays: Option<f64>,
     /// The words it took with a restart it took out.
@@ -743,18 +907,6 @@ impl TookMore {
 /// What a join took with a restart, by the words alone: `took` is what it
 /// left out, in the order it was said, and `before` and `after` what the
 /// sequence plays up to it and from it on.
-///
-/// The words at an end of `took` that are not said again within
-/// [`AGAIN_WORDS`] either side of the join are named where what was taken
-/// beside them is a restart. At its start they are the end of the phrase
-/// kept, [`MORE_OUT_WORDS`] at most: the words after them are a start taken
-/// again, one of the next few said twice or the join going on with it, and
-/// the phrase before the join had not ended its sentence. At its end they
-/// are the start of the take the join goes on with, [`MORE_IN_WORDS`] at
-/// most: the first of them was said a few words before, in what the join
-/// took, as a take starts the way the one it replaces did. A longer run, or
-/// nothing of `took` said again beside the join, is a passage taken out on
-/// purpose. A hesitation and a transcriber's note of a sound are no words.
 fn took_more(before: &[Played<'_>], took: &[String], after: &[Played<'_>]) -> TookMore {
     let taken: Vec<(&str, String)> = took
         .iter()
@@ -838,35 +990,33 @@ pub(crate) fn joins<'a>(
     words: &'a [Played<'a>],
     known: &Known<'_>,
 ) -> Vec<Join<'a>> {
+    let spans = sound_spans(project, sequence);
     let mut joins = Vec::new();
-    for track in sounding(sequence) {
-        for pair in track.clips.windows(2) {
-            let (from, to) = (&pair[0], &pair[1]);
-            let (Some((media, _, out)), Some((next_media, into, _))) =
-                (played(project, from), played(project, to))
-            else {
-                continue;
-            };
-            if from.end() != to.start || plays_on(project, from, to) {
-                continue;
-            }
-            // The words either side: the last of the one clip's, the first
-            // of the other's.
-            let first = words.partition_point(|word| word.start < to.start);
-            let before = &words[..first];
-            let before = &before[before
-                .iter()
-                .rposition(|word| !std::ptr::eq(word.clip, from))
-                .map_or(0, |at| at + 1)..];
-            let after = &words[first..];
-            let after = &after[..after
-                .iter()
-                .position(|word| !std::ptr::eq(word.clip, to))
-                .unwrap_or(after.len())];
-            let one_take = media.id == next_media.id && from.speed() == to.speed();
-            let (out, into) = (out.seconds(), into.seconds());
-            let took = (one_take && into > out).then(|| {
-                let said = known.speech.get(&media.id).map_or_else(Vec::new, |speech| {
+    for pair in spans.windows(2) {
+        let (from, to) = (&pair[0], &pair[1]);
+        if from.lane != to.lane || from.end != to.start || from.plays_on_to(to) {
+            continue;
+        }
+        let from_key = (from.lane, from.start);
+        let to_key = (to.lane, to.start);
+        let first = words.partition_point(|word| word.start < to.start);
+        let before = &words[..first];
+        let before = &before[before
+            .iter()
+            .rposition(|word| word.span_key != from_key)
+            .map_or(0, |at| at + 1)..];
+        let after = &words[first..];
+        let after = &after[..after
+            .iter()
+            .position(|word| word.span_key != to_key)
+            .unwrap_or(after.len())];
+        let one_take = from.media.id == to.media.id && (from.speed - to.speed).abs() < 1e-9;
+        let (out, into) = (from.source_out.seconds(), to.source_in.seconds());
+        let took = (one_take && into > out).then(|| {
+            let said = known
+                .speech
+                .get(&from.media.id)
+                .map_or_else(Vec::new, |speech| {
                     speech
                         .heard()
                         .into_iter()
@@ -877,23 +1027,23 @@ pub(crate) fn joins<'a>(
                         .map(|word| word.text.trim().to_owned())
                         .collect()
                 });
-                (said, into - out)
-            });
-            let more = took.as_ref().map_or_else(TookMore::default, |(took, _)| {
-                took_more(&words[..first], took, &words[first..])
-            });
-            joins.push(Join {
-                from,
-                to,
-                before: &before[before.len().saturating_sub(JOIN_WORDS)..],
-                after: &after[..after.len().min(JOIN_WORDS)],
-                took,
-                replays: (one_take && into < out).then_some(out - into),
-                more,
-            });
-        }
+            (said, into - out)
+        });
+        let more = took.as_ref().map_or_else(TookMore::default, |(took, _)| {
+            took_more(&words[..first], took, &words[first..])
+        });
+        joins.push(Join {
+            from: from.id,
+            to: to.id,
+            at: to.start,
+            before: &before[before.len().saturating_sub(JOIN_WORDS)..],
+            after: &after[..after.len().min(JOIN_WORDS)],
+            took,
+            replays: (one_take && into < out).then_some(out - into),
+            more,
+        });
     }
-    joins.sort_by_key(|join| join.to.start);
+    joins.sort_by_key(|join| join.at);
     joins
 }
 
@@ -973,7 +1123,7 @@ pub fn report(project: &Project, sequence: &Sequence, facts: &dyn Facts, asked: 
             continue;
         }
         let mut entry = json!({
-            "clip": cut.clip.id.as_str(),
+            "clip": cut.clip,
             "end": cut.end.verb(),
             "at": clock.print_position(cut.frame),
             "media": cut.media.id.as_str(),
@@ -1043,7 +1193,7 @@ pub fn report(project: &Project, sequence: &Sequence, facts: &dyn Facts, asked: 
     let mut restarts = restarts(&words);
     restarts.retain(|restart| within(restart.first[0].start));
     let mut joins = joins(project, sequence, &words, &known);
-    joins.retain(|join| within(join.to.start));
+    joins.retain(|join| within(join.at));
     summary["tookMore"] = json!(joins.iter().filter(|join| join.more.any()).count());
     let at = |time: Time| clock.print_position(sequence.rate.round(time));
     let pause = |pause: &KeptPause<'_>| {
@@ -1052,10 +1202,10 @@ pub fn report(project: &Project, sequence: &Sequence, facts: &dyn Facts, asked: 
             "seconds": rounded(pause.seconds, 2),
             "after": pause.after.text,
             "before": pause.before.text,
-            "clip": pause.after.clip.id.as_str(),
+            "clip": pause.after.clip,
         });
         if pause.at_cut() {
-            entry["cutTo"] = json!(pause.before.clip.id.as_str());
+            entry["cutTo"] = json!(pause.before.clip);
         }
         entry
     };
@@ -1064,11 +1214,11 @@ pub fn report(project: &Project, sequence: &Sequence, facts: &dyn Facts, asked: 
         let mut entry = json!({
             "at": at(first.start),
             "said": repeat.text(),
-            "clip": first.clip.id.as_str(),
+            "clip": first.clip,
         });
         if repeat.at_cut() {
             let last = &repeat.words[repeat.words.len() - 1];
-            entry["cutTo"] = json!(last.clip.id.as_str());
+            entry["cutTo"] = json!(last.clip);
         }
         entry
     };
@@ -1079,22 +1229,22 @@ pub fn report(project: &Project, sequence: &Sequence, facts: &dyn Facts, asked: 
             "said": text_of(restart.first),
             "again": text_of(restart.second),
             "againAt": at(second.start),
-            "clip": first.clip.id.as_str(),
+            "clip": first.clip,
         });
         if !restart.between.is_empty() {
             entry["between"] = json!(text_of(restart.between));
         }
         if restart.at_cut() {
             let last = &restart.second[restart.second.len() - 1];
-            entry["cutTo"] = json!(last.clip.id.as_str());
+            entry["cutTo"] = json!(last.clip);
         }
         entry
     };
     let join = |join: &Join<'_>| {
         let mut entry = json!({
-            "at": at(join.to.start),
-            "from": join.from.id.as_str(),
-            "to": join.to.id.as_str(),
+            "at": at(join.at),
+            "from": join.from,
+            "to": join.to,
         });
         if !join.before.is_empty() || !join.after.is_empty() {
             entry["plays"] = json!(join.plays());

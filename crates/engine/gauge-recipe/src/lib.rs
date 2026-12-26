@@ -868,8 +868,26 @@ fn notes(project: &gauge_model::Project, recipe: &Recipe, catalog: &model::Catal
             true => std::borrow::Cow::Owned(drawn.only_filmed()),
             false => std::borrow::Cow::Borrowed(drawn),
         };
+        let has_world_depth = drawn
+            .world
+            .as_ref()
+            .and_then(|w| w.physics.as_ref())
+            .is_some_and(|p| {
+                p.domains.iter().any(|d| match d {
+                    gauge_model::world::PhysicsDomainSpec::VisualMesh { props, .. } => {
+                        props.as_deref().and_then(|pr| pr.enabled).unwrap_or(true)
+                            && props.as_deref().and_then(|pr| pr.opacity).unwrap_or(1.0) > 0.0
+                    }
+                    gauge_model::world::PhysicsDomainSpec::VisualText {
+                        enabled, opacity, ..
+                    } => *enabled && *opacity > 0.0,
+                    _ => false,
+                }) || p.media_sources.iter().any(|m| {
+                    m.enabled && m.kind == gauge_model::world::MediaSourceKind::VideoScreen
+                })
+            });
         let clips = || drawn.tracks.iter().flat_map(|track| &track.clips);
-        if clips().any(gauge_model::Clip::in_depth) {
+        if has_world_depth || clips().any(gauge_model::Clip::in_depth) {
             continue;
         }
         // What the step draws of it, as the note says it.

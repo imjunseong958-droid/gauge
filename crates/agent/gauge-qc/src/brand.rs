@@ -160,68 +160,180 @@ impl Brand {
     fn findings(&self, project: &Project) -> Vec<Finding> {
         let mut findings = Vec::new();
         for sequence in &project.sequences {
+            let check_font = |findings: &mut Vec<Finding>,
+                              id: &str,
+                              font: &str,
+                              start: gauge_model::Time,
+                              end: gauge_model::Time| {
+                if self.fonts.is_empty() || font.trim().is_empty() {
+                    return;
+                }
+                let family = crate::text_lint::family_of(font);
+                if !self.fonts.iter().any(|(_, brand)| {
+                    crate::text_lint::family_of(brand).eq_ignore_ascii_case(family)
+                }) {
+                    findings.push(
+                        Finding::new(
+                            Severity::Info,
+                            "brand.font",
+                            Some(id),
+                            format!(
+                                "`{id}`: is set in {family}, and the brand's fonts are {}",
+                                self.fonts
+                                    .iter()
+                                    .map(|(name, family)| format!("{family} ({name})"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                        )
+                        .during(sequence, start, end),
+                    );
+                }
+            };
+            let check_color = |findings: &mut Vec<Finding>,
+                               id: &str,
+                               color: Rgba,
+                               start: gauge_model::Time,
+                               end: gauge_model::Time| {
+                if self.colors.is_empty() {
+                    return;
+                }
+                let same =
+                    |brand: &Rgba| (brand.r, brand.g, brand.b) == (color.r, color.g, color.b);
+                if !self.colors.iter().any(|(_, brand)| same(brand)) {
+                    findings.push(
+                        Finding::new(
+                            Severity::Info,
+                            "brand.color",
+                            Some(id),
+                            format!(
+                                "`{id}`: is {}, and the brand's colors are {}",
+                                hex(color),
+                                self.colors
+                                    .iter()
+                                    .map(|(name, color)| format!("{} ({name})", hex(*color)))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                        )
+                        .during(sequence, start, end),
+                    );
+                }
+            };
+            let check_words = |findings: &mut Vec<Finding>,
+                               id: &str,
+                               text: &str,
+                               start: gauge_model::Time,
+                               end: gauge_model::Time| {
+                if let Some(word) = self.avoided(text) {
+                    findings.push(
+                        Finding::new(
+                            Severity::Info,
+                            "brand.word",
+                            Some(id),
+                            format!("`{id}`: says \"{word}\", which the brand avoids"),
+                        )
+                        .during(sequence, start, end),
+                    );
+                }
+            };
+
+            if let Some(world) = &sequence.world {
+                if let Some(out) = &world.output {
+                    for ov in out.overlays.iter().filter(|ov| ov.enabled) {
+                        let start = gauge_model::Time::from_flicks(ov.start_flicks);
+                        let end = gauge_model::Time::from_flicks(ov.end_flicks());
+                        match ov.kind {
+                            gauge_model::world::OverlayKind::Subtitle => {
+                                if let Some(text) = ov.text.as_deref() {
+                                    check_words(&mut findings, &ov.id, text, start, end);
+                                }
+                            }
+                            gauge_model::world::OverlayKind::Title => {
+                                if let Some(font) =
+                                    ov.style.get("font").map(String::as_str).or_else(|| {
+                                        match ov.params.get("font") {
+                                            Some(Param::Static(Value::Text(f))) => Some(f.as_str()),
+                                            _ => None,
+                                        }
+                                    })
+                                {
+                                    check_font(&mut findings, &ov.id, font, start, end);
+                                }
+                                if let Some(color) =
+                                    ov.style.get("color").and_then(|s| Rgba::parse(s)).or_else(
+                                        || match ov.params.get("color") {
+                                            Some(Param::Static(Value::Color(c))) => Some(*c),
+                                            _ => None,
+                                        },
+                                    )
+                                {
+                                    check_color(&mut findings, &ov.id, color, start, end);
+                                }
+                                if let Some(text) =
+                                    ov.text.as_deref().or_else(|| match ov.params.get("text") {
+                                        Some(Param::Static(Value::Text(t))) => Some(t.as_str()),
+                                        _ => None,
+                                    })
+                                {
+                                    check_words(&mut findings, &ov.id, text, start, end);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(phys) = &world.physics {
+                    let seq_end = sequence.duration();
+                    for dom in &phys.domains {
+                        if let gauge_model::world::PhysicsDomainSpec::VisualText {
+                            id,
+                            text,
+                            font,
+                            color_rgb,
+                            opacity,
+                            enabled,
+                            ..
+                        } = dom
+                            && *enabled
+                            && *opacity > 0.0
+                        {
+                            if let Some(font) = font.as_deref() {
+                                check_font(
+                                    &mut findings,
+                                    id,
+                                    font,
+                                    gauge_model::Time::ZERO,
+                                    seq_end,
+                                );
+                            }
+                            let color = Rgba {
+                                r: (color_rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                g: (color_rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                b: (color_rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                a: 255,
+                            };
+                            check_color(&mut findings, id, color, gauge_model::Time::ZERO, seq_end);
+                            check_words(&mut findings, id, text, gauge_model::Time::ZERO, seq_end);
+                        }
+                    }
+                }
+            }
+
             for track in sequence.tracks.iter().filter(|track| track.enabled) {
                 for clip in track.clips.iter().filter(|clip| clip.enabled) {
                     let id = clip.id.as_str();
-                    let mut says = |code: &str, message: String| {
-                        findings.push(
-                            Finding::new(
-                                Severity::Info,
-                                code,
-                                Some(id),
-                                format!("`{id}`: {message}"),
-                            )
-                            .during(sequence, clip.start, clip.end()),
-                        );
-                    };
+                    let (start, end) = (clip.start, clip.end());
                     let text = match &clip.content {
                         Content::Caption { text } if track.kind == TrackKind::Subtitle => {
                             Some(text.as_str())
                         }
                         Content::Generator { fx, params, .. } if fx.as_str() == "title" => {
-                            if let (Some(Param::Static(Value::Text(font))), false) =
-                                (params.get("font"), self.fonts.is_empty())
-                            {
-                                let family = crate::text_lint::family_of(font);
-                                if !self.fonts.iter().any(|(_, brand)| {
-                                    crate::text_lint::family_of(brand).eq_ignore_ascii_case(family)
-                                }) {
-                                    says(
-                                        "brand.font",
-                                        format!(
-                                            "is set in {family}, and the brand's fonts are {}",
-                                            self.fonts
-                                                .iter()
-                                                .map(|(name, family)| format!("{family} ({name})"))
-                                                .collect::<Vec<_>>()
-                                                .join(", ")
-                                        ),
-                                    );
-                                }
+                            if let Some(Param::Static(Value::Text(font))) = params.get("font") {
+                                check_font(&mut findings, id, font, start, end);
                             }
-                            if let (Some(Param::Static(Value::Color(color))), false) =
-                                (params.get("color"), self.colors.is_empty())
-                            {
-                                let same = |brand: &Rgba| {
-                                    (brand.r, brand.g, brand.b) == (color.r, color.g, color.b)
-                                };
-                                if !self.colors.iter().any(|(_, brand)| same(brand)) {
-                                    says(
-                                        "brand.color",
-                                        format!(
-                                            "is {}, and the brand's colors are {}",
-                                            hex(*color),
-                                            self.colors
-                                                .iter()
-                                                .map(|(name, color)| format!(
-                                                    "{} ({name})",
-                                                    hex(*color)
-                                                ))
-                                                .collect::<Vec<_>>()
-                                                .join(", ")
-                                        ),
-                                    );
-                                }
+                            if let Some(Param::Static(Value::Color(color))) = params.get("color") {
+                                check_color(&mut findings, id, *color, start, end);
                             }
                             match params.get("text") {
                                 Some(Param::Static(Value::Text(text))) => Some(text.as_str()),
@@ -230,11 +342,8 @@ impl Brand {
                         }
                         _ => None,
                     };
-                    if let Some(word) = text.and_then(|text| self.avoided(text)) {
-                        says(
-                            "brand.word",
-                            format!("says \"{word}\", which the brand avoids"),
-                        );
+                    if let Some(text) = text {
+                        check_words(&mut findings, id, text, start, end);
                     }
                 }
             }

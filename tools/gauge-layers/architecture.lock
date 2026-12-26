@@ -899,7 +899,7 @@ module crates/agent/gauge-qc/src/brand.rs pub
 module crates/agent/gauge-qc/src/cuts.rs pub
 module crates/agent/gauge-qc/src/lib.rs
 module crates/agent/gauge-qc/src/lined_up.rs pub
-module crates/agent/gauge-qc/src/lint.rs pub lines=1706
+module crates/agent/gauge-qc/src/lint.rs pub lines=1703
 module crates/agent/gauge-qc/src/qc.rs pub
 module crates/agent/gauge-qc/src/qc_full.rs pub
 module crates/agent/gauge-qc/src/text_lint.rs pub
@@ -1445,6 +1445,7 @@ module crates/engine/gauge-solve/src/lib.rs
 module crates/engine/gauge-solve/src/loudness.rs pub
 module crates/engine/gauge-solve/src/placed.rs pub
 module crates/engine/gauge-solve/src/proxy.rs pub lines=3522
+module crates/engine/gauge-solve/src/proxy/world.rs
 module crates/engine/gauge-solve/src/qc.rs pub
 module crates/engine/gauge-solve/src/qc/kept.rs
 module crates/engine/gauge-solve/src/scene_match.rs pub lines=1928

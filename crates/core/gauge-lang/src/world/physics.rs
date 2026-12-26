@@ -463,6 +463,12 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
                     if let Some(surf) = &p.surface_shader {
                         let _ = write!(out, " surface={}", quote(surf));
                     }
+                    if let Some(fl) = p.filmed {
+                        let _ = write!(out, " filmed={fl}");
+                    }
+                    if let Some(pr) = &p.prompt {
+                        let _ = write!(out, " prompt={}", quote(pr));
+                    }
                 }
                 if let Some(g) = geo_graph {
                     let _ = write!(out, " graph={}", gj(g));
@@ -1010,6 +1016,8 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
             let role = f.take_text("role")?.map(str::to_owned);
             let handles = f.take_text("handles")?.map(str::to_owned);
             let surface_shader = f.take_text("surface")?.map(str::to_owned);
+            let filmed = f.take_text("filmed")?.map(|s| s != "false");
+            let prompt = f.take_text("prompt")?.map(str::to_owned);
             let geo_graph = match f.take_text("graph")? {
                 Some(raw) => Some(
                     serde_json::from_str(raw)
@@ -1031,6 +1039,8 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
                 role,
                 handles,
                 surface_shader,
+                filmed,
+                prompt,
             };
             let props = (!raw_props.is_empty()).then(|| Box::new(raw_props));
             phys.domains.push(D::VisualMesh {

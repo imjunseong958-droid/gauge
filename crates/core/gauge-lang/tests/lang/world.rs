@@ -1182,6 +1182,8 @@ fn layer_p_completeness_visual_mesh_props_visual_text_toric_and_lights_round_tri
             role: Some("foreground".into()),
             handles: Some("head=0,1.6,0".into()),
             surface_shader: Some("vec4(0.9, 0.2, 0.1, 1.0)".into()),
+            filmed: Some(true),
+            prompt: Some("hero actor".into()),
         })),
     });
     w.physics_mut().domains.push(PhysicsDomainSpec::VisualText {

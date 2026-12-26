@@ -1173,6 +1173,12 @@ fn physics_domain_json(domain: &PhysicsDomainSpec) -> Json {
                 if let Some(sh) = &p.surface_shader {
                     m.insert("surface_shader".into(), sh.as_str().into());
                 }
+                if let Some(fl) = p.filmed {
+                    m.insert("filmed".into(), fl.into());
+                }
+                if let Some(pr) = &p.prompt {
+                    m.insert("prompt".into(), pr.as_str().into());
+                }
             }
         }
         PhysicsDomainSpec::VisualText {

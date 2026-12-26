@@ -2401,6 +2401,7 @@ fn sequence_camera_and_size(
     if let Ok(drawer) = gauge_render::still::drawer(project, Some(seq.id.as_str()))
         && let Some(sc) = drawer.camera_at(at)
     {
+        let sc = crate::proxy::scene_camera_in_frame_heights(seq, sc);
         let cam = AdjointCamera::from_scene_camera(sc, fit_w as usize, fit_h as usize);
         return Ok((cam, fit_w, fit_h, fps));
     }
@@ -2412,6 +2413,7 @@ fn sequence_camera_and_size(
                 None
             }
         })
+        .or_else(|| crate::proxy::active_world_camera_fov(seq, at))
         .unwrap_or(40.0);
     let cam = AdjointCamera::resting(fit_w as usize, fit_h as usize, fov);
     Ok((cam, fit_w, fit_h, fps))
@@ -2443,15 +2445,15 @@ struct KeyframeObservation {
     luma: Vec<f32>,
 }
 
-/// Collect shot-cut timestamps inside `(from, to]` from enabled `gen=camera@1` clip `start` and
-/// `end()` boundaries in `seq`, excluding the sequence end itself.
+/// Collect shot-cut timestamps inside `(from, to]` from enabled `gen=camera@1` clips and Layer-E
+/// `ObserverCut`s in `seq`, excluding the sequence end itself.
 fn collect_camera_shot_cuts(
     seq: &gauge_model::Sequence,
     from: gauge_model::Time,
     to: gauge_model::Time,
 ) -> Vec<gauge_model::Time> {
     let seq_end = seq.duration();
-    let mut cuts = Vec::new();
+    let mut cuts = crate::proxy::collect_world_shot_cuts(seq, from, to);
     for track in seq.tracks.iter().filter(|t| t.enabled) {
         for clip in track.clips.iter().filter(|c| {
             c.enabled
@@ -2731,7 +2733,7 @@ struct ExtractedTargets {
     recoveries: usize,
 }
 
-/// The project with one clip turned off, to draw what is behind it.
+/// The project with one clip or Layer-P/E entity turned off, to draw what is behind it.
 fn without_clip(project: &gauge_model::Project, clip_id: &str) -> gauge_model::Project {
     let mut cloned = project.clone();
     for s in &mut cloned.sequences {
@@ -2742,6 +2744,7 @@ fn without_clip(project: &gauge_model::Project, clip_id: &str) -> gauge_model::P
                 }
             }
         }
+        crate::proxy::hide_world_entity(s, clip_id);
     }
     cloned
 }
@@ -2805,6 +2808,7 @@ fn extract_zero_model_targets(
         if let Some(d) = drawer
             && let Some(sc) = d.camera_at(at)
         {
+            let sc = crate::proxy::scene_camera_in_frame_heights(seq, sc);
             return AdjointCamera::from_scene_camera(sc, fit_w as usize, fit_h as usize);
         }
         AdjointCamera::resting(fit_w as usize, fit_h as usize, 40.0)
@@ -3228,11 +3232,33 @@ fn solve_rigid_4d_observations(
     (poses, befores, afters, interior_pairs)
 }
 
+fn load_world_mesh(
+    seq: &gauge_model::Sequence,
+    id: &str,
+    want_cage: bool,
+) -> Result<(f64, LocalMesh, Option<&'static str>)> {
+    let spec = crate::proxy::load_world_mesh_spec(seq, id).ok_or_else(|| {
+        EngineError::msg(format!("clip `{id}` not found in sequence `{}`", seq.id))
+    })?;
+    let (mesh, no_cage) = match spec.asset_path {
+        Some(fp) if !want_cage => {
+            let (pts, idx) = read_glb_geometry(Path::new(&fp))?;
+            (local_mesh_from_gltf_tris(&pts, &idx)?, None)
+        }
+        Some(fp) => local_mesh_from_glb(Path::new(&fp))?,
+        None => (
+            LocalMesh::proxy(&spec.kind, spec.width_h, spec.height_h, spec.length_h)?,
+            want_cage.then_some("the clip draws a built-in shape, which has no cage"),
+        ),
+    };
+    Ok((spec.height_h, mesh, no_cage))
+}
+
 /// A clip's keyframes observed and their rigid poses solved: what [`fit_clip_rigid_4d`] writes
 /// its result from, and what a cage's fit starts from.
 struct ClipRigid4dSolve<'p> {
     seq: &'p gauge_model::Sequence,
-    clip: &'p gauge_model::Clip,
+    clip_start: gauge_model::Time,
     obs: Vec<KeyframeObservation>,
     clip_height: f64,
     /// The mesh the poses were fitted on: the clip's, or its LOD.
@@ -3261,25 +3287,23 @@ fn solve_clip_rigid_4d<'p>(
     want_cage: bool,
 ) -> Result<ClipRigid4dSolve<'p>> {
     let seq = gauge_model::program::program_sequence(project, sequence)?;
-    let clip = seq
+    let legacy_clip = seq
         .tracks
         .iter()
         .flat_map(|t| &t.clips)
-        .find(|c| c.id.as_str() == spec.clip_id)
-        .ok_or_else(|| {
-            EngineError::msg(format!(
-                "clip `{}` not found in sequence `{}`",
-                spec.clip_id, seq.id
-            ))
-        })?;
+        .find(|c| c.id.as_str() == spec.clip_id);
+    if legacy_clip.is_none() && !crate::proxy::has_world_mesh(seq, spec.clip_id) {
+        return Err(EngineError::msg(format!(
+            "clip `{}` not found in sequence `{}`",
+            spec.clip_id, seq.id
+        )));
+    }
     let (_, fw, fh, _fps) = sequence_camera_and_size(project, sequence, spec.from)?;
-    let t = clip.time_at(spec.from);
-    // A cage decides which frames are observed, so its mesh is read before they are.
-    let with_cage = if want_cage {
-        Some(load_clip_mesh(clip, t, true)?)
-    } else {
-        None
+    let load_mesh = |cage: bool| match legacy_clip {
+        Some(clip) => load_clip_mesh(clip, clip.time_at(spec.from), cage),
+        None => load_world_mesh(seq, spec.clip_id, cage),
     };
+    let with_cage = want_cage.then(|| load_mesh(true)).transpose()?;
     let ExtractedTargets {
         obs,
         motion_carved,
@@ -3303,28 +3327,45 @@ fn solve_clip_rigid_4d<'p>(
 
     let (clip_height, local_mesh, no_cage) = match with_cage {
         Some(read) => read,
-        None => load_clip_mesh(clip, t, false)?,
+        None => load_mesh(false)?,
     };
 
-    let init_pose_at = |at: gauge_model::Time| {
-        let ct = clip.time_at(at);
-        let prop_num = |name: &str, default: f64| {
-            clip.props
-                .get(name)
-                .and_then(|p| p.value_at(ct).as_number())
-                .unwrap_or(default)
-        };
-        RigidPose7 {
-            x: prop_num("x", 0.0),
-            y: prop_num("y", 0.0),
-            z: prop_num("z", 1.8).max(0.25),
-            scale: prop_num("scale", 1.0).max(0.05),
-            rotate_x: prop_num("rotate_x", 0.0),
-            rotate_y: prop_num("rotate_y", 0.0),
-            rotation: prop_num("rotation", 0.0),
-        }
-    };
-    let init_poses: Vec<RigidPose7> = obs.iter().map(|ob| init_pose_at(ob.at)).collect();
+    let init_poses: Vec<RigidPose7> = obs
+        .iter()
+        .map(|ob| match legacy_clip {
+            Some(clip) => {
+                let ct = clip.time_at(ob.at);
+                let n = |k: &str, d: f64| {
+                    clip.props
+                        .get(k)
+                        .and_then(|p| p.value_at(ct).as_number())
+                        .unwrap_or(d)
+                };
+                RigidPose7 {
+                    x: n("x", 0.0),
+                    y: n("y", 0.0),
+                    z: n("z", 1.8).max(0.25),
+                    scale: n("scale", 1.0).max(0.05),
+                    rotate_x: n("rotate_x", 0.0),
+                    rotate_y: n("rotate_y", 0.0),
+                    rotation: n("rotation", 0.0),
+                }
+            }
+            None => {
+                let p = crate::proxy::read_world_mesh_pose7(seq, spec.clip_id, ob.at)
+                    .unwrap_or([0.0, 0.0, 1.8, 1.0, 0.0, 0.0, 0.0]);
+                RigidPose7 {
+                    x: p[0],
+                    y: p[1],
+                    z: p[2].max(0.25),
+                    scale: p[3].max(0.05),
+                    rotate_x: p[4],
+                    rotate_y: p[5],
+                    rotation: p[6],
+                }
+            }
+        })
+        .collect();
 
     let shot_cuts = collect_camera_shot_cuts(seq, spec.from, spec.to);
     let cut_before: Vec<bool> = (0..obs.len())
@@ -3347,7 +3388,7 @@ fn solve_clip_rigid_4d<'p>(
     let interior_flow_active = interior_pairs.iter().any(Option::is_some);
     Ok(ClipRigid4dSolve {
         seq,
-        clip,
+        clip_start: legacy_clip.map_or(gauge_model::Time::ZERO, |c| c.start),
         obs,
         clip_height,
         fit_mesh,
@@ -3374,7 +3415,7 @@ impl ClipRigid4dSolve<'_> {
         self.obs
             .iter()
             .map(|ob| {
-                let dt = (ob.at.flicks() - self.clip.start.flicks()).max(0);
+                let dt = (ob.at.flicks() - self.clip_start.flicks()).max(0);
                 let f = (dt as f64 / frame_ticks as f64).round() as i64;
                 let ff = if f <= last_f { last_f + 1 } else { f };
                 last_f = ff;

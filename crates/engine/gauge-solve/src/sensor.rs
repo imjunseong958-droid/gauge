@@ -1025,6 +1025,75 @@ pub fn solve_sensor_match(
     }
 }
 
+impl SensorMatchSolution {
+    /// Materialize the matched optical & grain stack as Layer-E [`gauge_model::world::OutputKernelOp`]s
+    /// (zero feedback into Layer-P physics).
+    pub fn optical_ops(&self, prefix: &str) -> Vec<gauge_model::world::OutputKernelOp> {
+        use gauge_model::world::OutputKernelOp;
+        let mut ops = Vec::new();
+        if self.add_blur_sigma_px >= MIN_EFFECTIVE_GAUSS_SIGMA {
+            let mut op = OutputKernelOp {
+                id: format!("{prefix}_blur"),
+                kind: "blur".to_owned(),
+                ..OutputKernelOp::default()
+            };
+            op.params
+                .insert("p0".to_owned(), round3(self.add_blur_sigma_px));
+            ops.push(op);
+        }
+        if self.add_unsharp_amount >= 10.0 {
+            let mut op = OutputKernelOp {
+                id: format!("{prefix}_unsharp"),
+                kind: "unsharp".to_owned(),
+                ..OutputKernelOp::default()
+            };
+            op.params
+                .insert("p0".to_owned(), round3(self.add_unsharp_amount / 100.0));
+            op.params
+                .insert("p1".to_owned(), round3(self.add_unsharp_radius));
+            ops.push(op);
+        }
+        if self.grain_intensity >= 0.01 {
+            let strength = (self.grain_intensity * 0.25).clamp(0.0, 1.0);
+            let monochrome = (1.0 - self.grain_saturation).clamp(0.0, 1.0);
+            let mut op = OutputKernelOp {
+                id: format!("{prefix}_grain"),
+                kind: "grade.film_grain".to_owned(),
+                ..OutputKernelOp::default()
+            };
+            op.params.insert("p0".to_owned(), round4(strength));
+            op.params.insert("p1".to_owned(), round3(self.grain_size));
+            op.params.insert("p2".to_owned(), round3(monochrome));
+            op.params
+                .insert("p3".to_owned(), round3(self.grain_tones[0]));
+            op.params
+                .insert("p4".to_owned(), round3(self.grain_tones[1]));
+            op.params
+                .insert("p5".to_owned(), round3(self.grain_tones[2]));
+            ops.push(op);
+        }
+        ops
+    }
+
+    /// Emit a Layer-E `output optical_op ...` edit script applying the matched optical & grain stack.
+    pub fn output_script(&self, prefix: &str) -> String {
+        let mut out = String::new();
+        for op in self.optical_ops(prefix) {
+            let _ = write!(out, "output optical_op {} kind={}", op.id, op.kind);
+            if let Some(sub) = &op.op {
+                let _ = write!(out, " op={sub}");
+            }
+            if !op.params.is_empty() {
+                let pj = serde_json::to_string(&op.params).unwrap_or_else(|_| "{}".to_owned());
+                let quoted = serde_json::to_string(&pj).unwrap_or_else(|_| "\"{}\"".to_owned());
+                let _ = write!(out, " params={quoted}");
+            }
+            out.push('\n');
+        }
+        out.trim_end().to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

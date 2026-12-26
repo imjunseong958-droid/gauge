@@ -441,6 +441,16 @@ fn sequence_hash(project: &Project, directory: &Path, id: &str, only_filmed: boo
                 _ => {}
             }
         }
+        if let Some(phys) = sequence.world.as_ref().and_then(|w| w.physics.as_ref()) {
+            for src in &phys.media_sources {
+                if let Some(found) = project
+                    .media(&src.media_path)
+                    .or_else(|| project.media.iter().find(|m| m.path == src.media_path))
+                {
+                    media.insert(found.id.to_string());
+                }
+            }
+        }
         part.sequences.push(sequence);
     }
     part.sequences
@@ -504,6 +514,39 @@ pub(crate) fn mesh_files(project: &Project, id: &str, only_filmed: bool) -> BTre
                     }
                 }
                 _ => {}
+            }
+        }
+        if let Some(world) = &sequence.world {
+            if let Some(phys) = &world.physics {
+                for domain in &phys.domains {
+                    if let gauge_model::world::PhysicsDomainSpec::VisualMesh {
+                        asset_path: Some(file),
+                        ..
+                    } = domain
+                        && !file.is_empty()
+                    {
+                        files.insert(file.clone());
+                    }
+                }
+                for light in &phys.lights {
+                    if let Some(file) = &light.environment_path
+                        && !file.is_empty()
+                    {
+                        files.insert(file.clone());
+                    }
+                }
+                for src in &phys.media_sources {
+                    if !src.media_path.is_empty() && project.media(&src.media_path).is_none() {
+                        files.insert(src.media_path.clone());
+                    }
+                }
+            }
+            if let Some(out) = &world.output {
+                for file in out.referenced_files() {
+                    if !file.is_empty() {
+                        files.insert(file.to_owned());
+                    }
+                }
             }
         }
     }

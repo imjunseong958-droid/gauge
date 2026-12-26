@@ -38,6 +38,86 @@ pub fn said(project: &Project, sequence: &str, only_filmed: bool) -> Vec<Said> {
         return Vec::new();
     };
     let mut said: Vec<Said> = Vec::new();
+    let mut record = |prompt: &str, id: String| {
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            return;
+        }
+        match said.iter_mut().find(|region| region.prompt == prompt) {
+            Some(region) => {
+                if !region.clips.contains(&id) {
+                    region.clips.push(id);
+                }
+            }
+            None => said.push(Said {
+                prompt: prompt.to_owned(),
+                clips: vec![id],
+            }),
+        }
+    };
+    if let Some(phys) = sequence.world.as_ref().and_then(|w| w.physics.as_ref()) {
+        let ann_filmed = |domain: &str| {
+            phys.annotations
+                .iter()
+                .any(|a| a.domain == domain && a.tags.get("filmed").is_some_and(|v| v == "true"))
+        };
+        let ann_prompt = |domain: &str| -> Option<&str> {
+            phys.annotations.iter().find_map(|a| {
+                if a.domain != domain {
+                    return None;
+                }
+                if let Some(p) = a.tags.get("prompt").map(String::as_str)
+                    && !p.trim().is_empty()
+                {
+                    return Some(p);
+                }
+                if a.port == "prompt"
+                    && let gauge_model::world::AnnotationValue::Symbol(s) = &a.value
+                    && !s.trim().is_empty()
+                {
+                    return Some(s.as_str());
+                }
+                None
+            })
+        };
+        for domain in &phys.domains {
+            match domain {
+                gauge_model::world::PhysicsDomainSpec::VisualMesh { id, props, .. } => {
+                    let enabled = props.as_deref().and_then(|p| p.enabled).unwrap_or(true);
+                    let opacity = props.as_deref().and_then(|p| p.opacity).unwrap_or(1.0);
+                    let filmed = props
+                        .as_deref()
+                        .and_then(|p| p.filmed)
+                        .unwrap_or_else(|| ann_filmed(id));
+                    if !enabled || opacity <= 0.0 || (only_filmed && !filmed) {
+                        continue;
+                    }
+                    let prompt = props
+                        .as_deref()
+                        .and_then(|p| p.prompt.as_deref())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| ann_prompt(id));
+                    if let Some(prompt) = prompt {
+                        record(prompt, id.clone());
+                    }
+                }
+                gauge_model::world::PhysicsDomainSpec::VisualText {
+                    id,
+                    enabled,
+                    opacity,
+                    ..
+                } => {
+                    if !*enabled || *opacity <= 0.0 || (only_filmed && !ann_filmed(id)) {
+                        continue;
+                    }
+                    if let Some(prompt) = ann_prompt(id) {
+                        record(prompt, id.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let tracks = sequence
         .tracks
         .iter()
@@ -48,14 +128,7 @@ pub fn said(project: &Project, sequence: &str, only_filmed: bool) -> Vec<Said> {
             let Some(prompt) = clip.prompt().filter(|_| drawn) else {
                 continue;
             };
-            let id = clip.id.to_string();
-            match said.iter_mut().find(|region| region.prompt == prompt) {
-                Some(region) => region.clips.push(id),
-                None => said.push(Said {
-                    prompt: prompt.to_owned(),
-                    clips: vec![id],
-                }),
-            }
+            record(prompt, clip.id.to_string());
         }
     }
     said

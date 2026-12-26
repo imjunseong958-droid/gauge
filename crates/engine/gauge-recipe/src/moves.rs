@@ -48,6 +48,21 @@ impl Moves {
     /// The sequence the clip `id` of `project` is in, by its id. What is wrong is said as a
     /// `generate` line's `moves=` is read. It draws nothing, so a plan can ask it.
     pub fn sequence_of(project: &Project, id: &str) -> std::result::Result<String, String> {
+        for sequence in &project.sequences {
+            if let Some(world) = &sequence.world {
+                if let Some(phys) = &world.physics
+                    && (phys.domains.iter().any(|d| d.id() == id)
+                        || phys.media_sources.iter().any(|m| m.id == id))
+                {
+                    return Ok(sequence.id.to_string());
+                }
+                if let Some(out) = &world.output
+                    && out.overlays.iter().any(|o| o.id == id)
+                {
+                    return Ok(sequence.id.to_string());
+                }
+            }
+        }
         let at = project
             .locate(id)
             .ok_or_else(|| format!("`moves={id}`: {}", project.no_clip(id)))?;

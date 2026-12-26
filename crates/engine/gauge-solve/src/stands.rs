@@ -681,20 +681,84 @@ pub fn standing_with_catalog(
         .collect();
     let read: Vec<Read> = worlds.par_iter().map(read).collect();
 
-    // Each clip by its place in the sequence, with how it stands on each frame it is on.
-    let order: Vec<&gauge_model::Clip> = target
+    // Each clip or Layer-P entity by its place in the sequence, with how it stands on each frame.
+    enum StandTarget<'a> {
+        Legacy(&'a gauge_model::Clip),
+        World {
+            id: &'a str,
+            pose_y: f64,
+            mpfh: f64,
+            is_metric_yup: bool,
+            has_parent: bool,
+        },
+    }
+    impl<'a> StandTarget<'a> {
+        fn id(&self) -> &'a str {
+            match self {
+                Self::Legacy(c) => c.id.as_str(),
+                Self::World { id, .. } => id,
+            }
+        }
+    }
+    let mut order: Vec<StandTarget<'_>> = target
         .tracks
         .iter()
         .flat_map(|track| &track.clips)
+        .map(StandTarget::Legacy)
         .collect();
+    if let Some(world) = &target.world
+        && let Some(phys) = world.physics.as_deref()
+    {
+        let mpfh = target.metres_per_frame_height();
+        let is_metric_yup = world.frame == gauge_model::world::SpatialFrame::MetricYUp;
+        for dom in &phys.domains {
+            match dom {
+                gauge_model::world::PhysicsDomainSpec::VisualMesh {
+                    id, pose, props, ..
+                } if !order.iter().any(|t| t.id() == id.as_str()) => {
+                    order.push(StandTarget::World {
+                        id: id.as_str(),
+                        pose_y: pose.trans[1],
+                        mpfh,
+                        is_metric_yup,
+                        has_parent: props.as_deref().and_then(|p| p.parent.as_ref()).is_some(),
+                    });
+                }
+                gauge_model::world::PhysicsDomainSpec::VisualText {
+                    id, pose, parent, ..
+                } if !order.iter().any(|t| t.id() == id.as_str()) => {
+                    order.push(StandTarget::World {
+                        id: id.as_str(),
+                        pose_y: pose.trans[1],
+                        mpfh,
+                        is_metric_yup,
+                        has_parent: parent.is_some(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        for src in &phys.media_sources {
+            if src.kind == gauge_model::world::MediaSourceKind::VideoScreen
+                && !order.iter().any(|t| t.id() == src.id.as_str())
+            {
+                order.push(StandTarget::World {
+                    id: src.id.as_str(),
+                    pose_y: src.pose.trans[1],
+                    mpfh,
+                    is_metric_yup,
+                    has_parent: false,
+                });
+            }
+        }
+    }
     let mut by_clip: Vec<Vec<(i64, &Stand)>> = vec![Vec::new(); order.len()];
     let mut grounds: Vec<(String, usize)> = Vec::new();
     for ((frame, world), read) in frames.iter().zip(&worlds).zip(&read) {
         for (clip, stand) in world.clips.iter().zip(&read.stands) {
-            let (Some(stand), Some(place)) = (
-                stand,
-                order.iter().position(|told| told.id.as_str() == clip.clip),
-            ) else {
+            let (Some(stand), Some(place)) =
+                (stand, order.iter().position(|told| told.id() == clip.clip))
+            else {
                 continue;
             };
             by_clip[place].push((*frame, stand));
@@ -711,10 +775,19 @@ pub fn standing_with_catalog(
         .iter()
         .zip(&by_clip)
         .filter(|(_, stands)| !stands.is_empty())
-        .map(|(clip, stands)| {
-            let (script, cannot) = set_down(clip, rate, stands, evenly);
+        .map(|(entry, stands)| {
+            let (script, cannot) = match entry {
+                StandTarget::Legacy(clip) => set_down(clip, rate, stands, evenly),
+                StandTarget::World {
+                    id,
+                    pose_y,
+                    mpfh,
+                    is_metric_yup,
+                    has_parent,
+                } => set_down_world(id, *pose_y, *mpfh, *is_metric_yup, *has_parent, stands),
+            };
             Stood {
-                clip: clip.id.to_string(),
+                clip: entry.id().to_owned(),
                 runs: runs(stands),
                 through: throughs(stands),
                 script,
@@ -943,6 +1016,59 @@ fn set_down(
     (
         Some(format!("set {} y={{{}}}", clip.id, keys.join(" "))),
         None,
+    )
+}
+
+/// Grounding feedback for a Layer-P visual entity (`VisualMesh`, `VisualText`, or `VideoScreen`).
+/// Emits `cannot` with the exact resting `y` offset rather than a legacy clip `set` line.
+fn set_down_world(
+    id: &str,
+    pose_y: f64,
+    mpfh: f64,
+    is_metric_yup: bool,
+    has_parent: bool,
+    stands: &[(i64, &Stand)],
+) -> (Option<String>, Option<String>) {
+    let leaves = stands.iter().any(|(_, stand)| stand.how == How::Air);
+    let wanted = |stand: &Stand| match stand.how {
+        How::Sunk { .. } => true,
+        How::Floats(_) => !leaves,
+        _ => false,
+    };
+    if !stands.iter().any(|(_, stand)| wanted(stand)) {
+        return (None, None);
+    }
+    if has_parent
+        || stands
+            .iter()
+            .any(|(_, stand)| wanted(stand) && stand.fall.is_none())
+    {
+        return (
+            None,
+            Some(format!(
+                "`{id}` is carried by a parent: adjust its parent or local pose via `world set`"
+            )),
+        );
+    }
+    let worst_drop = stands
+        .iter()
+        .filter(|(_, s)| wanted(s))
+        .max_by(|a, b| a.1.how.off().total_cmp(&b.1.how.off()))
+        .and_then(|(_, s)| s.drop);
+    let Some(drop) = worst_drop else {
+        return (None, None);
+    };
+    let (rest_y, unit) = if is_metric_yup {
+        (pose_y - drop * mpfh, "m")
+    } else {
+        (pose_y + drop, "h")
+    };
+    (
+        None,
+        Some(format!(
+            "Layer-P entity `{id}` rests at y={} {unit}: update its pose via `world set`",
+            plain(rest_y, PLACES)
+        )),
     )
 }
 

@@ -47,6 +47,22 @@ pub fn guide(project: &Project, id: &str) -> Result<Guide, ShotError> {
     let first = clips.first().ok_or_else(|| {
         "the shot's model is not told where anything goes (`moves=<clip>`), so nothing says which clip is the shot's subject: wire a clip's way into the model, and its takes are held to it".to_owned()
     })?;
+    if let Some(sequence) = project.sequences.iter().find(|seq| {
+        seq.world.as_ref().is_some_and(|w| {
+            w.physics.as_ref().is_some_and(|p| {
+                p.domains.iter().any(|d| d.id() == first.as_str())
+                    || p.media_sources.iter().any(|m| m.id == *first)
+            }) || w
+                .output
+                .as_ref()
+                .is_some_and(|o| o.overlays.iter().any(|ov| ov.id == *first))
+        })
+    }) {
+        return Ok(Guide {
+            sequence: sequence.id.to_string(),
+            clips,
+        });
+    }
     let at = project
         .locate(first)
         .ok_or_else(|| ShotError::NoClip(project.no_clip(first)))?;

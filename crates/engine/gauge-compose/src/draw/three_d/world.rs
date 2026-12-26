@@ -917,3 +917,174 @@ pub(super) fn lower_world_lights(
     }
     (lights, indirect)
 }
+
+/// Resolve the active Layer-P world timestamp at observer time `at` using Layer-E `OutputGraph`
+/// cuts (or sequence-level `TimeWarp`, or identity).
+pub(in crate::draw) fn resolve_world_time(plan: &SequencePlan, at: Time) -> Time {
+    if let Some(graph) = plan.output.as_ref()
+        && let Some(cut) = graph
+            .cuts
+            .iter()
+            .filter(|c| c.contains_out_flicks(at.flicks()))
+            .max_by_key(|c| c.layer)
+    {
+        return Time::from_flicks(cut.out_to_world_flicks(at.flicks()));
+    }
+    plan.warp.as_ref().map_or(at, |w| w.eval(at))
+}
+
+/// Populate `world` (`clips`, `unread`, `flat`) from Layer-P `VisualMesh`, `VisualText`,
+/// `MediaSourceDecl` (`VideoScreen`/`BackdropPlate`), and Layer-E `OutputOverlay`s at `at`.
+pub(in crate::draw) fn world_in_depth(plan: &SequencePlan, at: Time, world: &mut World) {
+    let world_at = resolve_world_time(plan, at);
+    let span_flicks = plan.rate.frame_duration().flicks().max(1);
+    let prop_poses = plan.env_cache.as_ref().and_then(|arc| {
+        let mut cache = arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.sample_frame(world_at).map(|s| s.prop_poses)
+    });
+    let states = resolve_domain_states(plan, prop_poses.as_ref(), world_at, span_flicks, false);
+    let mpfh = plan.metres_per_frame_height.max(1e-6);
+    let h = plan.height.max(1) as usize;
+    let by = 1.0 / (h as f64);
+
+    for vm in &plan.visual_meshes {
+        let Some(state) = states.get(&vm.raw_id) else {
+            continue;
+        };
+        if !state.enabled || state.opacity <= 0.0 {
+            continue;
+        }
+        let Some(ev) =
+            world_scene::eval_visual_mesh(vm, Some(state), Some(world_at.seconds()), mpfh, h)
+        else {
+            continue;
+        };
+        if ev.points.is_empty() || ev.mesh.tris().is_empty() {
+            continue;
+        }
+        let corners: Vec<Vector> = ev.points.iter().map(|p| times(*p, by)).collect();
+        let triangles = ev.mesh.tris().to_vec();
+        let closed = ev.mesh.closed();
+        let convex = ev.mesh.is_convex_primitive();
+        world.clips.push(InDepth {
+            surface: surface(&ev.id, &corners, &triangles),
+            clip: ev.raw_id,
+            form: Form::Mesh,
+            corners,
+            filled: false,
+            closed,
+            convex,
+            fall: Some(1.0),
+            sides: Vec::new(),
+            triangles,
+        });
+    }
+
+    for vt in &plan.visual_texts {
+        if let Some(state) = states.get(&vt.raw_id)
+            && state.enabled
+            && state.opacity > 0.0
+        {
+            world.unread.push(vt.raw_id.clone());
+        }
+    }
+
+    for wm in &plan.world_media {
+        if wm.source_time_at(world_at).is_none() {
+            continue;
+        }
+        match wm.kind {
+            gauge_model::world::MediaSourceKind::BackdropPlate => {
+                world.flat.push(wm.id.to_string());
+            }
+            gauge_model::world::MediaSourceKind::VideoScreen => {
+                let hw = 0.5 * wm.size_m[0].max(1e-4);
+                let hh = 0.5 * wm.size_m[1].max(1e-4);
+                let local = [
+                    [-hw, hh, 0.0],
+                    [hw, hh, 0.0],
+                    [hw, -hh, 0.0],
+                    [-hw, -hh, 0.0],
+                ];
+                let corners: Vec<Vector> = local
+                    .iter()
+                    .map(|p| {
+                        let r = wm.pose_metric.rot.rotate_vec(*p);
+                        let w = [
+                            r[0] + wm.pose_metric.trans[0],
+                            r[1] + wm.pose_metric.trans[1],
+                            r[2] + wm.pose_metric.trans[2],
+                        ];
+                        [w[0] / mpfh, -w[1] / mpfh, -w[2] / mpfh]
+                    })
+                    .collect();
+                let sides = vec![[0, 1], [1, 2], [2, 3], [3, 0]];
+                let triangles = vec![[0, 1, 2], [0, 2, 3]];
+                world.clips.push(InDepth {
+                    surface: surface(&wm.id, &corners, &triangles),
+                    clip: wm.id.to_string(),
+                    form: Form::Flat,
+                    corners,
+                    filled: true,
+                    closed: false,
+                    convex: true,
+                    fall: Some(1.0),
+                    sides,
+                    triangles,
+                });
+            }
+            gauge_model::world::MediaSourceKind::AudioBed
+            | gauge_model::world::MediaSourceKind::AcousticTransducer => {}
+        }
+    }
+
+    if let Some(graph) = plan.output.as_ref() {
+        for ov in &graph.overlays {
+            if ov.enabled && ov.opacity > 0.0 && ov.is_active_at(at.flicks()) {
+                world.flat.push(ov.id.clone());
+            }
+        }
+    }
+}
+
+/// Active Layer-P visual domain IDs and Layer-E `OutputOverlay` IDs visible at observer time `at`.
+pub(in crate::draw) fn world_showing(plan: &SequencePlan, at: Time, out: &mut Vec<String>) {
+    let world_at = resolve_world_time(plan, at);
+    let span_flicks = plan.rate.frame_duration().flicks().max(1);
+    let states = resolve_domain_states(plan, None, world_at, span_flicks, false);
+    for vm in &plan.visual_meshes {
+        if states
+            .get(&vm.raw_id)
+            .is_some_and(|s| s.enabled && s.opacity > 0.0)
+        {
+            out.push(vm.raw_id.clone());
+        }
+    }
+    for vt in &plan.visual_texts {
+        if states
+            .get(&vt.raw_id)
+            .is_some_and(|s| s.enabled && s.opacity > 0.0)
+        {
+            out.push(vt.raw_id.clone());
+        }
+    }
+    for wm in &plan.world_media {
+        if matches!(
+            wm.kind,
+            gauge_model::world::MediaSourceKind::BackdropPlate
+                | gauge_model::world::MediaSourceKind::VideoScreen
+        ) && wm.source_time_at(world_at).is_some()
+        {
+            out.push(wm.id.to_string());
+        }
+    }
+    if let Some(graph) = plan.output.as_ref() {
+        for ov in &graph.overlays {
+            if ov.enabled && ov.opacity > 0.0 && ov.is_active_at(at.flicks()) {
+                out.push(ov.id.clone());
+            }
+        }
+    }
+}

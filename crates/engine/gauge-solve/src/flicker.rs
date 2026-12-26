@@ -850,21 +850,39 @@ pub fn analyze_sequence(
     let scale = (ANALYSIS_MAX_WIDTH / f64::from(cw.max(1))).clamp(0.05, 1.0);
     let fps = f64::from(target.rate.num()) / f64::from(target.rate.den().max(1));
 
-    // Extract known editorial cut indices from video track clip boundaries inside `[start_f, end_f)`.
+    // Extract known editorial cut indices from Layer-E cuts, Layer-P media sources, and legacy video tracks.
     let mut known_cuts = BTreeSet::new();
+    let mut add_boundary = |boundary: i64| {
+        if boundary > start_f && boundary < end_f {
+            let idx = ((boundary - start_f) as u64).div_ceil(frame_flicks as u64) as usize;
+            if idx > 0 && idx < count {
+                known_cuts.insert(idx);
+            }
+        }
+    };
+    if let Some(world) = &target.world {
+        if let Some(out) = &world.output {
+            for cut in &out.cuts {
+                add_boundary(cut.out_start_flicks);
+                add_boundary(cut.out_end_flicks());
+            }
+        }
+        if let Some(phys) = &world.physics {
+            for src in phys.media_sources.iter().filter(|m| m.enabled) {
+                add_boundary(src.start_flicks);
+                if let Some(dur) = src.duration_flicks {
+                    add_boundary(src.start_flicks.saturating_add(dur));
+                }
+            }
+        }
+    }
     for track in &target.tracks {
         if track.kind != TrackKind::Video || !track.enabled {
             continue;
         }
         for clip in &track.clips {
-            for boundary in [clip.start.flicks(), clip.end().flicks()] {
-                if boundary > start_f && boundary < end_f {
-                    let idx = ((boundary - start_f) as u64).div_ceil(frame_flicks as u64) as usize;
-                    if idx > 0 && idx < count {
-                        known_cuts.insert(idx);
-                    }
-                }
-            }
+            add_boundary(clip.start.flicks());
+            add_boundary(clip.end().flicks());
         }
     }
 

@@ -1092,68 +1092,130 @@ impl Drawing {
                     .push(three_d::world::of(&scene, plan, &placement, held, fall));
             }
         }
+        three_d::world::world_in_depth(sequence, at, &mut world);
         world
     }
 
     /// See [`Compositor::showing`](crate::Compositor::showing).
     pub fn showing(&self, at: Time) -> Vec<String> {
-        self.sequences.first().map_or_else(Vec::new, |sequence| {
-            sequence
-                .tracks
-                .iter()
-                .filter(|track| track.shows)
-                .flat_map(|track| &track.shown)
-                .filter(|shown| shown.shows(at))
-                .map(|shown| shown.plan.clip.id.to_string())
-                .collect()
-        })
+        let Some(sequence) = self.sequences.first() else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = sequence
+            .tracks
+            .iter()
+            .filter(|track| track.shows)
+            .flat_map(|track| &track.shown)
+            .filter(|shown| shown.shows(at))
+            .map(|shown| shown.plan.clip.id.to_string())
+            .collect();
+        three_d::world::world_showing(sequence, at, &mut out);
+        out
     }
 
     /// See [`Compositor::lands`](crate::Compositor::lands).
     pub fn lands(&self, id: &str, at: Time) -> std::result::Result<crate::Landing, String> {
         let sequence = self.sequences.first().ok_or("there is no sequence")?;
-        let shown = sequence
+        if let Some(shown) = sequence
             .tracks
             .iter()
             .flat_map(|track| &track.shown)
             .find(|shown| shown.plan.clip.id.as_str() == id)
-            .ok_or("it is no clip of this sequence that draws")?;
-        let plan = &shown.plan;
-        let time = plan.clip.time_at(at);
-        // Past its ends, where a transition draws it, it is placed as it is drawn then.
-        let within = !time.is_negative() && time < plan.clip.duration;
-        if !within && !shown.shows(at) {
+        {
+            let plan = &shown.plan;
+            let time = plan.clip.time_at(at);
+            // Past its ends, where a transition draws it, it is placed as it is drawn then.
+            let within = !time.is_negative() && time < plan.clip.duration;
+            if !within && !shown.shows(at) {
+                return Err("it does not show then".to_owned());
+            }
+            let Source::Media { picture } = plan.source else {
+                return Err("it plays no footage".to_owned());
+            };
+            if plan.three_d {
+                return Err("it is in depth, where a camera puts it on the frame".to_owned());
+            }
+            let frame = self
+                .pictures
+                .frame_shown(picture, time)
+                .ok_or("it plays no footage")?;
+            // The placing a frame is drawn by, from shares of the picture to shares of the canvas.
+            let (wide, tall) = (f64::from(plan.size.0), f64::from(plan.size.1));
+            let canvas = (f64::from(sequence.width), f64::from(sequence.height));
+            let placed = Affine::scale(1.0 / canvas.0.max(1.0), 1.0 / canvas.1.max(1.0))
+                .then_apply(&sequence.placement(plan, at).to_output)
+                .then_apply(&Affine::scale(wide, tall));
+            let [left, right, top, bottom] = ["crop_l", "crop_r", "crop_t", "crop_b"]
+                .map(|name| number(&param(&plan.clip, name).value_at(time)));
+            return Ok(crate::Landing {
+                frame,
+                kept: [left, top, 1.0 - right, 1.0 - bottom],
+                opacity: number(&param(&plan.clip, "opacity").value_at(time)),
+                masked: !plan.clip.masks.is_empty(),
+                effects: plan
+                    .effects
+                    .iter()
+                    .map(|effect| effect.fx.to_string())
+                    .collect(),
+                to_frame: [placed.a, placed.b, placed.c, placed.d, placed.e, placed.f],
+            });
+        }
+        // Layer-E `ObserverCut` or Layer-P `BackdropPlate` media landing.
+        let active_cut = sequence
+            .output
+            .as_ref()
+            .and_then(|g| g.cuts.iter().find(|c| c.id == id));
+        let world_at = active_cut.map_or_else(
+            || three_d::world::resolve_world_time(sequence, at),
+            |c| Time::from_flicks(c.out_to_world_flicks(at.flicks())),
+        );
+        if let Some(cut) = active_cut
+            && !cut.contains_out_flicks(at.flicks())
+        {
             return Err("it does not show then".to_owned());
         }
-        let Source::Media { picture } = plan.source else {
-            return Err("it plays no footage".to_owned());
-        };
-        if plan.three_d {
+        let wm = sequence
+            .world_media
+            .iter()
+            .find(|m| m.id.as_str() == id)
+            .or_else(|| {
+                active_cut.and_then(|_| {
+                    sequence.world_media.iter().find(|m| {
+                        m.kind == gauge_model::world::MediaSourceKind::BackdropPlate
+                            && m.source_time_at(world_at).is_some()
+                    })
+                })
+            })
+            .ok_or("it is no clip of this sequence that draws")?;
+        if wm.kind == gauge_model::world::MediaSourceKind::VideoScreen {
             return Err("it is in depth, where a camera puts it on the frame".to_owned());
         }
+        let src_time = wm.source_time_at(world_at).ok_or("it does not show then")?;
         let frame = self
             .pictures
-            .frame_shown(picture, time)
+            .frame_shown(wm.clip_source_idx, src_time)
             .ok_or("it plays no footage")?;
-        // The placing a frame is drawn by, from shares of the picture to shares of the canvas.
-        let (wide, tall) = (f64::from(plan.size.0), f64::from(plan.size.1));
-        let canvas = (f64::from(sequence.width), f64::from(sequence.height));
-        let placed = Affine::scale(1.0 / canvas.0.max(1.0), 1.0 / canvas.1.max(1.0))
-            .then_apply(&sequence.placement(plan, at).to_output)
-            .then_apply(&Affine::scale(wide, tall));
-        let [left, right, top, bottom] = ["crop_l", "crop_r", "crop_t", "crop_b"]
-            .map(|name| number(&param(&plan.clip, name).value_at(time)));
+        let [rx, ry, rw, rh] = active_cut.map_or([0.0, 0.0, 1.0, 1.0], |c| c.rect_norm);
+        let opacity = active_cut.map_or(1.0, |c| c.opacity);
+        let masked = active_cut.is_some_and(|c| !c.masks.is_empty());
+        let effects: Vec<String> = sequence
+            .output
+            .as_ref()
+            .map(|g| {
+                g.optical_ops
+                    .iter()
+                    .filter(|op| op.enabled && op.is_active_at(at.flicks()))
+                    .map(|op| op.kind.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(crate::Landing {
             frame,
-            kept: [left, top, 1.0 - right, 1.0 - bottom],
-            opacity: number(&param(&plan.clip, "opacity").value_at(time)),
-            masked: !plan.clip.masks.is_empty(),
-            effects: plan
-                .effects
-                .iter()
-                .map(|effect| effect.fx.to_string())
-                .collect(),
-            to_frame: [placed.a, placed.b, placed.c, placed.d, placed.e, placed.f],
+            kept: [0.0, 0.0, 1.0, 1.0],
+            opacity,
+            masked,
+            effects,
+            to_frame: [rw, 0.0, 0.0, rh, rx, ry],
         })
     }
 }

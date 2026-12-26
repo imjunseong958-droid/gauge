@@ -823,6 +823,8 @@ pub struct VisualMeshProps {
     pub role: Option<String>,
     pub handles: Option<String>,
     pub surface_shader: Option<String>,
+    pub filmed: Option<bool>,
+    pub prompt: Option<String>,
 }
 
 impl VisualMeshProps {

@@ -1,25 +1,16 @@
-//! `effect_previews`: how effects, or generators, would look, as small
-//! RGBA pictures for the browser's thumbnails, its hover scrub, and the
-//! colour chip on a proposal card.
+//! `effect_previews`: how effects or generators look as small RGBA pictures for the browser's
+//! thumbnails, hover scrub, and colour chip previews.
 //!
-//! An effect named by id is shown added after the clip's own effects, at
-//! its defaults. One given as `{fx, params}` is shown with those
-//! parameters; when the clip already has that effect, in its place, so
-//! the clip's look before and after a proposal can be compared. A
-//! generator is drawn alone on black. Effects run on one decoded picture
-//! of a clip of footage, in the order of the stack and by the code a render
-//! runs; on a clip with no file of its own (a title, a nested sequence) and
-//! for generators, Gauge's compositor draws the picture, as playback does.
-//! Like a frame of playback's, each of those begins on the bridge's drawers
-//! (`Shared::drawers`): once the bridge is let go a batch draws no more.
+//! All previews render through the Layer-E [`OutputGraph`] on Gauge's compositor, respecting
+//! `Shared::drawers` cancellation when the bridge closes.
 
 use crate::event::{EffectPreview, Event};
 use crate::wake::Outbox;
 use crate::{emit, Shared};
 use gauge_compose::{ComposeOptions, Compositor};
+use gauge_model::world::{OutputGraph, OutputKernelOp, OutputOverlay, OverlayKind, World};
 use gauge_model::{
-    Catalog, Clip, Content, Effect, FxDef, FxKind, Id, Param, ParamType, Params, Project, Rgba,
-    Sequence, Time, Track, TrackKind, Value,
+    Catalog, FxDef, FxKind, Id, Param, ParamType, Params, Project, Rgba, Sequence, Time, Value,
 };
 use gauge_playback::Drawers;
 use serde::{Deserialize, Serialize};
@@ -31,10 +22,10 @@ use std::sync::atomic::Ordering;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum PreviewEffect {
-    /// The effect added after the clip's own, at its defaults; a generator drawn alone.
+    /// The effect added after the sequence's own, at its defaults; a generator drawn alone.
     Id(String),
     /// The effect with these static parameters (numbers kept in range, unknown names
-    /// ignored), in place of the clip's own effect of that id when it has one, and the
+    /// ignored), in place of the sequence's own effect of that id when it has one, and the
     /// key its preview echoes.
     Params {
         fx: String,
@@ -70,7 +61,7 @@ impl PreviewEffect {
 /// `effect_previews {clip, at, effects, width, key?}`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Request {
-    /// The clip; `""` for generators alone.
+    /// Optional target entity or sequence id; `""` for generators alone.
     #[serde(default)]
     pub clip: String,
     /// Sequence time, in seconds.
@@ -139,9 +130,9 @@ pub(crate) fn params(def: &FxDef, params: &Map<String, Json>) -> Params {
 /// What a request previews of each entry.
 #[derive(Debug, PartialEq)]
 enum Plan {
-    /// A generator alone on black.
+    /// A generator overlay alone on black.
     Generator,
-    /// A picture effect on the clip's picture.
+    /// A picture effect applied on the sequence's Layer-E output graph.
     Effect,
 }
 
@@ -150,42 +141,49 @@ fn plan(def: &FxDef) -> Option<Plan> {
         return None;
     }
     match def.kind {
-        // An adjustment layer alone draws nothing.
         FxKind::Generator if def.id == "adjustment" => None,
         FxKind::Generator => Some(Plan::Generator),
-        // Those with code of their own: an outline goes only on a shape, and a look is other
-        // effects by the time it is drawn, so neither has a picture of its own to show.
         FxKind::Effect if gauge_compose::draws_effect(def.id.as_str()) => Some(Plan::Effect),
         _ => None,
     }
 }
 
-/// The effect a preview adds: `entry`'s parameters on the effect's
-/// defaults.
-fn previewed(def: &FxDef, entry: &PreviewEffect) -> Effect {
-    Effect {
-        fx: def.id.clone(),
-        version: def.version,
-        enabled: true,
-        params: entry
-            .params()
-            .map(|given| params(def, given))
-            .unwrap_or_default(),
-    }
-}
-
-/// `stack` with `effect` previewed in it: in place of the clip's own one
-/// when `replace` (its parameters over the clip's), else after them.
-fn with_effect(stack: &[Effect], effect: Effect, replace: bool) -> Vec<Effect> {
-    let mut stack = stack.to_vec();
-    match stack.iter_mut().find(|own| replace && own.fx == effect.fx) {
-        Some(own) => {
-            own.enabled = true;
-            own.params.extend(effect.params);
+/// Convert a catalog effect preview entry into a Layer-E [`OutputKernelOp`].
+fn preview_kernel_op(def: &FxDef, entry: &PreviewEffect) -> OutputKernelOp {
+    let mut typed_params = entry
+        .params()
+        .map(|given| params(def, given))
+        .unwrap_or_default();
+    let kind = if def.id == "kernel.fx" {
+        match typed_params.remove("stdlib") {
+            Some(Param::Static(Value::Text(s))) if !s.trim().is_empty() => s,
+            _ => "kernel.fx".to_owned(),
         }
-        None => stack.push(effect),
+    } else {
+        def.id.to_string()
+    };
+    let op = match typed_params.remove("op") {
+        Some(Param::Static(Value::Enum(s) | Value::Text(s))) if !s.trim().is_empty() => Some(s),
+        _ => None,
+    };
+    let code = match typed_params.remove("code") {
+        Some(Param::Static(Value::Text(s))) if !s.trim().is_empty() => Some(s),
+        _ => None,
+    };
+    let asset_path = match typed_params.remove("file") {
+        Some(Param::Static(Value::Text(s))) if !s.trim().is_empty() => Some(s),
+        _ => None,
+    };
+    OutputKernelOp {
+        id: format!("preview_{}", def.id),
+        kind,
+        op,
+        code,
+        typed_params,
+        asset_path,
+        enabled: true,
+        ..OutputKernelOp::default()
     }
-    stack
 }
 
 /// One preview event.
@@ -207,10 +205,28 @@ fn preview_event(
     })
 }
 
-/// The clip `id` and the sequence it is on.
-fn find_clip<'a>(project: &'a Project, id: &str) -> Option<(&'a Sequence, &'a Clip)> {
-    let at = project.locate(id)?;
-    Some((&project.sequences[at.sequence], project.clip_at(at)))
+/// Find the sequence owning Layer-P/E entity `id`, or matching `id` as a sequence id.
+fn find_sequence<'a>(project: &'a Project, id: &str) -> Option<&'a Sequence> {
+    if id.is_empty() {
+        return None;
+    }
+    if let Some(seq) = project.sequence(id) {
+        return Some(seq);
+    }
+    project.sequences.iter().find(|seq| {
+        seq.world.as_ref().is_some_and(|w| {
+            w.physics.as_ref().is_some_and(|p| {
+                p.domains.iter().any(|d| d.id() == id)
+                    || p.sensors.iter().any(|s| s.id == id)
+                    || p.lights.iter().any(|l| l.id == id)
+                    || p.media_sources.iter().any(|m| m.id == id)
+            }) || w.output.as_ref().is_some_and(|o| {
+                o.cuts.iter().any(|c| c.id == id)
+                    || o.overlays.iter().any(|ov| ov.id == id)
+                    || o.optical_ops.iter().any(|op| op.id == id)
+            })
+        })
+    })
 }
 
 /// Draw `sequence` of `project` at `at`, `width` pixels wide (even). Nothing once `drawers`
@@ -223,7 +239,6 @@ fn compose(
     at: Time,
     width: u32,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    // Asked first: with the drawers closed there is no frame to build a compositor for.
     let _drawing = drawers.begin()?;
     let compositor = Compositor::new(
         project,
@@ -242,7 +257,6 @@ fn compose(
     if frame.width == 0 || frame.height == 0 {
         return None;
     }
-    // The compositor draws at the nearest of its own scales.
     let height =
         ((u64::from(width) * u64::from(frame.height) / u64::from(frame.width)) as u32).max(2) & !1;
     let rgba = resample(&frame.rgba, (frame.width, frame.height), (width, height))?;
@@ -282,41 +296,55 @@ pub(crate) fn resample(rgba: &[u8], from: (u32, u32), to: (u32, u32)) -> Option<
             }
             let count = ((y1.min(fh) - y0) * (x1.min(fw) - x0)).max(1) as u32;
             let at = (y * tw + x) * 4;
-            for (channel, total) in sum.iter().enumerate() {
-                out[at + channel] = ((total + count / 2) / count) as u8;
+            for (channel, total) in sum.iter_mut().enumerate() {
+                out[at + channel] = ((*total + count / 2) / count) as u8;
             }
         }
     }
     Some(out)
 }
 
-/// `clip` alone on `sequence` of `project`, with `effects` in place of its
-/// own, drawn by the compositor at `at`.
-fn compose_clip(
+/// Sequence `sequence` of `project` with `op` previewed in its Layer-E `OutputGraph::optical_ops`.
+fn compose_effect(
     shared: &Shared,
     project: &Project,
     sequence: &Sequence,
-    clip: &Clip,
-    effects: Vec<Effect>,
+    op: OutputKernelOp,
+    replace: bool,
     at: Time,
     width: u32,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    let mut alone = clip.clone();
-    alone.effects = effects;
     let at_sequence = project.sequences.iter().position(|s| s.id == sequence.id)?;
     let mut project = project.clone();
-    let lone = &mut project.sequences[at_sequence];
-    let mut track = Track::new(Id::new("preview").ok()?, TrackKind::Video);
-    track.clips.push(alone);
-    lone.tracks = vec![track];
-    lone.markers.clear();
-    let lone = lone.clone();
+    let seq = &mut project.sequences[at_sequence];
+    let world = seq.world.get_or_insert_with(World::metric_y_up);
+    let out = world.output_mut();
+    if replace
+        && let Some(existing) = out
+            .optical_ops
+            .iter_mut()
+            .find(|existing| existing.kind == op.kind)
+    {
+        existing.enabled = true;
+        existing.typed_params.extend(op.typed_params);
+        if op.op.is_some() {
+            existing.op = op.op;
+        }
+        if op.code.is_some() {
+            existing.code = op.code;
+        }
+        if op.asset_path.is_some() {
+            existing.asset_path = op.asset_path;
+        }
+    } else {
+        out.optical_ops.push(op);
+    }
+    let seq_clone = seq.clone();
     let catalog = shared.catalog();
-    compose(&shared.drawers, &project, &catalog, &lone, at, width)
+    compose(&shared.drawers, &project, &catalog, &seq_clone, at, width)
 }
 
-/// Generator `def` with `given` parameters alone on black, on a canvas
-/// shaped like `like`, at its first frame.
+/// Generator `def` with `given` parameters alone on black as a Layer-E overlay.
 fn compose_generator(
     drawers: &Drawers,
     catalog: &Catalog,
@@ -325,29 +353,45 @@ fn compose_generator(
     like: Option<&Sequence>,
     width: u32,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    let kind = match def.id.as_str() {
+        "solid" => OverlayKind::Solid,
+        "title" => OverlayKind::Title,
+        "shape" => OverlayKind::Shape,
+        "particles" => OverlayKind::Particles,
+        _ => OverlayKind::Solid,
+    };
     let mut chosen = given.map(|given| params(def, given)).unwrap_or_default();
-    if def.id == "title" && !chosen.contains_key("text") {
-        chosen.insert(
-            "text".into(),
-            Param::Static(Value::Text(SAMPLE_TITLE.into())),
-        );
-    }
+    let text = if kind == OverlayKind::Title {
+        match chosen.get("text") {
+            Some(Param::Static(Value::Text(s))) if !s.is_empty() => Some(s.clone()),
+            _ => {
+                chosen.insert(
+                    "text".into(),
+                    Param::Static(Value::Text(SAMPLE_TITLE.into())),
+                );
+                Some(SAMPLE_TITLE.to_owned())
+            }
+        }
+    } else {
+        None
+    };
     let rate = like.map_or(gauge_model::Rate::FPS_24, |sequence| sequence.rate);
     let duration = Time::from_seconds(1.0)?;
-    let clip = Clip::new(
-        Id::new("preview-generator").ok()?,
-        Content::Generator {
-            fx: def.id.clone(),
-            version: def.version,
-            params: chosen,
-        },
-        Time::ZERO,
-        duration,
-    );
-    let mut track = Track::new(Id::new("V1").ok()?, TrackKind::Video);
-    track.clips.push(clip);
     let (width_px, height_px) =
         like.map_or((1920, 1080), |sequence| (sequence.width, sequence.height));
+    let mut world = World::metric_y_up();
+    world.output = Some(Box::new(OutputGraph {
+        overlays: vec![OutputOverlay {
+            id: "preview-generator".into(),
+            kind,
+            text,
+            start_flicks: 0,
+            duration_flicks: duration.flicks(),
+            params: chosen,
+            ..OutputOverlay::default()
+        }],
+        ..OutputGraph::default()
+    }));
     let sequence = Sequence {
         id: Id::new("preview").ok()?,
         name: String::new(),
@@ -359,9 +403,9 @@ fn compose_generator(
         color: Default::default(),
         start: Time::ZERO,
         metres: None,
-        tracks: vec![track],
+        tracks: Vec::new(),
         markers: Vec::new(),
-        world: None,
+        world: Some(world),
         warp: None,
     };
     let project = Project {
@@ -371,115 +415,8 @@ fn compose_generator(
     compose(drawers, &project, catalog, &sequence, Time::ZERO, width)
 }
 
-/// The clip's picture on the frame of its sequence showing at `at`, decoded from its media,
-/// `width` pixels wide: the frame of the media the program shows there.
-struct Picture {
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
-    /// Seconds into the clip.
-    clip_time: Time,
-    /// The source's own size, which effect parameters scale by.
-    source: (u32, u32),
-}
-
-fn decode(
-    project: &Project,
-    sequence: &Sequence,
-    clip: &Clip,
-    at: f64,
-    width: u32,
-) -> Result<Option<Picture>, String> {
-    let (Content::Media { media, .. }, Some(map)) = (&clip.content, clip.time_map()) else {
-        return Ok(None);
-    };
-    let Some(media) = project.media(media.as_str()) else {
-        return Ok(None);
-    };
-    let Some(video) = media.video else {
-        return Ok(None);
-    };
-    let rate = sequence.rate;
-    let at = rate
-        .time_of(rate.frames_floor(Time::from_seconds(at).unwrap_or(Time::ZERO)))
-        .clamp(clip.start, clip.end() - rate.frame_duration());
-    // FFmpeg gives the first frame at or after the time it is asked for, so it is asked for
-    // the frame by where it starts and not by the moment the clip plays, which may fall
-    // inside it.
-    let source = media.rate.seek_time(map.frame(at, media.rate).max(0));
-    let width = width.clamp(16, MAX_WIDTH) & !1;
-    let height = ((u64::from(width) * u64::from(video.height) / u64::from(video.width.max(1)))
-        as u32)
-        .max(2)
-        & !1;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "short-lived and waited on: FFmpeg decodes one frame"
-    )]
-    let output = gauge_engine::process::ffmpeg::hidden_command(
-        gauge_engine::process::ffmpeg::resolve_ffmpeg_bin(),
-    )
-    .args(["-hide_banner", "-loglevel", "error", "-ss"])
-    .arg(gauge_engine::process::ffmpeg::secs(source))
-    .arg("-i")
-    .arg(&media.path)
-    .args(["-frames:v", "1", "-vf"])
-    .arg(format!("scale={width}:{height},format=rgba"))
-    .args(["-f", "rawvideo", "-"])
-    .output()
-    .map_err(|err| err.to_string())?;
-    let size = width as usize * height as usize * 4;
-    if !output.status.success() || output.stdout.len() < size {
-        return Err(format!("no picture of `{}` at that time", clip.id));
-    }
-    let mut rgba = output.stdout;
-    rgba.truncate(size);
-    Ok(Some(Picture {
-        width,
-        height,
-        rgba,
-        clip_time: clip.time_at(at),
-        source: (video.width, video.height),
-    }))
-}
-
-/// `picture` through the clip's effects with `effect` previewed among them.
-fn on_picture(
-    sequence: &Sequence,
-    clip: &Clip,
-    picture: &Picture,
-    effect: Effect,
-    replace: bool,
-) -> Option<Vec<u8>> {
-    let enabled: Vec<Effect> = clip
-        .effects
-        .iter()
-        .filter(|effect| effect.enabled)
-        .cloned()
-        .collect();
-    let stack = with_effect(&enabled, effect, replace);
-    let per_source = f64::from(picture.width) / f64::from(picture.source.0.max(1));
-    // A clip fits the canvas, so a source pixel is this many of the canvas's.
-    let fit = (f64::from(sequence.width) / f64::from(picture.source.0.max(1)))
-        .min(f64::from(sequence.height) / f64::from(picture.source.1.max(1)));
-    let alone = gauge_compose::Alone {
-        size: (picture.width as usize, picture.height as usize),
-        at: picture.clip_time,
-        per_source,
-        per_canvas: per_source / fit.max(1e-6),
-        rate: sequence.rate,
-        duration: clip.duration,
-        seed: gauge_model::program::seed(clip.id.as_str()),
-        masks: &clip.masks,
-    };
-    let mut frame = picture.rgba.clone();
-    gauge_compose::effects_on_picture(&mut frame, &stack, &alone).ok()?;
-    Some(frame)
-}
-
 /// Emit a preview of each entry of `request`. Stops when a newer request
-/// than `generation` arrives, and when the bridge closes. A clip that is not
-/// in the project is an error only when an effect needs its picture.
+/// than `generation` arrives, and when the bridge closes.
 pub(crate) fn run(
     shared: &Shared,
     generation: u64,
@@ -492,9 +429,8 @@ pub(crate) fn run(
         .map_err(|_| "the project is unavailable".to_owned())?
         .clone()
         .ok_or_else(|| "no project is open".to_owned())?;
-    let found = find_clip(&project, &request.clip);
+    let found = find_sequence(&project, &request.clip);
     let width = request.width.clamp(16, MAX_WIDTH) & !1;
-    let mut picture: Option<Option<Picture>> = None;
     let catalog = shared.catalog();
     for entry in &request.effects {
         if shared.closed.load(Ordering::SeqCst)
@@ -511,32 +447,25 @@ pub(crate) fn run(
         let replace = entry.params().is_some();
         let drawn = match plan {
             Plan::Generator => {
-                let like = found
-                    .map(|(sequence, _)| sequence)
-                    .or(project.sequences.first());
+                let like = found.or(project.sequences.first());
                 compose_generator(&shared.drawers, &catalog, def, entry.params(), like, width)
             }
             Plan::Effect => {
-                let (sequence, clip) =
-                    found.ok_or_else(|| format!("no clip `{}`", request.clip))?;
-                if picture.is_none() {
-                    picture = Some(decode(&project, sequence, clip, request.at, width)?);
-                }
-                let effect = previewed(def, entry);
-                match picture.as_ref().and_then(Option::as_ref) {
-                    Some(picture) => on_picture(sequence, clip, picture, effect, replace)
-                        .map(|rgba| (picture.width, picture.height, rgba)),
-                    // A clip with no file of its own is drawn by the compositor.
-                    None => {
-                        let enabled: Vec<Effect> =
-                            clip.effects.iter().filter(|e| e.enabled).cloned().collect();
-                        let effects = with_effect(&enabled, effect, replace);
-                        let at = Time::from_seconds(request.at)
-                            .unwrap_or(Time::ZERO)
-                            .clamp(clip.start, clip.end() - sequence.rate.frame_duration());
-                        compose_clip(shared, &project, sequence, clip, effects, at, width)
-                    }
-                }
+                let sequence = found
+                    .or_else(|| {
+                        request
+                            .clip
+                            .is_empty()
+                            .then(|| project.sequences.first())
+                            .flatten()
+                    })
+                    .ok_or_else(|| format!("no target `{}`", request.clip))?;
+                let op = preview_kernel_op(def, entry);
+                let max_t = (sequence.duration() - sequence.rate.frame_duration()).max(Time::ZERO);
+                let at = Time::from_seconds(request.at)
+                    .unwrap_or(Time::ZERO)
+                    .clamp(Time::ZERO, max_t);
+                compose_effect(shared, &project, sequence, op, replace, at, width)
             }
         };
         if let Some((width, height, rgba)) = drawn {
@@ -582,14 +511,10 @@ mod tests {
             run(shared, 0, &thumbnail, &tx).unwrap();
             rx.try_recv().is_ok()
         };
-        // Open, it draws the thumbnail asked for.
         let shared = crate::tests_support::shared(&std::env::temp_dir());
         assert!(batch(&shared));
-        // Its drawers closed, as the bridge closes them when it is let go, the compositor
-        // draws nothing for it.
         shared.drawers.close();
         assert!(!batch(&shared));
-        // And a batch stops at a closed bridge, whatever would have drawn its pictures.
         let shared = crate::tests_support::shared(&std::env::temp_dir());
         shared.closed.store(true, Ordering::SeqCst);
         assert!(!batch(&shared));

@@ -12,7 +12,7 @@ use super::tools::{input, input_schema, strip_top_level_nulls, LookInput, Render
 use super::{program, program_position, MAX_LOOK_FRAMES};
 use crate::{GaugeMcpRouter, McpCode, McpError, ToolAnnotations};
 use gauge_lang::{print_document, Clock, PrintOptions};
-use gauge_model::{Project, TrackKind};
+use gauge_model::Project;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -587,15 +587,7 @@ impl GaugeMcpRouter {
             let mut frames = Vec::new();
             for at in &query.at {
                 let time = program_position(&project, sequence, at)?;
-                let mut on: Vec<String> = sequence
-                    .tracks
-                    .iter()
-                    .rev()
-                    .filter(|track| track.enabled)
-                    .flat_map(|track| &track.clips)
-                    .filter(|clip| clip.start <= time && time < clip.start + clip.duration)
-                    .map(|clip| clip.id.to_string())
-                    .collect();
+                let mut on: Vec<String> = Vec::new();
                 if let Some(world) = sequence.world.as_ref() {
                     let f = time.flicks();
                     if let Some(out) = world.output.as_deref() {
@@ -634,13 +626,7 @@ impl GaugeMcpRouter {
         if includes(StateSlice::Clips) || !query.clips.is_empty() {
             let document = print_document(&project, &catalog, PrintOptions::default());
             let wanted: Vec<String> = if query.clips.is_empty() {
-                let mut ids: Vec<String> = project
-                    .sequences
-                    .iter()
-                    .flat_map(|sequence| &sequence.tracks)
-                    .flat_map(|track| &track.clips)
-                    .map(|clip| clip.id.to_string())
-                    .collect();
+                let mut ids: Vec<String> = Vec::new();
                 for sequence in &project.sequences {
                     if let Some(world) = sequence.world.as_ref() {
                         if let Some(phys) = world.physics.as_deref() {
@@ -831,7 +817,7 @@ impl GaugeMcpRouter {
     }
 }
 
-/// Each sequence of `project`: its rate, size, end, tracks, and Layer-P/E world summary.
+/// Each sequence of `project`: its rate, size, end, and Layer-P/E world summary.
 fn sequences_of(project: &Project) -> Value {
     json!(project
         .sequences
@@ -843,22 +829,6 @@ fn sequences_of(project: &Project) -> Value {
                 "rate": sequence.rate.to_string(),
                 "size": format!("{}x{}", sequence.width, sequence.height),
                 "end": clock.print_position(sequence.duration()),
-                "tracks": sequence
-                    .tracks
-                    .iter()
-                    .map(|track| {
-                        format!(
-                            "{} {} {}",
-                            track.id,
-                            match track.kind {
-                                TrackKind::Video => "video",
-                                TrackKind::Audio => "audio",
-                                _ => "other",
-                            },
-                            track.clips.len()
-                        )
-                    })
-                    .collect::<Vec<_>>(),
             });
             if let Some(world) = sequence.world.as_ref() {
                 let phys = world.physics.as_deref();

@@ -6,7 +6,7 @@
 
 use super::takes::Standing;
 use super::Unmade;
-use gauge_model::{Content, Project};
+use gauge_model::Project;
 use std::path::Path;
 
 /// One media a recipe makes, as things stand.
@@ -18,7 +18,7 @@ pub struct Shot {
     pub recipe: Option<String>,
     /// How long the media is, in seconds.
     pub seconds: f64,
-    /// How many clips of the project play it.
+    /// How many world entities/overlays of the project play it.
     pub clips: usize,
     /// How many takes it has, and which one the media is, where it is one.
     pub takes: usize,
@@ -55,62 +55,54 @@ pub fn shots(project: &Project, directory: &Path) -> Vec<Shot> {
                     .sequences
                     .iter()
                     .map(|sequence| {
-                        let legacy = sequence
-                            .tracks
-                            .iter()
-                            .flat_map(|track| &track.clips)
-                            .filter(|clip| match &clip.content {
-                                Content::Media { media: played, .. } => *played == media.id,
-                                // A mesh clip shows a set a model made by reading its file.
-                                Content::Generator { params, .. } => params.values().any(|param| {
-                                    matches!(param, gauge_model::Param::Static(gauge_model::Value::Text(read)) if *read == media.path)
-                                }),
-                                _ => false,
-                            })
-                            .count();
                         let layer_p = sequence
                             .world
                             .as_ref()
                             .and_then(|w| w.physics.as_ref())
                             .map_or(0, |phys| {
-                            let from_media = phys
-                                .media_sources
-                                .iter()
-                                .filter(|m| {
-                                    m.media_path == media.id.as_str() || m.media_path == media.path
-                                })
-                                .count();
-                            let from_meshes = phys
-                                .domains
-                                .iter()
-                                .filter(|d| {
-                                    matches!(
-                                        d,
-                                        gauge_model::world::PhysicsDomainSpec::VisualMesh {
-                                            asset_path: Some(p),
-                                            ..
-                                        } if *p == media.path
-                                    )
-                                })
-                                .count();
-                            let from_lights = phys
-                                .lights
-                                .iter()
-                                .filter(|l| l.environment_path.as_deref() == Some(media.path.as_str()))
-                                .count();
-                            from_media + from_meshes + from_lights
-                        });
+                                let from_media = phys
+                                    .media_sources
+                                    .iter()
+                                    .filter(|m| {
+                                        m.media_path == media.id.as_str()
+                                            || m.media_path == media.path
+                                    })
+                                    .count();
+                                let from_meshes = phys
+                                    .domains
+                                    .iter()
+                                    .filter(|d| {
+                                        matches!(
+                                            d,
+                                            gauge_model::world::PhysicsDomainSpec::VisualMesh {
+                                                asset_path: Some(p),
+                                                ..
+                                            } if *p == media.path
+                                        )
+                                    })
+                                    .count();
+                                let from_lights = phys
+                                    .lights
+                                    .iter()
+                                    .filter(|l| {
+                                        l.environment_path.as_deref() == Some(media.path.as_str())
+                                    })
+                                    .count();
+                                from_media + from_meshes + from_lights
+                            });
                         let layer_e = sequence
                             .world
                             .as_ref()
                             .and_then(|w| w.output.as_ref())
                             .map_or(0, |out| {
-                            out.referenced_files()
-                                .into_iter()
-                                .filter(|p| *p == media.path.as_str() || *p == media.id.as_str())
-                                .count()
-                        });
-                        legacy + layer_p + layer_e
+                                out.referenced_files()
+                                    .into_iter()
+                                    .filter(|p| {
+                                        *p == media.path.as_str() || *p == media.id.as_str()
+                                    })
+                                    .count()
+                            });
+                        layer_p + layer_e
                     })
                     .sum(),
                 takes: made.len(),

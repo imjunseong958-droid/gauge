@@ -3,7 +3,6 @@ use crate::mix::{Mixer, Resampler, CHANNELS};
 use crate::timeline::PlaybackTimeline;
 use crate::{ClockSource, Levels, PlaybackError};
 use gauge_audio::RATE as SAMPLE_RATE;
-use gauge_model::Id;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
@@ -158,12 +157,6 @@ impl AudioRuntime {
         self.clock.set_position(position);
         self.levels.clear();
         self.send(AudioCommand::Seek(position));
-    }
-
-    /// Hear only these audio tracks of the program sequence; none hears
-    /// them all.
-    pub fn set_solo(&self, tracks: Vec<Id>) {
-        self.send(AudioCommand::SetSolo(tracks));
     }
 
     /// The program level readings, as the sound reaches the output.
@@ -621,7 +614,6 @@ enum AudioCommand {
     Pause,
     Seek(f64),
     SetVolume(f32),
-    SetSolo(Vec<Id>),
     Shutdown,
 }
 
@@ -656,9 +648,6 @@ struct AudioWorker {
     position: f64,
     volume: f32,
     enabled: bool,
-    /// The audio tracks soloed, and the sound they mix (all of it when
-    /// none is).
-    solo: Vec<Id>,
     sounds: Option<gauge_audio::Program>,
     /// The program's level and loudness, measured as it is mixed.
     levels: LevelTap,
@@ -696,7 +685,6 @@ impl AudioWorker {
             position: 0.0,
             volume: 1.0,
             enabled,
-            solo: Vec::new(),
             sounds,
             levels,
             loudness: None,
@@ -881,14 +869,13 @@ impl AudioWorker {
             AudioCommand::Play(position) => stats!(self.number, "play from {position:.4}"),
             AudioCommand::Pause => stats!(self.number, "pause at {:.4}", self.clock.now()),
             AudioCommand::Seek(position) => stats!(self.number, "seek to {position:.4}"),
-            AudioCommand::SetSolo(tracks) => stats!(self.number, "solo {}", tracks.len()),
             AudioCommand::SetVolume(_) | AudioCommand::Shutdown => {}
         }
         match command {
             AudioCommand::Open(timeline) => {
                 self.stop_decoder();
                 self.timeline = *timeline;
-                self.sounds = self.timeline.soloed_sounds(&self.solo);
+                self.sounds = self.timeline.sounds();
                 self.position = 0.0;
                 self.playing = false;
                 self.output.clear();
@@ -919,17 +906,6 @@ impl AudioWorker {
             AudioCommand::SetVolume(volume) => {
                 self.volume = volume;
                 self.output.set_volume(volume);
-            }
-            AudioCommand::SetSolo(tracks) => {
-                self.solo = tracks;
-                self.sounds = self.timeline.soloed_sounds(&self.solo);
-                if self.playing {
-                    // Remix from what is playing now, as a seek to here.
-                    self.position = self.clock.now();
-                    self.stop_decoder();
-                    self.output.clear();
-                    self.clock.set_position(self.position);
-                }
             }
             AudioCommand::Shutdown => return false,
         }

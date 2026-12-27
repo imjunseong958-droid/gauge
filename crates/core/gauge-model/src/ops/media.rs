@@ -33,14 +33,20 @@ impl Editor<'_> {
 
     pub(super) fn relink_media(&mut self, media: &Id, path: &String) -> Outcome {
         let found = self.project.media.iter_mut().find(|m| m.id == *media);
-        let found = found.ok_or_else(|| fail("ref.missing", format!("no media `{media}`")))?;
+        let found = found.ok_or_else(|| {
+            fail("ref.missing", format!("no media `{media}`"))
+                .missing(crate::MissingKind::Media, media.as_str())
+        })?;
         found.path.clone_from(path);
         Ok(())
     }
 
     pub(super) fn replace_media(&mut self, media: &Media) -> Outcome {
         let found = self.project.media.iter_mut().find(|m| m.id == media.id);
-        let found = found.ok_or_else(|| fail("ref.missing", format!("no media `{}`", media.id)))?;
+        let found = found.ok_or_else(|| {
+            fail("ref.missing", format!("no media `{}`", media.id))
+                .missing(crate::MissingKind::Media, media.id.as_str())
+        })?;
         // Which file it is changes; how it is made and its sync alignment do not (unless overwritten).
         let steps = std::mem::take(&mut found.steps);
         let sync = media
@@ -72,7 +78,10 @@ impl Editor<'_> {
             .media
             .iter()
             .position(|m| m.id == *media)
-            .ok_or_else(|| fail("ref.missing", format!("no media `{media}`")))?;
+            .ok_or_else(|| {
+                fail("ref.missing", format!("no media `{media}`"))
+                    .missing(crate::MissingKind::Media, media.as_str())
+            })?;
         let users: Vec<String> = self
             .project
             .sequences
@@ -111,7 +120,10 @@ impl Editor<'_> {
     }
 
     pub(super) fn sync_media(&mut self, media: &Id, sync: Option<&Synced>) -> Outcome {
-        let missing = |id: &Id| fail("ref.missing", format!("no media `{id}`"));
+        let missing = |id: &Id| {
+            fail("ref.missing", format!("no media `{id}`"))
+                .missing(crate::MissingKind::Media, id.as_str())
+        };
         if self.project.media(media.as_str()).is_none() {
             return Err(missing(media));
         }
@@ -182,7 +194,10 @@ impl Editor<'_> {
             .media
             .iter_mut()
             .find(|m| m.id == *media)
-            .ok_or_else(|| fail("ref.missing", format!("no media `{media}`")))?;
+            .ok_or_else(|| {
+                fail("ref.missing", format!("no media `{media}`"))
+                    .missing(crate::MissingKind::Media, media.as_str())
+            })?;
         if let Some(recipe) = &found.recipe {
             return Err(fail(
                 "step.recipe",

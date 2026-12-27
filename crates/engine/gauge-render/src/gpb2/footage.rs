@@ -6,10 +6,10 @@
 //! the plate under a mesh would take the mesh away. A picture of the frame is known wherever it is
 //! believed, the meshes' own pixels included.
 
-use super::{floats, generator, Packets, Seen};
+use super::{floats, Packets, Seen};
 use gauge_compose::{ComposeOptions, Compositor};
 use gauge_generate_api::gpb2::PacketTensor;
-use gauge_model::{Catalog, Clip, Content, Id, Project, Sequence, Speed, Time, Track, TrackKind};
+use gauge_model::{Catalog, Project, Sequence, Time};
 use serde_json::{json, Value};
 
 /// The tensors of a frame's footage, in a file's order.
@@ -179,9 +179,9 @@ impl Footage {
 }
 
 /// Every renderable 3D entity of `sequence` (`(id, role)` where `role` is `"foreground"`,
-/// `"shell"`, or `"plate"`): legacy `gen=mesh` track clips plus Layer-P `World::physics`
-/// domains (`VisualMesh`, `RigidBody`, `Articulation`, cloth/rod/MPM/FEM/fracture/fluid/chip,
-/// and `"ground"` when `ground_y` is finite), deduplicated preserving the first role.
+/// `"shell"`, or `"plate"`): Layer-P `World::physics` domains (`VisualMesh`, `RigidBody`,
+/// `Articulation`, cloth/rod/MPM/FEM/fracture/fluid/chip, and `"ground"` when `ground_y` is
+/// finite), deduplicated preserving the first role.
 pub(super) fn world_entities(sequence: &Sequence) -> Vec<(String, &'static str)> {
     let mut out: Vec<(String, &'static str)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -190,11 +190,6 @@ pub(super) fn world_entities(sequence: &Sequence) -> Vec<(String, &'static str)>
             out.push((id.to_owned(), role));
         }
     };
-    for clip in sequence.tracks.iter().flat_map(|track| &track.clips) {
-        if generator(clip) == Some("mesh") {
-            push(clip.id.as_str(), clip.role.id());
-        }
-    }
     if let Some(phys) = sequence.world.as_ref().and_then(|w| w.physics.as_deref()) {
         use gauge_model::world::PhysicsDomainSpec;
         for domain in &phys.domains {
@@ -258,26 +253,11 @@ fn is_layer_p_background_mesh(d: &gauge_model::world::PhysicsDomainSpec) -> bool
 }
 
 /// `project` with the foreground meshes of `sequence` taken off, where anything is left to see.
-/// What is background to the world (`role=shell|plate`, Layer-P `VisualMesh` with
-/// `is_environment_shell = true` or `role=shell|plate`, and enabled Layer-P `BackdropPlate`s)
-/// stays, as do the lights.
+/// What is background to the world (Layer-P `VisualMesh` with `is_environment_shell = true` or
+/// `role=shell|plate`, and enabled Layer-P `BackdropPlate`s) stays, as do the lights.
 ///
-/// It is a whole project because a [`Compositor`] draws one: it has no way to leave clips out.
+/// It is a whole project because a [`Compositor`] draws one.
 pub fn without_foreground(project: &Project, sequence: &Sequence) -> Option<Project> {
-    let foreground = |clip: &Clip| generator(clip) == Some("mesh") && !clip.role.is_background();
-    let shows = |clip: &Clip| match &clip.content {
-        Content::Media { .. } => true,
-        Content::Generator { fx, .. } => {
-            !foreground(clip) && !matches!(fx.as_str(), "camera" | "light" | "null" | "signal")
-        }
-        _ => false,
-    };
-    let track_background = sequence
-        .tracks
-        .iter()
-        .filter(|track| track.enabled)
-        .flat_map(|track| &track.clips)
-        .any(|clip| clip.enabled && shows(clip));
     let world_background = sequence
         .world
         .as_ref()
@@ -288,7 +268,7 @@ pub fn without_foreground(project: &Project, sequence: &Sequence) -> Option<Proj
                     m.enabled && m.kind == gauge_model::world::MediaSourceKind::BackdropPlate
                 })
         });
-    if !track_background && !world_background {
+    if !world_background {
         return None;
     }
     let mut cloned = project.clone();
@@ -296,19 +276,13 @@ pub fn without_foreground(project: &Project, sequence: &Sequence) -> Option<Proj
         .sequences
         .iter_mut()
         .find(|held| held.id == sequence.id)
+        && let Some(world) = held.world.as_mut()
+        && let Some(phys) = world.physics.as_deref_mut()
     {
-        for track in &mut held.tracks {
-            track.clips.retain(|clip| !foreground(clip));
-        }
-        if let Some(world) = held.world.as_mut()
-            && let Some(phys) = world.physics.as_deref_mut()
-        {
-            phys.domains.retain(is_layer_p_background_mesh);
-            phys.media_sources.retain(|m| {
-                m.enabled && m.kind == gauge_model::world::MediaSourceKind::BackdropPlate
-            });
-            phys.ground_y = None;
-        }
+        phys.domains.retain(is_layer_p_background_mesh);
+        phys.media_sources
+            .retain(|m| m.enabled && m.kind == gauge_model::world::MediaSourceKind::BackdropPlate);
+        phys.ground_y = None;
     }
     Some(cloned)
 }
@@ -341,39 +315,52 @@ fn only_media(
         true => Time::ZERO,
         false => held.duration,
     };
-    let id = |name: &str| Id::new(name).expect("a name that is an id");
-    let clip = Clip::new(
-        id("footage"),
-        Content::Media {
-            media: held.id.clone(),
-            source_in: Time::ZERO,
-            speed: Speed::ONE,
-        },
-        Time::ZERO,
-        sequence.duration(),
-    );
-    let only = with_tracks(project, sequence, |tracks| {
-        let mut track = Track::new(id("V1"), TrackKind::Video);
-        track.clips.push(clip);
-        *tracks = vec![track];
+    let dur_flicks = sequence
+        .duration()
+        .flicks()
+        .max(sequence.rate.frame_duration().flicks())
+        .max(1);
+    let mut phys = gauge_model::world::PhysicsSystem::default();
+    phys.sensors.push(gauge_model::world::SensorDecl {
+        id: "cam".to_owned(),
+        kind: gauge_model::world::SensorKind::Camera,
+        ..gauge_model::world::SensorDecl::default()
     });
-    Ok((only, lasts))
-}
-
-fn with_tracks(
-    project: &Project,
-    sequence: &Sequence,
-    change: impl FnOnce(&mut Vec<Track>),
-) -> Project {
-    let mut project = project.clone();
-    if let Some(held) = project
+    phys.media_sources
+        .push(gauge_model::world::MediaSourceDecl {
+            id: "footage".to_owned(),
+            kind: gauge_model::world::MediaSourceKind::BackdropPlate,
+            media_path: held.id.to_string(),
+            start_flicks: 0,
+            source_in_flicks: 0,
+            duration_flicks: Some(dur_flicks),
+            enabled: true,
+            ..gauge_model::world::MediaSourceDecl::default()
+        });
+    let mut out = gauge_model::world::OutputGraph::default();
+    out.cuts.push(gauge_model::world::ObserverCut {
+        id: "c1".to_owned(),
+        observer_id: "cam".to_owned(),
+        out_start_flicks: 0,
+        duration_flicks: dur_flicks,
+        world_start_flicks: 0,
+        ..gauge_model::world::ObserverCut::default()
+    });
+    let world = gauge_model::world::World {
+        physics: Some(Box::new(phys)),
+        output: Some(Box::new(out)),
+        ..gauge_model::world::World::default()
+    };
+    let mut only = project.clone();
+    if let Some(target) = only
         .sequences
         .iter_mut()
-        .find(|held| held.id == sequence.id)
+        .find(|target| target.id == sequence.id)
     {
-        change(&mut held.tracks);
+        target.tracks.clear();
+        target.world = Some(world);
     }
-    project
+    Ok((only, lasts))
 }
 
 /// The linear light of each 8-bit value of a display's.
@@ -462,14 +449,9 @@ impl Packets {
         let pixel = seen.pixel(at);
         let clip = seen.clip_of(&pixel).filter(|_| pixel.triangle.is_some());
         clip.is_some_and(|id| {
-            self.sequence
-                .tracks
+            world_entities(&self.sequence)
                 .iter()
-                .flat_map(|track| &track.clips)
-                .any(|clip| clip.id == id && !clip.role.is_background())
-                || world_entities(&self.sequence)
-                    .iter()
-                    .any(|(eid, role)| eid == id && *role == "foreground")
+                .any(|(eid, role)| eid == id && *role == "foreground")
         })
     }
 

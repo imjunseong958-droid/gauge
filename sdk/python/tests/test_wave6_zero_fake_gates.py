@@ -105,7 +105,7 @@ class Wave6ZeroFakeGatesTests(unittest.TestCase):
                 # 1. Project surface (uses _call_project_worker + cli.exec)
                 proj = gpy.Project("Gate8SingleWorker", dir=root, rate=24, size=(160, 90))
                 seq = proj.sequence("main", rate=24, size=(160, 90))
-                seq.solid("bg", color="#112233", track="V1", at=0.0, dur="24f")
+                seq.world = {"frame": "metric_y_up", "seconds": 1.0}
                 proj.save()
 
                 clients_after_proj = list(_worker._registry._stdio.values())

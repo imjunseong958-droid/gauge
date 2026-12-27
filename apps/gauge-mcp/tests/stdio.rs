@@ -12,15 +12,16 @@ use std::process::{Command, Stdio};
 fn a_warning_goes_to_stderr_and_stdout_carries_only_mcp() {
     let directory = tempfile::TempDir::new().unwrap();
     std::fs::write(directory.path().join("shot.mp4"), "not a video").unwrap();
-    // The clip plays the first half of its media: a cut into its sound.
+    // The audio_bed plays the first half of its media: a cut into its sound.
     std::fs::write(
         directory.path().join("project.gauge"),
         "gauge 1
 project name=\"Stdio\"
 media m1 path=\"shot.mp4\" rate=30 dur=00:00:04:00 video=320x180 audio=1ch@48000
 sequence s1 rate=30 size=320x180
-  track A1 audio
-    clip a1 media=m1 at=00:00:00:00 dur=00:00:02:00
+  world seconds=2
+    physics gravity=0,-9.81,0
+      media_source a1 kind=audio_bed media=\"m1\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=1411200000
 ",
     )
     .unwrap();

@@ -135,17 +135,21 @@ fn is(color: [u8; 3], expected: [u8; 3]) -> bool {
 #[test]
 fn cuts_transitions_and_ranges_render_frame_exact() {
     let dir = tempfile::tempdir().unwrap();
+    // 24 fps: 12f = 352_800_000, 48f = 1_411_200_000, 72f = 2_116_800_000, 84f = 2_469_600_000, 96f = 2_822_400_000.
+    // Disjoint world-time spans let the centered 12-frame dissolve at out=48f blend red and blue.
     let project = project(
         dir.path(),
         "sequence s1 rate=24 size=160x90 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip c1 media=red src=12f at=0f dur=48f\n\
-         \x20   clip c2 media=blue src=12f at=48f dur=48f\n\
-         \x20   transition t1 from=c1 to=c2 fx=kernel.transition@1 dur=12f stdlib=\"transition.dissolve\"\n\
-         \x20 track A1 audio\n\
-         \x20   clip a1 media=red src=12f at=0f dur=48f\n\
-         \x20   clip a2 media=blue src=12f at=48f dur=48f\n\
-         \x20   transition t2 from=a1 to=a2 fx=crossfade@1 dur=12f\n",
+         \x20 world seconds=4\n\
+         \x20   physics gravity=0,0,0 substeps=1\n\
+         \x20     sensor cam kind=camera pos=0,0,2\n\
+         \x20     media_source red_v kind=backdrop_plate media=red start=0 source_in=352800000 dur=2116800000\n\
+         \x20     media_source blue_v kind=backdrop_plate media=blue start=2116800000 source_in=352800000 dur=2116800000\n\
+         \x20     media_source a1 kind=audio_bed media=red start=0 source_in=352800000 dur=1411200000\n\
+         \x20     media_source a2 kind=audio_bed media=blue start=1411200000 source_in=352800000 dur=1411200000\n\
+         \x20   output\n\
+         \x20     cut c1 observer=cam out=0 dur=1411200000 world=0\n\
+         \x20     cut c2 observer=cam out=1411200000 dur=1411200000 world=2469600000 transition=transition.dissolve trans_dur=352800000\n",
     );
     let output = dir.path().join("full.mp4");
     render(&project, None, None, &output);
@@ -165,10 +169,9 @@ fn cuts_transitions_and_ranges_render_frame_exact() {
     let middle = pixel(&output, 48);
     assert!(
         middle[0] > 60 && middle[2] > 60,
-        "the dissolve mixes both clips at the cut: {middle:?}"
+        "the dissolve mixes both cuts at the seam: {middle:?}"
     );
-    // One tone plays before the crossfade and the other after it, not both
-    // at once from the start.
+    // One tone plays before the cut and the other after it, not both at once.
     let (before, after) = (loudness(&output, 0.5, 1.5), loudness(&output, 2.5, 3.5));
     assert!(before > 0.05 && before < 0.1, "before the cut: {before}");
     assert!(after > 0.05 && after < 0.1, "after the cut: {after}");
@@ -181,14 +184,14 @@ fn cuts_transitions_and_ranges_render_frame_exact() {
     let middle = pixel(&ranged, 6);
     assert!(middle[0] > 60 && middle[2] > 60, "{middle:?}");
 
-    // A range from after the crossfade hears the incoming clip whole.
+    // A range from after the cut hears the incoming bed whole.
     let after = dir.path().join("after.mp4");
     render(&project, None, Some((60, 96)), &after);
     let (frames, audio) = probe(&after);
     assert_eq!(frames, 36);
     assert!((audio - 1.5).abs() < 0.05, "audio lasts {audio}");
     let heard = loudness(&after, 0.0, 1.5);
-    assert!(heard > 0.05 && heard < 0.1, "after the crossfade: {heard}");
+    assert!(heard > 0.05 && heard < 0.1, "after the cut: {heard}");
 }
 
 /// The streams of a file, each as `type,codec,sample rate,channels`.
@@ -212,10 +215,10 @@ fn the_sound_alone_is_what_a_draft_of_the_range_carries() {
     let project = project(
         dir.path(),
         "sequence s1 rate=24 size=160x90 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip c1 media=red src=0f at=0f dur=96f\n\
-         \x20 track A1 audio\n\
-         \x20   clip a1 media=blue src=12f at=24f dur=48f\n",
+         \x20 world seconds=4\n\
+         \x20   physics gravity=0,0,0 substeps=1\n\
+         \x20     media_source c1 kind=backdrop_plate media=red start=0 source_in=0 dur=2822400000\n\
+         \x20     media_source a1 kind=audio_bed media=blue start=705600000 source_in=352800000 dur=1411200000\n",
     );
     let range = (Rate::FPS_24.time_of(12), Rate::FPS_24.time_of(84));
     let draft = dir.path().join("draft.mp4");
@@ -265,44 +268,20 @@ fn the_sound_alone_is_what_a_draft_of_the_range_carries() {
     }
 }
 
-/// Titles and captions need FFmpeg built with libfreetype.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a test runs the programs it checks, and git or FFmpeg to set itself up, and waits on each"
-)]
-fn has_drawtext() -> bool {
-    Command::new(resolve_ffmpeg_bin())
-        .args(["-hide_banner", "-filters"])
-        .output()
-        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(" drawtext "))
-}
-
 #[test]
-fn generators_nested_sequences_and_reverse_render() {
+fn overlays_plates_and_burn_in_subtitles_render() {
     let dir = tempfile::tempdir().unwrap();
-    let text = if has_drawtext() {
-        "\x20 track V2 video\n\
-         \x20   clip t1 gen=title@1 at=0f dur=24f\n\
-         \x20     set text=\"Cut\" size=0.5\n\
-         \x20 track S1 subtitle\n\
-         \x20   clip cap caption=\"Hello\" at=48f dur=24f\n"
-    } else {
-        ""
-    };
     let project = project(
         dir.path(),
-        &format!(
-            "sequence inner rate=24 size=160x90 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip i1 media=blue src=0f at=0f dur=48f\n\
-         sequence main rate=24 size=160x90 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip bg gen=solid@1 at=0f dur=24f\n\
-         \x20     set color=#00ff00\n\
-         \x20   clip n1 seq=inner src=0f at=24f dur=24f\n\
-         \x20   clip r1 media=red src=0f at=48f dur=24f speed=-1\n\
-         {text}"
-        ),
+        "sequence main rate=24 size=160x90 audio=48000\n\
+         \x20 world seconds=3\n\
+         \x20   physics gravity=0,0,0 substeps=1\n\
+         \x20     media_source p_blue kind=backdrop_plate media=blue start=705600000 source_in=0 dur=705600000\n\
+         \x20     media_source p_red kind=backdrop_plate media=red start=1411200000 source_in=0 dur=705600000\n\
+         \x20   output\n\
+         \x20     overlay bg kind=solid stage=pre_grade start=0 dur=705600000 rect=0,0,1,1 style=\"{\\\"color\\\":\\\"#00ff00\\\"}\"\n\
+         \x20     overlay t1 kind=title start=0 dur=705600000 rect=0.2,0.2,0.6,0.6 text=\"Cut\" style=\"{\\\"color\\\":\\\"#ffffff\\\",\\\"size\\\":\\\"0.5\\\"}\"\n\
+         \x20     overlay cap kind=subtitle stage=burn_in start=1411200000 dur=705600000 rect=0,0.8,1,0.15 text=\"Hello\"\n",
     );
     let output = dir.path().join("generated.mp4");
     render(&project, Some("main"), None, &output);
@@ -330,7 +309,7 @@ fn generators_nested_sequences_and_reverse_render() {
 }
 
 #[test]
-fn a_cropped_cut_shows_its_region_between_full_frames() {
+fn a_shifted_cut_rect_shows_its_region_between_full_frames() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("halves.mp4");
     run(Command::new(resolve_ffmpeg_bin())
@@ -338,15 +317,17 @@ fn a_cropped_cut_shows_its_region_between_full_frames() {
         .arg("color=c=red:s=160x90:r=24:d=3,drawbox=x=80:y=0:w=80:h=90:color=blue:t=fill")
         .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-y"])
         .arg(&path));
+    // During frames 24..48, cut c2 zooms to the right (blue) half via a closer offset camera on
+    // a 3D video_screen or a Layer-E optical crop kernel sampling the right half [0.5, 1.0].
     let text = format!(
         "gauge 1\nproject name=\"crop\"\n\
          media m path=\"{}\" rate=24 dur=72f video=160x90\n\
          sequence s1 rate=24 size=160x90 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip c1 media=m src=0f at=0f dur=24f\n\
-         \x20   clip c2 media=m src=24f at=24f dur=24f\n\
-         \x20     set crop_l=0.5\n\
-         \x20   clip c3 media=m src=48f at=48f dur=24f\n",
+         \x20 world seconds=3\n\
+         \x20   physics gravity=0,0,0 substeps=1\n\
+         \x20     media_source plate kind=backdrop_plate media=m start=0 source_in=0 dur=2116800000\n\
+         \x20   output\n\
+         \x20     optical_op crop kind=kernel.fx start=705600000 dur=705600000 code=\"sample(color, vec2(0.5 + uv.x * 0.5, uv.y))\"\n",
         path.display()
     );
     let project = parse_document(&text, Catalog::builtin())
@@ -354,7 +335,7 @@ fn a_cropped_cut_shows_its_region_between_full_frames() {
         .project;
     let output = dir.path().join("cropped.mp4");
     render(&project, None, None, &output);
-    // Left of center: red in the full frame, blue in the centered right half.
+    // Left of center: red in the full frame, blue in the right-half crop.
     let left_of_center = |index: u32| {
         let raw = run(Command::new(resolve_ffmpeg_bin())
             .args(["-hide_banner", "-loglevel", "error", "-i"])
@@ -373,13 +354,39 @@ fn a_cropped_cut_shows_its_region_between_full_frames() {
 
 #[test]
 fn raster_effects_follow_their_keyframes() {
+    use gauge_model::{Interp, Keyframe, Param, Value};
     let dir = tempfile::tempdir().unwrap();
-    let project = project(
+    let mut project = project(
         dir.path(),
         "sequence s1 rate=24 size=160x90 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip c1 media=red src=0f at=0f dur=48f\n\
-         \x20     fx kernel.fx@1 code=\"vec4(vec3(p0), color.w)\" p0={0f:1 47f:0}\n",
+         \x20 world seconds=2\n\
+         \x20   physics gravity=0,0,0 substeps=1\n\
+         \x20     media_source plate kind=backdrop_plate media=red start=0 source_in=0 dur=1411200000\n\
+         \x20   output\n\
+         \x20     optical_op fade kind=kernel.fx start=0 dur=1411200000 code=\"vec4(vec3(p0), color.w)\"\n",
+    );
+    let op = &mut project.sequences[0]
+        .world
+        .as_mut()
+        .unwrap()
+        .output
+        .as_mut()
+        .unwrap()
+        .optical_ops[0];
+    op.typed_params.insert(
+        "p0".to_owned(),
+        Param::Animated(vec![
+            Keyframe {
+                at: Rate::FPS_24.time_of(0),
+                value: Value::Number(1.0),
+                interp: Interp::Linear,
+            },
+            Keyframe {
+                at: Rate::FPS_24.time_of(47),
+                value: Value::Number(0.0),
+                interp: Interp::Linear,
+            },
+        ]),
     );
     let output = dir.path().join("lightened.mp4");
     let options = RenderOptions {
@@ -403,21 +410,40 @@ fn raster_effects_follow_their_keyframes() {
 }
 
 #[test]
-fn transparency_from_raster_effects_shows_the_track_below() {
+fn transparency_from_raster_effects_shows_the_cut_layer_below() {
     let dir = tempfile::tempdir().unwrap();
     let black = source(dir.path(), "black.mp4", "black", 330);
-    let project = project(
+    let mut project = project(
         dir.path(),
         &format!(
             "media black path=\"{black}\" rate=24 dur=96f video=160x90 audio=2ch@48000\n\
              sequence s1 rate=24 size=160x90 audio=48000\n\
-             \x20 track V1 video\n\
-             \x20   clip c1 media=red src=0f at=0f dur=24f\n\
-             \x20 track V2 video\n\
-             \x20   clip c2 media=black src=0f at=0f dur=24f\n\
-             \x20     fx kernel.fx@1 code=\"vec4(color.xyz, max(color.x, max(color.y, color.z)))\"\n"
+             \x20 world seconds=1\n\
+             \x20   physics gravity=0,0,0 substeps=1\n\
+             \x20     sensor cam kind=camera pos=0,0,2\n\
+             \x20     media_source r_plate kind=backdrop_plate media=red start=0 source_in=0 dur=705600000\n\
+             \x20     media_source b_plate kind=backdrop_plate media=black start=705600000 source_in=0 dur=705600000\n\
+             \x20   output\n\
+             \x20     cut base observer=cam out=0 dur=705600000 world=0 layer=0\n\
+             \x20     cut top observer=cam out=0 dur=705600000 world=705600000 layer=1\n"
         ),
     );
+    // Attach unmult optical op on the top cut layer so black keys to transparent.
+    project.sequences[0]
+        .world
+        .as_mut()
+        .unwrap()
+        .output
+        .as_mut()
+        .unwrap()
+        .cuts[1]
+        .optical_ops
+        .push(gauge_model::world::OutputKernelOp {
+            id: "unmult".into(),
+            kind: "kernel.fx".into(),
+            code: Some("vec4(color.xyz, max(color.x, max(color.y, color.z)))".into()),
+            ..gauge_model::world::OutputKernelOp::default()
+        });
     let output = dir.path().join("keyed.mp4");
     let options = RenderOptions {
         output: output.to_string_lossy().into_owned(),
@@ -426,7 +452,7 @@ fn transparency_from_raster_effects_shows_the_track_below() {
         ..RenderOptions::default()
     };
     render_program::<fn(f64)>(&project, None, None, &options, None).expect("renders");
-    // Unmult kernel keys black out, so the red clip beneath shows through.
+    // Unmult kernel keys black out on layer 1, so the red cut beneath on layer 0 shows through.
     assert!(
         is(pixel(&output, 12), [255, 0, 0]),
         "{:?}",
@@ -447,15 +473,20 @@ fn pixel_at(path: &Path, index: u32, x: usize) -> [u8; 3] {
 }
 
 #[test]
-fn transitions_render_from_one_clip_to_the_next() {
+fn transitions_render_from_one_cut_to_the_next() {
     let dir = tempfile::tempdir().unwrap();
+    // 24 fps: 12f = 352_800_000, 24f = 705_600_000, 48f = 1_411_200_000, 72f = 2_116_800_000.
     let project = project(
         dir.path(),
         "sequence s1 rate=24 size=160x90 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip c1 media=red src=0f at=0f dur=24f\n\
-         \x20   clip c2 media=blue src=24f at=24f dur=24f\n\
-         \x20   transition t1 from=c1 to=c2 fx=kernel.transition@1 dur=12f stdlib=\"transition.wipe\"\n",
+         \x20 world seconds=2\n\
+         \x20   physics gravity=0,0,0 substeps=1\n\
+         \x20     sensor cam kind=camera pos=0,0,2\n\
+         \x20     media_source red_v kind=backdrop_plate media=red start=0 source_in=0 dur=1411200000\n\
+         \x20     media_source blue_v kind=backdrop_plate media=blue start=1411200000 source_in=0 dur=1411200000\n\
+         \x20   output\n\
+         \x20     cut c1 observer=cam out=0 dur=705600000 world=0\n\
+         \x20     cut c2 observer=cam out=705600000 dur=705600000 world=1764000000 transition=transition.wipe trans_dur=352800000\n",
     );
     let output = dir.path().join("wipe.mp4");
     let options = RenderOptions {
@@ -486,32 +517,19 @@ fn transitions_render_from_one_clip_to_the_next() {
 }
 
 #[test]
-fn titles_solids_and_nested_sequences_take_effects() {
+fn titles_solids_and_plates_take_optical_ops() {
     let dir = tempfile::tempdir().unwrap();
-    let title = if has_drawtext() {
-        "\x20 track V2 video\n\
-         \x20   clip t1 gen=title@1 at=24f dur=24f\n\
-         \x20     set text=\"Hi\" size=0.5\n\
-         \x20     fx kernel.fx@1 code=\"vec4(vec3(color.w) - color.xyz, color.w)\"\n"
-    } else {
-        ""
-    };
     let project = project(
         dir.path(),
-        &format!(
-            "sequence s1 rate=24 size=160x90 audio=48000\n\
-             \x20 track V1 video\n\
-             \x20   clip n1 seq=s2 src=0f at=0f dur=24f\n\
-             \x20     fx kernel.fx@1 code=\"vec4(vec3(color.w) - color.xyz, color.w)\"\n\
-             \x20   clip c1 media=red src=0f at=24f dur=24f\n\
-             \x20   clip g1 gen=solid@1 at=48f dur=24f\n\
-             \x20     set color=#ff0000\n\
-             \x20     fx kernel.fx@1 code=\"vec4(vec3(color.w) - color.xyz, color.w)\"\n\
-             {title}\
-             sequence s2 rate=24 size=160x90 audio=48000\n\
-             \x20 track V1 video\n\
-             \x20   clip c2 media=red src=0f at=0f dur=24f\n"
-        ),
+        "sequence s1 rate=24 size=160x90 audio=48000\n\
+         \x20 world seconds=3\n\
+         \x20   physics gravity=0,0,0 substeps=1\n\
+         \x20     media_source r1 kind=backdrop_plate media=red start=0 source_in=0 dur=1411200000\n\
+         \x20   output\n\
+         \x20     optical_op inv1 kind=kernel.fx start=0 dur=705600000 code=\"vec4(vec3(color.w) - color.xyz, color.w)\"\n\
+         \x20     overlay t1 kind=title start=705600000 dur=705600000 rect=0.25,0.2,0.5,0.6 text=\"Hi\" style=\"{\\\"color\\\":\\\"#ffffff\\\",\\\"size\\\":\\\"0.5\\\"}\"\n\
+         \x20     overlay g1 kind=solid stage=pre_grade start=1411200000 dur=705600000 rect=0,0,1,1 style=\"{\\\"color\\\":\\\"#ff0000\\\"}\"\n\
+         \x20     optical_op inv2 kind=kernel.fx start=1411200000 dur=705600000 code=\"vec4(vec3(color.w) - color.xyz, color.w)\"\n",
     );
     let output = dir.path().join("generated.mp4");
     let options = RenderOptions {
@@ -522,19 +540,19 @@ fn titles_solids_and_nested_sequences_take_effects() {
     };
     render_program::<fn(f64)>(&project, None, None, &options, None).expect("renders");
     let cyan = [0, 255, 255];
-    // The nested sequence's red, inverted.
+    // The red plate, inverted by Layer-E optical_op.
     assert!(
         is(pixel_at(&output, 12, 80), cyan),
         "{:?}",
         pixel_at(&output, 12, 80)
     );
-    // The inverted title keeps its transparency: red shows around it.
+    // The title overlay keeps its transparency: red plate shows around it.
     assert!(
         is(pixel_at(&output, 36, 3), [255, 0, 0]),
         "{:?}",
         pixel_at(&output, 36, 3)
     );
-    // The red solid, inverted.
+    // The red pre_grade solid overlay, inverted by Layer-E optical_op.
     assert!(
         is(pixel_at(&output, 60, 80), cyan),
         "{:?}",

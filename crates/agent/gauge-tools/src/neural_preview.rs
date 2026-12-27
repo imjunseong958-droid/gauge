@@ -10,7 +10,7 @@ use gauge_engine::render::still::{extract_anchor_frame, write_guide_mp4_with_cat
 use gauge_engine::CancellationToken;
 use gauge_generate::api::{reads, GenerateRequest, REQUEST_FILE, REQUEST_VERSION};
 use gauge_model::making::{Source, Step};
-use gauge_model::{Catalog, Content, Media, Project, Sequence, Time, TrackKind};
+use gauge_model::{Catalog, Media, Project, Sequence, Time};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -287,16 +287,9 @@ pub fn prepare_preview_request(
     }
 
     // Only synthesize a Frame 0 `Pass::Picture` fallback when the sequence actually displays
-    // photographic `Content::Media` at frame 0; feeding untextured flat-colored 3D proxy blocks
+    // photographic media at frame 0; feeding untextured flat-colored 3D proxy blocks
     // as `first` would force diffusion to preserve cartoon proxy shading.
-    let has_media_at_zero = args.seq.tracks.iter().any(|track| {
-        track.kind == TrackKind::Video
-            && track.clips.iter().any(|clip| {
-                matches!(clip.content, Content::Media { .. })
-                    && clip.start == Time::ZERO
-                    && clip.duration > Time::ZERO
-            })
-    }) || args.seq.world.as_ref().is_some_and(|w| {
+    let has_media_at_zero = args.seq.world.as_ref().is_some_and(|w| {
         w.physics.as_deref().is_some_and(|p| {
             p.media_sources.iter().any(|ms| {
                 ms.enabled

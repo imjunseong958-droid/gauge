@@ -123,14 +123,13 @@ impl GaugeMcpRouter {
             .map_err(|why| invalid(format!("{}'s steps: {why}", restore.media)))
     }
 
-    /// The keys of a signal clip from the onsets of the sound a clip plays.
+    /// The keys of a Layer-P/E `ControlAnnotation` signal from the onsets of a sound source.
     pub(super) fn signal_from_sound(
         &self,
         project: &Project,
         revision: u64,
         input: &SignalInput,
     ) -> Result<Value, McpError> {
-        // The reading a person asks for in the signal's card of a shot's graph.
         let read = gauge_shots::signals::from_sound(
             project,
             &self.dir,
@@ -145,6 +144,28 @@ impl GaugeMcpRouter {
             };
             McpError::new(McpCode::InvalidArguments, format!("{why}{hint}"))
         })?;
+        let seq = &project.sequences[read.sequence_index];
+        let mut world = seq
+            .world
+            .clone()
+            .unwrap_or_else(gauge_model::world::World::metric_y_up);
+        let apply_curve = |anns: &mut [gauge_model::world::ControlAnnotation]| -> bool {
+            if let Some(ann) = anns.iter_mut().find(|a| a.id == input.clip) {
+                ann.interpolation = gauge_model::world::AnnotationInterpolation::StepZoh;
+                ann.value = gauge_model::world::AnnotationValue::Curve(read.points.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if !apply_curve(&mut world.physics_mut().annotations) {
+            apply_curve(&mut world.output_mut().annotations);
+        }
+        let op = gauge_model::Op::SetWorld {
+            sequence: seq.id.clone(),
+            world: Some(world),
+        };
+        let script = gauge_lang::print_op(project, &self.catalog(), &op);
         Ok(json!({
             "revision": revision,
             "clip": input.clip,
@@ -152,7 +173,7 @@ impl GaugeMcpRouter {
             "hold": read.hold,
             "onsets": read.placed,
             "outside": read.outside,
-            "script": read.script(&input.clip),
+            "script": script,
         }))
     }
 

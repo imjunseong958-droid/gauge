@@ -560,17 +560,75 @@ mod tests {
 
     #[test]
     fn drawn_renders_distinct_live_gbuffer_passes_for_3d_mesh_scene() {
-        let project = gauge_lang::parse_document(
-            "gauge 1\n\
-             project name=\"Gbuffer\"\n\
-             sequence s1 rate=24 size=160x96\n\
-             \x20 track V1 video\n\
-             \x20   clip cube gen=mesh@1 at=0f dur=10f\n\
-             \x20     set kind=box height=0.6 z=2.0 rotate_y=28 rotate_x=-18 color=#e08030\n",
-            Catalog::builtin(),
-        )
-        .unwrap_or_else(|errors| panic!("{errors:?}"))
-        .project;
+        use gauge_model::world::{
+            ObserverCut, OutputGraph, PhysicsDomainSpec, PhysicsSystem, SensorDecl, SensorKind,
+            VisualMeshProps, World,
+        };
+        use gauge_model::{GeoGraphSpec, GeoNode, GeoOp};
+        let dur_flicks = Rate::FPS_24.time_of(10).flicks();
+        let mut phys = PhysicsSystem::default();
+        phys.sensors.push(SensorDecl {
+            id: "cam".into(),
+            kind: SensorKind::Camera,
+            fov_y_deg: Some(50.0),
+            ..SensorDecl::default()
+        });
+        let mut cube_pose = SensorDecl::default().pose;
+        cube_pose.trans = [0.0, 0.0, -3.0];
+        let half = 14.0_f64.to_radians();
+        cube_pose.rot.w = half.cos();
+        cube_pose.rot.y = half.sin();
+        phys.domains.push(PhysicsDomainSpec::VisualMesh {
+            id: "cube".into(),
+            asset_path: None,
+            geo_graph: Some(GeoGraphSpec {
+                nodes: vec![GeoNode {
+                    id: "box".into(),
+                    op: GeoOp::SeedBox {
+                        size: [1.0, 1.0, 1.0],
+                        divs: [1, 1, 1],
+                    },
+                }],
+                output: "box".into(),
+            }),
+            pose: cube_pose,
+            scale: [1.0, 1.0, 1.0],
+            is_environment_shell: false,
+            material_override: None,
+            props: Some(Box::new(VisualMeshProps {
+                color_rgb: Some([0.88, 0.50, 0.19]),
+                ..VisualMeshProps::default()
+            })),
+        });
+        let mut world = World::metric_y_up();
+        world.physics = Some(Box::new(phys));
+        world.output = Some(Box::new(OutputGraph {
+            cuts: vec![ObserverCut {
+                id: "c1".into(),
+                observer_id: "cam".into(),
+                out_start_flicks: 0,
+                duration_flicks: dur_flicks,
+                ..ObserverCut::default()
+            }],
+            ..OutputGraph::default()
+        }));
+        let mut project = Project::new("Gbuffer");
+        project.sequences.push(gauge_model::Sequence {
+            id: gauge_model::Id::new("s1").unwrap(),
+            name: "s1".into(),
+            rate: Rate::FPS_24,
+            drop_frame: false,
+            width: 160,
+            height: 96,
+            sample_rate: 48_000,
+            color: gauge_model::ColorSpace::Rec709,
+            start: gauge_model::Time::ZERO,
+            metres: None,
+            tracks: Vec::new(),
+            markers: Vec::new(),
+            world: Some(world),
+            warp: None,
+        });
         let render_pass = |pass: gauge_model::Pass| -> Vec<u8> {
             let drawers = Drawers::default();
             let epoch = Arc::new(AtomicU64::new(0));

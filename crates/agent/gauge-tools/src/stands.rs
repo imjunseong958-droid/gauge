@@ -142,14 +142,9 @@ pub(crate) fn note(
 ) -> Option<String> {
     let drawn = project.sequence(sequence)?;
     let has_depth = drawn
-        .tracks
-        .iter()
-        .flat_map(|track| &track.clips)
-        .any(gauge_model::Clip::in_depth)
-        || drawn
-            .world
-            .as_ref()
-            .is_some_and(|w| w.physics.as_deref().is_some_and(|p| !p.domains.is_empty()));
+        .world
+        .as_ref()
+        .is_some_and(|w| w.physics.as_deref().is_some_and(|p| !p.domains.is_empty()));
     if !has_depth {
         return None;
     }

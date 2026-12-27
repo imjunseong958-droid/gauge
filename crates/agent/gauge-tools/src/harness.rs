@@ -629,12 +629,13 @@ mod tests {
 project name=\"Test\"
 media m1 path=\"a.mov\" rate=24 dur=00:01:00:00 video=1920x1080 audio=2ch@48000
 sequence s1 rate=24 size=1920x1080
-  track V1 video
-    clip c1 media=m1 at=00:00:00:00 dur=00:00:04:00 link=L1
-    clip c2 media=m1 src=00:00:10:00 at=00:00:04:00 dur=00:00:04:00 link=L2
-  track A1 audio
-    clip a1 media=m1 at=00:00:00:00 dur=00:00:04:00 link=L1
-    clip a2 media=m1 src=00:00:10:00 at=00:00:04:00 dur=00:00:04:00 link=L2
+  world seconds=60
+    physics
+      sensor cam kind=camera pos=0,0,0 q=1,0,0,0
+      media_source a1 kind=audio_bed media=\"m1\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=42336000000
+    output
+      cut c1 observer=cam out=0 dur=2822400000 world=0
+      cut c2 observer=cam out=2822400000 dur=2822400000 world=7056000000
 ";
 
     #[derive(Default)]

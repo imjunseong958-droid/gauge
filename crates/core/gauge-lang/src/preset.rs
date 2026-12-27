@@ -274,6 +274,19 @@ struct Travelling {
 /// the clips they name; and so on, until nothing more does. A media a step
 /// reads by its path travels as made where it has steps, and is footage to
 /// bind where it has none and names no recipe file.
+fn seq_has_entity(s: &Sequence, name: &str) -> bool {
+    s.tracks.iter().flat_map(|t| &t.clips).any(|c| c.id == name)
+        || s.world.as_ref().is_some_and(|w| {
+            w.physics.as_deref().is_some_and(|p| {
+                p.domains.iter().any(|d| d.id() == name)
+                    || p.media_sources.iter().any(|m| m.id == name)
+            }) || w
+                .output
+                .as_deref()
+                .is_some_and(|o| o.overlays.iter().any(|ov| ov.id == name))
+        })
+}
+
 fn travelling(project: &Project, root: &Id) -> Result<Travelling, String> {
     let mut travel = Travelling {
         sequences: Vec::new(),
@@ -286,7 +299,7 @@ fn travelling(project: &Project, root: &Id) -> Result<Travelling, String> {
         project
             .sequences
             .iter()
-            .find(|s| s.tracks.iter().flat_map(|t| &t.clips).any(|c| c.id == clip))
+            .find(|s| seq_has_entity(s, clip))
             .map(|s| s.id.clone())
     };
     loop {
@@ -298,23 +311,31 @@ fn travelling(project: &Project, root: &Id) -> Result<Travelling, String> {
                 .sequence(id.as_str())
                 .ok_or_else(|| format!("no sequence `{id}`"))?;
             travel.sequences.push(id);
+            let mut check_media = |media: &str| -> Result<(), String> {
+                let Some(source) = project.media(media) else {
+                    return Ok(());
+                };
+                if let Some(recipe) = &source.recipe {
+                    return Err(format!(
+                        "the steps of media `{}` are in the recipe file `{recipe}`, which a preset does not carry: carry them into the document first (`gauge carry {}`, or an agent's `edit` with `carry`)",
+                        source.id, source.id
+                    ));
+                }
+                if !source.steps.is_empty() {
+                    made.push(source.id.clone());
+                }
+                Ok(())
+            };
             for clip in sequence.tracks.iter().flat_map(|t| &t.clips) {
                 match &clip.content {
                     Content::Sequence { sequence, .. } => sequences.push(sequence.clone()),
-                    Content::Media { media, .. } => {
-                        let source = project
-                            .media(media.as_str())
-                            .expect("export's valid() checked every media clip's media");
-                        if let Some(recipe) = &source.recipe {
-                            return Err(format!(
-                                "the steps of media `{media}` are in the recipe file `{recipe}`, which a preset does not carry: carry them into the document first (`gauge carry {media}`, or an agent's `edit` with `carry`)"
-                            ));
-                        }
-                        if !source.steps.is_empty() {
-                            made.push(media.clone());
-                        }
-                    }
+                    Content::Media { media, .. } => check_media(media.as_str())?,
                     _ => {}
+                }
+            }
+            if let Some(phys) = sequence.world.as_ref().and_then(|w| w.physics.as_deref()) {
+                for ms in &phys.media_sources {
+                    check_media(&ms.media_path)?;
                 }
             }
             continue;
@@ -474,6 +495,36 @@ fn export_pattern(
             Some((media.id.clone(), index))
         })
         .collect();
+    let mut bind_slot = |id: &Id, group: Id, is_video: bool, low: Time, high: Time| -> Option<Id> {
+        let (index, replaced) = if travel.made.contains(id) {
+            (*made_of.get(id)?, None)
+        } else {
+            let source = project.media(id.as_str())?;
+            let key = if footage_slots.contains_key(id) {
+                (id.clone(), id.clone())
+            } else {
+                (group, id.clone())
+            };
+            let next = ranges.len();
+            let idx = *groups.entry(key).or_insert_with(|| {
+                ranges.push((new_slot(source, slot_ids.next("slot")), None));
+                next
+            });
+            let slot = &mut ranges[idx].0;
+            if is_video {
+                slot.video = source.video;
+            } else {
+                slot.audio = source.audio;
+            }
+            (idx, Some(slot.id.clone()))
+        };
+        let range = &mut ranges[index].1;
+        *range = Some(match *range {
+            Some((from, to)) => (from.min(low), to.max(high)),
+            None => (low, high),
+        });
+        replaced
+    };
     for sequence in &mut pattern.sequences {
         for track in &mut sequence.tracks {
             for clip in &mut track.clips {
@@ -484,43 +535,43 @@ fn export_pattern(
                 let Content::Media { media, .. } = &mut clip.content else {
                     continue;
                 };
-                let index = if travel.made.contains(media) {
-                    // A matte is over its own frames of the footage: the footage's slot
-                    // holds what its clips play too.
-                    match made_of.get(media) {
-                        Some(index) => *index,
-                        None => continue,
-                    }
-                } else {
-                    let source = project
-                        .media(media.as_str())
-                        .expect("export's valid() checked every media clip's media");
-                    let key = match footage_slots.contains_key(media) {
-                        true => (media.clone(), media.clone()),
-                        false => (
-                            clip.link.clone().unwrap_or_else(|| clip.id.clone()),
-                            media.clone(),
-                        ),
-                    };
-                    let next = ranges.len();
-                    let index = *groups.entry(key).or_insert_with(|| {
-                        ranges.push((new_slot(source, slot_ids.next("slot")), None));
-                        next
-                    });
-                    let slot = &mut ranges[index].0;
-                    match track.kind {
-                        TrackKind::Video => slot.video = source.video,
-                        TrackKind::Audio => slot.audio = source.audio,
-                        TrackKind::Subtitle => unreachable!("validated media track"),
-                    }
-                    *media = slot.id.clone();
-                    index
+                let group = clip.link.clone().unwrap_or_else(|| clip.id.clone());
+                if let Some(slot_id) =
+                    bind_slot(media, group, track.kind == TrackKind::Video, low, high)
+                {
+                    *media = slot_id;
+                }
+            }
+        }
+        if let Some(phys) = sequence
+            .world
+            .as_mut()
+            .and_then(|w| w.physics.as_deref_mut())
+        {
+            for ms in &mut phys.media_sources {
+                let Some(source) = project.media(&ms.media_path) else {
+                    continue;
                 };
-                let range = &mut ranges[index].1;
-                *range = Some(match *range {
-                    Some((from, to)) => (from.min(low), to.max(high)),
-                    None => (low, high),
+                let rate = if ms.rate_scale.is_finite() && ms.rate_scale > 0.0 {
+                    ms.rate_scale
+                } else {
+                    1.0
+                };
+                let low = Time::from_flicks(ms.source_in_flicks.max(0));
+                let high = ms.duration_flicks.map_or(source.duration, |d| {
+                    Time::from_flicks(
+                        ms.source_in_flicks.max(0) + (d.max(0) as f64 * rate).round() as i64,
+                    )
                 });
+                let is_video = matches!(
+                    ms.kind,
+                    gauge_model::world::MediaSourceKind::BackdropPlate
+                        | gauge_model::world::MediaSourceKind::VideoScreen
+                );
+                if let Some(slot_id) = bind_slot(&source.id, source.id.clone(), is_video, low, high)
+                {
+                    ms.media_path = slot_id.to_string();
+                }
             }
         }
     }
@@ -551,6 +602,17 @@ fn export_pattern(
                 && let Some(offset) = offsets.get(media)
             {
                 *source_in -= *offset;
+            }
+        }
+        if let Some(phys) = sequence
+            .world
+            .as_mut()
+            .and_then(|w| w.physics.as_deref_mut())
+        {
+            for ms in &mut phys.media_sources {
+                if let Some(offset) = Id::new(&ms.media_path).ok().and_then(|id| offsets.get(&id)) {
+                    ms.source_in_flicks = (ms.source_in_flicks - offset.flicks()).max(0);
+                }
             }
         }
     }
@@ -738,7 +800,17 @@ fn parse_and_validate_pattern(
         }
         let played = clips
             .iter()
-            .any(|c| matches!(&c.content, Content::Media { media: id, .. } if *id == media.id));
+            .any(|c| matches!(&c.content, Content::Media { media: id, .. } if *id == media.id))
+            || project.sequences.iter().any(|s| {
+                s.world
+                    .as_ref()
+                    .and_then(|w| w.physics.as_deref())
+                    .is_some_and(|p| {
+                        p.media_sources
+                            .iter()
+                            .any(|ms| ms.media_path == media.id.as_str())
+                    })
+            });
         if !played && !read.contains(media.path.as_str()) {
             return Err(match is_made(media) {
                 true => format!(
@@ -771,7 +843,7 @@ fn roots(pattern: &Project) -> Vec<Id> {
             Named::Clip => pattern
                 .sequences
                 .iter()
-                .find(|s| s.tracks.iter().flat_map(|t| &t.clips).any(|c| c.id == name))
+                .find(|s| seq_has_entity(s, name))
                 .map(|s| s.id.clone()),
             Named::File => None,
         };
@@ -805,14 +877,7 @@ fn made_media(pattern: &Project, media: &Media) -> Result<(), String> {
             "made media `{id}` has no steps: a preset makes it from the steps under its line"
         ));
     }
-    let has_clip = |name: &str| {
-        pattern
-            .sequences
-            .iter()
-            .flat_map(|s| &s.tracks)
-            .flat_map(|t| &t.clips)
-            .any(|c| c.id == name)
-    };
+    let has_clip = |name: &str| pattern.sequences.iter().any(|s| seq_has_entity(s, name));
     for (named, name) in media.steps.iter().flat_map(Step::names) {
         let missing = match named {
             Named::Sequence => pattern.sequence(name).is_none().then_some("sequence"),
@@ -868,7 +933,7 @@ pub fn made_takes_no_binding(id: &str) -> String {
 
 /// Captions and title generator text that can be overridden by template clip id.
 pub fn text_slots(project: &Project) -> BTreeMap<String, String> {
-    project
+    let mut slots: BTreeMap<String, String> = project
         .sequences
         .iter()
         .flat_map(|s| &s.tracks)
@@ -877,14 +942,28 @@ pub fn text_slots(project: &Project) -> BTreeMap<String, String> {
             Content::Caption { text } => Some((clip.id.to_string(), text.clone())),
             Content::Generator { fx, params, .. } if fx == "title" => {
                 let text = match params.get("text") {
-                    Some(Param::Static(Value::Text(text))) => text.clone(),
+                    Some(Param::Static(Value::Text(t))) => t.clone(),
                     _ => String::new(),
                 };
                 Some((clip.id.to_string(), text))
             }
             _ => None,
         })
-        .collect()
+        .collect();
+    for ov in project
+        .sequences
+        .iter()
+        .filter_map(|s| s.world.as_ref()?.output.as_deref())
+        .flat_map(|o| &o.overlays)
+    {
+        if matches!(
+            ov.kind,
+            gauge_model::world::OverlayKind::Title | gauge_model::world::OverlayKind::Subtitle
+        ) {
+            slots.insert(ov.id.clone(), ov.text.clone().unwrap_or_default());
+        }
+    }
+    slots
 }
 
 /// Replace a target sequence with a bound pattern, leaving other sequences and
@@ -1116,6 +1195,30 @@ pub fn instantiate_v2(
                 }
             }
         }
+        if let Some(world) = sequence.world.as_mut() {
+            if let Some(phys) = world.physics.as_deref_mut() {
+                for ms in &mut phys.media_sources {
+                    if let Some(binding) = bindings.get(ms.media_path.as_str()) {
+                        ms.media_path = binding.media.to_string();
+                        ms.source_in_flicks += binding.from.flicks();
+                    } else if let Ok(id) = Id::new(&ms.media_path) {
+                        if let Some(shift) = made_shift.get(&id) {
+                            ms.source_in_flicks += shift.flicks();
+                        }
+                        if let Some(mapped) = ids.get(&id) {
+                            ms.media_path = mapped.to_string();
+                        }
+                    }
+                }
+            }
+            if let Some(out) = world.output.as_deref_mut() {
+                for ov in &mut out.overlays {
+                    if let Some(text) = texts.get(ov.id.as_str()) {
+                        ov.text = Some(text.clone());
+                    }
+                }
+            }
+        }
     }
     for sequence in &mut pattern.sequences {
         place_on_beats(sequence, &beats);
@@ -1172,11 +1275,24 @@ pub fn instantiate_v2(
                     warp: Some(sequence.warp.clone()),
                 },
             });
+            if destination.world.is_some() && sequence.world.is_none() {
+                ops.push(Op::SetWorld {
+                    sequence: target.clone(),
+                    world: None,
+                });
+            }
         } else {
             let mut empty = sequence.clone();
             empty.tracks.clear();
             empty.markers.clear();
+            empty.world = None;
             ops.push(Op::AddSequence(empty));
+        }
+        if sequence.world.is_some() {
+            ops.push(Op::SetWorld {
+                sequence: sequence.id.clone(),
+                world: sequence.world.clone(),
+            });
         }
         append_sequence(sequence, &mut ops);
     }
@@ -1414,13 +1530,10 @@ fn parse_v2_sections(document: &str) -> Result<ParsedV2, String> {
         return Err(format!("expected `{PRESET_V2_HEADER}` header"));
     }
 
-    let mut params = Vec::new();
-    let mut param_names = BTreeSet::new();
-    let mut kernels = Vec::new();
-    let mut kernel_names = BTreeSet::new();
-    let mut assets = Vec::new();
-    let mut asset_ids = BTreeSet::new();
-    let mut asset_paths = BTreeSet::new();
+    let (mut params, mut param_names) = (Vec::new(), BTreeSet::new());
+    let (mut kernels, mut kernel_names) = (Vec::new(), BTreeSet::new());
+    let (mut assets, mut asset_ids, mut asset_paths) =
+        (Vec::new(), BTreeSet::new(), BTreeSet::new());
 
     while idx < lines.len() {
         let raw = lines[idx];
@@ -1480,9 +1593,7 @@ fn parse_v2_sections(document: &str) -> Result<ParsedV2, String> {
             }
             let actual_sha = sha256_hex(&bytes);
             if actual_sha != sha256 {
-                return Err(format!(
-                    "asset `{id}` sha256 mismatch: header says `{sha256}`, payload hashes to `{actual_sha}`"
-                ));
+                return Err(format!("asset `{id}` sha256 mismatch: header says `{sha256}`, payload hashes to `{actual_sha}`"));
             }
             assets.push(PresetAsset {
                 id,
@@ -1496,16 +1607,14 @@ fn parse_v2_sections(document: &str) -> Result<ParsedV2, String> {
             ));
         }
     }
-
     if idx >= lines.len() {
         return Err("preset v2 is missing `project` body".into());
     }
-    let body = lines[idx..].join("\n");
     Ok(ParsedV2 {
         params,
         kernels,
         assets,
-        body,
+        body: lines[idx..].join("\n"),
     })
 }
 
@@ -1514,57 +1623,44 @@ fn parse_param_line(rest: &str) -> Result<PresetParam, String> {
         .split_once(':')
         .ok_or_else(|| format!("param declaration missing `:`: `param {rest}`"))?;
     let name = name_part.trim().to_owned();
-    if !is_param_ident(&name) {
+    if !is_ident(&name, false) {
         return Err(format!("invalid preset param name `{name}`"));
     }
     let tokens = split_kv_tokens(after_colon.trim())?;
     let kind = tokens
         .first()
         .ok_or_else(|| format!("param `{name}` missing type (text|color|number|enum)"))?;
-    let mut default: Option<String> = None;
-    let mut min: Option<f64> = None;
-    let mut max: Option<f64> = None;
-    let mut options: Option<Vec<String>> = None;
+    let (mut default, mut min, mut max, mut options) = (None, None, None, None);
+    let parse_f64 = |k: &str, v: &str| {
+        v.parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| format!("param `{name}` invalid {k} `{v}`"))
+    };
     for tok in &tokens[1..] {
         let (k, v) = tok
             .split_once('=')
             .ok_or_else(|| format!("param `{name}` expected key=value, got `{tok}`"))?;
         match k {
             "default" => default = Some(unquote_if_quoted(v)?),
-            "min" => {
-                min = Some(
-                    v.parse::<f64>()
-                        .ok()
-                        .filter(|n| n.is_finite())
-                        .ok_or_else(|| format!("param `{name}` invalid min `{v}`"))?,
-                )
-            }
-            "max" => {
-                max = Some(
-                    v.parse::<f64>()
-                        .ok()
-                        .filter(|n| n.is_finite())
-                        .ok_or_else(|| format!("param `{name}` invalid max `{v}`"))?,
-                )
-            }
+            "min" => min = Some(parse_f64(k, v)?),
+            "max" => max = Some(parse_f64(k, v)?),
             "options" => options = Some(parse_brace_list(v)?),
             other => return Err(format!("param `{name}` has unknown attribute `{other}`")),
         }
     }
     let ty = match kind.as_str() {
-        "text" => {
-            if min.is_some() || max.is_some() || options.is_some() {
-                return Err(format!("text param `{name}` does not take min/max/options"));
-            }
-            PresetParamType::Text
-        }
-        "color" => {
+        "text" | "color" => {
             if min.is_some() || max.is_some() || options.is_some() {
                 return Err(format!(
-                    "color param `{name}` does not take min/max/options"
+                    "{kind} param `{name}` does not take min/max/options"
                 ));
             }
-            PresetParamType::Color
+            if kind == "text" {
+                PresetParamType::Text
+            } else {
+                PresetParamType::Color
+            }
         }
         "number" => {
             if options.is_some() {
@@ -1605,39 +1701,38 @@ fn parse_kernel_line(rest: &str) -> Result<PresetKernel, String> {
     let name = tokens
         .first()
         .cloned()
-        .ok_or_else(|| "kernel declaration missing name".to_owned())?;
-    if !is_kernel_ident(&name) {
+        .ok_or("kernel declaration missing name")?;
+    if !is_ident(&name, true) {
         return Err(format!("invalid preset kernel name `{name}`"));
     }
-    let mut kind: Option<PresetKernelKind> = None;
-    let mut op: Option<String> = None;
-    let mut code: Option<String> = None;
+    let (mut kind, mut op, mut code) = (None, None, None);
     for tok in &tokens[1..] {
         let (k, v) = tok
             .split_once('=')
             .ok_or_else(|| format!("kernel `{name}` expected key=value, got `{tok}`"))?;
+        let val = unquote_if_quoted(v)?;
         match k {
             "kind" => {
-                kind = Some(match unquote_if_quoted(v)?.as_str() {
+                kind = Some(match val.as_str() {
                     "fx" => PresetKernelKind::Fx,
                     "transition" => PresetKernelKind::Transition,
                     other => {
                         return Err(format!(
                             "kernel `{name}` invalid kind `{other}` (expected fx|transition)"
-                        ));
+                        ))
                     }
                 });
             }
-            "op" => op = Some(unquote_if_quoted(v)?),
-            "code" => code = Some(unquote_if_quoted(v)?),
+            "op" => op = Some(val),
+            "code" => code = Some(val),
             other => return Err(format!("kernel `{name}` has unknown attribute `{other}`")),
         }
     }
     let kernel = PresetKernel {
-        name: name.clone(),
         kind: kind.ok_or_else(|| format!("kernel `{name}` requires `kind=fx|transition`"))?,
-        op,
         code: code.ok_or_else(|| format!("kernel `{name}` requires `code=\"...\"`"))?,
+        name,
+        op,
     };
     validate_kernel_def(&kernel)?;
     Ok(kernel)
@@ -1648,21 +1743,20 @@ fn parse_asset_header(rest: &str) -> Result<(String, String, String), String> {
     let id = tokens
         .first()
         .cloned()
-        .ok_or_else(|| "asset declaration missing id".to_owned())?;
+        .ok_or("asset declaration missing id")?;
     if !is_asset_ident(&id) {
         return Err(format!("invalid preset asset id `{id}`"));
     }
-    let mut path: Option<String> = None;
-    let mut sha256: Option<String> = None;
-    let mut encoding: Option<String> = None;
+    let (mut path, mut sha256, mut encoding) = (None, None, None);
     for tok in &tokens[1..] {
         let (k, v) = tok
             .split_once('=')
             .ok_or_else(|| format!("asset `{id}` expected key=value, got `{tok}`"))?;
+        let val = unquote_if_quoted(v)?;
         match k {
-            "path" => path = Some(unquote_if_quoted(v)?),
-            "sha256" => sha256 = Some(unquote_if_quoted(v)?),
-            "encoding" => encoding = Some(unquote_if_quoted(v)?),
+            "path" => path = Some(val),
+            "sha256" => sha256 = Some(val),
+            "encoding" => encoding = Some(val),
             other => return Err(format!("asset `{id}` has unknown attribute `{other}`")),
         }
     }
@@ -1688,7 +1782,7 @@ fn parse_asset_header(rest: &str) -> Result<(String, String, String), String> {
 }
 
 fn validate_param_def(param: &PresetParam) -> Result<(), String> {
-    if !is_param_ident(&param.name) {
+    if !is_ident(&param.name, false) {
         return Err(format!("invalid preset param name `{}`", param.name));
     }
     validate_param_value(&param.name, &param.ty, &param.default)
@@ -1741,7 +1835,7 @@ fn validate_param_value(name: &str, ty: &PresetParamType, value: &str) -> Result
 }
 
 fn validate_kernel_def(kernel: &PresetKernel) -> Result<(), String> {
-    if !is_kernel_ident(&kernel.name) {
+    if !is_ident(&kernel.name, true) {
         return Err(format!("invalid preset kernel name `{}`", kernel.name));
     }
     if kernel.code.trim().is_empty() {
@@ -1816,45 +1910,33 @@ fn substitute_params(
         .map(|p| (p.name.as_str(), &p.ty))
         .collect();
     let chars: Vec<char> = body.chars().collect();
-    let mut out = String::with_capacity(body.len());
-    let mut i = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
+    let (mut out, mut i, mut in_string, mut escaped) =
+        (String::with_capacity(body.len()), 0, false, false);
     while i < chars.len() {
         let c = chars[i];
-        if in_string {
-            if escaped {
-                out.push(c);
-                escaped = false;
-                i += 1;
-                continue;
-            }
-            if c == '\\' {
-                out.push(c);
-                escaped = true;
-                i += 1;
-                continue;
-            }
-            if c == '"' {
+        if in_string && (escaped || c == '\\' || c == '"') {
+            escaped = !escaped && c == '\\';
+            if !escaped && c == '"' {
                 in_string = false;
-                out.push(c);
-                i += 1;
-                continue;
             }
-        } else if c == '"' {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if !in_string && c == '"' {
             in_string = true;
             out.push(c);
             i += 1;
             continue;
         }
-
-        if c == '$' {
-            if i + 1 < chars.len() && chars[i + 1] == '$' {
+        if c == '$' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next == '$' {
                 out.push('$');
                 i += 2;
                 continue;
             }
-            if i + 1 < chars.len() && chars[i + 1] == '{' {
+            let span = if next == '{' {
                 let mut end = i + 2;
                 while end < chars.len() && chars[end] != '}' {
                     end += 1;
@@ -1862,31 +1944,25 @@ fn substitute_params(
                 if end >= chars.len() {
                     return Err("unclosed `${...}` preset param reference".into());
                 }
-                let name: String = chars[i + 2..end].iter().collect();
-                let value = values
-                    .get(&name)
-                    .ok_or_else(|| format!("unknown preset param `{name}`"))?;
-                let ty = types[name.as_str()];
-                push_substituted_value(&mut out, value, ty, in_string);
-                i = end + 1;
-                continue;
-            }
-            if i + 1 < chars.len() && (chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '_') {
+                Some((i + 2, end, end + 1))
+            } else if next.is_ascii_alphabetic() || next == '_' {
                 let mut end = i + 1;
                 while end < chars.len()
-                    && (chars[end].is_ascii_alphanumeric()
-                        || chars[end] == '_'
-                        || chars[end] == '-')
+                    && (chars[end].is_ascii_alphanumeric() || matches!(chars[end], '_' | '-'))
                 {
                     end += 1;
                 }
-                let name: String = chars[i + 1..end].iter().collect();
+                Some((i + 1, end, end))
+            } else {
+                None
+            };
+            if let Some((from, to, resume)) = span {
+                let name: String = chars[from..to].iter().collect();
                 let value = values
                     .get(&name)
                     .ok_or_else(|| format!("unknown preset param `{name}`"))?;
-                let ty = types[name.as_str()];
-                push_substituted_value(&mut out, value, ty, in_string);
-                i = end;
+                push_substituted_value(&mut out, value, types[name.as_str()], in_string);
+                i = resume;
                 continue;
             }
         }
@@ -2131,62 +2207,55 @@ fn format_v2_document(
     assets: &[PresetAsset],
     body_without_header: &str,
 ) -> String {
-    let mut out = String::new();
-    out.push_str(PRESET_V2_HEADER);
-    out.push('\n');
-    for param in params {
-        out.push_str(&format!("param {}: {}", param.name, param.ty.kind_name()));
-        match &param.ty {
+    use std::fmt::Write as _;
+    let mut out = format!("{PRESET_V2_HEADER}\n");
+    for p in params {
+        let _ = write!(out, "param {}: {}", p.name, p.ty.kind_name());
+        match &p.ty {
             PresetParamType::Text => {
-                out.push_str(&format!(
-                    " default=\"{}\"",
-                    escape_gauge_str(&param.default)
-                ));
+                let _ = write!(out, " default=\"{}\"", escape_gauge_str(&p.default));
             }
             PresetParamType::Color => {
-                out.push_str(&format!(" default={}", param.default));
+                let _ = write!(out, " default={}", p.default);
             }
             PresetParamType::Number { min, max } => {
-                out.push_str(&format!(" default={}", param.default));
+                let _ = write!(out, " default={}", p.default);
                 if let Some(lo) = min {
-                    out.push_str(&format!(" min={lo}"));
+                    let _ = write!(out, " min={lo}");
                 }
                 if let Some(hi) = max {
-                    out.push_str(&format!(" max={hi}"));
+                    let _ = write!(out, " max={hi}");
                 }
             }
             PresetParamType::Enum { options } => {
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     " default={} options={{{}}}",
-                    param.default,
+                    p.default,
                     options.join(",")
-                ));
+                );
             }
         }
         out.push('\n');
     }
-    for kernel in kernels {
-        out.push_str(&format!(
-            "kernel {} kind={}",
-            kernel.name,
-            kernel.kind.as_str()
-        ));
-        if let Some(op) = &kernel.op {
-            out.push_str(&format!(" op={op}"));
+    for k in kernels {
+        let _ = write!(out, "kernel {} kind={}", k.name, k.kind.as_str());
+        if let Some(op) = &k.op {
+            let _ = write!(out, " op={op}");
         }
-        out.push_str(&format!(" code=\"{}\"\n", escape_gauge_str(&kernel.code)));
+        let _ = writeln!(out, " code=\"{}\"", escape_gauge_str(&k.code));
     }
-    for asset in assets {
-        out.push_str(&format!(
-            "asset {} path=\"{}\" sha256=\"{}\" encoding=base64\n",
-            asset.id,
-            escape_gauge_str(&asset.path),
-            asset.sha256
-        ));
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&asset.bytes);
+    for a in assets {
+        let _ = writeln!(
+            out,
+            "asset {} path=\"{}\" sha256=\"{}\" encoding=base64",
+            a.id,
+            escape_gauge_str(&a.path),
+            a.sha256
+        );
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&a.bytes);
         for chunk in encoded.as_bytes().chunks(76) {
-            let s = std::str::from_utf8(chunk).expect("base64 is ASCII");
-            out.push_str(&format!("  \"{s}\"\n"));
+            let _ = writeln!(out, "  \"{}\"", std::str::from_utf8(chunk).expect("ASCII"));
         }
     }
     out.push('\n');
@@ -2195,10 +2264,9 @@ fn format_v2_document(
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
+    use std::fmt::Write as _;
     let mut s = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
+    for b in Sha256::digest(bytes) {
         let _ = write!(s, "{b:02x}");
     }
     s
@@ -2218,22 +2286,13 @@ fn sanitize_asset_filename(name: &str) -> String {
         .to_owned()
 }
 
-fn is_param_ident(s: &str) -> bool {
+fn is_ident(s: &str, allow_dot: bool) -> bool {
     let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-}
-
-fn is_kernel_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-') || (allow_dot && c == '.'))
 }
 
 fn is_asset_ident(s: &str) -> bool {
@@ -2243,38 +2302,36 @@ fn is_asset_ident(s: &str) -> bool {
 }
 
 fn split_kv_tokens(input: &str) -> Result<Vec<String>, String> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut escaped = false;
-    let mut brace_depth = 0usize;
+    let (mut tokens, mut cur, mut in_quotes, mut escaped, mut brace_depth) =
+        (Vec::new(), String::new(), false, false, 0usize);
     for c in input.chars() {
         if in_quotes {
             cur.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
+            escaped = !escaped && c == '\\';
+            if !escaped && c == '"' {
                 in_quotes = false;
             }
             continue;
         }
-        if c == '"' {
-            in_quotes = true;
-            cur.push(c);
-        } else if c == '{' {
-            brace_depth += 1;
-            cur.push(c);
-        } else if c == '}' {
-            brace_depth = brace_depth.saturating_sub(1);
-            cur.push(c);
-        } else if c.is_whitespace() && brace_depth == 0 {
-            if !cur.is_empty() {
-                tokens.push(std::mem::take(&mut cur));
+        match c {
+            '"' => {
+                in_quotes = true;
+                cur.push(c);
             }
-        } else {
-            cur.push(c);
+            '{' => {
+                brace_depth += 1;
+                cur.push(c);
+            }
+            '}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                cur.push(c);
+            }
+            _ if c.is_whitespace() && brace_depth == 0 => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
         }
     }
     if in_quotes {
@@ -2295,13 +2352,13 @@ fn parse_quoted_str(s: &str) -> Option<String> {
 }
 
 fn unquote_if_quoted(s: &str) -> Result<String, String> {
-    if let Some(inner) = s.strip_prefix('"') {
-        let inner = inner
-            .strip_suffix('"')
-            .ok_or_else(|| format!("unterminated string `{s}`"))?;
-        unescape_gauge_str(inner)
-    } else {
-        Ok(s.to_owned())
+    match s.strip_prefix('"') {
+        Some(inner) => unescape_gauge_str(
+            inner
+                .strip_suffix('"')
+                .ok_or_else(|| format!("unterminated string `{s}`"))?,
+        ),
+        None => Ok(s.to_owned()),
     }
 }
 
@@ -2310,14 +2367,12 @@ fn parse_brace_list(s: &str) -> Result<Vec<String>, String> {
         .strip_prefix('{')
         .and_then(|v| v.strip_suffix('}'))
         .ok_or_else(|| format!("expected `{{a,b,...}}`, got `{s}`"))?;
-    let mut out = Vec::new();
-    for item in inner.split(',') {
-        let trimmed = item.trim();
-        if !trimmed.is_empty() {
-            out.push(unquote_if_quoted(trimmed)?);
-        }
-    }
-    Ok(out)
+    inner
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(unquote_if_quoted)
+        .collect()
 }
 
 fn escape_gauge_str(s: &str) -> String {

@@ -1014,7 +1014,13 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
             let opacity = f.take_with("opacity", read_number)?;
             let enabled = f.take_text("enabled")?.map(|s| s != "false");
             let role = f.take_text("role")?.map(str::to_owned);
-            let handles = f.take_text("handles")?.map(str::to_owned);
+            let handles = match f.take_text("handles")? {
+                Some(raw) => {
+                    validate_visual_mesh_handles(raw).map_err(|msg| line.error(1, msg))?;
+                    Some(raw.to_owned())
+                }
+                None => None,
+            };
             let surface_shader = f.take_text("surface")?.map(str::to_owned);
             let filmed = f.take_text("filmed")?.map(|s| s != "false");
             let prompt = f.take_text("prompt")?.map(str::to_owned);
@@ -1444,4 +1450,57 @@ fn parse_annotation_value_json(raw: &str) -> Result<AnnotationValue, String> {
         }
         other => Err(format!("unknown annotation value kind `{other}`")),
     }
+}
+
+fn validate_visual_mesh_handles(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        gauge_model::handles::parse(trimmed)?;
+        return Ok(());
+    };
+    let mut entries = 0usize;
+    let mut prev_t: Option<(u8, f64)> = None;
+    for entry in inner.split_whitespace() {
+        let Some((t_tok, rest)) = entry.split_once(':') else {
+            return Err(format!(
+                "keyframed handle entry `{entry}` should read time:handles"
+            ));
+        };
+        let (unit, parsed_t) = if let Some(f) = t_tok.strip_suffix('f') {
+            (b'f', f.parse::<f64>().ok())
+        } else if let Some(s) = t_tok.strip_suffix('s') {
+            (b's', s.parse::<f64>().ok())
+        } else {
+            (0u8, t_tok.parse::<f64>().ok())
+        };
+        let t = parsed_t
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("keyframed handle time `{t_tok}` is not a time"))?;
+        if let Some((prev_unit, prev)) = prev_t
+            && prev_unit == unit
+            && t <= prev
+        {
+            return Err("keyframed handle times must be strictly increasing".to_owned());
+        }
+        prev_t = Some((unit, t));
+        let body = match rest.rsplit_once(':') {
+            Some((lhs, rhs))
+                if matches!(rhs, "linear" | "hold" | "ease" | "ease-in" | "ease-out")
+                    || (rhs.split(',').count() == 4
+                        && rhs.split(',').all(|n| n.parse::<f64>().is_ok())) =>
+            {
+                lhs
+            }
+            _ => rest,
+        };
+        gauge_model::handles::parse_key(body)?;
+        entries += 1;
+    }
+    if entries == 0 {
+        return Err("empty keyframe list in handles".to_owned());
+    }
+    Ok(())
 }

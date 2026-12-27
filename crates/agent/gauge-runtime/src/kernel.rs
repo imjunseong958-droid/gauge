@@ -13,9 +13,8 @@ use gauge_lang::{
     NoFacts, PrintOptions, Sound, Speech,
 };
 use gauge_model::{
-    apply, AudioInfo, Catalog, ClipChange, ColorSpace, Content, Diagnostic, Id, Media, NewClip, Op,
-    Param, ParamType, Project, Rate, Ratio, Rejected, Sequence, SequenceChange, Time, TimeWarp,
-    TrackKind, Value, WarpInterp, WarpKnot,
+    apply, AudioInfo, Catalog, ColorSpace, Diagnostic, Id, Media, Op, Project, Rate, Rejected,
+    Sequence, SequenceChange, Time, TimeWarp, WarpInterp, WarpKnot,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -689,116 +688,70 @@ pub(crate) fn import_media(
         .rate
         .time_of(sequence.rate.frames_floor(media.duration))
         .max(sequence.rate.frame_duration());
-    let content = Content::Media {
-        media: media.id.clone(),
-        source_in: Time::ZERO,
-        speed: Ratio::ONE.into(),
-    };
     let clip = ids.next("c");
     let mut ops = vec![Op::AddMedia(media.clone())];
-    if sequence.tracks.is_empty()
-        && let Some(mut world) = sequence.world.clone()
-    {
-        use gauge_model::world::{
-            MediaSourceDecl, MediaSourceKind, ObserverCut, OutputGraph, SensorDecl, SensorKind,
-        };
-        let end_flicks = (at + length).flicks();
-        world.seconds = Some(world.seconds.unwrap_or(0.0).max((at + length).seconds()));
-        let phys = world.physics_mut();
-        if media.video.is_some() {
-            phys.media_sources.push(MediaSourceDecl {
-                id: clip.as_str().to_owned(),
-                kind: MediaSourceKind::BackdropPlate,
-                media_path: media.path.clone(),
-                start_flicks: at.flicks(),
-                duration_flicks: Some(length.flicks()),
-                ..MediaSourceDecl::default()
-            });
-        }
-        if media.audio.is_some() {
-            let audio_id = if media.video.is_some() {
-                format!("{}_audio", clip.as_str())
-            } else {
-                clip.as_str().to_owned()
-            };
-            phys.media_sources.push(MediaSourceDecl {
-                id: audio_id,
-                kind: MediaSourceKind::AudioBed,
-                media_path: media.path.clone(),
-                start_flicks: at.flicks(),
-                duration_flicks: Some(length.flicks()),
-                ..MediaSourceDecl::default()
-            });
-        }
-        let cam_id = if let Some(cam) = phys.sensors.iter().find(|s| s.kind == SensorKind::Camera) {
-            cam.id.clone()
-        } else {
-            phys.sensors.push(SensorDecl {
-                id: "cam".to_owned(),
-                kind: SensorKind::Camera,
-                ..SensorDecl::default()
-            });
-            "cam".to_owned()
-        };
-        let out = world
-            .output
-            .get_or_insert_with(|| Box::new(OutputGraph::default()));
-        if out.duration_flicks() < end_flicks {
-            let cut_id = format!("cut_{}", out.cuts.len());
-            out.cuts.push(ObserverCut {
-                id: cut_id,
-                observer_id: cam_id,
-                out_start_flicks: at.flicks(),
-                duration_flicks: length.flicks(),
-                world_start_flicks: at.flicks(),
-                ..ObserverCut::default()
-            });
-        }
-        ops.push(Op::SetWorld {
-            sequence: sequence.id.clone(),
-            world: Some(world),
-        });
-        return Ok((ops, media.id, clip));
-    }
-    let track_for = |kind: TrackKind, ops: &mut Vec<Op>| {
-        let found = sequence.tracks.iter().find(|track| {
-            track.kind == kind
-                && !track.locked
-                && (kind == TrackKind::Video || track.is_free(at, at + length, &[]))
-        });
-        match found {
-            Some(track) => track.id.clone(),
-            None => {
-                let id = new_track_id(sequence, kind);
-                ops.push(Op::AddTrack {
-                    sequence: sequence.id.clone(),
-                    id: id.clone(),
-                    kind,
-                    index: None,
-                });
-                id
-            }
-        }
+    let mut world = sequence
+        .world
+        .clone()
+        .unwrap_or_else(gauge_model::World::metric_y_up);
+    use gauge_model::world::{
+        MediaSourceDecl, MediaSourceKind, ObserverCut, OutputGraph, SensorDecl, SensorKind,
     };
-    let mut targets = Vec::new();
-    for (kind, present) in [
-        (TrackKind::Video, media.video.is_some()),
-        (TrackKind::Audio, media.audio.is_some()),
-    ] {
-        if present {
-            let track = track_for(kind, &mut ops);
-            let mut placed = NewClip::new(content.clone());
-            if targets.is_empty() {
-                placed.id = Some(clip.clone());
-            }
-            targets.push((track, placed));
-        }
+    let end_flicks = (at + length).flicks();
+    world.seconds = Some(world.seconds.unwrap_or(0.0).max((at + length).seconds()));
+    let phys = world.physics_mut();
+    if media.video.is_some() {
+        phys.media_sources.push(MediaSourceDecl {
+            id: clip.as_str().to_owned(),
+            kind: MediaSourceKind::BackdropPlate,
+            media_path: media.path.clone(),
+            start_flicks: at.flicks(),
+            duration_flicks: Some(length.flicks()),
+            ..MediaSourceDecl::default()
+        });
     }
-    ops.push(Op::Overwrite {
+    if media.audio.is_some() {
+        let audio_id = if media.video.is_some() {
+            format!("{}_audio", clip.as_str())
+        } else {
+            clip.as_str().to_owned()
+        };
+        phys.media_sources.push(MediaSourceDecl {
+            id: audio_id,
+            kind: MediaSourceKind::AudioBed,
+            media_path: media.path.clone(),
+            start_flicks: at.flicks(),
+            duration_flicks: Some(length.flicks()),
+            ..MediaSourceDecl::default()
+        });
+    }
+    let cam_id = if let Some(cam) = phys.sensors.iter().find(|s| s.kind == SensorKind::Camera) {
+        cam.id.clone()
+    } else {
+        phys.sensors.push(SensorDecl {
+            id: "cam".to_owned(),
+            kind: SensorKind::Camera,
+            ..SensorDecl::default()
+        });
+        "cam".to_owned()
+    };
+    let out = world
+        .output
+        .get_or_insert_with(|| Box::new(OutputGraph::default()));
+    if out.duration_flicks() < end_flicks {
+        let cut_id = format!("cut_{}", out.cuts.len());
+        out.cuts.push(ObserverCut {
+            id: cut_id,
+            observer_id: cam_id,
+            out_start_flicks: at.flicks(),
+            duration_flicks: length.flicks(),
+            world_start_flicks: at.flicks(),
+            ..ObserverCut::default()
+        });
+    }
+    ops.push(Op::SetWorld {
         sequence: sequence.id.clone(),
-        at,
-        duration: length,
-        targets,
+        world: Some(world),
     });
     Ok((ops, media.id, clip))
 }
@@ -884,37 +837,20 @@ fn assumed_media(
     media_from_probe(id, path, &assumed, sequence.rate)
 }
 
-/// Swap the file behind `media.id` for the one `media` describes. Every
-/// clip keeps its timing; a file one no longer fits is refused with the
-/// clips (and transitions) it would break.
+/// Swap the file behind `media.id` for the one `media` describes, updating any
+/// Layer-P/E world assets referencing its prior path.
 pub(crate) fn replace_media(
     project: &Project,
     catalog: &Catalog,
     mut media: Media,
 ) -> Result<Edited, RuntimeError> {
     let (id, path) = (media.id.clone(), media.path.clone());
-    // Clips keep their timing, so the file is taken to keep its own: what the media was lined
-    // up with, a file read from disk having nothing to say of it, it still is.
     if media.sync.is_none() {
         media.sync = project.media(id.as_str()).and_then(|was| was.sync.clone());
     }
-    // A generator that reads the media's file by its path, as a mesh clip
-    // reads a set a model made, reads the new one with it: a take made
-    // again, or an earlier one chosen, is what the clip then shows.
     let before = project.media(id.as_str()).map(|media| media.path.clone());
     let mut ops = vec![Op::ReplaceMedia(media)];
     if let Some(before) = before.filter(|before| *before != path) {
-        ops.extend(
-            clips_reading_file(project, catalog, &before)
-                .into_iter()
-                .map(|(clip, name)| Op::Set {
-                    clip,
-                    changes: vec![ClipChange::Param(
-                        name,
-                        Some(Param::Static(Value::Text(path.clone()))),
-                    )],
-                }),
-        );
         for seq in &project.sequences {
             let Some(mut world) = seq.world.clone() else {
                 continue;
@@ -973,48 +909,6 @@ pub(crate) fn replace_media(
         script: print_ops(project, catalog, &ops),
         project: next,
     })
-}
-
-/// Each generator clip, with the name of its file parameter, that reads the
-/// file at `path` (a path as the document writes it).
-fn clips_reading_file(project: &Project, catalog: &Catalog, path: &str) -> Vec<(Id, String)> {
-    let mut found = Vec::new();
-    for clip in project
-        .sequences
-        .iter()
-        .flat_map(|sequence| &sequence.tracks)
-        .flat_map(|track| &track.clips)
-    {
-        let Content::Generator { fx, params, .. } = &clip.content else {
-            continue;
-        };
-        let Some(def) = catalog.fx(fx.as_str()) else {
-            continue;
-        };
-        for (name, param) in params {
-            let file = def
-                .find(name)
-                .is_some_and(|param| matches!(param.ty, ParamType::File(_)));
-            if file && matches!(param, Param::Static(Value::Text(read)) if read == path) {
-                found.push((clip.id.clone(), name.clone()));
-            }
-        }
-    }
-    found
-}
-
-/// The first free `V<n>`, `A<n>`, or `S<n>` track id of `sequence`.
-fn new_track_id(sequence: &Sequence, kind: TrackKind) -> Id {
-    let prefix = match kind {
-        TrackKind::Video => "V",
-        TrackKind::Audio => "A",
-        TrackKind::Subtitle => "S",
-    };
-    (1..)
-        .map(|n| format!("{prefix}{n}"))
-        .find(|name| sequence.track(name).is_none())
-        .and_then(|name| Id::new(name).ok())
-        .expect("a sequence has finitely many tracks, and a letter and digits make an id")
 }
 
 // ---- typed operations ----------------------------------------------------------
@@ -1185,15 +1079,12 @@ fn lower_set_sequence(project: &Project, op: &EditOp) -> Result<Op, RuntimeError
         .map(spec_rate)
         .transpose()?
         .filter(|rate| *rate != target.rate);
-    let world_empty = target.world.as_ref().is_none_or(|w| {
+    let empty = target.world.as_ref().is_none_or(|w| {
         w.physics
             .as_deref()
             .is_none_or(|p| p.domains.is_empty() && p.media_sources.is_empty())
             && w.output.as_deref().is_none_or(|o| o.is_empty())
     });
-    let empty = target.tracks.iter().all(|track| track.clips.is_empty())
-        && target.markers.is_empty()
-        && world_empty;
     if rate.is_some() && !empty {
         return Err(invalid(RATE_NEEDS_EMPTY));
     }

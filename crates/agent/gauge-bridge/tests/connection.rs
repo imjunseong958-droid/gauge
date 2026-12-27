@@ -57,10 +57,27 @@ impl Drop for Project {
     }
 }
 
+/// Wait for playback drawing and GPU initialization to settle after the bridge drops so the
+/// test binary never exits while a background thread is inside Vulkan/LLVM libraries.
+struct Settles;
+
+impl Drop for Settles {
+    fn drop(&mut self) {
+        let settled = gauge_bridge::drawing_settled(Duration::from_secs(120));
+        if !std::thread::panicking() {
+            assert!(
+                settled,
+                "bridge drawing/GPU initialization did not settle within 120s"
+            );
+        }
+    }
+}
+
 /// The editor's side: one bridge and the events it has sent.
 struct Editor {
     bridge: Bridge,
     events: Vec<Value>,
+    _settles: Settles,
 }
 
 impl Editor {
@@ -68,6 +85,7 @@ impl Editor {
         Self {
             bridge: Bridge::open(directory, &gauged()),
             events: Vec::new(),
+            _settles: Settles,
         }
     }
 

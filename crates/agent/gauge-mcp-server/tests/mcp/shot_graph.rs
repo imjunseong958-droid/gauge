@@ -26,24 +26,23 @@ media shot path=\"shots/bounce.mp4\" rate=16 dur=4s video=832x480
 media card path=\"shots/card.mp4\" rate=24 dur=4f video=96x54
   render tiny {out} size=96x54
 sequence tiny rate=24 size=96x54
-  track V1 video
-    clip slate gen=solid@1 at=0f dur=4f
+  world
+    output
+      overlay slate kind=solid start=0 dur=117600000 rect=0,0,1,1 style=\"{\\\"color\\\":\\\"#406080\\\"}\"
 sequence main rate=24 size=1920x1080 audio=48000
-  track V1 video
-    clip play media=shot src=0f at=0f dur=96f
+  world seconds=4
+    physics gravity=0,0,0 substeps=1
+      media_source play kind=backdrop_plate media=shot start=0 source_in=0 dur=2822400000
 sequence court name=\"The court\" rate=24 size=1920x1080 audio=48000
-  track V1 video
-    clip floor gen=solid@1 at=0f dur=96f
-      set color=#8a5a2b three_d=true rotate_x=70 y=0.35 scale=1.6
-  track V3 video
-    clip ball gen=solid@1 at=0f dur=96f
-      set color=#e07a20 three_d=true scale=0.12 path=\"-0.42,-0.3 -0.28,0.3 -0.12,-0.12 0.04,0.3 0.2,0.02 0.34,0.3 0.44,0.2\" along={0f:0 95f:1}
-  track V4 video
-    clip bounce gen=signal@1 at=0f dur=96f
-      set value={0f:0 11f:0 12f:1 15f:1 16f:0}
-  track V5 video
-    clip hit gen=signal@1 at=0f dur=96f
-      set value={0f:0 43f:0 44f:1}
+  world frame=legacy_y_down seconds=4
+    physics gravity=0,0,0 substeps=1
+      visual_mesh floor pos=0,0.35,2 scale=1.6,0.02,1.6 color=0.541,0.353,0.169 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[1,1,1],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"
+      visual_mesh ball pos=0,0,2 scale=0.12,0.12,0.12 color=0.878,0.478,0.125 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"s\\\",\\\"op\\\":\\\"seed_sphere\\\",\\\"radius\\\":0.5,\\\"subdivisions\\\":2}],\\\"output\\\":\\\"s\\\"}\"
+      annotate bounce domain=ball port=signal t=352800000 dur=117600000 value=\"{\\\"kind\\\":\\\"scalar\\\",\\\"data\\\":1.0}\"
+      annotate hit domain=ball port=signal t=1293600000 dur=117600000 value=\"{\\\"kind\\\":\\\"scalar\\\",\\\"data\\\":1.0}\"
+      sensor cam kind=camera pos=0,0,0 fov=40
+    output
+      cut c1 observer=cam out=0 dur=2822400000 world=0
 ";
 
 fn ok(router: &GaugeMcpRouter, name: &str, arguments: Value) -> Value {

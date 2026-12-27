@@ -289,23 +289,84 @@ fn a_sound_made_of_kept_pieces_is_the_whole_renders_within_what_aac_differs_from
     };
     let kept_in = dir.path().join("sections");
 
+    let f29 = |frames: usize| gauge_model::Rate::FPS_29_97.time_of(frames as i64).flicks();
+    let secs_of = |frames: usize| {
+        format!(
+            "{:.15}",
+            f29(frames) as f64 / gauge_model::Time::from_seconds(1.0).unwrap().flicks() as f64
+        )
+    };
+    let set_audio_gain = |project: &Project, id: &str, gain_db: f64| -> Project {
+        let mut p = project.clone();
+        let ms = p.sequences[0]
+            .world
+            .as_mut()
+            .unwrap()
+            .physics
+            .as_mut()
+            .unwrap()
+            .media_sources
+            .iter_mut()
+            .find(|m| m.id == id)
+            .unwrap_or_else(|| panic!("no media_source {id}"));
+        ms.gain_db = gain_db;
+        p
+    };
+    let build_long = |skip: Option<usize>| -> Project {
+        let total = if skip.is_some() { CLIPS - 1 } else { CLIPS };
+        let mut doc = format!(
+            "{media}sequence s1 rate=29.97 size=64x36 audio=48000\n\
+             \x20 world seconds={}\n\
+             \x20   physics gravity=0,0,0 substeps=1\n",
+            secs_of(total * CLIP_FRAMES)
+        );
+        let mut out_idx = 0usize;
+        for index in 0..CLIPS {
+            if skip == Some(index) {
+                continue;
+            }
+            let src = f29(index * 97);
+            let at = f29(out_idx * CLIP_FRAMES);
+            let dur = f29(CLIP_FRAMES);
+            doc.push_str(&format!(
+                "      media_source c{index} kind=backdrop_plate media=m start={at} source_in={src} dur={dur}\n\
+                 \x20     media_source a{index} kind=audio_bed media=m start={at} source_in={src} dur={dur}\n"
+            ));
+            out_idx += 1;
+        }
+        parse(&doc)
+    };
+
     // ---- Not encoded: the master's PCM, mixed from the media's kept sound. ----
-    // Eleven seconds on two tracks, at frames that are no whole number of samples, one clip
-    // over two others and quieter.
-    let mut short =
-        format!("{media}sequence s1 rate=29.97 size=64x36 audio=48000\n  track V1 video\n");
-    short.push_str("    clip v0 media=m src=0f at=0f dur=331f\n  track A1 audio\n");
+    // Eleven seconds of overlapping beds, at frames that are no whole number of samples, one
+    // source over two others and quieter.
+    let mut short_doc = format!(
+        "{media}sequence s1 rate=29.97 size=64x36 audio=48000\n\
+         \x20 world seconds={}\n\
+         \x20   physics gravity=0,0,0 substeps=1\n\
+         \x20     media_source v0 kind=backdrop_plate media=m start=0 source_in=0 dur={}\n",
+        secs_of(331),
+        f29(331)
+    );
     for (name, src, at, frames) in [
         ("a0", 100, 0, 77),
         ("a1", 400, 77, 131),
         ("a2", 901, 208, 123),
     ] {
-        short.push_str(&format!(
-            "    clip {name} media=m src={src}f at={at}f dur={frames}f\n"
+        short_doc.push_str(&format!(
+            "      media_source {name} kind=audio_bed media=m start={} source_in={} dur={}\n",
+            f29(at),
+            f29(src),
+            f29(frames)
         ));
     }
-    short.push_str("  track A2 audio\n    clip b0 media=m src=1501f at=53f dur=201f\n");
-    let short = edited(&parse(&short), "set b0 gain=-9");
+    short_doc.push_str(&format!(
+        "      media_source b0 kind=audio_bed media=m start={} source_in={} dur={} gain=-9\n",
+        f29(53),
+        f29(1501),
+        f29(201)
+    ));
+    let short = parse(&short_doc);
     let master = || RenderOptions {
         preset: RenderPreset::ProRes422Hq,
         ..RenderOptions::default()
@@ -343,8 +404,8 @@ fn a_sound_made_of_kept_pieces_is_the_whole_renders_within_what_aac_differs_from
         sound(&file("master.mov")) == whole,
         "the master's sound differs"
     );
-    // A clip made quieter is mixed again from the same kept sound, and is that render whole.
-    let quieter = edited(&short, "set a1 gain=-6");
+    // A source made quieter is mixed again from the same kept sound, and is that render whole.
+    let quieter = set_audio_gain(&short, "a1", -6.0);
     render_whole(&quieter, &file("quieter-whole.mov"), master());
     let before = section_stats();
     render(&quieter, &file("quieter.mov"), &kept_in, master());
@@ -365,20 +426,8 @@ fn a_sound_made_of_kept_pieces_is_the_whole_renders_within_what_aac_differs_from
         "the master's sound differs"
     );
 
-    // ---- AAC: ninety seconds of clips cut one after another, four pieces of it. ----
-    let mut long = format!("{media}sequence s1 rate=29.97 size=64x36 audio=48000\n");
-    for (track, kind, name) in [("V1", "video", "c"), ("A1", "audio", "a")] {
-        long.push_str(&format!("  track {track} {kind}\n"));
-        for index in 0..CLIPS {
-            long.push_str(&format!(
-                "    clip {name}{index} media=m src={}f at={}f dur={CLIP_FRAMES}f link=L{index}\n",
-                index * 97,
-                index * CLIP_FRAMES
-            ));
-        }
-    }
-    let long_document = long;
-    let long = parse(&long_document);
+    // ---- AAC: ninety seconds of segments cut one after another, four pieces of it. ----
+    let long = build_long(None);
     let standard = RenderOptions::default;
     let silent = || RenderOptions {
         sound: false,
@@ -415,11 +464,11 @@ fn a_sound_made_of_kept_pieces_is_the_whole_renders_within_what_aac_differs_from
         sound_times(&file("whole.mp4"))
     );
 
-    // A clip taken out and what follows closed up, near the end and near the start. The
+    // A segment taken out and what follows closed up, near the end and near the start. The
     // picture is rendered first without sound, so that the sound has nothing to hide behind
     // and is made from its pieces.
     for (name, clip, kept_pieces) in [("end", 27, 3), ("start", 1, 0)] {
-        let cut = edited(&long, &format!("ripple-delete c{clip}"));
+        let cut = build_long(Some(clip));
         let out = |kind: &str| file(&format!("{name}-{kind}.mp4"));
         render_whole(&cut, &out("whole"), standard());
         render(&cut, &out("silent"), &kept_in, silent());
@@ -516,9 +565,9 @@ fn a_sound_made_of_kept_pieces_is_the_whole_renders_within_what_aac_differs_from
         );
     }
 
-    // One clip quieter in the middle, across where two pieces meet: those two are encoded
+    // One segment quieter in the middle, across where two pieces meet: those two are encoded
     // again, and the ones either side joined to them as they were.
-    let quieter = edited(&long, "set a14 gain=-6");
+    let quieter = set_audio_gain(&long, "a14", -6.0);
     render_whole(&quieter, &file("gain-whole.mp4"), standard());
     let before = section_stats();
     render(&quieter, &file("gain.mp4"), &kept_in, standard());
@@ -631,15 +680,34 @@ fn a_sound_made_of_kept_pieces_is_the_whole_renders_within_what_aac_differs_from
         "the review copy is {ours:.5} from the whole render's {level:.5}"
     );
 
-    // A track with an insert effect carrying one clip from 67 seconds in, which is in the last piece.
-    // An edit to the track's effect is heard there and nowhere else: the last piece is encoded
-    // again, the ones before it are kept as the first render made them, and nothing is decoded
-    // again.
+    // A Layer-E audio effect spanning 67 seconds in (in the last piece). An edit to the
+    // effect is heard there and nowhere else: the last piece is encoded again, the ones
+    // before it are kept as the first render made them, and nothing is decoded again.
     let bussed = |low: i32| {
-        parse(&format!(
-            "{long_document}  track A2 audio\n    fx audio.eq3 low={low} mid=0 high=0\n    \
-             clip b0 media=m src=0f at=2010f dur=60f\n"
-        ))
+        let mut proj = edited(
+            &long,
+            &format!(
+                "output audio_op eq kind=audio.eq3 start={} dur={} params=\"{{\\\"low\\\":{low},\\\"mid\\\":0,\\\"high\\\":0}}\"",
+                f29(2010),
+                f29(60)
+            ),
+        );
+        proj.sequences[0]
+            .world
+            .as_mut()
+            .unwrap()
+            .physics_mut()
+            .media_sources
+            .push(gauge_model::world::MediaSourceDecl {
+                id: "b0".to_owned(),
+                kind: gauge_model::world::MediaSourceKind::AudioBed,
+                media_path: "m".to_owned(),
+                start_flicks: f29(2010),
+                source_in_flicks: 0,
+                duration_flicks: Some(f29(60)),
+                ..Default::default()
+            });
+        proj
     };
     let mut heard = Vec::new();
     for low in [0, 9] {
@@ -688,9 +756,13 @@ fn a_sound_made_of_kept_pieces_is_the_whole_renders_within_what_aac_differs_from
     let document = format!(
         "{media}media b path=\"{}\" rate=29.97 dur=600f audio=2ch@48000\n\
          sequence s1 rate=29.97 size=64x36 audio=48000\n\
-         \x20 track V1 video\n    clip v0 media=m src=0f at=0f dur=600f\n\
-         \x20 track A1 audio\n    clip b0 media=b src=0f at=0f dur=600f\n",
-        broken.display()
+         \x20 world seconds={}\n\
+         \x20   physics gravity=0,0,0 substeps=1\n\
+         \x20     media_source v0 kind=backdrop_plate media=m start=0 source_in=0 dur={d600}\n\
+         \x20     media_source b0 kind=audio_bed media=b start=0 source_in=0 dur={d600}\n",
+        broken.display(),
+        secs_of(600),
+        d600 = f29(600),
     );
     let before = section_stats();
     let failed = render_program::<fn(f64)>(

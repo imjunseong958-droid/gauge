@@ -106,73 +106,232 @@ pub struct World {
     pub flat: Vec<String>,
 }
 
-/// The clip of `plan` in the world as `placement` has it: a mesh, or a picture that `held`
-/// says where in its own pixels it is, and whether it fills that.
-pub(in crate::draw) fn of(
-    scene: &Scene,
-    plan: &ClipPlan,
-    placement: &Placement,
-    held: Option<(Rect, bool)>,
-    fall: Option<f64>,
-) -> InDepth {
-    let clip = plan.clip.id.clone();
-    // Frame heights, where the scene is in pixels.
-    let by = 1.0 / scene.camera.height.max(1.0);
-    let Some((rect, filled)) = held else {
-        let mesh::InWorld {
-            points,
-            triangles,
-            closed,
-            convex,
-        } = mesh::in_the_world(scene, plan, placement);
-        let corners: Vec<Vector> = points.iter().map(|point| times(*point, by)).collect();
-        return InDepth {
-            surface: surface(&clip, &corners, &triangles),
-            clip: clip.to_string(),
-            form: Form::Mesh,
-            corners,
-            filled: false,
-            closed,
-            convex,
-            fall,
-            sides: Vec::new(),
-            triangles,
-        };
+pub(super) fn turns_of(right: Vector, forward: Vector) -> (f64, f64, f64) {
+    let square = minus(right, times(forward, dot(right, forward)));
+    let level = [forward[2], 0.0, -forward[0]];
+    let right = if dot(square, square) > 1e-24 {
+        unit(square)
+    } else if dot(level, level) > 1e-24 {
+        unit(level)
+    } else {
+        [1.0, 0.0, 0.0]
     };
-    let size = (f64::from(plan.size.0), f64::from(plan.size.1));
-    let time = placement.time();
-    let front = Plane::of(scene, plan, size, placement);
-    let deep = depth_of(plan, time, scene.camera.height);
-    let mut corners: Vec<Vector> = front.corners(rect).to_vec();
-    let (mut sides, mut triangles) = (
-        vec![[0, 1], [1, 2], [2, 3], [3, 0]],
-        vec![[0, 1, 2], [0, 2, 3]],
+    let down = cross(forward, right);
+    gauge_geom::lie::Quat::from_basis(right, down, forward).to_euler_yxz_deg()
+}
+
+fn visual_mesh_by_id<'a>(plan: &'a SequencePlan, id: &str) -> Option<&'a VisualMeshPlan> {
+    plan.visual_meshes
+        .iter()
+        .find(|vm| vm.raw_id == id || vm.id.as_str() == id)
+}
+
+fn visual_mesh_state_and_space(
+    plan: &SequencePlan,
+    vm: &VisualMeshPlan,
+    at: Time,
+) -> (Time, DomainState, Affine3, Option<f64>) {
+    let world_at = resolve_world_time(plan, at);
+    let span_flicks = plan.rate.frame_duration().flicks().max(1);
+    let prop_poses = plan.env_cache.as_ref().and_then(|arc| {
+        let mut cache = arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.sample_frame(world_at).map(|s| s.prop_poses)
+    });
+    let states = resolve_domain_states(plan, prop_poses.as_ref(), world_at, span_flicks, false);
+    let state = states.get(&vm.raw_id).cloned().unwrap_or(DomainState {
+        pose_metric: vm.pose_metric,
+        scale: vm.scale,
+        opacity: 1.0,
+        enabled: true,
+        handles: vm.props.as_ref().and_then(|p| p.handles.clone()),
+    });
+    let mpfh = world_scene::safe_mpfh(plan.metres_per_frame_height);
+    let h = plan.height.max(1) as usize;
+    let space = world_scene::visual_mesh_world_transform(state.pose_metric, state.scale, mpfh, h);
+    let fit_height = vm.props.as_ref().and_then(|p| p.fit_height);
+    (world_at, state, space, fit_height)
+}
+
+/// What the glTF/USD file of Layer-P `VisualMesh` `id` holds besides its triangles.
+pub(in crate::draw) fn visual_mesh_file(
+    plan: &SequencePlan,
+    id: &str,
+) -> std::result::Result<crate::MeshFile, String> {
+    let vm = visual_mesh_by_id(plan, id).ok_or("it is no mesh of this sequence")?;
+    let path = vm
+        .asset_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("it is of no file")?;
+    let read = mesh::loaded(path).map_err(|why| format!("`{path}` cannot be read: {why}"))?;
+    let (_, size, tall) = mesh::fit(&read);
+    let playing = (!read.animations.is_empty()).then_some(0);
+    Ok(crate::MeshFile {
+        triangles: read.triangles.len(),
+        size: size.map(|side| side / tall),
+        animations: read
+            .animations
+            .iter()
+            .map(|animation| (animation.name.clone(), animation.length))
+            .collect(),
+        playing,
+        cameras: read
+            .cameras
+            .iter()
+            .map(|camera| crate::MeshCamera {
+                name: camera.name.clone(),
+                fov: camera.fov,
+                aspect: camera.aspect,
+            })
+            .collect(),
+        bones: read.bones(),
+        morph_targets: read.morph_targets(),
+        motion_health: read.motion_health(playing),
+    })
+}
+
+/// The joints of the skin of Layer-P `VisualMesh` `id` at `at`.
+pub(in crate::draw) fn visual_mesh_handles(
+    plan: &SequencePlan,
+    id: &str,
+    at: Time,
+) -> Vec<crate::MeshHandle> {
+    let Some(vm) = visual_mesh_by_id(plan, id) else {
+        return Vec::new();
+    };
+    let Some(path) = vm
+        .asset_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+    let Ok(read) = mesh::loaded(path) else {
+        return Vec::new();
+    };
+    let (world_at, state, space, fit_height) = visual_mesh_state_and_space(plan, vm, at);
+    let (middle, _, tall) = mesh::fit(&read);
+    let time_s = world_at.seconds();
+    let mpfh = world_scene::safe_mpfh(plan.metres_per_frame_height);
+    let handles = state
+        .handles
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            let eval_s = eval_handles_text(s, time_s, vm.fps);
+            let inv = fit_height
+                .filter(|&h| h > 1e-12)
+                .map_or(mpfh, |h| (tall / h) * mpfh);
+            mesh::parse_handles(&eval_s, inv)
+        })
+        .unwrap_or_default();
+    let animation = (!read.animations.is_empty()).then_some((0usize, time_s));
+    let ctrl = (animation.is_some() || !handles.is_empty()).then(|| super::gltf::PoseControl {
+        animation,
+        past_end: PastEnd::Again,
+        parts: Vec::new(),
+        morphs: Vec::new(),
+        handles,
+    });
+    let by = 1.0 / f64::from(plan.height.max(1));
+    let (scale_to_mesh, origin_shift, reach) =
+        match fit_height.filter(|h| h.is_finite() && *h > 1e-12) {
+            Some(fh) => (fh / tall, middle, 1.0),
+            None => (1.0, [0.0; 3], 1.0),
+        };
+    read.joints_controlled(ctrl.as_ref())
+        .into_iter()
+        .map(|(index, name, origin, ways)| crate::MeshHandle {
+            index,
+            name,
+            world: times(
+                space.apply(times(minus(origin, origin_shift), scale_to_mesh)),
+                by,
+            ),
+            axes: ways.map(|way| times(space.apply_vec(way), by * reach)),
+        })
+        .collect()
+}
+
+fn placed_visual_camera(
+    plan: &SequencePlan,
+    vm: &VisualMeshPlan,
+    at: Time,
+    read: &super::gltf::Read,
+    seen: &super::gltf::Seen,
+    fov: Option<f64>,
+) -> crate::CameraPlace {
+    let (_, _, space, fit_height) = visual_mesh_state_and_space(plan, vm, at);
+    let (middle, _, tall) = mesh::fit(read);
+    let (scale_to_mesh, origin_shift) = match fit_height.filter(|h| h.is_finite() && *h > 1e-12) {
+        Some(fh) => (fh / tall, middle),
+        None => (1.0, [0.0; 3]),
+    };
+    let eye = space.apply(times(minus(seen.eye, origin_shift), scale_to_mesh));
+    let (right, forward) = (
+        unit(space.apply_vec(seen.right)),
+        unit(space.apply_vec(seen.forward)),
     );
-    if deep > 0.0 {
-        corners.extend(front.pushed(deep).corners(rect));
-        sides.extend([[4, 5], [5, 6], [6, 7], [7, 4]]);
-        triangles.extend([[4, 5, 6], [4, 6, 7]]);
-        // And from each corner of the front to the one behind it, with the side between.
-        for corner in 0..4u32 {
-            let next = (corner + 1) % 4;
-            sides.push([corner, corner + 4]);
-            triangles.extend([[corner, next, next + 4], [corner, next + 4, corner + 4]]);
-        }
+    let (tilt, pan, roll) = turns_of(right, forward);
+    let (wide, tall_px) = (f64::from(plan.width.max(1)), f64::from(plan.height.max(1)));
+    let back = tall_px / 2.0 / (DEFAULT_FOV.to_radians() / 2.0).tan();
+    crate::CameraPlace {
+        x: eye[0] / wide,
+        y: eye[1] / tall_px,
+        z: (eye[2] + back) / tall_px,
+        pan,
+        tilt,
+        roll,
+        fov,
     }
-    let corners: Vec<Vector> = corners.iter().map(|corner| times(*corner, by)).collect();
-    InDepth {
-        surface: surface(&clip, &corners, &triangles),
-        clip: clip.to_string(),
-        form: if deep > 0.0 { Form::Solid } else { Form::Flat },
-        corners,
-        // A bevel takes a solid's edges in.
-        filled: filled && bevel_of(plan, time, scene.camera.height) <= 0.0,
-        closed: deep > 0.0,
-        convex: true,
-        fall,
-        sides,
-        triangles,
-    }
+}
+
+/// Where camera `which` of the file of Layer-P `VisualMesh` `id` is at `at`.
+pub(in crate::draw) fn visual_mesh_camera(
+    plan: &SequencePlan,
+    id: &str,
+    which: usize,
+    at: Time,
+) -> Option<crate::CameraPlace> {
+    let vm = visual_mesh_by_id(plan, id)?;
+    let path = vm
+        .asset_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let read = mesh::loaded(path).ok()?;
+    let world_at = resolve_world_time(plan, at);
+    let pose = (!read.animations.is_empty()).then_some((0usize, world_at.seconds()));
+    let seen = read.seen_from(which, pose)?;
+    let fov = read.cameras.get(which)?.fov;
+    Some(placed_visual_camera(plan, vm, at, &read, &seen, fov))
+}
+
+/// Where a camera at `view` in the space of the file of Layer-P `VisualMesh` `id` is at `at`.
+pub(in crate::draw) fn visual_mesh_view(
+    plan: &SequencePlan,
+    id: &str,
+    view: &crate::FileView,
+    at: Time,
+) -> Option<crate::CameraPlace> {
+    let vm = visual_mesh_by_id(plan, id)?;
+    let path = vm
+        .asset_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let read = mesh::loaded(path).ok()?;
+    let turned = |of: Vector| [of[0], -of[1], -of[2]];
+    let seen = super::gltf::Seen {
+        eye: turned(view.eye),
+        right: turned(view.right),
+        forward: turned(view.forward),
+    };
+    Some(placed_visual_camera(plan, vm, at, &read, &seen, None))
 }
 
 fn surface(clip: &Id, corners: &[Vector], triangles: &[[u32; 3]]) -> mesh::Standing {
@@ -652,27 +811,38 @@ fn eval_handles_text(text: &str, time_s: f64, fps: f64) -> String {
     gauge_model::handles::blend_keys(a, b, w).unwrap_or_else(|| a.clone())
 }
 
+/// Parameters for building a metric glTF [`mesh::Mesh`] with optional animation, `handles`, and `fit_height`.
+pub(super) struct GltfMeshBuild<'a> {
+    pub time_s: Option<f64>,
+    pub fps: f64,
+    pub color: [f32; 3],
+    pub unlit_override: Option<bool>,
+    pub fit_height: Option<f64>,
+    pub mpfh: f64,
+    pub handles_text: Option<&'a str>,
+}
+
 /// Build a metric glTF [`mesh::Mesh`] with optional animation evaluation, `handles` rig overrides,
 /// and `fit_height` centering/normalization.
 pub(super) fn gltf_metric_mesh(
     read: &Arc<super::gltf::Read>,
-    time_s: Option<f64>,
-    fps: f64,
-    color: [f32; 3],
-    unlit_override: Option<bool>,
-    fit_height: Option<f64>,
-    handles_text: Option<&str>,
+    opts: &GltfMeshBuild<'_>,
 ) -> mesh::Mesh {
-    let handles = handles_text
+    let handles = opts
+        .handles_text
         .filter(|s| !s.trim().is_empty())
         .map(|s| {
-            let eval_s = eval_handles_text(s, time_s.unwrap_or(0.0), fps);
+            let eval_s = eval_handles_text(s, opts.time_s.unwrap_or(0.0), opts.fps);
             let (_, _, tall) = mesh::fit(read);
-            let inv = fit_height.filter(|&h| h > 1e-12).map_or(1.0, |h| tall / h);
+            let inv = opts
+                .fit_height
+                .filter(|&h| h > 1e-12)
+                .map_or(opts.mpfh, |h| (tall / h) * opts.mpfh);
             mesh::parse_handles(&eval_s, inv)
         })
         .unwrap_or_default();
-    let animation = time_s
+    let animation = opts
+        .time_s
         .filter(|_| !read.animations.is_empty())
         .map(|t| (0usize, t));
     let ctrl = (animation.is_some() || !handles.is_empty()).then(|| super::gltf::PoseControl {
@@ -682,14 +852,14 @@ pub(super) fn gltf_metric_mesh(
         morphs: Vec::new(),
         handles,
     });
-    if let Some(h) = fit_height.filter(|h| h.is_finite() && *h > 1e-9) {
-        return mesh::Mesh::fitted(read, h, color, ctrl.as_ref(), unlit_override);
+    if let Some(h) = opts.fit_height.filter(|h| h.is_finite() && *h > 1e-9) {
+        return mesh::Mesh::fitted(read, h, opts.color, ctrl.as_ref(), opts.unlit_override);
     }
     let (points, normals) = ctrl.map_or_else(
         || (read.points.clone(), read.normals.clone()),
         |c| read.posed_controlled(&c),
     );
-    mesh::Mesh::from_gltf_parts(read, points, normals, color, unlit_override)
+    mesh::Mesh::from_gltf_parts(read, points, normals, opts.color, opts.unlit_override)
 }
 
 /// Load and cache a panorama [`Irradiance`] map from an image path on disk for `EnvironmentIbl`.
@@ -921,16 +1091,7 @@ pub(super) fn lower_world_lights(
 /// Resolve the active Layer-P world timestamp at observer time `at` using Layer-E `OutputGraph`
 /// cuts (or sequence-level `TimeWarp`, or identity).
 pub(in crate::draw) fn resolve_world_time(plan: &SequencePlan, at: Time) -> Time {
-    if let Some(graph) = plan.output.as_ref()
-        && let Some(cut) = graph
-            .cuts
-            .iter()
-            .filter(|c| c.contains_out_flicks(at.flicks()))
-            .max_by_key(|c| c.layer)
-    {
-        return Time::from_flicks(cut.out_to_world_flicks(at.flicks()));
-    }
-    plan.warp.as_ref().map_or(at, |w| w.eval(at))
+    world_scene::resolve_world_time_and_cut(plan, at).1
 }
 
 /// Populate `world` (`clips`, `unread`, `flat`) from Layer-P `VisualMesh`, `VisualText`,

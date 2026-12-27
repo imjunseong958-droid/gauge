@@ -61,31 +61,25 @@ impl Library for Signals {
     }
 }
 
-/// Every clip starts at 0, so none opens while the blocks counted play: keyframed gain and pan,
-/// effects whose parameters move, a clip at another speed, a nested sequence played backward,
-/// the denoiser, and track insert effects (limiter, reverb, compressor).
+/// Every audio source starts at 0, so none opens while the blocks counted play: rate-scaled
+/// media playback and the full Layer-E master audio chain (eq, delay, compressor, denoise,
+/// reverb, limiter).
 const PROJECT: &str = "\
 gauge 1
 project name=\"realtime\"
 media a path=\"a\" rate=24 dur=6s audio=2ch@48000
 sequence s1 rate=24 size=64x36 audio=48000
-  track A1 audio
-    fx audio.limiter limit_db=-3 release_ms=80
-    fx audio.reverb size=0.5 mix=0.2
-    clip a1 media=a src=0s at=0s dur=4s
-      set gain={0f:-12 48f:0:ease 96f:-6} pan={0f:-1 96f:1:ease-in}
-      fx audio.eq lowcut_hz={0f:40 96f:200} presence_db={0f:0 96f:6}
-      fx audio.delay time_ms={0f:300 96f:80} feedback=0.4 mix=0.3
-      fx audio.compressor threshold_db=-20 ratio=4
-  track A2 audio
-    clip f1 media=a src=0s at=0s dur=3s speed=1.5
-      fx audio.denoise reduction_db=10 noise_db=-50
-  track A3 audio
-    clip n1 seq=inner src=0s at=0s dur=4s speed=-1
-sequence inner rate=24 size=64x36 audio=48000
-  track B1 audio
-    fx audio.compressor threshold_db=-24 ratio=6
-    clip i1 media=a src=0s at=0s dur=4s
+  world seconds=4
+    physics
+      media_source a1 kind=audio_bed media=\"a\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=2822400000 gain=-3
+      media_source f1 kind=audio_bed media=\"a\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=2116800000 rate=1.5
+    output
+      audio_op eq kind=audio.eq params=\"{\\\"lowcut_hz\\\":80,\\\"presence_db\\\":3}\"
+      audio_op delay kind=audio.delay params=\"{\\\"time_ms\\\":120,\\\"feedback\\\":0.4}\" mix=0.3
+      audio_op comp kind=audio.compressor params=\"{\\\"threshold_db\\\":-20,\\\"ratio\\\":4}\"
+      audio_op denoise kind=audio.denoise params=\"{\\\"reduction_db\\\":10,\\\"noise_db\\\":-50}\"
+      audio_op reverb kind=audio.reverb params=\"{\\\"size\\\":0.5}\" mix=0.2
+      audio_op limiter kind=audio.limiter params=\"{\\\"limit_db\\\":-3,\\\"release_ms\\\":80}\"
 ";
 
 #[test]

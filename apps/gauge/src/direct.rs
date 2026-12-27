@@ -15,10 +15,7 @@ use gauge_engine::render::still::{
 };
 use gauge_engine::CancellationToken;
 use gauge_model::{Catalog, Domain, FxDef, FxKind, ParamDef};
-use gauge_runtime::{
-    describe_param, document_view, extract_suggested_scripts, fx_json, param_json, script_sets,
-    CATALOG_MACROS,
-};
+use gauge_runtime::{describe_param, document_view, fx_json, param_json, CATALOG_MACROS};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -422,58 +419,23 @@ pub(crate) fn has_project_fonts(project: Option<&Path>, requested_dir: Option<&P
 /// [`document_view`], with what each sequence's 4D world keeps beyond its clips (`world`, as
 /// [`gauge_lang::legacy::world_json`] gives it, or null), and each clip's role where it is not a
 /// thing in front (`role`). A world of before, kept in the anchor `.glb` its `world_meta` clip
-/// names from `folder`, is given as the world it says, and the clip as `legacyAnchor`
-/// (`clip`, `file`, and `read`: `lifted`, `missing`, or `unread` with `why`), for a program that
-/// writes the world as a document says it now to take the clip away.
+/// [`document_view`] annotated with each sequence's Layer-P/E `world` block.
 fn document_view_in(
     project: &gauge_model::Project,
     catalog: &Catalog,
     text: &str,
     pose_fps: Option<f64>,
-    folder: &Path,
 ) -> Value {
-    use gauge_lang::legacy::{is_anchor_id, world_json, Lifted};
+    use gauge_lang::legacy::world_json;
     let mut view = document_view(project, catalog, text, pose_fps);
-    let has_anchor = project
-        .sequences
-        .iter()
-        .flat_map(|sequence| &sequence.tracks)
-        .flat_map(|track| &track.clips)
-        .any(|clip| is_anchor_id(clip.id.as_str()));
-    let mut lifted = None;
-    let mut did = Vec::new();
-    if has_anchor {
-        let mut project = project.clone();
-        did = gauge_engine::analysis::world_sheet::lift_world_anchors(&mut project, folder);
-        lifted = Some(project);
-    }
-    let worlds = lifted.as_ref().unwrap_or(project);
     let Some(said) = view.get_mut("sequences").and_then(Value::as_array_mut) else {
         return view;
     };
     for (index, said) in said.iter_mut().enumerate() {
-        if project.sequences.get(index).is_none() {
+        let Some(seq) = project.sequences.get(index) else {
             continue;
-        }
-        said["world"] = worlds.sequences[index]
-            .world
-            .as_ref()
-            .map_or(Value::Null, world_json);
-        let anchor = match did.get(index) {
-            Some(Lifted::Lifted { clip, file }) => {
-                Some(json!({"clip": clip.as_str(), "file": file, "read": "lifted"}))
-            }
-            Some(Lifted::Missing { clip, file }) => {
-                Some(json!({"clip": clip.as_str(), "file": file, "read": "missing"}))
-            }
-            Some(Lifted::Unread { clip, file, why }) => {
-                Some(json!({"clip": clip.as_str(), "file": file, "read": "unread", "why": why}))
-            }
-            Some(Lifted::Nothing) | None => None,
         };
-        if let Some(anchor) = anchor {
-            said["legacyAnchor"] = anchor;
-        }
+        said["world"] = seq.world.as_ref().map_or(Value::Null, world_json);
     }
     view
 }
@@ -485,13 +447,11 @@ pub(crate) fn run_check(
     view: bool,
     view_fps: Option<f64>,
 ) -> Result<()> {
-    // `-` is the document on stdin, for a program that holds one it has not written.
     let piped = project == Some(Path::new("-"));
     if piped && apply_fixes {
         bail!("--fix writes the document back, and one read from stdin has no file");
     }
     let path = if piped {
-        // Where the document would be in its folder, in full as a document on disk is named.
         let named = requested_dir
             .unwrap_or(Path::new("."))
             .join("project.gauge");
@@ -510,49 +470,8 @@ pub(crate) fn run_check(
     let catalog = Catalog::builtin();
     gauge_engine::render::still::install_project_fonts(folder);
 
-    let mut applied_scripts: Vec<String> = Vec::new();
-    let mut failed_fixes: Vec<Value> = Vec::new();
-    let mut current_text = text;
-
-    if apply_fixes
-        && let Ok((proj, errors, warnings)) =
-            gauge_lang::parse_document_relaxed(&current_text, catalog)
-    {
-        let mut all_diags = errors;
-        all_diags.extend(warnings);
-        let fixes = extract_suggested_scripts(&all_diags);
-        if !fixes.is_empty() {
-            let mut working = proj;
-            let mut changed = false;
-            for fix in &fixes {
-                let Some(script) = fix.get("script").and_then(Value::as_str) else {
-                    continue;
-                };
-                match gauge_lang::apply_script(&working, catalog, script) {
-                    Ok(applied) => {
-                        working = applied.project;
-                        applied_scripts.push(script.to_owned());
-                        changed = true;
-                    }
-                    Err(diags) => {
-                        failed_fixes.push(json!({
-                            "script": script,
-                            "errors": diags.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                        }));
-                    }
-                }
-            }
-            if changed {
-                let updated = gauge_lang::print_document(
-                    &working,
-                    catalog,
-                    gauge_lang::PrintOptions::default(),
-                );
-                std::fs::write(&path, &updated)?;
-                current_text = updated;
-            }
-        }
-    }
+    let applied_scripts: Vec<String> = Vec::new();
+    let current_text = text;
 
     match gauge_lang::parse_document(&current_text, catalog) {
         Ok(mut parsed) => {
@@ -575,15 +494,12 @@ pub(crate) fn run_check(
                     "ok": false,
                     "path": path,
                     "errors": formatted,
-                    "fixes": extract_suggested_scripts(&parsed.warnings),
+                    "fixes": [],
                     "applied_fixes": applied_scripts,
                 });
-                if !failed_fixes.is_empty() {
-                    out["failed_fixes"] = json!(failed_fixes);
-                }
                 if view {
                     out["view"] =
-                        document_view_in(&parsed.project, catalog, &current_text, view_fps, folder);
+                        document_view_in(&parsed.project, catalog, &current_text, view_fps);
                 }
                 crate::say!("{}", serde_json::to_string(&out)?);
                 bail!(
@@ -592,11 +508,8 @@ pub(crate) fn run_check(
                     path.display()
                 );
             }
-            let fixes = extract_suggested_scripts(&parsed.warnings);
-            // As the document writes it: before its paths are made the folder's.
-            let read = view.then(|| {
-                document_view_in(&parsed.project, catalog, &current_text, view_fps, folder)
-            });
+            let read =
+                view.then(|| document_view_in(&parsed.project, catalog, &current_text, view_fps));
             parsed.project.resolve_paths(catalog, folder);
             let missing_media: Vec<Value> = parsed
                 .project
@@ -610,7 +523,6 @@ pub(crate) fn run_check(
                 .sequences
                 .iter()
                 .map(|seq| {
-                    let clips: usize = seq.tracks.iter().map(|t| t.clips.len()).sum();
                     let (domains, sensors, lights, cuts, overlays) =
                         seq.world.as_ref().map_or((0, 0, 0, 0, 0), |w| {
                             let phys = w.physics.as_deref();
@@ -629,9 +541,6 @@ pub(crate) fn run_check(
                         "size": format!("{}x{}", seq.width, seq.height),
                         "rate": seq.rate.fps(),
                         "duration_s": (seq.duration().seconds() * 1000.0).round() / 1000.0,
-                        "tracks": seq.tracks.len(),
-                        "clips": clips,
-                        "markers": seq.markers.len(),
                         "world": {
                             "domains": domains,
                             "sensors": sensors,
@@ -660,12 +569,9 @@ pub(crate) fn run_check(
                 "missing_media": missing_media,
                 "sequences": sequences,
                 "warnings": warnings,
-                "fixes": fixes,
+                "fixes": [],
                 "applied_fixes": applied_scripts,
             });
-            if !failed_fixes.is_empty() {
-                out["failed_fixes"] = json!(failed_fixes);
-            }
             if let Some(read) = read {
                 out["view"] = read;
             }
@@ -673,7 +579,6 @@ pub(crate) fn run_check(
             Ok(())
         }
         Err(errors) => {
-            let fixes = extract_suggested_scripts(&errors);
             let formatted: Vec<Value> = errors
                 .iter()
                 .map(|diag| {
@@ -690,19 +595,16 @@ pub(crate) fn run_check(
                 "ok": false,
                 "path": path,
                 "errors": formatted,
-                "fixes": fixes,
+                "fixes": [],
                 "applied_fixes": applied_scripts,
             });
-            if !failed_fixes.is_empty() {
-                out["failed_fixes"] = json!(failed_fixes);
-            }
             // A document that is written as one and says what cannot be is still read, for
             // a program that would mend it: what it holds, beside why it is not taken.
             if view
                 && let Ok((project, _)) =
                     gauge_lang::parse_document_as_far_as_read(&current_text, catalog)
             {
-                out["view"] = document_view_in(&project, catalog, &current_text, view_fps, folder);
+                out["view"] = document_view_in(&project, catalog, &current_text, view_fps);
             }
             crate::say!("{}", serde_json::to_string(&out)?);
             bail!("{} validation error(s) in {}", errors.len(), path.display());
@@ -1087,14 +989,7 @@ pub(crate) fn run_edit(
         payload["expanded"] = json!(expanded);
     }
     if args.view {
-        payload["view"] = document_view_in(
-            &applied.project,
-            catalog,
-            &after_text,
-            args.view_fps,
-            folder,
-        );
-        payload["sets"] = json!(script_sets(&applied, &expanded));
+        payload["view"] = document_view_in(&applied.project, catalog, &after_text, args.view_fps);
     }
     crate::say!("{}", serde_json::to_string_pretty(&payload)?);
     Ok(())

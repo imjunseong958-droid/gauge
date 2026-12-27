@@ -1,17 +1,54 @@
 use super::*;
 use gauge_generate_api::gpb2::{split, verify_cross_time_holdout, Container, FrameEncoder};
 use gauge_generate_api::posterior::{f16_from_f32, f32_from_f16};
-use gauge_model::Rate;
+use gauge_geom::graph::{GeoGraphSpec, GeoNode, GeoOp};
+use gauge_geom::lie::{Quat, Se3};
+use gauge_geom::place::Lens;
+use gauge_model::world::{
+    AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ColliderDecl, ControlAnnotation,
+    LightDecl, LightKind, ObserverCut, OutputGraph, OutputOverlay, OverlayKind, PhysicsDomainSpec,
+    PhysicsSystem, SensorDecl, SensorKind, SpatialFrame, VisualMeshProps, World,
+};
+use gauge_model::{ColorSpace, Id, Param, Params, Rate, Rgba, Sequence, Time, Value};
 
-/// A room around a box and a ball that moves, lit, seen by a camera that moves and then by
-/// another: a cut at frame 3. `more` adds tracks.
-fn scene(more: &str) -> Project {
-    scene_after("", more)
+fn test_lens(at: [f64; 3], pan: f64, tilt: f64, fov: f64) -> Lens {
+    Lens {
+        at,
+        tilt,
+        pan,
+        roll: 0.0,
+        fov,
+    }
 }
 
-/// [`scene`], with the tracks of `first` before all of its own.
-fn scene_after(first: &str, more: &str) -> Project {
-    scene_saying("", first, more)
+fn box_graph(size: [f64; 3]) -> GeoGraphSpec {
+    GeoGraphSpec {
+        nodes: vec![GeoNode {
+            id: "b".into(),
+            op: GeoOp::SeedBox {
+                size,
+                divs: [1, 1, 1],
+            },
+        }],
+        output: "b".into(),
+    }
+}
+
+fn sphere_graph(radius: f64) -> GeoGraphSpec {
+    GeoGraphSpec {
+        nodes: vec![GeoNode {
+            id: "s".into(),
+            op: GeoOp::SeedSphere {
+                radius,
+                subdivisions: 2,
+            },
+        }],
+        output: "s".into(),
+    }
+}
+
+fn f24(frame: i64) -> i64 {
+    Rate::FPS_24.time_of(frame).flicks()
 }
 
 fn open_stage_usda_path() -> String {
@@ -61,32 +98,201 @@ def Xform "World"
     .clone()
 }
 
-/// [`scene_after`], with `keys` more on its sequence's line.
-fn scene_saying(keys: &str, first: &str, more: &str) -> Project {
+fn legacy_project(
+    width: u32,
+    height: u32,
+    frames: i64,
+    metres: Option<f64>,
+    phys: PhysicsSystem,
+    output: OutputGraph,
+) -> Project {
+    let world = World {
+        frame: SpatialFrame::LegacyFrameHeightsYDown,
+        fps: Some(24.0),
+        seconds: Some(frames as f64 / 24.0),
+        physics: Some(Box::new(phys)),
+        output: Some(Box::new(output)),
+        ..World::default()
+    };
+    let mut project = Project::new("t");
+    project.sequences.push(Sequence {
+        id: Id::new("s1").unwrap(),
+        name: "s1".into(),
+        rate: Rate::FPS_24,
+        drop_frame: false,
+        width,
+        height,
+        sample_rate: 48_000,
+        color: ColorSpace::Rec709,
+        start: Time::ZERO,
+        metres,
+        tracks: Vec::new(),
+        markers: Vec::new(),
+        world: Some(world),
+        warp: None,
+    });
+    project
+}
+
+/// A room around a box and a ball that moves, lit, seen by a camera that moves and then by
+/// another: a cut at frame 3.
+fn scene_with(
+    metres: Option<f64>,
+    mutate: impl FnOnce(&mut PhysicsSystem, &mut OutputGraph),
+) -> Project {
+    let aspect = 64.0 / 36.0;
     let stage_usda = open_stage_usda_path();
-    let text = format!(
-        concat!(
-            "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000{}\n",
-            "{}",
-            "  track V1 video\n    clip room gen=mesh@1 at=0f dur=6f role=shell\n",
-            "      set file=\"{}\" height=2.5 z=1.0 color=#8899aa\n",
-            "  track V2 video\n    clip crate gen=mesh@1 at=0f dur=6f\n",
-            "      set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x=-0.1 color=#cc7733 rotate_y=30\n",
-            "  track V3 video\n    clip orb gen=mesh@1 at=0f dur=6f\n",
-            "      set kind=sphere width=0.3 length=0.3 height=0.3 y=0.1 color=#44aa66 x={{0f:0.15 5f:0.25}} z={{0f:0.2 5f:0.4}}\n",
-            "  track V4 video\n    clip key gen=light@1 at=0f dur=6f\n",
-            "      set kind=directional x=1 y=-1 z=0.5 intensity=1.5\n",
-            "  track V5 video\n    clip cam1 gen=camera@1 at=0f dur=3f\n",
-            "      set x={{0f:-0.05 2f:0.0}} pan={{0f:-4 2f:0}} fov=50\n",
-            "    clip cam2 gen=camera@1 at=3f dur=3f\n",
-            "      set x={{3f:0.02 5f:0.06}} pan={{3f:2 5f:6}} tilt=-4 fov=50\n",
-            "{}"
+    let mut phys = PhysicsSystem {
+        ground_y: None,
+        ..PhysicsSystem::default()
+    };
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "room".into(),
+        asset_path: Some(stage_usda),
+        geo_graph: None,
+        pose: Se3::from_translation([0.0, 0.0, 1.0]),
+        scale: [1.0; 3],
+        is_environment_shell: true,
+        material_override: None,
+        props: Some(Box::new(VisualMeshProps {
+            fit_height: Some(2.5),
+            color_rgb: Some([
+                0x88 as f64 / 255.0,
+                0x99 as f64 / 255.0,
+                0xaa as f64 / 255.0,
+            ]),
+            role: Some("shell".into()),
+            ..VisualMeshProps::default()
+        })),
+    });
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "crate".into(),
+        asset_path: None,
+        geo_graph: Some(box_graph([0.4, 0.4, 0.4])),
+        pose: Se3::new(
+            Quat::from_euler_yxz_deg(0.0, 30.0, 0.0),
+            [-0.1 * aspect, 0.0, 0.4],
         ),
-        keys, first, stage_usda, more
+        scale: [1.0; 3],
+        is_environment_shell: false,
+        material_override: None,
+        props: Some(Box::new(VisualMeshProps {
+            color_rgb: Some([
+                0xcc as f64 / 255.0,
+                0x77 as f64 / 255.0,
+                0x33 as f64 / 255.0,
+            ]),
+            ..VisualMeshProps::default()
+        })),
+    });
+    let orb_p0 = Se3::from_translation([0.15 * aspect, 0.1, 0.2]);
+    let orb_p5 = Se3::from_translation([0.25 * aspect, 0.1, 0.4]);
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "orb".into(),
+        asset_path: None,
+        geo_graph: Some(sphere_graph(0.15)),
+        pose: orb_p0,
+        scale: [1.0; 3],
+        is_environment_shell: false,
+        material_override: None,
+        props: Some(Box::new(VisualMeshProps {
+            color_rgb: Some([
+                0x44 as f64 / 255.0,
+                0xaa as f64 / 255.0,
+                0x66 as f64 / 255.0,
+            ]),
+            ..VisualMeshProps::default()
+        })),
+    });
+    phys.annotations.push(ControlAnnotation {
+        id: "orb_move".into(),
+        domain: "orb".into(),
+        port: "se3_pose".into(),
+        t_flicks: 0,
+        duration_flicks: Some(f24(5)),
+        value: AnnotationValue::Se3Spline(vec![(f24(0), orb_p0), (f24(5), orb_p5)]),
+        interpolation: AnnotationInterpolation::Linear,
+        origin: AnnotationOrigin::UserControl,
+        tags: BTreeMap::new(),
+    });
+    phys.lights.push(LightDecl {
+        id: "key".into(),
+        kind: LightKind::Directional,
+        pose: Se3::from_translation([1.0, -1.0, 0.5]),
+        intensity: 1.5,
+        shadow: false,
+        ..LightDecl::default()
+    });
+    let cam1_p0 = Se3::from_lens(
+        &test_lens([-0.05, 0.0, 0.0], -4.0, 0.0, 50.0),
+        (aspect, 1.0),
     );
-    gauge_lang::parse_document(&text, Catalog::builtin())
-        .unwrap_or_else(|errors| panic!("{errors:?}"))
-        .project
+    let cam1_p2 = Se3::from_lens(&test_lens([0.0, 0.0, 0.0], 0.0, 0.0, 50.0), (aspect, 1.0));
+    phys.sensors.push(SensorDecl {
+        id: "cam1".into(),
+        kind: SensorKind::Camera,
+        pose: cam1_p0,
+        fov_y_deg: Some(50.0),
+        ..SensorDecl::default()
+    });
+    phys.annotations.push(ControlAnnotation {
+        id: "cam1_move".into(),
+        domain: "cam1".into(),
+        port: "se3_pose".into(),
+        t_flicks: 0,
+        duration_flicks: Some(f24(2)),
+        value: AnnotationValue::Se3Spline(vec![(f24(0), cam1_p0), (f24(2), cam1_p2)]),
+        interpolation: AnnotationInterpolation::Linear,
+        origin: AnnotationOrigin::UserControl,
+        tags: BTreeMap::new(),
+    });
+    let cam2_p3 = Se3::from_lens(&test_lens([0.02, 0.0, 0.0], 2.0, -4.0, 50.0), (aspect, 1.0));
+    let cam2_p5 = Se3::from_lens(&test_lens([0.06, 0.0, 0.0], 6.0, -4.0, 50.0), (aspect, 1.0));
+    phys.sensors.push(SensorDecl {
+        id: "cam2".into(),
+        kind: SensorKind::Camera,
+        pose: cam2_p3,
+        fov_y_deg: Some(50.0),
+        ..SensorDecl::default()
+    });
+    phys.annotations.push(ControlAnnotation {
+        id: "cam2_move".into(),
+        domain: "cam2".into(),
+        port: "se3_pose".into(),
+        t_flicks: f24(3),
+        duration_flicks: Some(f24(2)),
+        value: AnnotationValue::Se3Spline(vec![(f24(3), cam2_p3), (f24(5), cam2_p5)]),
+        interpolation: AnnotationInterpolation::Linear,
+        origin: AnnotationOrigin::UserControl,
+        tags: BTreeMap::new(),
+    });
+    let mut output = OutputGraph {
+        cuts: vec![
+            ObserverCut {
+                id: "cut1".into(),
+                observer_id: "cam1".into(),
+                out_start_flicks: 0,
+                duration_flicks: f24(3),
+                world_start_flicks: 0,
+                ..ObserverCut::default()
+            },
+            ObserverCut {
+                id: "cut2".into(),
+                observer_id: "cam2".into(),
+                out_start_flicks: f24(3),
+                duration_flicks: f24(3),
+                world_start_flicks: f24(3),
+                ..ObserverCut::default()
+            },
+        ],
+        ..OutputGraph::default()
+    };
+    mutate(&mut phys, &mut output);
+    legacy_project(64, 36, 6, metres, phys, output)
+}
+
+fn scene() -> Project {
+    scene_with(None, |_, _| {})
 }
 
 fn options(holdout: Option<HoldoutOptions>) -> PackOptions {
@@ -140,7 +346,7 @@ fn is_nan_half(half: u16) -> bool {
 
 #[test]
 fn a_packed_frame_holds_the_numbers_the_engine_computed() {
-    let project = scene("");
+    let project = scene();
     let (bytes, report) = packed(&project, &options(None));
     let file = Container::parse(&bytes, Kind::File).expect("a .gpb2 file");
     file.verify_hashes()
@@ -236,8 +442,49 @@ fn a_packed_frame_holds_the_numbers_the_engine_computed() {
 
 #[test]
 fn a_document_with_bounced_light_is_packed_in_the_parts_of_its_light() {
-    let project =
-        scene("  track gi video\n    clip gi gen=light@1 at=0f dur=6f\n      set kind=bounce\n");
+    let project = scene_with(None, |phys, _| {
+        // Static RigidBody surfaces let SimEnv's Split-RC 3D GI transport compute non-zero
+        // indirect diffuse bounce packed alongside direct radiance in `.gpb2`.
+        for (id, half, pos, color) in [
+            (
+                "gi_floor",
+                [1.5, 0.08, 1.5],
+                [0.0, 0.55, 0.5],
+                [0.85, 0.25, 0.2],
+            ),
+            (
+                "gi_wall",
+                [1.5, 1.0, 0.08],
+                [0.0, 0.0, 1.4],
+                [0.82, 0.82, 0.82],
+            ),
+            (
+                "gi_block",
+                [0.22, 0.28, 0.22],
+                [0.0, 0.22, 0.55],
+                [0.85, 0.85, 0.85],
+            ),
+        ] {
+            phys.domains.push(PhysicsDomainSpec::RigidBody {
+                id: id.into(),
+                pose: Se3::from_translation(pos),
+                linear_vel: [0.0; 3],
+                angular_vel: [0.0; 3],
+                mass: 0.0,
+                restitution: 0.1,
+                friction: 0.5,
+                collider: ColliderDecl::Box { half_extents: half },
+                color,
+                is_static: true,
+            });
+        }
+        phys.lights.push(LightDecl {
+            id: "gi".into(),
+            kind: LightKind::Bounce,
+            intensity: 1.0,
+            ..LightDecl::default()
+        });
+    });
     let (bytes, report) = packed(&project, &options(None));
     let mut names = PLAIN.to_vec();
     names.splice(1..1, BESIDE);
@@ -281,8 +528,14 @@ fn a_document_with_bounced_light_is_packed_in_the_parts_of_its_light() {
 
 #[test]
 fn a_target_is_drawn_beside_all_a_session_is_sent() {
-    let project =
-        scene("  track gi video\n    clip gi gen=light@1 at=0f dur=6f\n      set kind=bounce\n");
+    let project = scene_with(None, |phys, _| {
+        phys.lights.push(LightDecl {
+            id: "gi".into(),
+            kind: LightKind::Bounce,
+            intensity: 1.0,
+            ..LightDecl::default()
+        });
+    });
     let mut asked = options(None);
     asked.frames = Some(0..2);
     let (plain, _) = packed(&project, &asked);
@@ -322,7 +575,7 @@ fn a_target_is_drawn_beside_all_a_session_is_sent() {
     }
 }
 
-/// The entities of a packed file: each clip's `inst_id`.
+/// The entities of a packed file: each domain's `inst_id`.
 #[test]
 fn a_length_is_in_the_metres_the_document_says_unless_another_is_asked() {
     let one_frame = |metres: Option<f64>| PackOptions {
@@ -346,8 +599,8 @@ fn a_length_is_in_the_metres_the_document_says_unless_another_is_asked() {
             manifest.extra["gauge"]["metres_per_frame_height"].clone(),
         )
     };
-    let unsaid = scene("");
-    let said = scene_saying(" metres=2", "", "");
+    let unsaid = scene();
+    let said = scene_with(Some(2.0), |_, _| {});
     let (eye, depth, metres) = lengths(&unsaid, None);
     assert_eq!(metres, 1.0);
     assert!(eye.iter().any(|place| *place != 0.0));
@@ -390,12 +643,28 @@ fn inst_ids_of(file: &[u8]) -> Vec<(String, u64)> {
 
 #[test]
 fn a_mesh_keeps_its_inst_id_whatever_else_the_document_holds() {
-    let (before, _) = packed(&scene(""), &options(None));
-    let earlier = concat!(
-        "  track V0 video\n    clip early gen=solid@1 at=0f dur=6f\n      set color=#000000 opacity=0\n",
-        "  track V00 video\n    clip lamp gen=light@1 at=0f dur=6f\n      set intensity=0\n",
-    );
-    let (after, _) = packed(&scene_after(earlier, ""), &options(None));
+    let (before, _) = packed(&scene(), &options(None));
+    let extra = scene_with(None, |phys, output| {
+        phys.lights.insert(
+            0,
+            LightDecl {
+                id: "lamp".into(),
+                kind: LightKind::Point,
+                intensity: 0.0,
+                shadow: false,
+                ..LightDecl::default()
+            },
+        );
+        output.overlays.push(OutputOverlay {
+            id: "early".into(),
+            kind: OverlayKind::Solid,
+            start_flicks: 0,
+            duration_flicks: f24(6),
+            opacity: 0.0,
+            ..OutputOverlay::default()
+        });
+    });
+    let (after, _) = packed(&extra, &options(None));
     let ids = inst_ids_of(&before);
     assert_eq!(ids.len(), 3);
     assert_eq!(inst_ids_of(&after), ids);
@@ -427,7 +696,7 @@ fn frames_past_the_sequence_are_refused() {
         frames: Some(0..7),
         ..options(None)
     };
-    let refused = pack(&scene(""), Catalog::builtin(), &past, &out).expect_err("refused");
+    let refused = pack(&scene(), Catalog::builtin(), &past, &out).expect_err("refused");
     assert!(refused.contains("0..6"), "{refused}");
     assert!(!out.exists());
 }
@@ -438,7 +707,7 @@ fn frames_past_the_sequence_are_refused() {
 /// the frame's. Every frame names it by the bytes the file holds.
 #[test]
 fn a_reference_says_the_places_at_rest_its_frame_says() {
-    let project = scene("");
+    let project = scene();
     for (frame, clip, metres) in [(1, "orb", None), (4, "crate", Some(1.7)), (2, "room", None)] {
         let mut asked = options(None);
         asked.packets.metres_per_frame_height = metres;
@@ -544,10 +813,34 @@ fn a_reference_says_the_places_at_rest_its_frame_says() {
 
 #[test]
 fn a_reference_of_no_mesh_no_frame_or_a_held_out_frame_is_refused() {
-    let project = scene(concat!(
-        "  track V6 video\n    clip late gen=mesh@1 at=3f dur=3f\n",
-        "      set kind=box width=0.2 length=0.2 height=0.2 x=0.3 color=#ffffff\n",
-    ));
+    let aspect = 64.0 / 36.0;
+    let project = scene_with(None, |phys, _| {
+        phys.domains.push(PhysicsDomainSpec::VisualMesh {
+            id: "late".into(),
+            asset_path: None,
+            geo_graph: Some(box_graph([0.2, 0.2, 0.2])),
+            pose: Se3::from_translation([0.3 * aspect, 0.0, 0.4]),
+            scale: [1.0; 3],
+            is_environment_shell: false,
+            material_override: None,
+            props: Some(Box::new(VisualMeshProps {
+                color_rgb: Some([1.0, 1.0, 1.0]),
+                enabled: Some(false),
+                ..VisualMeshProps::default()
+            })),
+        });
+        phys.annotations.push(ControlAnnotation {
+            id: "late_vis".into(),
+            domain: "late".into(),
+            port: "enabled".into(),
+            t_flicks: f24(3),
+            duration_flicks: Some(f24(3)),
+            value: AnnotationValue::Bool(true),
+            interpolation: AnnotationInterpolation::StepZoh,
+            origin: AnnotationOrigin::UserControl,
+            tags: BTreeMap::new(),
+        });
+    });
     let folder = tempfile::tempdir().expect("a folder");
     let out = folder.path().join("shot.gpb2");
     let near = HoldoutOptions {
@@ -598,7 +891,7 @@ fn a_reference_of_no_mesh_no_frame_or_a_held_out_frame_is_refused() {
 
 #[test]
 fn a_manifest_longer_than_its_room_moves_the_data_after_it() {
-    let project = scene("");
+    let project = scene();
     let (whole, _) = packed(&project, &options(None));
     let folder = tempfile::tempdir().expect("a folder");
     let out = folder.path().join("shot.gpb2");
@@ -628,7 +921,7 @@ fn a_manifest_longer_than_its_room_moves_the_data_after_it() {
 fn a_pack_that_fails_leaves_what_was_there() {
     let folder = tempfile::tempdir().expect("a folder");
     let out = folder.path().join("shot.gpb2");
-    let project = scene("");
+    let project = scene();
     let (before, _) = packed(&project, &options(None));
     std::fs::write(&out, &before).expect("written");
     let tiny = Limits {
@@ -671,11 +964,13 @@ fn light_a_half_cannot_hold_is_counted() {
 
 #[test]
 fn the_shot_is_the_camera_the_compositor_sees_through() {
-    let mixed = scene_after(
-        "",
-        // On the cameras' own track, the last of the scene's.
-        "    transition x1 from=cam1 to=cam2 fx=kernel.transition@1 dur=2f\n",
-    );
+    let mixed = scene_with(None, |_, output| {
+        // Higher-layer cut brings cam2 in early at frame 2 over cam1 [0..3).
+        output.cuts[1].out_start_flicks = f24(2);
+        output.cuts[1].duration_flicks = f24(4);
+        output.cuts[1].world_start_flicks = f24(2);
+        output.cuts[1].layer = 1;
+    });
     let (bytes, _) = packed(&mixed, &options(None));
     let file = Container::parse(&bytes, Kind::File).expect("a .gpb2 file");
     let manifest: Gpb2Manifest = file.manifest_as().expect("a manifest");
@@ -715,7 +1010,7 @@ fn the_shot_is_the_camera_the_compositor_sees_through() {
 
 #[test]
 fn a_session_is_sent_a_frame_as_the_file_holds_it() {
-    let project = scene("");
+    let project = scene();
     let (bytes, _) = packed(&project, &options(None));
     let file = Container::parse(&bytes, Kind::File).expect("a .gpb2 file");
     let manifest: Gpb2Manifest = file.manifest_as().expect("a manifest");
@@ -753,7 +1048,7 @@ fn a_session_is_sent_a_frame_as_the_file_holds_it() {
 /// `motion_bwd` it lands on the frame, as the camera moves and as a mesh does.
 #[test]
 fn the_frame_before_moved_by_its_motion_is_the_frame_but_where_uncovered() {
-    let (bytes, _) = packed(&scene(""), &options(None));
+    let (bytes, _) = packed(&scene(), &options(None));
     let file = Container::parse(&bytes, Kind::File).expect("a .gpb2 file");
     let floats = |name: &str, k: usize| -> Vec<f32> {
         let bytes = slice(&file, name, k);
@@ -832,20 +1127,64 @@ fn the_frame_before_moved_by_its_motion_is_the_frame_but_where_uncovered() {
 /// stands still creeps and blurs.
 #[test]
 fn what_stands_still_has_no_motion_and_nothing_new() {
-    let project = gauge_lang::parse_document(
-        concat!(
-            "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n",
-            "  track V1 video\n    clip room gen=mesh@1 at=0f dur=2f role=shell\n",
-            "      set kind=box width=4 length=5 height=2.5 z=0.5 color=#8899aa\n",
-            "  track V2 video\n    clip crate gen=mesh@1 at=0f dur=2f\n",
-            "      set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x=-0.1 color=#cc7733\n",
-            "  track V3 video\n    clip cam gen=camera@1 at=0f dur=2f\n",
-            "      set x=0.05 pan=8 tilt=-4 fov=50\n",
-        ),
-        Catalog::builtin(),
-    )
-    .expect("a document")
-    .project;
+    let aspect = 320.0 / 180.0;
+    let mut phys = PhysicsSystem {
+        ground_y: None,
+        ..PhysicsSystem::default()
+    };
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "room".into(),
+        asset_path: None,
+        geo_graph: Some(box_graph([4.0, 2.5, 5.0])),
+        pose: Se3::from_translation([0.0, 0.0, 0.5]),
+        scale: [1.0; 3],
+        is_environment_shell: true,
+        material_override: None,
+        props: Some(Box::new(VisualMeshProps {
+            color_rgb: Some([
+                0x88 as f64 / 255.0,
+                0x99 as f64 / 255.0,
+                0xaa as f64 / 255.0,
+            ]),
+            role: Some("shell".into()),
+            ..VisualMeshProps::default()
+        })),
+    });
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "crate".into(),
+        asset_path: None,
+        geo_graph: Some(box_graph([0.4, 0.4, 0.4])),
+        pose: Se3::from_translation([-0.1 * aspect, 0.0, 0.4]),
+        scale: [1.0; 3],
+        is_environment_shell: false,
+        material_override: None,
+        props: Some(Box::new(VisualMeshProps {
+            color_rgb: Some([
+                0xcc as f64 / 255.0,
+                0x77 as f64 / 255.0,
+                0x33 as f64 / 255.0,
+            ]),
+            ..VisualMeshProps::default()
+        })),
+    });
+    phys.sensors.push(SensorDecl {
+        id: "cam".into(),
+        kind: SensorKind::Camera,
+        pose: Se3::from_lens(&test_lens([0.05, 0.0, 0.0], 8.0, -4.0, 50.0), (aspect, 1.0)),
+        fov_y_deg: Some(50.0),
+        ..SensorDecl::default()
+    });
+    let output = OutputGraph {
+        cuts: vec![ObserverCut {
+            id: "c0".into(),
+            observer_id: "cam".into(),
+            out_start_flicks: 0,
+            duration_flicks: f24(2),
+            ..ObserverCut::default()
+        }],
+        ..OutputGraph::default()
+    };
+    let project = legacy_project(320, 180, 2, None, phys, output);
     let (bytes, _) = packed(
         &project,
         &PackOptions {
@@ -872,7 +1211,7 @@ fn a_held_out_frame_observes_nothing_of_itself() {
         ..HoldoutOptions::default()
     };
     let options = options(Some(holdout));
-    let (bytes, report) = packed(&scene(""), &options);
+    let (bytes, report) = packed(&scene(), &options);
     let file = Container::parse(&bytes, Kind::File).expect("a .gpb2 file");
     file.verify_hashes().expect("hashes");
     let held = verify_cross_time_holdout(&file).expect("it holds to its holdout");
@@ -927,15 +1266,54 @@ fn a_held_out_frame_observes_nothing_of_itself() {
     );
     assert_eq!(report.tensors[PLAIN.len()..], HELD_OUT);
     // The same file again, to the byte: the hidden patches are the seed's.
-    assert_eq!(packed(&scene(""), &options).0, bytes);
+    assert_eq!(packed(&scene(), &options).0, bytes);
+
+    let add_flash = |phys: &mut PhysicsSystem, frame: i64| {
+        phys.lights.push(LightDecl {
+            id: "flash".into(),
+            kind: LightKind::Point,
+            pose: Se3::from_translation([0.1 * (64.0 / 36.0), -0.2, 0.1]),
+            intensity: 0.0,
+            shadow: false,
+            ..LightDecl::default()
+        });
+        phys.annotations.push(ControlAnnotation {
+            id: "flash_on".into(),
+            domain: "flash".into(),
+            port: "intensity".into(),
+            t_flicks: f24(frame),
+            duration_flicks: Some(f24(1) - 1),
+            value: AnnotationValue::Scalar(4.0),
+            interpolation: AnnotationInterpolation::StepZoh,
+            origin: AnnotationOrigin::UserControl,
+            tags: BTreeMap::new(),
+        });
+    };
+    let solid_overlay = |frame: i64| {
+        let mut params = Params::new();
+        params.insert(
+            "color".into(),
+            Param::Static(Value::Color(Rgba::parse("#ff00ff").unwrap())),
+        );
+        OutputOverlay {
+            id: "over".into(),
+            kind: OverlayKind::Solid,
+            start_flicks: f24(frame),
+            duration_flicks: f24(1),
+            opacity: 0.5,
+            params,
+            ..OutputOverlay::default()
+        }
+    };
+
     // Frame 2 drawn otherwise, and no other: a picture over half of all of it, and a light on
     // it alone. Its observations are what they were, bit for bit; what it truly looks like is
     // not.
-    let only_two = concat!(
-        "  track V8 video\n    clip over gen=solid@1 at=2f dur=1f\n      set color=#ff00ff opacity=0.5\n",
-        "  track V9 video\n    clip flash gen=light@1 at=2f dur=1f\n      set intensity=4 x=0.1 y=-0.2 z=0.1\n",
-    );
-    let (changed, _) = packed(&scene(only_two), &options);
+    let only_two = scene_with(None, |phys, output| {
+        output.overlays.push(solid_overlay(2));
+        add_flash(phys, 2);
+    });
+    let (changed, _) = packed(&only_two, &options);
     let changed = Container::parse(&changed, Kind::File).expect("a .gpb2 file");
     verify_cross_time_holdout(&changed).expect("it holds to its holdout");
     let observed = [
@@ -958,8 +1336,8 @@ fn a_held_out_frame_observes_nothing_of_itself() {
     );
     // A surface of an anchor of frame 2 lit otherwise, by a light on frame 1 alone: what frame 2
     // observes of it changes.
-    let lit = "  track V8 video\n    clip flash gen=light@1 at=1f dur=1f\n      set intensity=4 x=0.1 y=-0.2 z=0.1\n";
-    let (anchor, _) = packed(&scene(lit), &options);
+    let lit = scene_with(None, |phys, _| add_flash(phys, 1));
+    let (anchor, _) = packed(&lit, &options);
     let anchor = Container::parse(&anchor, Kind::File).expect("a .gpb2 file");
     assert_ne!(
         slice(&anchor, "footage_rgb", 2),
@@ -967,11 +1345,21 @@ fn a_held_out_frame_observes_nothing_of_itself() {
     );
     // Something flat over an anchor frame, a solid and a title, is no surface's light: no frame
     // observes it, and no frame's light has it.
-    let flat = concat!(
-        "  track V8 video\n    clip over gen=solid@1 at=1f dur=1f\n      set color=#ff00ff opacity=0.5\n",
-        "  track V9 video\n    clip words gen=title@1 at=1f dur=1f\n      set text=\"OVER\" size=0.4\n",
-    );
-    let (covered, _) = packed(&scene(flat), &options);
+    let flat = scene_with(None, |_, output| {
+        output.overlays.push(solid_overlay(1));
+        let mut tparams = Params::new();
+        tparams.insert("size".into(), Param::Static(Value::Number(0.4)));
+        output.overlays.push(OutputOverlay {
+            id: "words".into(),
+            kind: OverlayKind::Title,
+            text: Some("OVER".into()),
+            start_flicks: f24(1),
+            duration_flicks: f24(1),
+            params: tparams,
+            ..OutputOverlay::default()
+        });
+    });
+    let (covered, _) = packed(&flat, &options);
     let covered = Container::parse(&covered, Kind::File).expect("a .gpb2 file");
     for k in 0..6 {
         for name in [
@@ -997,7 +1385,7 @@ fn listed_anchors_observe_the_targets_nearest_them() {
         seed: 3,
         ..HoldoutOptions::default()
     };
-    let (bytes, _) = packed(&scene(""), &options(Some(holdout)));
+    let (bytes, _) = packed(&scene(), &options(Some(holdout)));
     let file = Container::parse(&bytes, Kind::File).expect("a .gpb2 file");
     let held = verify_cross_time_holdout(&file).expect("it holds to its holdout");
     assert_eq!(held.targets, 3);
@@ -1021,26 +1409,96 @@ fn listed_anchors_observe_the_targets_nearest_them() {
     );
 }
 
-/// A box seen against nothing, lit, for 20 frames: `cg` is its clip, and `before` what comes
-/// before it on its track.
-fn a_box(before: &str, cg: &str) -> Project {
-    let text = format!(
-        concat!(
-            "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000\n",
-            "  track V1 video\n{}{}",
-            "  track V2 video\n    clip key gen=light@1 at=0f dur=20f\n",
-            "      set kind=directional x=1 y=-1 z=0.5 intensity=1.5\n",
-            "  track V3 video\n    clip cam gen=camera@1 at=0f dur=20f\n      set fov=50\n",
-            "  track V4 video\n    clip fill gen=light@1 at=0f dur=20f\n      set kind=ambient intensity=0.3\n",
+/// A box seen against nothing, lit, for 20 frames.
+fn a_box(start_frame: i64, opacity: Option<f64>, overlay_before: bool) -> Project {
+    let aspect = 64.0 / 36.0;
+    let mut phys = PhysicsSystem {
+        ground_y: None,
+        ..PhysicsSystem::default()
+    };
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "cg".into(),
+        asset_path: None,
+        geo_graph: Some(box_graph([0.4, 0.4, 0.4])),
+        pose: Se3::new(
+            Quat::from_euler_yxz_deg(0.0, 30.0, 0.0),
+            [-0.1 * aspect, 0.0, 0.4],
         ),
-        before, cg
-    );
-    gauge_lang::parse_document(&text, Catalog::builtin())
-        .unwrap_or_else(|errors| panic!("{errors:?}"))
-        .project
+        scale: [1.0; 3],
+        is_environment_shell: false,
+        material_override: None,
+        props: Some(Box::new(VisualMeshProps {
+            color_rgb: Some([
+                0xcc as f64 / 255.0,
+                0x77 as f64 / 255.0,
+                0x33 as f64 / 255.0,
+            ]),
+            opacity,
+            enabled: Some(start_frame == 0),
+            ..VisualMeshProps::default()
+        })),
+    });
+    if start_frame > 0 {
+        phys.annotations.push(ControlAnnotation {
+            id: "cg_on".into(),
+            domain: "cg".into(),
+            port: "enabled".into(),
+            t_flicks: f24(start_frame),
+            duration_flicks: Some(f24(20 - start_frame)),
+            value: AnnotationValue::Bool(true),
+            interpolation: AnnotationInterpolation::StepZoh,
+            origin: AnnotationOrigin::UserControl,
+            tags: BTreeMap::new(),
+        });
+    }
+    phys.lights.push(LightDecl {
+        id: "key".into(),
+        kind: LightKind::Directional,
+        pose: Se3::from_translation([1.0, -1.0, 0.5]),
+        intensity: 1.5,
+        shadow: false,
+        ..LightDecl::default()
+    });
+    phys.lights.push(LightDecl {
+        id: "fill".into(),
+        kind: LightKind::Ambient,
+        intensity: 0.3,
+        ..LightDecl::default()
+    });
+    phys.sensors.push(SensorDecl {
+        id: "cam".into(),
+        kind: SensorKind::Camera,
+        pose: Se3::from_lens(&test_lens([0.0; 3], 0.0, 0.0, 50.0), (aspect, 1.0)),
+        fov_y_deg: Some(50.0),
+        ..SensorDecl::default()
+    });
+    let mut output = OutputGraph {
+        cuts: vec![ObserverCut {
+            id: "c0".into(),
+            observer_id: "cam".into(),
+            out_start_flicks: 0,
+            duration_flicks: f24(20),
+            ..ObserverCut::default()
+        }],
+        ..OutputGraph::default()
+    };
+    if overlay_before {
+        let mut params = Params::new();
+        params.insert(
+            "color".into(),
+            Param::Static(Value::Color(Rgba::parse("#ff00ff").unwrap())),
+        );
+        output.overlays.push(OutputOverlay {
+            id: "plate".into(),
+            kind: OverlayKind::Solid,
+            start_flicks: 0,
+            duration_flicks: f24(12),
+            params,
+            ..OutputOverlay::default()
+        });
+    }
+    legacy_project(64, 36, 20, None, phys, output)
 }
-
-const BOX: &str = "kind=box width=0.4 length=0.4 height=0.4 z=0.4 x=-0.1 color=#cc7733 rotate_y=30";
 
 fn compositor_of(project: &Project) -> Compositor {
     Compositor::new(
@@ -1073,24 +1531,13 @@ fn same_tensors(a: &[u8], b: &[u8]) {
     }
 }
 
-/// The scene's light is of the meshes `mesh_aovs` sees, each whole: a transition into one from a
-/// picture, or a mesh faded, is not in it, and a pixel a mesh covers is lit and covered.
+/// The scene's light is of the meshes `mesh_aovs` sees, each whole: an overlay over one,
+/// or a mesh faded, is not in it, and a pixel a mesh covers is lit and covered.
 #[test]
 fn the_light_of_a_frame_is_of_the_meshes_its_surfaces_are() {
-    let alone = a_box(
-        "",
-        &format!("    clip cg gen=mesh@1 at=8f dur=12f\n      set {BOX}\n"),
-    );
-    let into = a_box(
-        "    clip plate gen=solid@1 at=0f dur=10f\n      set color=#ff00ff\n",
-        &format!(
-            "    clip cg gen=mesh@1 at=10f dur=10f\n      set {BOX}\n    transition x1 from=plate to=cg fx=kernel.transition@1 dur=4f\n"
-        ),
-    );
-    let faded = a_box(
-        "",
-        &format!("    clip cg gen=mesh@1 at=8f dur=12f\n      set {BOX} opacity=0.5\n"),
-    );
+    let alone = a_box(8, None, false);
+    let into = a_box(8, None, true);
+    let faded = a_box(8, Some(0.5), false);
     let by_itself = compositor_of(&alone);
     for project in [&into, &faded] {
         let compositor = compositor_of(project);
@@ -1145,10 +1592,7 @@ fn the_light_of_a_frame_is_of_the_meshes_its_surfaces_are() {
 /// where nothing is, nor at a silhouette.
 #[test]
 fn an_anchor_frame_is_observed_where_a_mesh_covers_it_whole() {
-    let project = a_box(
-        "",
-        &format!("    clip cg gen=mesh@1 at=0f dur=20f\n      set {BOX}\n"),
-    );
+    let project = a_box(0, None, false);
     let holdout = HoldoutOptions {
         anchors: Anchors::Frames(vec![0, 3, 5]),
         nearest: 1,
@@ -1209,19 +1653,78 @@ fn an_anchor_frame_is_observed_where_a_mesh_covers_it_whole() {
 /// frame 2 that has moved far to the right and turned back to it: frame 2 sees the same front
 /// at a grazing angle, foreshortened along `x`, and from further off.
 fn a_front_seen_twice() -> Project {
-    let text = concat!(
-        "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000\n",
-        "  track V1 video\n    clip cg gen=mesh@1 at=0f dur=3f\n",
-        "      set kind=box width=0.9 height=0.6 length=0.2 z=0.5 color=#cc7733\n",
-        "  track V2 video\n    clip key gen=light@1 at=0f dur=3f\n",
-        "      set kind=directional x=0.3 y=-0.4 z=1 intensity=1.5\n",
-        "  track V3 video\n    clip fill gen=light@1 at=0f dur=3f\n      set kind=ambient intensity=0.3\n",
-        "  track V4 video\n    clip ahead gen=camera@1 at=0f dur=2f\n      set fov=40\n",
-        "    clip aside gen=camera@1 at=2f dur=1f\n      set fov=40 x=1.1 pan=-50\n",
-    );
-    gauge_lang::parse_document(text, Catalog::builtin())
-        .unwrap_or_else(|errors| panic!("{errors:?}"))
-        .project
+    let aspect = 64.0 / 36.0;
+    let mut phys = PhysicsSystem {
+        ground_y: None,
+        ..PhysicsSystem::default()
+    };
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "cg".into(),
+        asset_path: None,
+        geo_graph: Some(box_graph([0.9, 0.6, 0.2])),
+        pose: Se3::from_translation([0.0, 0.0, 0.5]),
+        scale: [1.0; 3],
+        is_environment_shell: false,
+        material_override: None,
+        props: Some(Box::new(VisualMeshProps {
+            color_rgb: Some([
+                0xcc as f64 / 255.0,
+                0x77 as f64 / 255.0,
+                0x33 as f64 / 255.0,
+            ]),
+            ..VisualMeshProps::default()
+        })),
+    });
+    phys.lights.push(LightDecl {
+        id: "key".into(),
+        kind: LightKind::Directional,
+        pose: Se3::from_translation([0.3, -0.4, 1.0]),
+        intensity: 1.5,
+        shadow: false,
+        ..LightDecl::default()
+    });
+    phys.lights.push(LightDecl {
+        id: "fill".into(),
+        kind: LightKind::Ambient,
+        intensity: 0.3,
+        ..LightDecl::default()
+    });
+    phys.sensors.push(SensorDecl {
+        id: "ahead".into(),
+        kind: SensorKind::Camera,
+        pose: Se3::from_lens(&test_lens([0.0; 3], 0.0, 0.0, 40.0), (aspect, 1.0)),
+        fov_y_deg: Some(40.0),
+        ..SensorDecl::default()
+    });
+    phys.sensors.push(SensorDecl {
+        id: "aside".into(),
+        kind: SensorKind::Camera,
+        pose: Se3::from_lens(&test_lens([1.1, 0.0, 0.0], -50.0, 0.0, 40.0), (aspect, 1.0)),
+        fov_y_deg: Some(40.0),
+        ..SensorDecl::default()
+    });
+    let output = OutputGraph {
+        cuts: vec![
+            ObserverCut {
+                id: "c0".into(),
+                observer_id: "ahead".into(),
+                out_start_flicks: 0,
+                duration_flicks: f24(2),
+                world_start_flicks: 0,
+                ..ObserverCut::default()
+            },
+            ObserverCut {
+                id: "c1".into(),
+                observer_id: "aside".into(),
+                out_start_flicks: f24(2),
+                duration_flicks: f24(1),
+                world_start_flicks: f24(2),
+                ..ObserverCut::default()
+            },
+        ],
+        ..OutputGraph::default()
+    };
+    legacy_project(64, 36, 3, None, phys, output)
 }
 
 /// Frames 0..3 of [`a_front_seen_twice`], frame 1 (and every other frame not of `anchors`)
@@ -1330,7 +1833,7 @@ fn a_head_on_anchor_knows_a_pixel_better_than_a_grazing_one() {
 fn a_pack_that_panics_leaves_no_part_of_itself() {
     let folder = tempfile::tempdir().expect("a folder");
     let out = folder.path().join("shot.gpb2");
-    let project = scene("");
+    let project = scene();
     let (before, _) = packed(&project, &options(None));
     std::fs::write(&out, &before).expect("written");
     let panics = Limits {
@@ -1353,16 +1856,39 @@ fn a_pack_that_panics_leaves_no_part_of_itself() {
 /// past what a reader takes; otherwise as it is, when whole.
 #[test]
 fn a_manifest_is_refused_early_only_when_clearly_too_long() {
-    // Many lights on the first frame and none after: its Stream C, times the frames, is past
-    // the whole manifest, though not twice it.
-    let lights: String = (0..30)
-        .map(|n| {
-            format!(
-                "  track L{n} video\n    clip lamp{n} gen=light@1 at=0f dur=1f\n      set intensity=0.01 x=0.{n:02}1 y=-0.2{n} z=0.1{n}\n"
-            )
-        })
-        .collect();
-    let project = scene(&lights);
+    // Many visible entities on the first frame and disabled after: its Stream C, times the frames,
+    // is past the whole manifest, though not twice it.
+    let project = scene_with(None, |phys, _| {
+        for n in 0..30 {
+            let id = format!("prop{n:02}");
+            let x = -0.5 + 0.035 * f64::from(n);
+            phys.domains.push(PhysicsDomainSpec::VisualMesh {
+                id: id.clone(),
+                asset_path: None,
+                geo_graph: Some(box_graph([0.04, 0.04, 0.04])),
+                pose: Se3::from_translation([x, -0.25, 0.15]),
+                scale: [1.0; 3],
+                is_environment_shell: false,
+                material_override: None,
+                props: Some(Box::new(VisualMeshProps {
+                    color_rgb: Some([0.9, 0.5, 0.2]),
+                    enabled: Some(false),
+                    ..VisualMeshProps::default()
+                })),
+            });
+            phys.annotations.push(ControlAnnotation {
+                id: format!("{id}_f0"),
+                domain: id,
+                port: "enabled".into(),
+                t_flicks: 0,
+                duration_flicks: Some(f24(1)),
+                value: AnnotationValue::Bool(true),
+                interpolation: AnnotationInterpolation::StepZoh,
+                origin: AnnotationOrigin::UserControl,
+                tags: BTreeMap::new(),
+            });
+        }
+    });
     let (bytes, _) = packed(&project, &options(None));
     let manifest_len = u64::from_le_bytes(bytes[24..32].try_into().expect("8 bytes"));
     let file = Container::parse(&bytes, Kind::File).expect("a .gpb2 file");
@@ -1464,7 +1990,7 @@ fn an_answer_read_as_footage_is_the_footage_wherever_the_model_was_held_to_it() 
     };
     let mut asked = options(Some(holdout));
     asked.packets.policy.preserve_observed_min_precision = Some(EVERY_OBSERVED_PIXEL);
-    let (bytes, _) = packed(&scene(""), &asked);
+    let (bytes, _) = packed(&scene(), &asked);
     let sent = Container::parse(&bytes, Kind::File).expect("a .gpb2 file");
     let folder = tempfile::tempdir().expect("a folder");
     let path = folder.path().join("answer.gpb2");
@@ -1518,16 +2044,65 @@ fn an_answer_read_as_footage_is_the_footage_wherever_the_model_was_held_to_it() 
 
 #[test]
 fn bullet_time_warp_scales_stream_c_speed_ratio_and_physics_twists() {
-    let doc = r#"gauge 1
-project name="warp_gpb2"
-sequence s1 rate=24 size=64x36 audio=48000
-  track V1 video
-    clip orb gen=mesh@1 at=0f dur=12f
-      set kind=sphere three_d=true physics=dynamic width=0.3 height=0.3 length=0.3 x=-0.1 y=0.0 z=1.5 vel_x=0.6 vel_y=0.0 vel_z=0.0 world_gravity=0.0
-"#;
-    let project = gauge_lang::parse_document(doc, Catalog::builtin())
-        .expect("parses")
-        .project;
+    let mut phys = PhysicsSystem {
+        gravity: [0.0, 0.0, 0.0],
+        ground_y: None,
+        substeps: 2,
+        ..PhysicsSystem::default()
+    };
+    phys.domains.push(PhysicsDomainSpec::RigidBody {
+        id: "orb".into(),
+        collider: ColliderDecl::Sphere { radius: 0.25 },
+        mass: 1.0,
+        pose: Se3::from_translation([-0.1, 0.0, 0.0]),
+        linear_vel: [0.6, 0.0, 0.0],
+        angular_vel: [0.0; 3],
+        friction: 0.5,
+        restitution: 0.1,
+        color: [0.8, 0.4, 0.2],
+        is_static: false,
+    });
+    phys.sensors.push(SensorDecl {
+        id: "cam".into(),
+        kind: SensorKind::Camera,
+        pose: Se3::from_translation([0.0, 0.0, 2.5]),
+        fov_y_deg: Some(50.0),
+        ..SensorDecl::default()
+    });
+    let world = World {
+        frame: SpatialFrame::MetricYUp,
+        fps: Some(24.0),
+        seconds: Some(12.0 / 24.0),
+        physics: Some(Box::new(phys)),
+        output: Some(Box::new(OutputGraph {
+            cuts: vec![ObserverCut {
+                id: "c0".into(),
+                observer_id: "cam".into(),
+                out_start_flicks: 0,
+                duration_flicks: f24(12),
+                ..ObserverCut::default()
+            }],
+            ..OutputGraph::default()
+        })),
+        ..World::default()
+    };
+    let mut project = Project::new("warp_gpb2");
+    project.sequences.push(Sequence {
+        id: Id::new("s1").unwrap(),
+        name: "s1".into(),
+        rate: Rate::FPS_24,
+        drop_frame: false,
+        width: 64,
+        height: 36,
+        sample_rate: 48_000,
+        color: ColorSpace::Rec709,
+        start: Time::ZERO,
+        metres: None,
+        tracks: Vec::new(),
+        markers: Vec::new(),
+        world: Some(world),
+        warp: None,
+    });
     let freeze_at = gauge_model::Time::from_seconds(2.0 / 24.0).expect("valid time");
     let freeze_dur = gauge_model::Time::from_seconds(4.0 / 24.0).expect("valid time");
     let warp = gauge_model::TimeWarp::bullet_time(freeze_at, freeze_dur, gauge_model::Time::ZERO)
@@ -1575,17 +2150,28 @@ sequence s1 rate=24 size=64x36 audio=48000
 
 #[test]
 fn dsl_sequence_warp_drives_gpb2_without_options_override() {
-    let doc = r#"gauge 1
-project name="dsl_warp"
-sequence s1 rate=24 size=64x36 audio=48000
-  warp bullet_time at=2f dur=4f
-  track V1 video
-    clip orb gen=mesh@1 at=0f dur=12f
-      set kind=sphere three_d=true physics=dynamic width=0.3 height=0.3 length=0.3 x=-0.1 y=0.0 z=1.5 vel_x=0.6 vel_y=0.0 vel_z=0.0 world_gravity=0.0
-"#;
-    let project = gauge_lang::parse_document(doc, Catalog::builtin())
+    let doc = concat!(
+        "gauge 1\n",
+        "project name=\"dsl_warp\"\n",
+        "sequence s1 rate=24 size=64x36 audio=48000\n",
+        "  warp bullet_time at=2f dur=4f\n",
+        "  world seconds=0.5\n",
+        "    physics gravity=0,0,0 substeps=2\n",
+        "      sensor cam kind=camera pos=0,0,2.5 q=1,0,0,0 fov=50\n",
+        "      body orb shape=sphere:0.25 mass=1 pos=-0.1,0,0 q=1,0,0,0 vel=0.6,0,0 color=0.8,0.4,0.2\n",
+        "    output\n",
+        "      cut c0 observer=cam out=0 dur=352800000 world=0\n",
+    );
+    let mut project = gauge_lang::parse_document(doc, Catalog::builtin())
         .expect("parses")
         .project;
+    if let Some(phys) = project.sequences[0]
+        .world
+        .as_mut()
+        .and_then(|w| w.physics.as_deref_mut())
+    {
+        phys.ground_y = None;
+    }
     let mut opts = options(None);
     // Explicitly leave opts.packets.warp = None so the .gauge document's warp drives everything.
     opts.packets.warp = None;
@@ -1605,94 +2191,268 @@ sequence s1 rate=24 size=64x36 audio=48000
 
 #[test]
 fn footage_behind_the_meshes_keeps_the_background_and_is_none_where_nothing_is_left() {
-    // Pure 3D World project with a shell and a plate by role, a shell named as before roles
-    // (`bg_shell_old`), a mesh named so whose document says it is in front (`bg_shell_fg`),
-    // `fg_0`, and a light: must detect a real background layer, retain the background
-    // meshes and the light, and strip the foreground meshes.
-    let world_doc = concat!(
-        "gauge 1\n",
-        "project name=\"pure_world\"\n",
-        "sequence s1 rate=16 size=320x192\n",
-        "  track V1 video\n",
-        "    clip sky gen=mesh@1 at=0f dur=8f role=shell\n",
-        "      set kind=box height=4.0 z=2.0\n",
-        "  track V1b video\n",
-        "    clip far gen=mesh@1 at=0f dur=8f role=plate\n",
-        "      set kind=box height=2.0 z=6.0\n",
-        "  track V1c video\n",
-        "    clip bg_shell_old gen=mesh@1 at=0f dur=8f\n",
-        "      set kind=box height=2.0 z=7.0\n",
-        "  track V1d video\n",
-        "    clip bg_shell_fg gen=mesh@1 at=0f dur=8f role=foreground\n",
-        "      set kind=box height=0.5 z=3.0\n",
-        "  track V2 video\n",
-        "    clip fg_0 gen=mesh@1 at=0f dur=8f\n",
-        "      set kind=box height=0.6 z=2.0\n",
-        "  track V_light video\n",
-        "    clip key_light gen=light@1 at=0f dur=8f\n",
-        "      set intensity=1.2\n",
-    );
-    let world_proj = gauge_lang::parse_document(world_doc, Catalog::builtin())
-        .expect("valid pure world doc")
-        .project;
+    // Pure 3D World project with a shell, a plate by role, an explicit foreground, and a light:
+    // must detect a real background layer, retain background meshes and lights, and strip foregrounds.
+    let mut phys = PhysicsSystem {
+        ground_y: None,
+        ..PhysicsSystem::default()
+    };
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "sky".into(),
+        asset_path: None,
+        geo_graph: Some(box_graph([4.0, 4.0, 0.2])),
+        pose: Se3::from_translation([0.0, 0.0, 2.0]),
+        scale: [1.0; 3],
+        is_environment_shell: true,
+        material_override: None,
+        props: Some(Box::new(VisualMeshProps {
+            role: Some("shell".into()),
+            ..VisualMeshProps::default()
+        })),
+    });
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "far".into(),
+        asset_path: None,
+        geo_graph: Some(box_graph([2.0, 2.0, 0.2])),
+        pose: Se3::from_translation([0.0, 0.0, 6.0]),
+        scale: [1.0; 3],
+        is_environment_shell: false,
+        material_override: None,
+        props: Some(Box::new(VisualMeshProps {
+            role: Some("plate".into()),
+            ..VisualMeshProps::default()
+        })),
+    });
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "fg_0".into(),
+        asset_path: None,
+        geo_graph: Some(box_graph([0.6, 0.6, 0.6])),
+        pose: Se3::from_translation([0.0, 0.0, 2.0]),
+        scale: [1.0; 3],
+        is_environment_shell: false,
+        material_override: None,
+        props: Some(Box::new(VisualMeshProps {
+            role: Some("foreground".into()),
+            ..VisualMeshProps::default()
+        })),
+    });
+    phys.lights.push(LightDecl {
+        id: "key_light".into(),
+        kind: LightKind::Directional,
+        intensity: 1.2,
+        ..LightDecl::default()
+    });
+    let world_proj = legacy_project(320, 192, 8, None, phys, OutputGraph::default());
     let clean = footage::without_foreground(&world_proj, &world_proj.sequences[0])
-        .expect("pure world project with a shell must have a clean background layer");
-    let kept_ids: Vec<&str> = clean.sequences[0]
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .map(|c| c.id.as_str())
-        .collect();
-    assert_eq!(
-        kept_ids,
-        ["sky", "far", "bg_shell_old", "key_light"],
-        "background meshes and the light that lights them are kept, foreground meshes not"
-    );
+        .expect("pure world project with a shell/plate must have a clean background layer");
+    let kept_phys = clean.sequences[0]
+        .world
+        .as_ref()
+        .unwrap()
+        .physics
+        .as_deref()
+        .unwrap();
+    let kept_ids: Vec<&str> = kept_phys.domains.iter().map(|d| d.id()).collect();
+    assert_eq!(kept_ids, ["sky", "far"]);
+    assert_eq!(kept_phys.lights.len(), 1);
 
-    // Foreground-mesh + light + camera + null + signal ONLY (no media, no shell, no
-    // visual generator) must return None instead of rendering a fake black background.
-    let no_bg_doc = concat!(
-        "gauge 1\n",
-        "project name=\"light_only_fg\"\n",
-        "sequence s1 rate=16 size=320x192\n",
-        "  track V1 video\n",
-        "    clip fg_0 gen=mesh@1 at=0f dur=8f\n",
-        "      set kind=box height=0.6 z=2.0\n",
-        "  track V_light video\n",
-        "    clip key_light gen=light@1 at=0f dur=8f\n",
-        "      set intensity=1.0\n",
-        "  track V_cam video\n",
-        "    clip cam1 gen=camera@1 at=0f dur=8f\n",
-        "  track V_null video\n",
-        "    clip rig1 gen=null@1 at=0f dur=8f\n",
-        "  track V_sig video\n",
-        "    clip sig1 gen=signal@1 at=0f dur=8f\n",
-    );
-    let no_bg_proj = gauge_lang::parse_document(no_bg_doc, Catalog::builtin())
-        .expect("valid light-only fg doc")
-        .project;
+    // Foreground-mesh + light + camera ONLY (no backdrop plate, no shell, no plate) must return
+    // None instead of rendering a fake black background.
+    let mut no_bg_phys = PhysicsSystem {
+        ground_y: None,
+        ..PhysicsSystem::default()
+    };
+    no_bg_phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "fg_0".into(),
+        asset_path: None,
+        geo_graph: Some(box_graph([0.6, 0.6, 0.6])),
+        pose: Se3::from_translation([0.0, 0.0, 2.0]),
+        scale: [1.0; 3],
+        is_environment_shell: false,
+        material_override: None,
+        props: None,
+    });
+    no_bg_phys.lights.push(LightDecl {
+        id: "key_light".into(),
+        kind: LightKind::Directional,
+        intensity: 1.0,
+        ..LightDecl::default()
+    });
+    no_bg_phys.sensors.push(SensorDecl {
+        id: "cam1".into(),
+        kind: SensorKind::Camera,
+        ..SensorDecl::default()
+    });
+    let no_bg_proj = legacy_project(320, 192, 8, None, no_bg_phys, OutputGraph::default());
     assert!(
         footage::without_foreground(&no_bg_proj, &no_bg_proj.sequences[0]).is_none(),
-        "light/camera/null/signal + foreground mesh only must return None (no fake black bg)"
+        "light/camera + foreground mesh only must return None (no fake black bg)"
     );
 }
 
-/// A box that moves over a plain wall, with a red disc that moves under it as what it stands for
-/// in the footage does.
+/// Build a lossless 7-frame 160x96 `.gpb2` footage plate with a `#3a5572` wall and a moving
+/// `#e64422` red actor disc matching the foreground crate trajectory.
+fn footage_plate_gpb2_path() -> String {
+    static PATH: std::sync::OnceLock<(tempfile::TempDir, String)> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        use gauge_generate_api::gpb2::{encode, Data, TensorOut};
+        use gauge_generate_api::posterior::{Continuity, Dtype};
+        let dir = tempfile::tempdir().expect("tempdir for footage plate");
+        let path = dir.path().join("plate.gpb2");
+        let (w, h, frames) = (160usize, 96usize, 7usize);
+        let to_lin = |v: u8| {
+            let s = f32::from(v) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let wall = [to_lin(0x3a), to_lin(0x55), to_lin(0x72)].map(f16_from_f32);
+        let red = [to_lin(0xe6), to_lin(0x44), to_lin(0x22)].map(f16_from_f32);
+        let mut rgb = Vec::with_capacity(frames * w * h * 6);
+        let (rx, ry) = (14.0f32, 22.0f32);
+        for k in 0..frames {
+            let frac = k as f32 / (frames - 1) as f32;
+            let cx = (0.2 + 0.6 * frac) * w as f32;
+            let cy = 0.55 * h as f32;
+            for y in 0..h {
+                for x in 0..w {
+                    let dx = (x as f32 + 0.5 - cx) / rx;
+                    let dy = (y as f32 + 0.5 - cy) / ry;
+                    let px = if dx * dx + dy * dy <= 1.0 { red } else { wall };
+                    for ch in px {
+                        rgb.extend_from_slice(&ch.to_le_bytes());
+                    }
+                }
+            }
+        }
+        let dt = f24(1);
+        let stream_c: Vec<serde_json::Value> = (0..frames)
+            .map(|k| {
+                serde_json::json!({
+                    "clock": {
+                        "time_flicks": k as i64 * dt,
+                        "dt_flicks": dt,
+                        "speed_ratio": 1.0,
+                        "shot_id": "plate",
+                        "continuity": if k == 0 { "cut" } else { "continuous" },
+                    }
+                })
+            })
+            .collect();
+        let manifest = serde_json::json!({
+            "frames": frames,
+            "size": [w, h],
+            "tensors": [],
+            "stream_c": stream_c,
+        });
+        let obj = manifest.as_object().expect("manifest object").clone();
+        let tensors = [TensorOut {
+            name: "hdr_linear_rgb",
+            dtype: Dtype::F16,
+            shape: [frames as u32, h as u32, w as u32, 3],
+            data: Data::Inline(&rgb),
+        }];
+        let bytes =
+            encode(Kind::File, 0, Continuity::Continuous, obj, &tensors, true).expect("encode");
+        std::fs::write(&path, bytes).expect("write plate.gpb2");
+        (dir, path.display().to_string())
+    })
+    .1
+    .clone()
+}
+
+/// A box that moves over a plain wall plate, with a red plate disc that moves under it as what
+/// it stands for in the footage does.
 fn over_footage() -> Project {
-    gauge_lang::parse_document(
-        concat!(
-            "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=160x96 audio=48000\n",
-            "  track V1 video\n    clip wall gen=solid@1 at=0f dur=7f\n      set color=#3a5572\n",
-            "  track V2 video\n    clip actor gen=shape@1 at=0f dur=7f\n",
-            "      set kind=ellipse width=0.18 height=0.30 fill=#e64422 x={0f:-0.3 6f:0.3} y=0.05\n",
-            "  track V3 video\n    clip crate gen=mesh@1 at=0f dur=7f\n",
-            "      set kind=box width=0.1 height=0.1 length=0.1 x={0f:-0.3 6f:0.3} y=0.05 z=0.2\n",
+    use gauge_model::world::{MediaSourceDecl, MediaSourceKind};
+    use gauge_model::{Media, VideoInfo};
+    let aspect = 160.0 / 96.0;
+    let mut phys = PhysicsSystem {
+        ground_y: None,
+        ..PhysicsSystem::default()
+    };
+    phys.media_sources.push(MediaSourceDecl {
+        id: "plate".into(),
+        kind: MediaSourceKind::BackdropPlate,
+        media_path: "plate_media".into(),
+        start_flicks: 0,
+        source_in_flicks: 0,
+        duration_flicks: Some(f24(7)),
+        enabled: true,
+        ..MediaSourceDecl::default()
+    });
+    // Foreground crate moving across the image plane over the moving red actor disc.
+    let crate_p0 = Se3::from_translation([-0.3 * aspect, 0.05, 0.0]);
+    let crate_p6 = Se3::from_translation([0.3 * aspect, 0.05, 0.0]);
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "crate".into(),
+        asset_path: None,
+        geo_graph: Some(box_graph([0.1, 0.1, 0.1])),
+        pose: crate_p0,
+        scale: [1.0; 3],
+        is_environment_shell: false,
+        material_override: None,
+        props: Some(Box::new(VisualMeshProps {
+            color_rgb: Some([0.7, 0.7, 0.7]),
+            role: Some("foreground".into()),
+            ..VisualMeshProps::default()
+        })),
+    });
+    phys.annotations.push(ControlAnnotation {
+        id: "crate_move".into(),
+        domain: "crate".into(),
+        port: "se3_pose".into(),
+        t_flicks: 0,
+        duration_flicks: Some(f24(6)),
+        value: AnnotationValue::Se3Spline(vec![(f24(0), crate_p0), (f24(6), crate_p6)]),
+        interpolation: AnnotationInterpolation::Linear,
+        origin: AnnotationOrigin::UserControl,
+        tags: BTreeMap::new(),
+    });
+    phys.sensors.push(SensorDecl {
+        id: "cam".into(),
+        kind: SensorKind::Camera,
+        pose: Se3::from_lens(
+            &test_lens([0.0; 3], 0.0, 0.0, gauge_geom::place::Camera::RESTING_FOV),
+            (aspect, 1.0),
         ),
-        Catalog::builtin(),
-    )
-    .unwrap_or_else(|errors| panic!("{errors:?}"))
-    .project
+        fov_y_deg: Some(gauge_geom::place::Camera::RESTING_FOV),
+        ..SensorDecl::default()
+    });
+    let output = OutputGraph {
+        cuts: vec![ObserverCut {
+            id: "c0".into(),
+            observer_id: "cam".into(),
+            out_start_flicks: 0,
+            duration_flicks: f24(7),
+            ..ObserverCut::default()
+        }],
+        ..OutputGraph::default()
+    };
+    let mut project = legacy_project(160, 96, 7, None, phys, output);
+    project.media.push(Media {
+        id: Id::new("plate_media").unwrap(),
+        path: footage_plate_gpb2_path(),
+        rate: Rate::FPS_24,
+        drop_frame: false,
+        start: Time::ZERO,
+        duration: Rate::FPS_24.time_of(7),
+        video: Some(VideoInfo {
+            width: 160,
+            height: 96,
+            alpha: false,
+            bits: 16,
+            color: ColorSpace::Linear709,
+        }),
+        audio: None,
+        reel: None,
+        recipe: None,
+        steps: Vec::new(),
+        sync: None,
+    });
+    project
 }
 
 fn with_footage(plate: Plate) -> PackOptions {

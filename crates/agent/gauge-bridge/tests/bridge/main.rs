@@ -8,7 +8,6 @@ mod delivery;
 mod protocol;
 #[cfg(unix)]
 mod sharing;
-mod time;
 mod wire;
 
 use gauge_bridge::{Bridge, Command};

@@ -23,14 +23,12 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use gauge_geom::glb;
 use gauge_geom::lie::{Quat, Se3};
-use gauge_geom::place::{Camera, Lens};
-use gauge_lang::legacy::{is_anchor_id, lift_world_anchor, AnchorFile, Lifted};
-use gauge_model::world::{place_in_world, retimed, LightSaid, PoseKey};
-use gauge_model::{Catalog, Clip, ClockMorphism, Content, Domain, Param, Project, Sequence, Time};
+use gauge_model::world::{retimed, LightSaid, PoseKey};
+use gauge_model::{Project, Sequence, Time};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -52,16 +50,9 @@ fn of_before(folder: &Path) -> &'static str {
         ""
     }
 }
-/// The schema of the `asset.extras.gauge` of a world's anchor of before, which is still read.
-pub const ANCHOR_SCHEMA: &str = gauge_lang::legacy::ANCHOR_SCHEMA;
 /// What an object a Gauge of before `cli` contract 2 made from footage named its `.glb` by: such
 /// a world is refused, as the Python SDK refuses it, not read as if it were authored.
 const FOOTAGE_OBJECT_SCHEMA: &str = "gauge.world.object.v1";
-
-/// A camera's numbers, as its clip names them.
-const LENS: [&str; 7] = ["x", "y", "z", "pan", "tilt", "roll", "fov"];
-/// The numbers that place an object.
-const POSE: [&str; 6] = ["x", "y", "z", "rotate_x", "rotate_y", "rotation"];
 
 /// How far an object may be from its base track, and how far turned from it (as the entries
 /// of the turn's matrix differ from no turn's), and still be on it. The document writes five
@@ -71,7 +62,7 @@ const SAME_PLACE: f64 = 1e-4;
 const SAME_TURN: f64 = 1e-5;
 
 type Vector = [f64; 3];
-/// A camera key: its time in seconds, and its numbers in the order of [`LENS`].
+/// A camera key: its time in seconds, and its `[x, y, z, pan, tilt, roll, fov]` numbers.
 type LensKey = (f64, [f64; 7]);
 /// A track of poses, each with its time in seconds, in order.
 type Track = Vec<(f64, Se3)>;
@@ -124,7 +115,7 @@ pub fn sheet_at(path: &Path) -> Result<Value> {
     };
     sheet.ok_or_else(|| {
         EngineError::msg(format!(
-            "no 4D world in {}: looked for a `{DOCUMENT}` with a camera, light, mesh or 3D title clip{}",
+            "no 4D world in {}: looked for a `{DOCUMENT}` with a Layer-P world{}",
             folder.display(),
             of_before(folder)
         ))
@@ -132,7 +123,7 @@ pub fn sheet_at(path: &Path) -> Result<Value> {
 }
 
 /// The sheet of the world in `folder`, whose document is `project`. None where the folder
-/// holds no world: no camera, light, mesh or 3D title in the document's first sequence.
+/// holds no Layer-P world in the document's first sequence.
 pub fn sheet_of(project: &Project, folder: &Path) -> Result<Option<Value>> {
     sheet_of_at(project, folder, None, Time::ZERO)
 }
@@ -153,556 +144,13 @@ pub fn sheet_of_at(
     let Some(index) = index else {
         return Ok(None);
     };
-    let has_clips = clips_of(&project.sequences[index]).any(|(clip, _)| is_world_clip(clip));
-    if !has_clips {
-        if has_layer_p_world(&project.sequences[index]) {
-            return layer_p_sheet(&project.sequences[index], folder, at).map(Some);
-        }
-        return Ok(None);
+    if has_layer_p_world(&project.sequences[index]) {
+        return layer_p_sheet(&project.sequences[index], folder, at).map(Some);
     }
-    // A world of before is read as the world its anchor says, its anchor clip no object of it.
-    let mut lifted = None;
-    let mut anchor_missing = false;
-    if clips_of(&project.sequences[index]).any(|(clip, _)| is_anchor_id(clip.id.as_str())) {
-        let mut project = project.clone();
-        match lift_world_anchor(&mut project, index, &mut read_anchor(folder)) {
-            Lifted::Unread { why, .. } => return Err(EngineError::msg(why)),
-            Lifted::Missing { .. } => anchor_missing = true,
-            Lifted::Lifted { .. } | Lifted::Nothing => {}
-        }
-        lifted = Some(project);
-    }
-    let project = lifted.as_ref().unwrap_or(project);
-    let mut world = World::of(&project.sequences[index], folder);
-    world.anchor_missing = anchor_missing;
-    world.sheet(at).map(Some)
+    Ok(None)
 }
 
-/// Lift each sequence's world of before, the anchor `.glb` its `world_meta` clip names from
-/// `folder`, into the world the sequence says ([`gauge_lang::legacy::lift_world_anchor`]): what
-/// each did, by sequence. A program that reads a world of before reads it so, and writes it as
-/// the document says it.
-pub fn lift_world_anchors(project: &mut Project, folder: &Path) -> Vec<Lifted> {
-    (0..project.sequences.len())
-        .map(|index| lift_world_anchor(project, index, &mut read_anchor(folder)))
-        .collect()
-}
-
-/// What reads an anchor file a clip names from `folder`.
-fn read_anchor(folder: &Path) -> impl FnMut(&str) -> AnchorFile + '_ {
-    move |file| match read_glb_json(&folder.join(file)) {
-        Ok(Some(gltf)) => AnchorFile::Read(gltf),
-        Ok(None) => AnchorFile::Missing,
-        Err(error) => AnchorFile::Unread(error.to_string()),
-    }
-}
-
-/// Every clip of `sequence` in the document's order, with whether it shows: enabled, on an
-/// enabled track.
-fn clips_of(sequence: &Sequence) -> impl Iterator<Item = (&Clip, bool)> {
-    sequence.tracks.iter().flat_map(|track| {
-        track
-            .clips
-            .iter()
-            .map(move |clip| (clip, track.enabled && clip.enabled))
-    })
-}
-
-fn generator(clip: &Clip) -> Option<&str> {
-    match &clip.content {
-        Content::Generator { fx, .. } => Some(fx.as_str()),
-        _ => None,
-    }
-}
-
-/// Whether a clip is a thing of the world: a mesh, or a title in depth.
-fn is_object(clip: &Clip) -> bool {
-    match generator(clip) {
-        Some("mesh") => true,
-        Some("title") => clip.in_depth(),
-        _ => false,
-    }
-}
-
-fn is_world_clip(clip: &Clip) -> bool {
-    matches!(generator(clip), Some("camera" | "light")) || is_object(clip)
-}
-
-/// What a clip sets for `name`: its generator's parameter, or its own property.
-fn param<'a>(clip: &'a Clip, name: &str) -> Option<&'a Param> {
-    match &clip.content {
-        Content::Generator { params, .. } => params.get(name).or_else(|| clip.props.get(name)),
-        _ => clip.props.get(name),
-    }
-}
-
-/// What a clip says for `name` at its own time `time`, by the model's own keyframes, or the
-/// catalog's default where it sets none.
-fn said(clip: &Clip, name: &str, time: Time) -> Option<gauge_model::Value> {
-    if let Some(param) = param(clip, name) {
-        return Some(param.value_at(time));
-    }
-    let catalog = Catalog::builtin();
-    generator(clip)
-        .and_then(|fx| catalog.fx(fx))
-        .and_then(|fx| fx.find(name))
-        .or_else(|| catalog.prop(Domain::Video, name))
-        .map(|def| def.default.clone())
-}
-
-fn number(clip: &Clip, name: &str, time: Time) -> f64 {
-    said(clip, name, time)
-        .and_then(|value| value.as_number())
-        .filter(|number| number.is_finite())
-        .unwrap_or(0.0)
-}
-
-fn words(clip: &Clip, name: &str, time: Time) -> String {
-    match said(clip, name, time) {
-        Some(gauge_model::Value::Text(words) | gauge_model::Value::Enum(words)) => words,
-        Some(gauge_model::Value::Color(color)) => color.to_string(),
-        Some(gauge_model::Value::Bool(flag)) => flag.to_string(),
-        Some(gauge_model::Value::Number(number)) => number.to_string(),
-        None => String::new(),
-    }
-}
-
-/// The clip's own times at which any of `names` has a keyframe, in order.
-fn key_times(clip: &Clip, names: &[&str]) -> Vec<Time> {
-    let mut times: Vec<Time> = names
-        .iter()
-        .filter_map(|name| match param(clip, name) {
-            Some(Param::Animated(keys)) => Some(keys),
-            _ => None,
-        })
-        .flatten()
-        .map(|key| key.at)
-        .collect();
-    times.sort_unstable();
-    times.dedup();
-    times
-}
-
-/// A sequence read as a world.
-struct World<'a> {
-    sequence: &'a Sequence,
-    /// What the sequence says of its world beyond its clips.
-    kept: Option<&'a gauge_model::World>,
-    /// Its world is of before, and the anchor file its clip names is not there.
-    anchor_missing: bool,
-    /// Where the files its clips name are named from.
-    folder: &'a Path,
-    /// How many frame heights a frame width is.
-    aspect: f64,
-    /// Every clip by its id, with whether it shows.
-    clips: HashMap<&'a str, (&'a Clip, bool)>,
-}
-
-impl<'a> World<'a> {
-    fn of(sequence: &'a Sequence, folder: &'a Path) -> Self {
-        Self {
-            sequence,
-            kept: sequence.world.as_ref(),
-            anchor_missing: false,
-            folder,
-            aspect: f64::from(sequence.width) / f64::from(sequence.height.max(1)),
-            clips: clips_of(sequence)
-                .map(|(clip, shows)| (clip.id.as_str(), (clip, shows)))
-                .collect(),
-        }
-    }
-
-    fn sheet(&self, at: Time) -> Result<Value> {
-        let mut objects = Vec::new();
-        let mut lights = Vec::new();
-        for (clip, shows) in clips_of(self.sequence) {
-            if is_anchor_id(clip.id.as_str()) {
-                // A world's anchor of before whose file is not there, which is no object.
-                continue;
-            }
-            if is_object(clip) {
-                objects.push(self.object(clip, shows, at)?);
-            } else if generator(clip) == Some("light") && shows {
-                // A light that does not show is not one of the world's, as `World.load` has it.
-                lights.push((self.light(clip, at), self.light_in_full(clip, at)));
-            }
-        }
-        let in_full: Vec<&Value> = lights.iter().map(|(_, in_full)| in_full).collect();
-        let lights = if self.lit_it_itself(&in_full) {
-            Vec::new()
-        } else {
-            lights.into_iter().map(|(light, _)| light).collect()
-        };
-        let mut sheet = Map::new();
-        sheet.insert("schema".into(), json!(SCHEMA));
-        sheet.insert(
-            "size".into(),
-            json!([self.sequence.width, self.sequence.height]),
-        );
-        sheet.insert("fps".into(), json!(rounded(self.sequence.rate.fps(), 3)));
-        sheet.insert("duration_s".into(), json!(rounded(self.duration(), 3)));
-        if at != Time::ZERO {
-            sheet.insert("at_s".into(), json!(rounded(at.seconds(), 3)));
-        }
-        sheet.insert("camera".into(), self.camera(at));
-        sheet.insert("objects".into(), Value::Array(objects));
-        sheet.insert("lights".into(), Value::Array(lights));
-        if self.anchor_missing {
-            sheet.insert("anchor_missing".into(), json!(true));
-        }
-        Ok(Value::Object(sheet))
-    }
-
-    /// The file a mesh clip names, from the world's folder where it names it from there.
-    fn file_of(&self, clip: &Clip) -> Option<PathBuf> {
-        let Content::Generator { params, .. } = &clip.content else {
-            return None;
-        };
-        match params.get("file") {
-            Some(Param::Static(gauge_model::Value::Text(file))) if !file.trim().is_empty() => {
-                Some(self.folder.join(file))
-            }
-            _ => None,
-        }
-    }
-
-    /// How long the world is: what it keeps where a clip's length cannot say it, and
-    /// otherwise its clips' length less the frame they are padded by to show their last moment.
-    fn duration(&self) -> f64 {
-        let told = self.kept.and_then(|kept| kept.seconds);
-        if let Some(told) = told.filter(|told| told.is_finite() && *told > 0.0) {
-            return told;
-        }
-        let rate = self.sequence.rate;
-        let end = clips_of(self.sequence)
-            .filter(|(clip, _)| is_world_clip(clip))
-            .map(|(clip, _)| clip.end())
-            .max()
-            .unwrap_or(Time::ZERO);
-        (rate.frames_round(end) - 1).max(1) as f64 / rate.fps()
-    }
-
-    /// The world's camera: the clip `cam`, or the first camera, or one at rest.
-    fn camera(&self, at: Time) -> Value {
-        let is_camera = |clip: &&Clip| generator(clip) == Some("camera");
-        let clip = self
-            .clips
-            .get("cam")
-            .map(|(clip, _)| *clip)
-            .filter(is_camera)
-            .or_else(|| {
-                clips_of(self.sequence)
-                    .map(|(clip, _)| clip)
-                    .find(is_camera)
-            });
-        let lens_at = |clip: &Clip, time: Time| LENS.map(|name| number(clip, name, time));
-        let resting = {
-            let Lens {
-                at,
-                tilt,
-                pan,
-                roll,
-                fov,
-            } = Lens::RESTING;
-            [at[0], at[1], at[2], pan, tilt, roll, fov]
-        };
-        let active_at_time = if at == Time::ZERO {
-            None
-        } else {
-            self.sequence
-                .tracks
-                .iter()
-                .rev()
-                .filter(|t| t.enabled)
-                .flat_map(|t| t.clips.iter().rev())
-                .find(|c| {
-                    c.enabled && generator(c) == Some("camera") && c.start <= at && at < c.end()
-                })
-        };
-        let (keys, first, sampled, sampled_clip_id): (
-            Vec<LensKey>,
-            [f64; 7],
-            [f64; 7],
-            Option<&str>,
-        ) = match clip {
-            None => (vec![(0.0, resting)], resting, resting, None),
-            Some(clip) => {
-                let first = lens_at(clip, clip.time_at(Time::ZERO));
-                let (sampled, active_id) = if at == Time::ZERO {
-                    (first, None)
-                } else if let Some(active) = active_at_time {
-                    let differs = active.id != clip.id;
-                    (
-                        lens_at(active, active.time_at(at)),
-                        differs.then_some(active.id.as_str()),
-                    )
-                } else {
-                    (lens_at(clip, clip.time_at(at)), None)
-                };
-                let times = key_times(clip, &LENS);
-                let keys = if times.is_empty() {
-                    vec![(0.0, first)]
-                } else {
-                    times
-                        .into_iter()
-                        .map(|time| (clip.sequence_time(time).seconds(), lens_at(clip, time)))
-                        .collect()
-                };
-                (keys, first, sampled, active_id)
-            }
-        };
-        // A delta is applied where the world keeps the keys from before it and the document's
-        // are no longer those.
-        let delta_applied = self
-            .kept
-            .map(|kept| &kept.base_camera)
-            .filter(|base| !base.is_empty())
-            .is_some_and(|base| {
-                let base: Vec<LensKey> = base.iter().map(|key| (key.t, key.lens())).collect();
-                !same_keys(&base, &keys)
-            });
-        // The lens's numbers as the clip writes them, and beside them where they put its eye in
-        // the world: the place the engine's own camera is drawn from, on a frame one high.
-        let pose_obj = |[x, y, z, pan, tilt, roll, fov]: [f64; 7]| {
-            let lens = Lens {
-                at: [x, y, z],
-                tilt,
-                pan,
-                roll,
-                fov,
-            };
-            let eye = Camera::of(&lens, (self.aspect, 1.0), None).eye;
-            json!({
-                "x": rounded(x, 3),
-                "y": rounded(y, 3),
-                "z": rounded(z, 3),
-                "pan": rounded(pan, 2),
-                "tilt": rounded(tilt, 2),
-                "roll": rounded(roll, 2),
-                "fov": rounded(fov, 2),
-                "eye": places(eye),
-            })
-        };
-        let mut out = Map::new();
-        out.insert("keys".into(), json!(keys.len()));
-        out.insert("delta_applied".into(), json!(delta_applied));
-        out.insert("t0".into(), pose_obj(first));
-        if at != Time::ZERO {
-            let mut at_pose = pose_obj(sampled);
-            if let Some(id) = sampled_clip_id {
-                at_pose["clip"] = json!(id);
-            }
-            out.insert("at".into(), at_pose);
-        }
-        Value::Object(out)
-    }
-
-    fn light(&self, clip: &Clip, at: Time) -> Value {
-        let time = clip.time_at(at);
-        let kind = words(clip, "kind", time);
-        let pos = self.place(clip, time);
-        let mut light = Map::new();
-        light.insert("id".into(), json!(clip.id.as_str()));
-        light.insert("pos".into(), places(pos));
-        light.insert("color".into(), json!(words(clip, "color", time)));
-        light.insert(
-            "intensity".into(),
-            json!(rounded(number(clip, "intensity", time), 3)),
-        );
-        light.insert(
-            "shadow".into(),
-            json!(rounded(number(clip, "shadow", time), 2)),
-        );
-        if kind == "sh" && is_sh9(&words(clip, "sh_coeffs", time)) {
-            light.insert("sh_order".into(), json!(2));
-        }
-        light.insert("kind".into(), Value::String(kind));
-        Value::Object(light)
-    }
-
-    /// Everything a light clip says, as a world keeps it of a light an author wrote on its own
-    /// ([`said_in_full`]): what the sheet leaves out or rounds is here as it is.
-    fn light_in_full(&self, clip: &Clip, at: Time) -> Value {
-        let time = clip.time_at(at);
-        let coeffs = words(clip, "sh_coeffs", time);
-        let sh: Option<Vec<f64>> = is_sh9(&coeffs).then(|| {
-            coeffs
-                .split(|c: char| c == ',' || c.is_whitespace())
-                .filter_map(|number| number.parse().ok())
-                .collect()
-        });
-        let image = words(clip, "image", time);
-        json!({
-            "id": clip.id.as_str(),
-            "kind": words(clip, "kind", time),
-            "pos": self.place(clip, time),
-            "color": words(clip, "color", time),
-            "intensity": number(clip, "intensity", time),
-            "shadow": number(clip, "shadow", time),
-            "size": param(clip, "size").map(|_| number(clip, "size", time)),
-            "image": (!image.is_empty()).then_some(image),
-            "sh_coeffs": sh,
-        })
-    }
-
-    /// Where a clip's `x`, `y` and `z` put it at its own time `time`, in the world's units.
-    fn place(&self, clip: &Clip, time: Time) -> Vector {
-        let [x, y, z] = ["x", "y", "z"].map(|name| number(clip, name, time));
-        place_in_world([x, y, z], self.aspect)
-    }
-
-    /// Where a clip's own numbers put it at sequence time `at`: in the world, or in its
-    /// parent where one carries it.
-    fn own_pose(&self, clip: &Clip, at: Time) -> Se3 {
-        let time = clip.time_at(at);
-        let [rotate_x, rotate_y, rotation] =
-            ["rotate_x", "rotate_y", "rotation"].map(|name| number(clip, name, time));
-        Se3::new(
-            Quat::from_euler_yxz_deg(rotate_x, rotate_y, rotation),
-            self.place(clip, time),
-        )
-    }
-
-    /// Where a clip is in the world at sequence time `at`, each parent that shows having
-    /// carried it, as the compositor has them carry it: the first that does not show ends them.
-    fn pose(&self, clip: &Clip, at: Time) -> Se3 {
-        let mut pose = self.own_pose(clip, at);
-        let mut parent = clip.parent.as_ref();
-        // A ring of parents, which a checked document has none of, ends here.
-        for _ in 0..self.clips.len() {
-            let Some((carrier, true)) = parent.and_then(|id| self.clips.get(id.as_str())) else {
-                break;
-            };
-            pose = self.own_pose(carrier, at).compose(&pose);
-            parent = carrier.parent.as_ref();
-        }
-        pose
-    }
-
-    fn object(&self, clip: &Clip, shows: bool, at: Time) -> Result<Value> {
-        let title = generator(clip) == Some("title");
-        let missing = match self.file_of(clip).filter(|_| !title) {
-            None => false,
-            // A `.gltf` is all JSON, with no extras of Gauge's, which only writes `.glb`.
-            Some(path) if has_extension(&path, "gltf") => !path.is_file(),
-            Some(path) => match read_glb(&path)? {
-                None => true,
-                Some(gltf) if gltf.gauge(FOOTAGE_OBJECT_SCHEMA).is_some() => {
-                    return Err(EngineError::msg(format!(
-                        "`{}` is an object an earlier Gauge made from footage (`{}`, \
-                         `{FOOTAGE_OBJECT_SCHEMA}`). Gauge now authors worlds and no longer reads \
-                         those: author it again, or read this world with the Gauge that saved it",
-                        clip.id,
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    )));
-                }
-                Some(_) => false,
-            },
-        };
-        let record = self.kept.and_then(|kept| kept.entity(clip.id.as_str()));
-        let time = clip.time_at(at);
-        let pose = self.pose(clip, at);
-        let (rotate_x, rotate_y, rotation) = pose.rot.to_euler_yxz_deg();
-        let height = number(clip, if title { "size" } else { "height" }, time);
-        let kind = if title { "title_3d" } else { "python_3d" };
-        let unlit = title || words(clip, "unlit", time) == "true";
-
-        let mut object = Map::new();
-        object.insert("id".into(), json!(clip.id.as_str()));
-        object.insert("kind".into(), json!(kind));
-        object.insert("visible".into(), json!(shows));
-        object.insert("origin".into(), places(pose.trans));
-        object.insert(
-            "rot_deg".into(),
-            json!([
-                rounded(rotate_x, 2),
-                rounded(rotate_y, 2),
-                rounded(rotation, 2)
-            ]),
-        );
-        object.insert("height".into(), json!(rounded(height, 3)));
-        object.insert(
-            "material".into(),
-            json!(if unlit {
-                "unlit_footage"
-            } else {
-                "relightable_pbr"
-            }),
-        );
-        object.insert("physics".into(), json!(words(clip, "physics", time)));
-        // The track it is held to, as the world keeps it.
-        let base: Track = record
-            .map(|record| {
-                record
-                    .base
-                    .iter()
-                    .map(|key| (key.t, pose_of(key)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let clock = retimed(record.and_then(|record| record.retime));
-        if let Some(delta) = self.edit(clip, &base, &clock) {
-            object.insert("se3_delta".into(), places(delta));
-        }
-        // A parent that does not show is not named by the clip, which is then where it is in
-        // the world; the world keeps its name.
-        let parent = clip.parent.as_ref().map(|id| id.as_str()).or_else(|| {
-            record
-                .and_then(|record| record.parent.as_ref())
-                .and_then(|parent| parent.as_ref())
-                .map(|parent| parent.as_str())
-        });
-        if let Some(parent) = parent {
-            object.insert("parent".into(), json!(parent));
-        }
-        if missing {
-            object.insert("missing".into(), json!(true));
-        }
-        Ok(Value::Object(object))
-    }
-
-    /// Whether `lights`, the document's, are the ones an author wrote on its own for a world
-    /// that has an object to light and no light: those are not the world's. The world names
-    /// them and says each in full as it was written, so a light the document has changed since
-    /// is the world's again, as `World.load` has it.
-    fn lit_it_itself(&self, lights: &[&Value]) -> bool {
-        let Some(wrote) = self
-            .kept
-            .map(|kept| &kept.auto_lights)
-            .filter(|wrote| !wrote.is_empty())
-        else {
-            return false;
-        };
-        lights.len() == wrote.len()
-            && lights.iter().zip(wrote).all(|(light, wrote)| {
-                light.get("id").and_then(Value::as_str) == Some(wrote.id.as_str())
-                    && wrote.said.as_ref().is_none_or(|said| {
-                        says_the_same(light, &said_in_full(wrote.id.as_str(), said), 5e-5)
-                    })
-            })
-    }
-
-    /// How far an object is from where its `base` track has it, at the first of its keys
-    /// where it is not on it. None where it is on its track at each of them, or has no track.
-    /// A track is read at the object's own time, which `clock` gives from the world's.
-    fn edit(&self, clip: &Clip, base: &Track, clock: &ClockMorphism<'_>) -> Option<Vector> {
-        let mut times = key_times(clip, &POSE);
-        if times.is_empty() {
-            times.push(clip.time_at(Time::ZERO));
-        }
-        times.into_iter().find_map(|time| {
-            let at = clip.sequence_time(time);
-            let on_track = track_at(base, clock.apply_seconds(at.seconds()))?;
-            let pose = self.pose(clip, at);
-            // About the object's own middle, as an edit turns it: the turn, and the move apart.
-            let turned = pose.rot * on_track.rot.inverse();
-            let moved = minus(pose.trans, on_track.trans);
-            (!is_nothing(turned, moved, SAME_PLACE, SAME_TURN)).then_some(moved)
-        })
-    }
-}
-
-/// A light an author wrote, as [`World::light_in_full`] says a light clip.
+/// A light an author wrote, as `layer_p_sheet` compares against `world.auto_lights`.
 fn said_in_full(id: &str, said: &LightSaid) -> Value {
     json!({
         "id": id,
@@ -760,18 +208,6 @@ fn minus(a: Vector, b: Vector) -> Vector {
 fn has_extension(path: &Path, extension: &str) -> bool {
     path.extension()
         .is_some_and(|has| has.eq_ignore_ascii_case(extension))
-}
-
-/// Whether a light's `sh_coeffs` is the 27 numbers of an order-2 probe.
-fn is_sh9(text: &str) -> bool {
-    let numbers: Vec<&str> = text
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|number| !number.is_empty())
-        .collect();
-    numbers.len() == 27
-        && numbers
-            .iter()
-            .all(|number| number.parse::<f64>().is_ok_and(f64::is_finite))
 }
 
 /// A key of a track as a world keeps it: its move, and its turn as the quaternion `q`

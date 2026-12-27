@@ -1,31 +1,22 @@
-//! A sequence's sound as the model says it: every clip heard (decoded media, nested sequences,
-//! 5-Atom Sound Physics graphs, and physics-synchronized modal foley), track/clip/bus effects,
-//! auxiliary sends, and sample-accurate DAG routing.
+//! A sequence's sound as the 4D World and OutputGraph specify it: Layer-P `MediaSourceDecl`
+//! (`AcousticTransducer` via 4D BVH + `AudioBed`), unified Layer-P `WorldAudioProvider` PCM
+//! sliced through `OutputGraph::cuts`, and Layer-E `OutputGraph::audio_ops` master finishing.
 //!
 //! Made once; a [`Mixer`](crate::Mixer) plays it block by block from any sample on with exact
 //! chunk-size invariance and topological longest-path delay compensation.
 
 use crate::curve::Fade;
-use crate::foley::{FoleyEvent, FoleyListener, ModalMaterial};
 use crate::fx::EffectPlan;
 use crate::sample_of;
-use crate::spatial::AcousticTransferProvider;
-use gauge_model::{
-    Catalog, Clip, Content, Domain, Id, Param, Project, Sequence, Speed, Time, TimeMap, Track,
-    TrackKind, Value,
-};
-use std::collections::HashMap;
+use gauge_model::{Catalog, Id, Param, Project, Sequence, Speed, Time, TimeMap, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-/// Nested sequences deeper than this are refused, as a render refuses them.
-const MAX_NESTING: usize = 16;
 
 /// Why a sequence's sound cannot be planned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlanError {
     Invalid(String),
-    /// A clip, transition, or bus uses what sound has no meaning for.
+    /// An output op or source uses what sound has no meaning for.
     Unsupported {
         entity: String,
         what: String,
@@ -54,16 +45,12 @@ fn unsupported(entity: &Id, what: impl Into<String>) -> PlanError {
 #[derive(Clone)]
 pub struct Program {
     pub(crate) sequence: Arc<SeqPlan>,
-    /// The mixes of nested sequences played backward, made by the mixers of this program and
-    /// kept for the others while it is.
-    pub(crate) held: Arc<crate::mixer::Held>,
     /// Optional content digest covering 3D acoustic scene geometry/materials/transforms and
     /// `TimeWarp` so audio render caches invalidate when the 4D scene changes.
     pub(crate) scene_digest: Option<u64>,
 }
 
 impl std::fmt::Debug for Program {
-    /// The plan alone: what it holds is what any mixer of it would make again.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("Program");
         s.field("sequence", &self.sequence);
@@ -74,7 +61,7 @@ impl std::fmt::Debug for Program {
     }
 }
 
-/// A sequence's sound: its heard tracks plus Layer-E `OutputGraph::audio_ops` master chain.
+/// A sequence's sound: its heard buses plus Layer-E `OutputGraph::audio_ops` master chain.
 #[derive(Debug)]
 pub(crate) struct SeqPlan {
     pub tracks: Vec<TrackPlan>,
@@ -92,52 +79,16 @@ pub(crate) struct TrackPlan {
     pub voices: Vec<VoicePlan>,
 }
 
-/// Planned physics-synchronized modal foley generator voice.
-#[derive(Clone)]
-pub(crate) struct FoleyVoicePlan {
-    pub events: Arc<Vec<FoleyEvent>>,
-    pub listener: FoleyListener,
-    pub listener_yaw_deg: f64,
-    pub scale: f32,
-    pub duration_sec: f64,
-    pub sequence_id: String,
-    pub clip_start: Time,
-    pub acoustic_provider: Option<Arc<AcousticTransferProvider>>,
-}
-
-impl std::fmt::Debug for FoleyVoicePlan {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FoleyVoicePlan")
-            .field("events", &self.events)
-            .field("listener", &self.listener)
-            .field("listener_yaw_deg", &self.listener_yaw_deg)
-            .field("scale", &self.scale)
-            .field("duration_sec", &self.duration_sec)
-            .field("sequence_id", &self.sequence_id)
-            .field("clip_start", &self.clip_start)
-            .field("has_acoustic_provider", &self.acoustic_provider.is_some())
-            .finish()
-    }
-}
-
-pub(crate) use crate::atomic::AtomicVoicePlan;
-
-/// What a clip plays.
+/// What a voice plays.
 #[derive(Clone, Debug)]
 pub(crate) enum SourcePlan {
     Media(String),
-    /// A nested sequence's own mix.
-    Nested(Arc<SeqPlan>),
-    /// Physics-synchronized modal foley (`audio.foley`).
-    Foley(Arc<FoleyVoicePlan>),
-    /// 5-Atom declarative physical sound graph (`audio.atomic`).
-    Atomic(Arc<AtomicVoicePlan>),
     /// Unified Layer-P 48 kHz stereo PCM streamed directly from the sequence's shared 4D `World`
     /// (`AcousticBody` + `AnalogCircuit` + `AcousticCavity` + collider foley at `AcousticMic`).
     WorldPcm(Arc<Vec<f32>>),
 }
 
-/// A clip or Layer-P media source as it is heard.
+/// A Layer-P media or world audio source as it is heard.
 #[derive(Clone, Debug)]
 pub(crate) struct VoicePlan {
     /// Samples of its sequence it is heard over, `[lo, hi)`.
@@ -158,13 +109,9 @@ pub(crate) struct VoicePlan {
     pub fade_out: Option<Fade>,
 }
 
-/// Callback supplying live 3D-physics-synchronized [`FoleyEvent`]s (in sequence time) for an
-/// `audio.foley` clip whose `events` parameter is `"physics"` or `"sequence"`.
-pub type PhysicsFoleyProvider = dyn Fn(&str, ModalMaterial) -> Vec<FoleyEvent> + Send + Sync;
-
 /// Callback supplying unified Layer-P 48 kHz interleaved stereo PCM (`AcousticBody` +
 /// `AnalogCircuit` + `AcousticCavity` + collider foley captured by `AcousticMic`) directly from
-/// a sequence's shared 4D [`gauge_model::World`] runtime without requiring manual DAW tracks.
+/// a sequence's shared 4D [`gauge_model::World`] runtime.
 pub type WorldAudioProvider = dyn Fn(&str, Time) -> Option<Arc<Vec<f32>>> + Send + Sync;
 
 impl Program {
@@ -177,36 +124,22 @@ impl Program {
         Self::new_in_dir(project, catalog, sequence, None)
     }
 
-    /// The sound of `sequence` of `project`, resolving relative sidecar paths (`.json` patches,
-    /// scores, SFX/Foley specs) against `base_dir`.
+    /// The sound of `sequence` of `project`, resolving relative sidecar paths against `base_dir`.
     pub fn new_in_dir(
         project: &Project,
         catalog: &Catalog,
         sequence: Option<&str>,
         base_dir: Option<&Path>,
     ) -> Result<Self, PlanError> {
-        Self::new_in_dir_with_foley(project, catalog, sequence, base_dir, None)
+        Self::new_in_dir_with_providers(project, catalog, sequence, base_dir, None)
     }
 
-    /// [`Self::new_in_dir`] with an optional live 3D physics-to-foley event provider.
-    pub fn new_in_dir_with_foley(
-        project: &Project,
-        catalog: &Catalog,
-        sequence: Option<&str>,
-        base_dir: Option<&Path>,
-        physics_foley: Option<&PhysicsFoleyProvider>,
-    ) -> Result<Self, PlanError> {
-        Self::new_in_dir_with_providers(project, catalog, sequence, base_dir, physics_foley, None)
-    }
-
-    /// [`Self::new_in_dir`] with optional live 3D physics-to-foley and 4D BVH acoustic transfer
-    /// providers.
+    /// [`Self::new_in_dir`] with an optional 4D BVH acoustic transfer provider.
     pub fn new_in_dir_with_providers(
         project: &Project,
         catalog: &Catalog,
         sequence: Option<&str>,
         base_dir: Option<&Path>,
-        physics_foley: Option<&PhysicsFoleyProvider>,
         acoustic_provider: Option<Arc<crate::spatial::AcousticTransferProvider>>,
     ) -> Result<Self, PlanError> {
         Self::new_in_dir_with_world_audio(
@@ -214,20 +147,18 @@ impl Program {
             catalog,
             sequence,
             base_dir,
-            physics_foley,
             acoustic_provider,
             None,
         )
     }
 
-    /// [`Self::new_in_dir_with_providers`] with an optional Post-DAW [`WorldAudioProvider`]
+    /// [`Self::new_in_dir_with_providers`] with an optional [`WorldAudioProvider`]
     /// streaming Layer-P `AcousticBody`/`AnalogCircuit`/`AcousticCavity` PCM from the shared 4D World.
     pub fn new_in_dir_with_world_audio(
         project: &Project,
         catalog: &Catalog,
         sequence: Option<&str>,
         base_dir: Option<&Path>,
-        physics_foley: Option<&PhysicsFoleyProvider>,
         acoustic_provider: Option<Arc<crate::spatial::AcousticTransferProvider>>,
         world_audio: Option<&WorldAudioProvider>,
     ) -> Result<Self, PlanError> {
@@ -237,17 +168,15 @@ impl Program {
             catalog,
             None,
             base_dir,
-            physics_foley,
             acoustic_provider,
             world_audio,
         );
-        Ok(Self::of(planner.sequence(sequence, None)?.0))
+        Ok(Self::of(planner.sequence(sequence)?))
     }
 
     fn of(sequence: Arc<SeqPlan>) -> Self {
         Self {
             sequence,
-            held: Arc::default(),
             scene_digest: None,
         }
     }
@@ -264,10 +193,7 @@ impl Program {
         self.scene_digest
     }
 
-    /// The sound of `sequence` as far as it can be mixed, and what could not be and was left
-    /// out: a clip (its sound and effects), a track whose transitions cannot be, a bus's effect.
-    /// For what hears one track, which a fault elsewhere should not silence; a render refuses
-    /// what this leaves out ([`Self::new`]).
+    /// The sound of `sequence` as far as it can be mixed, and what could not be and was left out.
     pub fn lenient(
         project: &Project,
         catalog: &Catalog,
@@ -283,25 +209,7 @@ impl Program {
         sequence: Option<&str>,
         base_dir: Option<&Path>,
     ) -> Result<(Self, Vec<PlanError>), PlanError> {
-        Self::lenient_in_dir_with_foley(project, catalog, sequence, base_dir, None)
-    }
-
-    /// Lenient variant of [`Self::new_in_dir_with_foley`].
-    pub fn lenient_in_dir_with_foley(
-        project: &Project,
-        catalog: &Catalog,
-        sequence: Option<&str>,
-        base_dir: Option<&Path>,
-        physics_foley: Option<&PhysicsFoleyProvider>,
-    ) -> Result<(Self, Vec<PlanError>), PlanError> {
-        Self::lenient_in_dir_with_providers(
-            project,
-            catalog,
-            sequence,
-            base_dir,
-            physics_foley,
-            None,
-        )
+        Self::lenient_in_dir_with_providers(project, catalog, sequence, base_dir, None)
     }
 
     /// Lenient variant of [`Self::new_in_dir_with_providers`].
@@ -310,7 +218,6 @@ impl Program {
         catalog: &Catalog,
         sequence: Option<&str>,
         base_dir: Option<&Path>,
-        physics_foley: Option<&PhysicsFoleyProvider>,
         acoustic_provider: Option<Arc<crate::spatial::AcousticTransferProvider>>,
     ) -> Result<(Self, Vec<PlanError>), PlanError> {
         Self::lenient_in_dir_with_world_audio(
@@ -318,7 +225,6 @@ impl Program {
             catalog,
             sequence,
             base_dir,
-            physics_foley,
             acoustic_provider,
             None,
         )
@@ -330,7 +236,6 @@ impl Program {
         catalog: &Catalog,
         sequence: Option<&str>,
         base_dir: Option<&Path>,
-        physics_foley: Option<&PhysicsFoleyProvider>,
         acoustic_provider: Option<Arc<crate::spatial::AcousticTransferProvider>>,
         world_audio: Option<&WorldAudioProvider>,
     ) -> Result<(Self, Vec<PlanError>), PlanError> {
@@ -340,11 +245,10 @@ impl Program {
             catalog,
             Some(Vec::new()),
             base_dir,
-            physics_foley,
             acoustic_provider,
             world_audio,
         );
-        let (sequence, _) = planner.sequence(sequence, None)?;
+        let sequence = planner.sequence(sequence)?;
         Ok((Self::of(sequence), planner.left.unwrap_or_default()))
     }
 
@@ -353,95 +257,69 @@ impl Program {
         self.sequence.duration
     }
 
-    /// The media files the sound reads, nested sequences' included, each once, in order.
+    /// The media files the sound reads, each once, in order.
     pub fn media(&self) -> Vec<&str> {
-        fn walk<'a>(plan: &'a SeqPlan, into: &mut std::collections::BTreeSet<&'a str>) {
-            for voice in plan.tracks.iter().flat_map(|track| &track.voices) {
-                match &voice.source {
-                    SourcePlan::Media(path) => {
-                        into.insert(path);
-                    }
-                    SourcePlan::Nested(nested) => walk(nested, into),
-                    _ => {}
-                }
+        let mut media = std::collections::BTreeSet::new();
+        for voice in self.sequence.tracks.iter().flat_map(|track| &track.voices) {
+            if let SourcePlan::Media(path) = &voice.source {
+                media.insert(path.as_str());
             }
         }
-        let mut media = std::collections::BTreeSet::new();
-        walk(&self.sequence, &mut media);
         media.into_iter().collect()
     }
 
-    /// Resolved external sidecar files referenced by pure-code synth clips (such as JSON patch or
-    /// score sidecars), nested sequences included, in deterministic sorted order.
+    /// Resolved external sidecar files referenced by audio effects, in deterministic sorted order.
     pub fn external_files(&self) -> Vec<PathBuf> {
-        fn walk(plan: &SeqPlan, into: &mut std::collections::BTreeSet<PathBuf>) {
-            for track in &plan.tracks {
-                for fx in &track.effects {
-                    if let Some(path) = fx.external_file() {
-                        into.insert(path);
-                    }
+        let mut files = std::collections::BTreeSet::new();
+        for fx in &self.sequence.master_effects {
+            if let Some(path) = fx.external_file() {
+                files.insert(path);
+            }
+        }
+        for track in &self.sequence.tracks {
+            for fx in &track.effects {
+                if let Some(path) = fx.external_file() {
+                    files.insert(path);
                 }
-                for voice in &track.voices {
-                    for fx in &voice.effects {
-                        if let Some(path) = fx.external_file() {
-                            into.insert(path);
-                        }
-                    }
-                    match &voice.source {
-                        SourcePlan::Nested(nested) => walk(nested, into),
-                        SourcePlan::Atomic(atomic) => {
-                            for path in &atomic.external_files {
-                                into.insert(path.clone());
-                            }
-                        }
-                        _ => {}
+            }
+            for voice in &track.voices {
+                for fx in &voice.effects {
+                    if let Some(path) = fx.external_file() {
+                        files.insert(path);
                     }
                 }
             }
         }
-        let mut files = std::collections::BTreeSet::new();
-        walk(&self.sequence, &mut files);
         files.into_iter().collect()
     }
 
     /// Where mixing samples `[from, to)` of the sequence reads each media file: spans of the
-    /// file's samples, nested sequences' included, each widened by `margin` on both sides, as
-    /// the stretch of the sequence each is read for is. That widening is what an effect looks
-    /// ahead or a grain reaches back; a mixer reads further only where they reach further, so
-    /// these are where to have a file's sound ready, not a bound on what is read.
+    /// file's samples, each widened by `margin` on both sides.
     pub fn reads(&self, from: i64, to: i64, margin: i64) -> Vec<(&str, i64, i64)> {
-        fn walk<'a>(
-            plan: &'a SeqPlan,
-            (from, to): (i64, i64),
-            margin: i64,
-            into: &mut Vec<(&'a str, i64, i64)>,
-        ) {
-            for voice in plan.tracks.iter().flat_map(|track| &track.voices) {
-                let (lo, hi) = (voice.lo.max(from - margin), voice.hi.min(to + margin));
-                if lo >= hi {
-                    continue;
-                }
+        let mut reads = Vec::new();
+        for voice in self.sequence.tracks.iter().flat_map(|track| &track.voices) {
+            let (lo, hi) = (voice.lo.max(from - margin), voice.hi.min(to + margin));
+            if lo >= hi {
+                continue;
+            }
+            if let SourcePlan::Media(path) = &voice.source {
                 let (first, last) = voice.map.window(crate::time_of(lo), crate::time_of(hi));
-                let span = (sample_of(first) - margin, sample_of(last) + margin);
-                match &voice.source {
-                    SourcePlan::Media(path) => into.push((path, span.0, span.1)),
-                    SourcePlan::Nested(nested) => walk(nested, span, margin, into),
-                    _ => {}
-                }
+                reads.push((
+                    path.as_str(),
+                    sample_of(first) - margin,
+                    sample_of(last) + margin,
+                ));
             }
         }
-        let mut reads = Vec::new();
-        walk(&self.sequence, (from, to), margin, &mut reads);
         reads
     }
 
-    /// The ids of the tracks heard, in order.
+    /// The ids of the audio buses heard, in order.
     pub fn tracks(&self) -> impl Iterator<Item = &str> {
         self.sequence.tracks.iter().map(|track| track.id.as_str())
     }
 
-    /// Track `track` alone: its clips and insert effects with all they do to their sound.
-    /// `None` for a track that is not heard. It shares the mixes this program keeps.
+    /// Bus `track` alone: its voices and insert effects.
     pub fn track(&self, track: &str) -> Option<Self> {
         let plan = self.sequence.tracks.iter().find(|plan| plan.id == track)?;
         Some(Self {
@@ -450,12 +328,11 @@ impl Program {
                 master_effects: Vec::new(),
                 duration: self.sequence.duration,
             }),
-            held: self.held.clone(),
             scene_digest: self.scene_digest,
         })
     }
 
-    /// The ids of tracks that still hold at least one audible voice.
+    /// The ids of audio buses that still hold at least one audible voice.
     pub fn active_tracks(&self) -> Vec<&str> {
         self.sequence
             .tracks
@@ -467,79 +344,44 @@ impl Program {
 
     /// Prune this program to the causal temporal domain of dependence for rendering `[from, to)`,
     /// widened by `margin_samples` on both sides to accommodate lookahead PDC, grain stretch
-    /// windows, and stateful FX tails. Recurses through [`SourcePlan::Nested`] sequences.
+    /// windows, and stateful FX tails.
     ///
     /// Returns `(pruned_program, retained_voices, pruned_voices)`.
     pub fn window(&self, from: Time, to: Time, margin_samples: i64) -> (Self, usize, usize) {
-        fn prune_seq(
-            plan: &SeqPlan,
-            from_s: i64,
-            to_s: i64,
-            margin: i64,
-            retained: &mut usize,
-            pruned: &mut usize,
-        ) -> Arc<SeqPlan> {
-            let lo_bound = from_s.saturating_sub(margin);
-            let hi_bound = to_s.saturating_add(margin);
-            let tracks = plan
-                .tracks
-                .iter()
-                .map(|track| {
-                    let mut voices = Vec::with_capacity(track.voices.len());
-                    for voice in &track.voices {
-                        if voice.hi > lo_bound && voice.lo < hi_bound {
-                            *retained += 1;
-                            let mut cloned = voice.clone();
-                            if let SourcePlan::Nested(nested) = &voice.source {
-                                let clamped_lo = voice.lo.max(lo_bound);
-                                let clamped_hi = voice.hi.min(hi_bound);
-                                let (first, last) = voice
-                                    .map
-                                    .window(crate::time_of(clamped_lo), crate::time_of(clamped_hi));
-                                let nested_pruned = prune_seq(
-                                    nested,
-                                    sample_of(first),
-                                    sample_of(last),
-                                    margin,
-                                    retained,
-                                    pruned,
-                                );
-                                cloned.source = SourcePlan::Nested(nested_pruned);
-                            }
-                            voices.push(cloned);
-                        } else {
-                            *pruned += 1;
-                        }
-                    }
-                    TrackPlan {
-                        voices,
-                        ..track.clone()
-                    }
-                })
-                .collect();
-            Arc::new(SeqPlan {
-                tracks,
-                master_effects: plan.master_effects.clone(),
-                duration: plan.duration,
-            })
-        }
-
         let from_s = sample_of(from);
         let to_s = sample_of(to).max(from_s);
         let margin = margin_samples.max(0);
+        let lo_bound = from_s.saturating_sub(margin);
+        let hi_bound = to_s.saturating_add(margin);
         let mut retained = 0usize;
         let mut pruned = 0usize;
-        let sequence = prune_seq(
-            &self.sequence,
-            from_s,
-            to_s,
-            margin,
-            &mut retained,
-            &mut pruned,
-        );
+        let tracks = self
+            .sequence
+            .tracks
+            .iter()
+            .map(|track| {
+                let mut voices = Vec::with_capacity(track.voices.len());
+                for voice in &track.voices {
+                    if voice.hi > lo_bound && voice.lo < hi_bound {
+                        retained += 1;
+                        voices.push(voice.clone());
+                    } else {
+                        pruned += 1;
+                    }
+                }
+                TrackPlan {
+                    voices,
+                    ..track.clone()
+                }
+            })
+            .collect();
+        let sequence = Arc::new(SeqPlan {
+            tracks,
+            master_effects: self.sequence.master_effects.clone(),
+            duration: self.sequence.duration,
+        });
         let program = Self {
             sequence,
-            held: self.held.clone(),
             scene_digest: self.scene_digest,
         };
         (program, retained, pruned)
@@ -563,21 +405,10 @@ struct Planner<'a> {
     project: &'a Project,
     catalog: &'a Catalog,
     base_dir: PathBuf,
-    physics_foley: Option<&'a PhysicsFoleyProvider>,
     acoustic_provider: Option<Arc<crate::spatial::AcousticTransferProvider>>,
     world_audio: Option<&'a WorldAudioProvider>,
-    /// The nested sequences being planned, outermost first; not the one planned first, which a
-    /// render's graph does not count either.
-    nesting: Vec<Id>,
-    /// Nested sequences planned, by id and the angle they are heard by, each with how deep the
-    /// sequences nested in it go (0 for none), so that one planned where it was shallow is
-    /// planned again where reusing it would nest too deep.
-    planned: HashMap<(Id, Option<Id>), (Arc<SeqPlan>, usize)>,
     /// What was left out, for a plan that leaves out what cannot be mixed rather than failing.
     left: Option<Vec<PlanError>>,
-    /// How many were left out for where they were nested, which a plan reused elsewhere would
-    /// not have to leave out.
-    left_for_nesting: usize,
 }
 
 impl<'a> Planner<'a> {
@@ -586,7 +417,6 @@ impl<'a> Planner<'a> {
         catalog: &'a Catalog,
         left: Option<Vec<PlanError>>,
         base_dir: Option<&Path>,
-        physics_foley: Option<&'a PhysicsFoleyProvider>,
         acoustic_provider: Option<Arc<crate::spatial::AcousticTransferProvider>>,
         world_audio: Option<&'a WorldAudioProvider>,
     ) -> Self {
@@ -596,138 +426,25 @@ impl<'a> Planner<'a> {
             base_dir: base_dir
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from(".")),
-            physics_foley,
             acoustic_provider,
             world_audio,
-            nesting: Vec::new(),
-            planned: HashMap::new(),
             left,
-            left_for_nesting: 0,
         }
     }
 
     /// Fail with `error`, or leave out what it is about.
-    fn leave<T>(&mut self, error: PlanError, for_nesting: bool) -> Result<Option<T>, PlanError> {
+    fn leave<T>(&mut self, error: PlanError) -> Result<Option<T>, PlanError> {
         match &mut self.left {
             None => Err(error),
             Some(left) => {
                 left.push(error);
-                self.left_for_nesting += usize::from(for_nesting);
                 Ok(None)
             }
         }
     }
-}
 
-/// A clip as a track shows it: its span with transition handles and the crossfades it plays
-/// through.
-struct Shown<'a> {
-    clip: &'a Clip,
-    from: Time,
-    to: Time,
-    fade_in: Option<(Time, Time, bool)>,
-    fade_out: Option<(Time, Time, bool)>,
-}
-
-/// Whether `track` is heard: as it says (honoring track solo when any audio track is soloed),
-/// unless a clip holding its sequence names one track, which is heard even when muted.
-fn heard(track: &Track, angle: Option<&Id>, any_solo: bool) -> bool {
-    if track.kind != TrackKind::Audio {
-        return false;
-    }
-    match angle {
-        Some(angle) => track.id == *angle,
-        None => track.enabled && !track.muted && (!any_solo || track.solo),
-    }
-}
-
-fn resolve_sidecar(base_dir: &Path, raw: &str) -> PathBuf {
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        base_dir.join(p)
-    }
-}
-
-fn static_str(params: &gauge_model::Params, name: &str) -> Option<String> {
-    match params.get(name) {
-        Some(Param::Static(Value::Text(s))) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-        Some(Param::Static(Value::Enum(s))) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-        _ => None,
-    }
-}
-
-fn static_num(params: &gauge_model::Params, name: &str, default: f64) -> f64 {
-    match params.get(name) {
-        Some(Param::Static(Value::Number(v))) if v.is_finite() => *v,
-        _ => default,
-    }
-}
-
-fn parse_modal_material(name: &str) -> ModalMaterial {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "metal" => ModalMaterial::Metal,
-        "wood" => ModalMaterial::Wood,
-        "glass" => ModalMaterial::Glass,
-        "ceramic" => ModalMaterial::Ceramic,
-        _ => ModalMaterial::Concrete,
-    }
-}
-
-impl<'a> Planner<'a> {
-    fn sequence(
-        &mut self,
-        sequence: &'a Sequence,
-        angle: Option<&Id>,
-    ) -> Result<(Arc<SeqPlan>, usize), PlanError> {
-        let any_solo = sequence
-            .tracks
-            .iter()
-            .any(|t| t.kind == TrackKind::Audio && t.enabled && !t.muted && t.solo);
+    fn sequence(&mut self, sequence: &'a Sequence) -> Result<Arc<SeqPlan>, PlanError> {
         let mut tracks = Vec::new();
-        // How deep the sequences nested in this one go.
-        let mut depth = 0;
-        for track in sequence
-            .tracks
-            .iter()
-            .filter(|track| heard(track, angle, any_solo))
-        {
-            let shown = match self.shown(track, sequence) {
-                Ok(shown) => shown,
-                Err(error) => {
-                    self.leave::<()>(error, false)?;
-                    continue;
-                }
-            };
-            let mut voices = Vec::new();
-            for item in shown {
-                if item.clip.enabled
-                    && let Some((voice, nested)) = self.voice(&item, sequence)?
-                {
-                    depth = depth.max(nested);
-                    voices.push(voice);
-                }
-            }
-            voices.sort_by_key(|voice| voice.lo);
-            let mut track_effects = Vec::new();
-            for effect in track.effects.iter().filter(|effect| effect.enabled) {
-                match EffectPlan::lower(self.catalog, effect, Some(&self.base_dir)) {
-                    Some(plan) => track_effects.push(plan),
-                    None => {
-                        let what = format!("effect `{}` on sound", effect.fx);
-                        self.leave::<()>(unsupported(&track.id, what), false)?;
-                    }
-                }
-            }
-            tracks.push(TrackPlan {
-                id: track.id.clone(),
-                gain: self.prop(&track.params, "gain"),
-                pan: self.prop(&track.params, "pan"),
-                effects: track_effects,
-                voices,
-            });
-        }
         let mut duration = sequence.duration();
         if duration <= Time::ZERO
             && let Some(secs) = sequence.world.as_ref().and_then(|w| w.seconds)
@@ -739,18 +456,31 @@ impl<'a> Planner<'a> {
             );
         }
         let mut master_effects = Vec::new();
-        if angle.is_none()
-            && let Some(world) = &sequence.world
-        {
+        if let Some(world) = &sequence.world {
             // 1. Layer-E OutputGraph master audio finishing ops (all 10 audio.* ops with PDC).
             if let Some(output) = world.output.as_deref() {
                 for op in output.audio_ops.iter().filter(|op| op.enabled) {
                     if let Some(fx) = op.to_audio_effect() {
                         match EffectPlan::lower(self.catalog, &fx, Some(&self.base_dir)) {
-                            Some(plan) => master_effects.push(plan),
+                            Some(mut plan) => {
+                                if op.start_flicks.is_some() || op.duration_flicks.is_some() {
+                                    let start_f = op.start_flicks.unwrap_or(0).max(0);
+                                    let lo = sample_of(Time::from_flicks(start_f));
+                                    let hi = op
+                                        .duration_flicks
+                                        .map(|d| {
+                                            sample_of(Time::from_flicks(
+                                                start_f.saturating_add(d.max(0)),
+                                            ))
+                                        })
+                                        .unwrap_or(i64::MAX);
+                                    plan.window = Some((lo, hi));
+                                }
+                                master_effects.push(plan);
+                            }
                             None => {
                                 let what = format!("output audio_op `{}` ({})", op.id, op.kind);
-                                self.leave::<()>(unsupported(&sequence.id, what), false)?;
+                                self.leave::<()>(unsupported(&sequence.id, what))?;
                             }
                         }
                     }
@@ -793,6 +523,11 @@ impl<'a> Planner<'a> {
                     if ms.media_path.trim().is_empty() {
                         continue;
                     }
+                    let resolved_path = self
+                        .project
+                        .media(ms.media_path.as_str())
+                        .map(|m| m.path.clone())
+                        .unwrap_or_else(|| ms.media_path.clone());
                     let start_t = Time::from_flicks(ms.start_flicks.max(0));
                     let source_in = Time::from_flicks(ms.source_in_flicks.max(0));
                     let dur_t = ms
@@ -804,10 +539,15 @@ impl<'a> Planner<'a> {
                     if hi <= lo {
                         continue;
                     }
-                    let rate_num =
+                    let rate_mag =
                         (ms.rate_scale.abs().clamp(0.0625, 16.0) * 10_000.0).round() as i32;
+                    let rate_num = if ms.rate_scale < 0.0 {
+                        -rate_mag.max(1)
+                    } else {
+                        rate_mag.max(1)
+                    };
                     let speed = Speed::Constant(
-                        gauge_model::Ratio::new(rate_num.max(1), 10_000)
+                        gauge_model::Ratio::new(rate_num, 10_000)
                             .unwrap_or(gauge_model::Ratio::ONE),
                     );
                     let map = TimeMap::new(start_t, dur_t, source_in, &speed).into_owned();
@@ -824,7 +564,7 @@ impl<'a> Planner<'a> {
                         from: start_t,
                         start: start_t,
                         map,
-                        source: SourcePlan::Media(ms.media_path.clone()),
+                        source: SourcePlan::Media(resolved_path),
                         gain: Param::Static(Value::Number(ms.gain_db)),
                         pan: Param::Static(Value::Number(0.0)),
                         spatial,
@@ -847,11 +587,38 @@ impl<'a> Planner<'a> {
                 }
             }
         }
-        // 3. Unified Layer-P WorldAudioProvider PCM (sliced/retimed through OutputGraph::cuts when present).
-        if angle.is_none()
-            && duration > Time::ZERO
-            && let Some(provider) = self.world_audio
-            && let Some(pcm) = provider(sequence.id.as_str(), duration)
+        // 3. Unified Layer-P WorldAudioProvider PCM (or standalone AnalogCircuit synthesis when
+        // no external 4D SimEnv provider is attached), sliced/retimed through OutputGraph::cuts.
+        let world_pcm: Option<Arc<Vec<f32>>> = if duration > Time::ZERO {
+            self.world_audio
+                .and_then(|provider| provider(sequence.id.as_str(), duration))
+                .or_else(|| {
+                    let phys = sequence.world.as_ref()?.physics.as_deref()?;
+                    let mut mixed: Vec<f32> = Vec::new();
+                    for domain in &phys.domains {
+                        if let gauge_model::world::PhysicsDomainSpec::AnalogCircuit {
+                            graph_json,
+                            ..
+                        } = domain
+                            && let Ok(spec) =
+                                serde_json::from_str::<crate::atomic::AtomicGraphSpec>(graph_json)
+                            && let Ok(buf) =
+                                crate::atomic::render_atomic_graph(&spec, duration.seconds())
+                        {
+                            if mixed.len() < buf.len() {
+                                mixed.resize(buf.len(), 0.0);
+                            }
+                            for (dst, src) in mixed.iter_mut().zip(&buf) {
+                                *dst += *src;
+                            }
+                        }
+                    }
+                    (!mixed.is_empty()).then(|| Arc::new(mixed))
+                })
+        } else {
+            None
+        };
+        if let Some(pcm) = world_pcm
             && pcm.len() >= crate::CHANNELS
         {
             let frames = (pcm.len() / crate::CHANNELS) as i64;
@@ -962,306 +729,10 @@ impl<'a> Planner<'a> {
                 });
             }
         }
-        let plan = SeqPlan {
+        Ok(Arc::new(SeqPlan {
             tracks,
             master_effects,
             duration,
-        };
-        Ok((Arc::new(plan), depth))
+        }))
     }
-
-    /// A property of a clip, track, or bus, or the catalog's default.
-    fn prop(&self, params: &gauge_model::Params, name: &str) -> Param {
-        params.get(name).cloned().unwrap_or_else(|| {
-            Param::Static(
-                self.catalog
-                    .prop(Domain::Audio, name)
-                    .map_or(Value::Number(0.0), |def| def.default.clone()),
-            )
-        })
-    }
-
-    fn shown(&self, track: &'a Track, sequence: &Sequence) -> Result<Vec<Shown<'a>>, PlanError> {
-        let mut shown: Vec<Shown<'a>> = track
-            .clips
-            .iter()
-            .map(|clip| Shown {
-                clip,
-                from: clip.start,
-                to: clip.end(),
-                fade_in: None,
-                fade_out: None,
-            })
-            .collect();
-        for transition in &track.transitions {
-            let (Some(from), Some(to)) = (
-                track.clip_index(transition.from.as_str()),
-                track.clip_index(transition.to.as_str()),
-            ) else {
-                continue;
-            };
-            let cut = track.clips[from].end();
-            let (before, after) = transition.split_at_cut(sequence.rate);
-            let (start, end) = (cut - before, cut + after);
-            let fade = match transition.fx.as_str() {
-                // A picture's transition, which sound does not fade through.
-                "kernel.transition" => None,
-                "crossfade" => {
-                    let curve = match transition.params.get("curve") {
-                        Some(Param::Static(Value::Enum(curve))) => curve.clone(),
-                        _ => match self
-                            .catalog
-                            .fx("crossfade")
-                            .and_then(|def| def.find("curve"))
-                            .map(|def| &def.default)
-                        {
-                            Some(Value::Enum(curve)) => curve.clone(),
-                            _ => String::new(),
-                        },
-                    };
-                    Some((start, end, curve == "equal-power"))
-                }
-                other => {
-                    return Err(unsupported(&transition.id, format!("transition `{other}`")));
-                }
-            };
-            shown[from].to = end;
-            shown[from].fade_out = fade;
-            shown[to].from = start;
-            shown[to].fade_in = fade;
-        }
-        Ok(shown)
-    }
-
-    fn source_length(&self, clip: &Clip) -> Option<Time> {
-        match &clip.content {
-            Content::Media { media, .. } => self.project.media(media.as_str()).map(|m| m.duration),
-            Content::Sequence { sequence, .. } => self
-                .project
-                .sequence(sequence.as_str())
-                .map(Sequence::duration),
-            Content::Generator { .. } | Content::Caption { .. } => None,
-        }
-    }
-
-    fn plan_foley_generator(
-        &self,
-        clip: &Clip,
-        params: &gauge_model::Params,
-        sequence: &Sequence,
-    ) -> Result<FoleyVoicePlan, PlanError> {
-        let duration_sec = clip.duration.seconds().max(0.05);
-        let default_mat = parse_modal_material(&static_str(params, "material").unwrap_or_default());
-        let scale = static_num(params, "scale", 1.0).clamp(0.0, 10.0) as f32;
-        let events: Vec<FoleyEvent> = if let Some(ev_raw) = static_str(params, "events") {
-            let trimmed = ev_raw.trim();
-            if trimmed.eq_ignore_ascii_case("physics") || trimmed.eq_ignore_ascii_case("sequence") {
-                let raw_events = self
-                    .physics_foley
-                    .map(|provider| provider(sequence.id.as_str(), default_mat))
-                    .unwrap_or_default();
-                let clip_start = clip.start.flicks();
-                let clip_end = clip.end().flicks();
-                raw_events
-                    .into_iter()
-                    .filter_map(|ev| shift_foley_event_to_clip(ev, clip_start, clip_end))
-                    .collect()
-            } else {
-                serde_json::from_str(&ev_raw).map_err(|e| {
-                    PlanError::Invalid(format!("clip `{}` audio.foley `events` JSON: {e}", clip.id))
-                })?
-            }
-        } else if let Some(file_raw) = static_str(params, "file") {
-            let resolved = resolve_sidecar(&self.base_dir, &file_raw);
-            let raw = std::fs::read_to_string(&resolved).map_err(|e| {
-                PlanError::Invalid(format!(
-                    "clip `{}` reading audio.foley file `{}`: {e}",
-                    clip.id,
-                    resolved.display()
-                ))
-            })?;
-            serde_json::from_str(&raw).map_err(|e| {
-                PlanError::Invalid(format!("clip `{}` parsing audio.foley JSON: {e}", clip.id))
-            })?
-        } else {
-            vec![FoleyEvent::Impact {
-                time: Time::ZERO,
-                position: [0.0; 3],
-                impulse: 15.0,
-                material: default_mat,
-                pitch_scale: 1.0,
-            }]
-        };
-        let lx = static_num(params, "listener_x", 0.0);
-        let ly = static_num(params, "listener_y", 1.0);
-        let lz = static_num(params, "listener_z", 2.5);
-        let listener_yaw_deg = static_num(params, "listener_yaw", 0.0);
-        let yaw_rad = listener_yaw_deg.to_radians();
-        let listener = FoleyListener {
-            position: [lx, ly, lz],
-            right: [yaw_rad.cos(), 0.0, -yaw_rad.sin()],
-            ..FoleyListener::default()
-        };
-        Ok(FoleyVoicePlan {
-            events: Arc::new(events),
-            listener,
-            listener_yaw_deg,
-            scale,
-            duration_sec,
-            sequence_id: sequence.id.as_str().to_owned(),
-            clip_start: clip.start,
-            acoustic_provider: self.acoustic_provider.clone(),
-        })
-    }
-
-    /// A clip as it is heard, and how deep the sequences nested in what it plays go, counting
-    /// it (0 for media/generators); `None` for a clip not heard.
-    fn voice(
-        &mut self,
-        item: &Shown<'a>,
-        sequence: &'a Sequence,
-    ) -> Result<Option<(VoicePlan, usize)>, PlanError> {
-        let clip = item.clip;
-        let map: TimeMap<'static> = match clip.time_map() {
-            Some(m) => m.into_owned(),
-            None => match &clip.content {
-                Content::Generator { fx, .. }
-                    if matches!(fx.as_str(), "audio.foley" | "audio.atomic") =>
-                {
-                    TimeMap::new(clip.start, clip.duration, Time::ZERO, Speed::normal())
-                        .into_owned()
-                }
-                _ => return Ok(None),
-            },
-        };
-        // Heard over its span, kept inside the length of its media or nested sequence.
-        let (mut lo, mut hi) = (item.from, item.to);
-        if let Some(length) = self.source_length(clip) {
-            let ends = (map.played_at(Time::ZERO), map.played_at(length));
-            let (earliest, latest) = if map.is_reverse() {
-                (ends.1, ends.0)
-            } else {
-                ends
-            };
-            lo = lo.max(earliest);
-            hi = hi.min(latest);
-        }
-        let (lo, hi) = (sample_of(lo), sample_of(hi));
-        if lo >= hi {
-            return Ok(None);
-        }
-        let (source, depth) = match &clip.content {
-            Content::Media { media, .. } => {
-                let Some(media) = self.project.media(media.as_str()) else {
-                    let missing = format!("clip `{}` uses missing media", clip.id);
-                    return self.leave(PlanError::Invalid(missing), false);
-                };
-                if media.audio.is_none() {
-                    return Ok(None);
-                }
-                (SourcePlan::Media(media.path.clone()), 0)
-            }
-            Content::Sequence {
-                sequence: seq_id, ..
-            } => {
-                if self.nesting.len() >= MAX_NESTING || self.nesting.contains(seq_id) {
-                    let deep = unsupported(&clip.id, "sequences nested this deep");
-                    return self.leave(deep, true);
-                }
-                let Some(nested) = self.project.sequence(seq_id.as_str()) else {
-                    let missing = format!("clip `{}` uses missing sequence `{seq_id}`", clip.id);
-                    return self.leave(PlanError::Invalid(missing), false);
-                };
-                let key = (seq_id.clone(), clip.angle.clone());
-                // Planned here, it would be planned one deeper than those planning it now.
-                let room = MAX_NESTING - self.nesting.len() - 1;
-                let (plan, depth) = match self.planned.get(&key) {
-                    Some((plan, depth)) if *depth <= room => (plan.clone(), *depth),
-                    reused => {
-                        let reused = reused.is_some();
-                        let left = self.left_for_nesting;
-                        self.nesting.push(seq_id.clone());
-                        let planned = self.sequence(nested, clip.angle.as_ref());
-                        self.nesting.pop();
-                        let planned = planned?;
-                        // Kept only as it would be planned anywhere.
-                        if !reused && self.left_for_nesting == left {
-                            self.planned.insert(key, planned.clone());
-                        }
-                        planned
-                    }
-                };
-                (SourcePlan::Nested(plan), depth + 1)
-            }
-            Content::Generator { fx, params, .. } => match fx.as_str() {
-                "audio.foley" => match self.plan_foley_generator(clip, params, sequence) {
-                    Ok(spec) => (SourcePlan::Foley(Arc::new(spec)), 0),
-                    Err(err) => return self.leave(err, false),
-                },
-                "audio.atomic" => {
-                    let graph_param = static_str(params, "graph");
-                    let fp = if graph_param.is_none() {
-                        static_str(params, "file").map(|f| resolve_sidecar(&self.base_dir, &f))
-                    } else {
-                        None
-                    };
-                    let external_files = fp.clone().into_iter().collect();
-                    match crate::atomic::parse_atomic_clip_spec(clip.id.as_str(), graph_param, fp) {
-                        Ok(graph) => (
-                            SourcePlan::Atomic(Arc::new(AtomicVoicePlan {
-                                graph,
-                                external_files,
-                            })),
-                            0,
-                        ),
-                        Err(msg) => return self.leave(PlanError::Invalid(msg), false),
-                    }
-                }
-                _ => return Ok(None),
-            },
-            Content::Caption { .. } => return Ok(None),
-        };
-        let mut effects = Vec::new();
-        for effect in clip.effects.iter().filter(|effect| effect.enabled) {
-            match EffectPlan::lower(self.catalog, effect, Some(&self.base_dir)) {
-                Some(plan) => effects.push(plan),
-                None => {
-                    let what = format!("effect `{}` on sound", effect.fx);
-                    return self.leave(unsupported(&clip.id, what), false);
-                }
-            }
-        }
-        let fade = |fade: Option<(Time, Time, bool)>| {
-            fade.map(|(start, end, equal_power)| Fade {
-                start: sample_of(start),
-                end: sample_of(end),
-                equal_power,
-            })
-        };
-        let voice = VoicePlan {
-            lo,
-            hi,
-            from: item.from,
-            start: clip.start,
-            map,
-            source,
-            gain: self.prop(&clip.props, "gain"),
-            pan: self.prop(&clip.props, "pan"),
-            spatial: None,
-            effects,
-            fade_in: fade(item.fade_in),
-            fade_out: fade(item.fade_out),
-        };
-        Ok(Some((voice, depth)))
-    }
-}
-
-/// Shift a sequence-time [`FoleyEvent`] into clip-local time `[0, clip_end - clip_start)`,
-/// dropping events outside the clip's active timeline window.
-fn shift_foley_event_to_clip(ev: FoleyEvent, clip_start: i64, clip_end: i64) -> Option<FoleyEvent> {
-    let f = ev.time().flicks();
-    if f < clip_start || f >= clip_end {
-        return None;
-    }
-    Some(ev.with_time(Time::from_flicks(f - clip_start)))
 }

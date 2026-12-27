@@ -496,20 +496,16 @@ fn build_zbuf_project(
     sim_x_metric: f64,
     mesh_x_legacy: f64,
 ) -> Project {
-    let doc_src = format!(
-        r#"gauge 1
+    let doc_src = r#"gauge 1
 
 project name="UnifiedZBuf"
 
 sequence main rate=24 size=160x90 audio=48000
-  track v1 video
-    clip blue_box gen=mesh@1 at=0f dur=24f
-      set kind=box width=0.55 height=0.55 length=0.1 color=#1030ff x={mesh_x_legacy} y=0 z={mesh_z_legacy}
-"#
-    );
-    let mut project = gauge_lang::parse_document(&doc_src, Catalog::builtin())
+"#;
+    let mut project = gauge_lang::parse_document(doc_src, Catalog::builtin())
         .expect("parse zbuf project")
         .project;
+    let aspect = 160.0 / 90.0;
     let mut world = World::metric_y_up();
     world.fps = Some(24.0);
     world.seconds = Some(1.0);
@@ -517,22 +513,56 @@ sequence main rate=24 size=160x90 audio=48000
         gravity: [0.0, 0.0, 0.0],
         ground_y: Some(-50.0),
         substeps: 1,
-        domains: vec![PhysicsDomainSpec::RigidBody {
-            id: "red_slab".to_owned(),
-            pose: Se3::from_translation([sim_x_metric, 0.0, sim_z_metric]),
-            linear_vel: [0.0; 3],
-            angular_vel: [0.0; 3],
-            mass: 0.0,
-            restitution: 0.2,
-            friction: 0.5,
-            collider: ColliderDecl::Box {
-                half_extents: [0.28, 0.28, 0.05],
+        domains: vec![
+            PhysicsDomainSpec::RigidBody {
+                id: "red_slab".to_owned(),
+                pose: Se3::from_translation([sim_x_metric, 0.0, sim_z_metric]),
+                linear_vel: [0.0; 3],
+                angular_vel: [0.0; 3],
+                mass: 0.0,
+                restitution: 0.2,
+                friction: 0.5,
+                collider: ColliderDecl::Box {
+                    half_extents: [0.28, 0.28, 0.05],
+                },
+                color: [0.95, 0.1, 0.08],
+                is_static: true,
             },
-            color: [0.95, 0.1, 0.08],
-            is_static: true,
-        }],
+            PhysicsDomainSpec::VisualMesh {
+                id: "blue_box".to_owned(),
+                asset_path: None,
+                geo_graph: Some(gauge_geom::graph::GeoGraphSpec {
+                    nodes: vec![gauge_geom::graph::GeoNode {
+                        id: "seed".to_owned(),
+                        op: gauge_geom::graph::GeoOp::SeedBox {
+                            size: [0.55, 0.55, 0.1],
+                            divs: [1, 1, 1],
+                        },
+                    }],
+                    output: "seed".to_owned(),
+                }),
+                pose: Se3::from_translation([mesh_x_legacy * aspect, 0.0, -mesh_z_legacy]),
+                scale: [1.0; 3],
+                is_environment_shell: false,
+                material_override: None,
+                props: Some(Box::new(gauge_model::world::VisualMeshProps {
+                    color_rgb: Some([16.0 / 255.0, 48.0 / 255.0, 1.0]),
+                    ..Default::default()
+                })),
+            },
+        ],
         ports: Vec::new(),
-        sensors: Vec::new(),
+        sensors: vec![gauge_model::world::SensorDecl {
+            id: "cam".to_owned(),
+            kind: gauge_model::world::SensorKind::Camera,
+            pose: Se3::from_translation([
+                0.0,
+                0.0,
+                gauge_geom::place::Camera::resting_distance_norm(),
+            ]),
+            fov_y_deg: Some(gauge_geom::place::Camera::RESTING_FOV),
+            ..gauge_model::world::SensorDecl::default()
+        }],
         emitters: Vec::new(),
         annotations: Vec::new(),
         lights: Vec::new(),
@@ -641,14 +671,12 @@ fn mesh_aovs_metric_yup_unit_and_basis_consistency() {
 project name="MetricAovConsistency"
 
 sequence main rate=24 size=160x90 audio=48000
-  track v1 video
-    clip mesh_bg gen=mesh@1 at=0f dur=24f
-      set kind=box width=0.5 height=0.5 length=0.1 color=#1030ff x=-0.15 y=-0.25 z=0.20
 "#;
     let mut project = gauge_lang::parse_document(doc_src, Catalog::builtin())
         .expect("parse metric aov doc")
         .project;
     project.sequences[0].metres = Some(2.0);
+    let aspect = 160.0 / 90.0;
     let mut world = World::metric_y_up();
     world.fps = Some(24.0);
     world.seconds = Some(1.0);
@@ -656,22 +684,56 @@ sequence main rate=24 size=160x90 audio=48000
         gravity: [0.0; 3],
         ground_y: Some(-50.0),
         substeps: 1,
-        domains: vec![PhysicsDomainSpec::RigidBody {
-            id: "near_slab".to_owned(),
-            pose: Se3::from_translation([0.35, 0.50, 0.20]),
-            linear_vel: [0.0; 3],
-            angular_vel: [0.0; 3],
-            mass: 0.0,
-            restitution: 0.2,
-            friction: 0.5,
-            collider: ColliderDecl::Box {
-                half_extents: [0.45, 0.45, 0.05],
+        domains: vec![
+            PhysicsDomainSpec::RigidBody {
+                id: "near_slab".to_owned(),
+                pose: Se3::from_translation([0.35, 0.50, 0.20]),
+                linear_vel: [0.0; 3],
+                angular_vel: [0.0; 3],
+                mass: 0.0,
+                restitution: 0.2,
+                friction: 0.5,
+                collider: ColliderDecl::Box {
+                    half_extents: [0.45, 0.45, 0.05],
+                },
+                color: [0.9, 0.1, 0.1],
+                is_static: true,
             },
-            color: [0.9, 0.1, 0.1],
-            is_static: true,
-        }],
+            PhysicsDomainSpec::VisualMesh {
+                id: "mesh_bg".to_owned(),
+                asset_path: None,
+                geo_graph: Some(gauge_geom::graph::GeoGraphSpec {
+                    nodes: vec![gauge_geom::graph::GeoNode {
+                        id: "seed".to_owned(),
+                        op: gauge_geom::graph::GeoOp::SeedBox {
+                            size: [1.0, 1.0, 0.2],
+                            divs: [1, 1, 1],
+                        },
+                    }],
+                    output: "seed".to_owned(),
+                }),
+                pose: Se3::from_translation([-0.15 * aspect * 2.0, 0.50, -0.40]),
+                scale: [1.0; 3],
+                is_environment_shell: false,
+                material_override: None,
+                props: Some(Box::new(gauge_model::world::VisualMeshProps {
+                    color_rgb: Some([16.0 / 255.0, 48.0 / 255.0, 1.0]),
+                    ..Default::default()
+                })),
+            },
+        ],
         ports: Vec::new(),
-        sensors: Vec::new(),
+        sensors: vec![gauge_model::world::SensorDecl {
+            id: "cam".to_owned(),
+            kind: gauge_model::world::SensorKind::Camera,
+            pose: Se3::from_translation([
+                0.0,
+                0.0,
+                gauge_geom::place::Camera::resting_distance_norm() * 2.0,
+            ]),
+            fov_y_deg: Some(gauge_geom::place::Camera::RESTING_FOV),
+            ..gauge_model::world::SensorDecl::default()
+        }],
         emitters: Vec::new(),
         annotations: Vec::new(),
         lights: Vec::new(),
@@ -729,12 +791,26 @@ sequence main rate=24 size=160x90 audio=48000
     // the exact same physical slab sits at [0.35 / 2.0, -0.50 / 2.0, -0.20 / 2.0] fh!
     let leg_world = project.sequences[0].world.as_mut().unwrap();
     leg_world.frame = SpatialFrame::LegacyFrameHeightsYDown;
-    if let Some(PhysicsDomainSpec::RigidBody { pose, .. }) = leg_world
-        .physics
-        .as_deref_mut()
-        .and_then(|p| p.domains.first_mut())
-    {
-        *pose = Se3::from_translation([0.175, -0.25, -0.10]);
+    if let Some(phys) = leg_world.physics.as_deref_mut() {
+        for dom in &mut phys.domains {
+            match dom {
+                PhysicsDomainSpec::RigidBody { pose, .. } => {
+                    *pose = Se3::from_translation([0.175, -0.25, -0.10]);
+                }
+                PhysicsDomainSpec::VisualMesh { pose, scale, .. } => {
+                    *pose = Se3::from_translation([-0.15 * aspect, -0.25, 0.20]);
+                    *scale = [0.5, 0.5, 0.5];
+                }
+                _ => {}
+            }
+        }
+        if let Some(cam) = phys.sensors.first_mut() {
+            cam.pose = Se3::from_translation([
+                0.0,
+                0.0,
+                -gauge_geom::place::Camera::resting_distance_norm(),
+            ]);
+        }
     }
     let ws_leg = CompiledWorldsheet::compile(&project, Catalog::builtin(), Some("main"))
         .expect("compile legacy aov ws");
@@ -884,7 +960,7 @@ sequence main rate=24 size=128x72 audio=48000
 #[test]
 fn pr4_pass_clay_albedo_invariance_and_3d_transition_ztest_against_simenv() {
     // Part A: Pass::Clay must shade SimEnv geometry with neutral studio clay independent of albedo.
-    let mut proj_red = build_zbuf_project(0.35, 0.35, 0.0, 0.0);
+    let proj_red = build_zbuf_project(0.35, 0.35, 0.0, 0.0);
     let mut proj_blue = build_zbuf_project(0.35, 0.35, 0.0, 0.0);
     if let Some(PhysicsDomainSpec::RigidBody { color, .. }) = proj_blue.sequences[0]
         .world
@@ -926,23 +1002,45 @@ fn pr4_pass_clay_albedo_invariance_and_3d_transition_ztest_against_simenv() {
         "Pass::Clay must render neutral warm studio clay, got {c_red:?}"
     );
 
-    // Part B: 3D transition between two 3D mesh clips BEHIND a SimEnv slab must stay Z-occluded!
-    let trans_doc = r#"gauge 1
-
-project name="TransitionZTest"
-
-sequence main rate=24 size=160x90 audio=48000
-  track v1 video
-    clip blue_a gen=mesh@1 at=0f dur=16f
-      set kind=box width=0.55 height=0.55 length=0.1 color=#1030ff x=0 y=0 z=0.35
-    clip green_b gen=mesh@1 at=16f dur=16f
-      set kind=box width=0.55 height=0.55 length=0.1 color=#10dd40 x=0 y=0 z=0.35
-    transition t1 from=blue_a to=green_b fx=kernel.transition@1 dur=8f
-"#;
-    let mut proj_t = gauge_lang::parse_document(trans_doc, Catalog::builtin())
-        .expect("parse transition doc")
-        .project;
-    proj_t.sequences[0].world = proj_red.sequences[0].world.take();
+    // Part B: Layer-E transition between two observer cuts with a 3D mesh BEHIND a SimEnv slab keeps Z-occlusion!
+    let mut proj_t = proj_red;
+    let fl_16 = gauge_model::Rate::FPS_24.time_of(16).flicks();
+    let fl_8 = gauge_model::Rate::FPS_24.time_of(8).flicks();
+    if let Some(w) = proj_t.sequences[0].world.as_mut() {
+        w.seconds = Some(32.0 / 24.0);
+        w.physics_mut()
+            .sensors
+            .push(gauge_model::world::SensorDecl {
+                id: "cam".to_owned(),
+                kind: gauge_model::world::SensorKind::Camera,
+                pose: Se3::from_translation([0.0, 0.0, 1.0 / (2.0 * (20.0f64.to_radians()).tan())]),
+                fov_y_deg: Some(40.0),
+                ..Default::default()
+            });
+        w.output = Some(Box::new(gauge_model::world::OutputGraph {
+            cuts: vec![
+                gauge_model::world::ObserverCut {
+                    id: "c_a".to_owned(),
+                    observer_id: "cam".to_owned(),
+                    out_start_flicks: 0,
+                    duration_flicks: fl_16,
+                    world_start_flicks: 0,
+                    ..Default::default()
+                },
+                gauge_model::world::ObserverCut {
+                    id: "c_b".to_owned(),
+                    observer_id: "cam".to_owned(),
+                    out_start_flicks: fl_16,
+                    duration_flicks: fl_16,
+                    world_start_flicks: fl_16,
+                    transition: Some("dissolve".to_owned()),
+                    transition_flicks: fl_8,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }));
+    }
     let ws_t = CompiledWorldsheet::compile(&proj_t, Catalog::builtin(), Some("main"))
         .expect("compile transition ws");
     let mid_cut = Time::from_seconds(16.0 / 24.0).unwrap();

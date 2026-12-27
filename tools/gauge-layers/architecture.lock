@@ -402,11 +402,8 @@ door gauge-compose -> gauge_draw::text
 door gauge-compose -> gauge_gpu
 door gauge-compose -> gauge_gpu::depth
 door gauge-compose -> gauge_gpu::fluid
-door gauge-compose -> gauge_gpu::focus
-door gauge-compose -> gauge_gpu::kept
 door gauge-compose -> gauge_gpu::motion
 door gauge-compose -> gauge_gpu::optical
-door gauge-compose -> gauge_gpu::pass
 door gauge-compose -> gauge_kernel::program
 door gauge-compose -> gauge_kernel::stdlib
 door gauge-compose -> gauge_kernel::wrangle
@@ -418,11 +415,9 @@ door gauge-compose -> gauge_raster::volume
 door gauge-compose -> gauge_raster::zbuf
 door gauge-compose -> gauge_sim
 door gauge-compose -> gauge_sim::accel
-door gauge-compose -> gauge_sim::acoustics
 door gauge-compose -> gauge_sim::fluid
 door gauge-compose -> gauge_sim::mpm
 door gauge-compose -> gauge_sim::surface
-door gauge-compose -> gauge_world
 door gauge-compose -> gauge_world::backend
 door gauge-compose -> gauge_world::env
 door gauge-compose -> gauge_world::geo_graph
@@ -499,8 +494,6 @@ door gauge-motion -> gauge_raster::transfer
 door gauge-motion -> gauge_sim
 door gauge-playback -> gauge_audio
 door gauge-playback -> gauge_compose
-door gauge-playback -> gauge_draw::mask
-door gauge-playback -> gauge_raster::transfer
 door gauge-providers -> gauge_skills
 door gauge-qc -> gauge_audio
 door gauge-qc -> gauge_compose
@@ -667,14 +660,9 @@ edge gauge-compose draw -> worldsheet
 edge gauge-compose draw::audio_signals -> draw::kernel
 edge gauge-compose draw::audio_signals -> draw::plan
 edge gauge-compose draw::builder -> domains
-edge gauge-compose draw::builder -> draw::kernel
 edge gauge-compose draw::builder -> draw::three_d
 edge gauge-compose draw::effects -> domains
-edge gauge-compose draw::effects -> draw::kernel
-edge gauge-compose draw::gpu -> draw::bevel
-edge gauge-compose draw::gpu -> draw::dod
 edge gauge-compose draw::gpu -> draw::effects
-edge gauge-compose draw::gpu -> draw::focus
 edge gauge-compose draw::gpu -> draw::kernel
 edge gauge-compose draw::gpu -> draw::output
 edge gauge-compose draw::gpu -> draw::three_d
@@ -685,21 +673,15 @@ edge gauge-compose draw::output -> draw::kernel
 edge gauge-compose draw::output -> draw::spare
 edge gauge-compose draw::output -> frames
 edge gauge-compose draw::plan -> draw::three_d
-edge gauge-compose draw::ready -> draw::bevel
-edge gauge-compose draw::ready -> draw::spare
-edge gauge-compose draw::ready -> draw::three_d
-edge gauge-compose draw::share -> draw::three_d
 edge gauge-compose draw::stack -> draw::kernel
 edge gauge-compose draw::stack -> draw::output
 edge gauge-compose draw::stack -> draw::spare
 edge gauge-compose draw::stack -> draw::three_d
-edge gauge-compose draw::three_d -> draw::bevel
 edge gauge-compose draw::three_d -> draw::focus
 edge gauge-compose draw::three_d -> draw::kernel
 edge gauge-compose draw::three_d -> draw::plan
 edge gauge-compose draw::three_d -> draw::spare
 edge gauge-compose draw::three_d -> sim_gpu
-edge gauge-compose draw::titles -> draw::dod
 edge gauge-compose worldsheet -> draw
 edge gauge-decode footage -> packets
 edge gauge-decode sound -> footage
@@ -735,12 +717,9 @@ edge gauge-media process::sidecar -> error
 edge gauge-playback audio -> loudness
 edge gauge-playback audio -> mix
 edge gauge-playback audio -> timeline
-edge gauge-playback decoder -> libav
-edge gauge-playback decoder -> timeline
 edge gauge-playback drawn -> timeline
 edge gauge-playback mix -> libav
 edge gauge-playback mix -> timeline
-edge gauge-playback timeline -> mix
 edge gauge-playback timeline -> preview
 edge gauge-recipe cast -> model
 edge gauge-recipe graph -> cast
@@ -899,7 +878,7 @@ module crates/agent/gauge-qc/src/brand.rs pub
 module crates/agent/gauge-qc/src/cuts.rs pub
 module crates/agent/gauge-qc/src/lib.rs
 module crates/agent/gauge-qc/src/lined_up.rs pub
-module crates/agent/gauge-qc/src/lint.rs pub lines=1703
+module crates/agent/gauge-qc/src/lint.rs pub
 module crates/agent/gauge-qc/src/qc.rs pub
 module crates/agent/gauge-qc/src/qc_full.rs pub
 module crates/agent/gauge-qc/src/text_lint.rs pub
@@ -972,10 +951,9 @@ module crates/agent/gauge-tools/src/script.rs pub
 module crates/agent/gauge-tools/src/set_scale.rs
 module crates/agent/gauge-tools/src/stands.rs
 module crates/agent/gauge-tools/src/three_d.rs pub
-module crates/agent/gauge-tools/src/worker.rs pub lines=3218
+module crates/agent/gauge-tools/src/worker.rs pub lines=3118
 module crates/agent/gauge-tools/src/worker/world_rpc.rs
 module crates/compute/gauge-audio/src/atlas.rs pub
-module crates/compute/gauge-audio/src/atomic/daw_clip.rs
 module crates/compute/gauge-audio/src/atomic/mod.rs pub
 module crates/compute/gauge-audio/src/atomic/perform.rs
 module crates/compute/gauge-audio/src/curve.rs
@@ -1341,42 +1319,34 @@ module crates/engine/gauge-compose/src/draw.rs
 module crates/engine/gauge-compose/src/draw/audio_signals.rs
 module crates/engine/gauge-compose/src/draw/bevel.rs
 module crates/engine/gauge-compose/src/draw/builder.rs
-module crates/engine/gauge-compose/src/draw/dod.rs
 module crates/engine/gauge-compose/src/draw/effects.rs
 module crates/engine/gauge-compose/src/draw/focus.rs
-module crates/engine/gauge-compose/src/draw/geometry.rs
-module crates/engine/gauge-compose/src/draw/gpu.rs lines=4140
+module crates/engine/gauge-compose/src/draw/gpu.rs
 module crates/engine/gauge-compose/src/draw/gpu/output_graph.rs
 module crates/engine/gauge-compose/src/draw/heard.rs
 module crates/engine/gauge-compose/src/draw/ids.rs
-module crates/engine/gauge-compose/src/draw/kernel.rs lines=1658
+module crates/engine/gauge-compose/src/draw/kernel.rs
 module crates/engine/gauge-compose/src/draw/kernel/transition.rs
 module crates/engine/gauge-compose/src/draw/output.rs
 module crates/engine/gauge-compose/src/draw/output/optical.rs
 module crates/engine/gauge-compose/src/draw/plan.rs
-module crates/engine/gauge-compose/src/draw/ready.rs
-module crates/engine/gauge-compose/src/draw/share.rs
 module crates/engine/gauge-compose/src/draw/spare.rs
 module crates/engine/gauge-compose/src/draw/stack.rs
 module crates/engine/gauge-compose/src/draw/stack/output_graph.rs
 module crates/engine/gauge-compose/src/draw/stack/radiance.rs
-module crates/engine/gauge-compose/src/draw/three_d.rs lines=3248
+module crates/engine/gauge-compose/src/draw/three_d.rs
 module crates/engine/gauge-compose/src/draw/three_d/gltf.rs lines=2612
 module crates/engine/gauge-compose/src/draw/three_d/gltf.rs::json
-module crates/engine/gauge-compose/src/draw/three_d/handles_query.rs
 module crates/engine/gauge-compose/src/draw/three_d/irradiance.rs
-module crates/engine/gauge-compose/src/draw/three_d/mesh.rs lines=4435
+module crates/engine/gauge-compose/src/draw/three_d/mesh.rs lines=2888
 module crates/engine/gauge-compose/src/draw/three_d/mesh/indirect.rs
 module crates/engine/gauge-compose/src/draw/three_d/mesh_aovs.rs
 module crates/engine/gauge-compose/src/draw/three_d/physics.rs
 module crates/engine/gauge-compose/src/draw/three_d/physics/env_cache.rs
-module crates/engine/gauge-compose/src/draw/three_d/seen.rs
 module crates/engine/gauge-compose/src/draw/three_d/surface.rs
 module crates/engine/gauge-compose/src/draw/three_d/texture.rs
-module crates/engine/gauge-compose/src/draw/three_d/volume.rs
 module crates/engine/gauge-compose/src/draw/three_d/world.rs
 module crates/engine/gauge-compose/src/draw/three_d/world_scene.rs
-module crates/engine/gauge-compose/src/draw/titles.rs
 module crates/engine/gauge-compose/src/frames.rs
 module crates/engine/gauge-compose/src/lib.rs
 module crates/engine/gauge-compose/src/sim_gpu/aov.rs
@@ -1404,7 +1374,6 @@ module crates/engine/gauge-media/src/process/resources.rs pub
 module crates/engine/gauge-media/src/process/sidecar.rs pub
 module crates/engine/gauge-media/src/said.rs pub
 module crates/engine/gauge-playback/src/audio.rs
-module crates/engine/gauge-playback/src/decoder.rs
 module crates/engine/gauge-playback/src/drawn.rs
 module crates/engine/gauge-playback/src/lib.rs
 module crates/engine/gauge-playback/src/libav.rs
@@ -1433,7 +1402,7 @@ module crates/engine/gauge-render/src/lib.rs lines=2368
 module crates/engine/gauge-render/src/mixed.rs
 module crates/engine/gauge-render/src/sections.rs pub
 module crates/engine/gauge-render/src/still.rs pub
-module crates/engine/gauge-solve/src/adjoint_fit.rs pub lines=3092
+module crates/engine/gauge-solve/src/adjoint_fit.rs pub lines=2998
 module crates/engine/gauge-solve/src/cage_fit.rs pub
 module crates/engine/gauge-solve/src/camera_track.rs pub lines=1674
 module crates/engine/gauge-solve/src/eye.rs pub
@@ -1444,11 +1413,11 @@ module crates/engine/gauge-solve/src/interior_flow.rs pub
 module crates/engine/gauge-solve/src/lib.rs
 module crates/engine/gauge-solve/src/loudness.rs pub
 module crates/engine/gauge-solve/src/placed.rs pub
-module crates/engine/gauge-solve/src/proxy.rs pub lines=3522
+module crates/engine/gauge-solve/src/proxy.rs pub lines=3284
 module crates/engine/gauge-solve/src/proxy/world.rs
 module crates/engine/gauge-solve/src/qc.rs pub
 module crates/engine/gauge-solve/src/qc/kept.rs
-module crates/engine/gauge-solve/src/scene_match.rs pub lines=1928
+module crates/engine/gauge-solve/src/scene_match.rs pub lines=1765
 module crates/engine/gauge-solve/src/sensor.rs pub
 module crates/engine/gauge-solve/src/shows.rs pub
 module crates/engine/gauge-solve/src/stands.rs pub
@@ -1501,11 +1470,11 @@ module tools/gauge-layers/src/tree.rs pub
 module tools/gauge-layers/src/wiring.rs pub
 
 excused apps/gauge 2
-excused gauge-bridge 4
+excused gauge-bridge 3
 excused gauge-cloud 14
 excused gauge-collab 4
 excused gauge-color 3
-excused gauge-compose 11
+excused gauge-compose 1
 excused gauge-decode 1
 excused gauge-draw 1
 excused gauge-engine 1
@@ -1517,7 +1486,7 @@ excused gauge-mcp-server 5
 excused gauge-media 5
 excused gauge-model 1
 excused gauge-paths 1
-excused gauge-playback 3
+excused gauge-playback 2
 excused gauge-providers 2
 excused gauge-render 9
 excused gauge-runtime 14

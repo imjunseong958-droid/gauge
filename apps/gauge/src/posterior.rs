@@ -11,7 +11,6 @@ use gauge_engine::render::gpb2::{
 };
 use gauge_generate::api::gpb2::{self, Container, Gpb2Manifest, Kind, TensorView};
 use gauge_generate::api::posterior::{tensor_spec, PosteriorPolicy};
-use gauge_model::Content;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -407,9 +406,7 @@ fn dataset(projects: &[PathBuf], each: i64, options: &PackOptions, out: &Path) -
             .sequences
             .iter()
             .filter(|sequence| {
-                sequence.tracks.iter().flat_map(|track| &track.clips).any(
-                    |clip| matches!(&clip.content, Content::Generator { fx, .. } if fx == "mesh"),
-                ) || sequence
+                sequence
                     .world
                     .as_ref()
                     .is_some_and(|w| w.physics.as_deref().is_some_and(|p| !p.domains.is_empty()))

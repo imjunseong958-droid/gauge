@@ -1055,34 +1055,6 @@ mod tests {
     }
 
     #[test]
-    fn report_project_analyzes_gauge_document_3d_meshes() {
-        let doc = r#"gauge 1
-project name="interaction"
-sequence main rate=24 size=1280x720
-  track V1 video
-    clip back gen=mesh@1 at=0f dur=24f
-      set kind=box width=0.4 height=0.4 length=0.2 x=0 y=0 z=1.5
-  track V2 video
-    clip front gen=mesh@1 at=0f dur=24f
-      set kind=sphere width=0.2 height=0.2 length=0.2 x={0f:-0.4 23f:0.4} y=0 z=0.2
-"#;
-        let project = gauge_lang::parse_document(doc, Catalog::bundled())
-            .expect("valid gauge doc")
-            .project;
-        let report = report_project(&project, Some("main"), &ReportOptions::default())
-            .expect("interaction report");
-        assert!(report.sample_count >= 20);
-        assert_eq!(report.entities, vec!["back".to_owned(), "front".to_owned()]);
-        let ov = report
-            .overlaps
-            .iter()
-            .find(|o| o.a == "back" && o.b == "front")
-            .expect("front ball crosses in front of back box");
-        assert_eq!(ov.front, "front");
-        assert!(!ov.is_3d_contact);
-    }
-
-    #[test]
     fn report_project_analyzes_trackless_layer_p_visual_meshes() {
         use gauge_geom::graph::{GeoGraphSpec, GeoNode, GeoOp};
         use gauge_model::time::FLICKS_PER_SECOND;

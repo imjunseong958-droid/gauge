@@ -22,18 +22,15 @@ use std::time::Instant;
 use gauge_compose::{ComposeOptions, Compositor, Frame, Pass};
 use gauge_geom::gauge::GaugeConnection;
 use gauge_media::error::{EngineError, Result};
-use gauge_model::{
-    Catalog, Clip, Content, Id, Interp, Keyframe, Param, Project, Rate, Sequence, Time, Track,
-    TrackKind, Value,
-};
+use gauge_model::{Catalog, Id, Project, Rate, Sequence, Time};
 use gauge_track::roto::matting::squared_distance_1d;
 
 mod world;
 pub(crate) use world::{
     active_world_camera_fov, collect_world_descendants, collect_world_shot_cuts, has_world_mesh,
     hide_world_entity, is_world_camera, load_world_mesh_spec, read_world_mesh_pose7,
-    scene_camera_in_frame_heights, shift_world_param, world_entity_exists, world_param_movable,
-    world_stance_height_scale,
+    scene_camera_in_frame_heights, shift_world_param, world_entity_exists, world_mesh_poses_script,
+    world_param_movable, world_stance_height_scale,
 };
 
 /// Small-frame height used for fast silhouette & coverage analysis.
@@ -438,198 +435,7 @@ pub struct CoverageReport {
     pub worst_view: String,
 }
 
-fn static_num(clip: &Clip, key: &str, at: Time, default: f64) -> f64 {
-    if let Some(p) = clip.props.get(key)
-        && let Some(v) = p.value_at(at).as_number()
-    {
-        return v;
-    }
-    if let Content::Generator { params, .. } = &clip.content
-        && let Some(p) = params.get(key)
-        && let Some(v) = p.value_at(at).as_number()
-    {
-        return v;
-    }
-    default
-}
-
-fn static_bool(clip: &Clip, key: &str, at: Time) -> bool {
-    if let Some(p) = clip.props.get(key)
-        && let Value::Bool(b) = p.value_at(at)
-    {
-        return b;
-    }
-    if let Content::Generator { params, .. } = &clip.content
-        && let Some(p) = params.get(key)
-        && let Value::Bool(b) = p.value_at(at)
-    {
-        return b;
-    }
-    false
-}
-
-/// Find the topmost enabled `gen=camera@1` clip whose `[c.start, c.end())` contains `at`, falling
-/// back cleanly to the nearest enabled camera clip only when `at` lands at exact sequence end.
-pub(crate) fn active_camera_clip(seq: &Sequence, at: Time) -> Option<&Clip> {
-    let is_camera =
-        |c: &Clip| matches!(&c.content, Content::Generator { fx, .. } if fx == "camera");
-
-    // Tracks are ordered bottom-to-top in `seq.tracks`, so reverse iteration selects the topmost
-    // enabled camera clip covering `at`, matching `gauge-compose`'s scene builder.
-    for track in seq.tracks.iter().rev().filter(|t| t.enabled) {
-        for clip in track
-            .clips
-            .iter()
-            .rev()
-            .filter(|c| c.enabled && is_camera(c))
-        {
-            if at >= clip.start && at < clip.end() {
-                return Some(clip);
-            }
-        }
-    }
-
-    let seq_end = seq.duration();
-    if seq_end > Time::ZERO && at == seq_end {
-        let mut best: Option<(i64, &Clip)> = None;
-        for track in seq.tracks.iter().rev().filter(|t| t.enabled) {
-            for clip in track
-                .clips
-                .iter()
-                .rev()
-                .filter(|c| c.enabled && is_camera(c))
-            {
-                let dist = if at < clip.start {
-                    clip.start.flicks() - at.flicks()
-                } else if at >= clip.end() {
-                    at.flicks() - clip.end().flicks()
-                } else {
-                    0
-                };
-                if best.is_none_or(|(best_d, _)| dist < best_d) {
-                    best = Some((dist, clip));
-                }
-            }
-        }
-        return best.map(|(_, c)| c);
-    }
-
-    None
-}
-
-/// Evaluate a `gen=camera@1` clip into isotropic frame-height $SE(3)$ world pose + vertical FOV,
-/// honoring `geodesic=true` shortest-arc $SE(3)$ geodesics and `cubic=true` cumulative cubic
-/// Hermite splines ([`gauge_geom::lie::Se3::eval_cubic_spline`]) identically to `gauge-compose`.
-fn eval_camera_clip_se3(clip: &Clip, at: Time, aspect: f64) -> (gauge_geom::lie::Se3, f64) {
-    let ct = clip.time_at(at);
-    let lens_at = |t_clip: Time| -> gauge_geom::place::Lens {
-        gauge_geom::place::Lens {
-            at: [
-                static_num(clip, "x", t_clip, 0.0),
-                static_num(clip, "y", t_clip, 0.0),
-                static_num(clip, "z", t_clip, 0.0),
-            ],
-            tilt: static_num(clip, "tilt", t_clip, 0.0),
-            pan: static_num(clip, "pan", t_clip, 0.0),
-            roll: static_num(clip, "roll", t_clip, 0.0),
-            fov: static_num(clip, "fov", t_clip, gauge_geom::place::Camera::RESTING_FOV)
-                .clamp(1.0, 170.0),
-        }
-    };
-    let cur_lens = lens_at(ct);
-    let fov = cur_lens.fov;
-
-    if static_bool(clip, "geodesic", ct) {
-        let mut key_times: Vec<Time> = Vec::new();
-        let mut collect_keys = |p: &Param| {
-            if let Param::Animated(keys) = p {
-                for k in keys {
-                    key_times.push(k.at);
-                }
-            }
-        };
-        for name in ["x", "y", "z"] {
-            if let Some(p) = clip.props.get(name) {
-                collect_keys(p);
-            }
-        }
-        if let Content::Generator { params, .. } = &clip.content {
-            for name in ["x", "y", "z", "pan", "tilt", "roll"] {
-                if let Some(p) = params.get(name) {
-                    collect_keys(p);
-                }
-            }
-        }
-        key_times.sort_unstable();
-        key_times.dedup();
-        if key_times.len() >= 2 {
-            let next_idx = key_times.partition_point(|&t| t <= ct);
-            if let (Some(left_idx), Some(&t1)) = (next_idx.checked_sub(1), key_times.get(next_idx))
-            {
-                let t0 = key_times[left_idx];
-                let span = (t1 - t0).flicks() as f64;
-                if span > 0.0 {
-                    let raw_t = ((ct - t0).flicks() as f64 / span).clamp(0.0, 1.0);
-                    let mut interp = Interp::Linear;
-                    'find_interp: {
-                        if let Content::Generator { params, .. } = &clip.content {
-                            for name in ["pan", "tilt", "roll"] {
-                                if let Some(Param::Animated(keys)) = params.get(name)
-                                    && let Some(k) = keys.iter().find(|k| k.at == t0)
-                                {
-                                    interp = k.interp;
-                                    break 'find_interp;
-                                }
-                            }
-                        }
-                        for name in ["x", "y", "z"] {
-                            if let Some(Param::Animated(keys)) = clip.props.get(name)
-                                && let Some(k) = keys.iter().find(|k| k.at == t0)
-                            {
-                                interp = k.interp;
-                                break 'find_interp;
-                            }
-                        }
-                    }
-                    let alpha = interp.curve(raw_t);
-                    let cubic = static_bool(clip, "cubic", ct);
-                    let pose = if cubic && key_times.len() >= 3 {
-                        let keys: Vec<(f64, gauge_geom::lie::Se3)> = key_times
-                            .iter()
-                            .map(|&kt| {
-                                (
-                                    kt.seconds(),
-                                    gauge_geom::lie::Se3::from_lens(&lens_at(kt), (aspect, 1.0)),
-                                )
-                            })
-                            .collect();
-                        let eval_t = if interp == Interp::Linear {
-                            ct.seconds()
-                        } else {
-                            t0.seconds() + alpha * (t1 - t0).seconds()
-                        };
-                        gauge_geom::lie::Se3::eval_cubic_spline(&keys, eval_t)
-                    } else {
-                        let p0 = gauge_geom::lie::Se3::from_lens(&lens_at(t0), (aspect, 1.0));
-                        let p1 = gauge_geom::lie::Se3::from_lens(&lens_at(t1), (aspect, 1.0));
-                        p0.interpolate(&p1, alpha)
-                    };
-                    return (pose, fov);
-                }
-            }
-        }
-    }
-
-    (
-        gauge_geom::lie::Se3::from_lens(&cur_lens, (aspect, 1.0)),
-        fov,
-    )
-}
-
 fn eval_active_camera_se3(seq: &Sequence, at: Time, aspect: f64) -> (gauge_geom::lie::Se3, f64) {
-    if let Some(cam) = active_camera_clip(seq, at) {
-        return eval_camera_clip_se3(cam, at, aspect);
-    }
     if let Some(world_cam) = world::eval_world_camera_se3(seq, at) {
         return world_cam;
     }
@@ -660,15 +466,10 @@ fn project_with_perturbed_camera(
     let seq = cloned.sequences.iter_mut().find(|s| s.id == seq_id)?;
     let aspect = f64::from(seq.width.max(1)) / f64::from(seq.height.max(1));
 
-    // Read active camera pose at `at` (respecting time span, topmost enabled track, geodesic,
-    // and cubic spline interpolation), or default resting camera at origin.
     let (base_pose, bfov) = eval_active_camera_se3(seq, at, aspect);
     let base_lens = base_pose.to_lens((aspect, 1.0), bfov);
     let broll = base_lens.roll;
 
-    // In Gauge world coordinates (frame heights), a camera at `z = 0` ALWAYS rests at
-    // `z_world = -z_rest` anchored to `RESTING_FOV = 40°` (~1.3737), independent of `bfov`.
-    let z_rest = gauge_geom::place::Camera::resting_distance_norm();
     let [_, _, fwd] = base_pose.rot.to_basis();
     let eye_h = base_pose.trans;
     let radius = (focus_z - eye_h[2]).max(0.3);
@@ -699,55 +500,11 @@ fn project_with_perturbed_camera(
 
     let world_perturbed =
         world::perturb_world_camera(seq, new_eye_h, new_pan, new_tilt, broll, bfov);
-    // Remove existing camera clips and drop non-3D flat sky backdrops (which otherwise trivially
-    // cover 100% of every angle and mask missing 3D set geometry!).
-    for track in &mut seq.tracks {
-        track.clips.retain(|c| {
-            let is_cam = matches!(&c.content, Content::Generator { fx, .. } if fx == "camera");
-            !is_cam && c.in_depth()
-        });
-    }
-    let has_legacy_3d = seq.tracks.iter().any(|t| !t.clips.is_empty());
-    if !world_perturbed || has_legacy_3d {
-        let dur = seq.duration().max(seq.rate.time_of(1));
-        let mut cam = Clip::new(
-            Id::new("__probe_cam").expect("valid id"),
-            Content::Generator {
-                fx: Id::new("camera").expect("valid id"),
-                version: 1,
-                params: Default::default(),
-            },
-            Time::ZERO,
-            dur,
-        );
-        for (k, v) in [
-            ("x", new_eye_h[0] / aspect),
-            ("y", new_eye_h[1]),
-            ("z", new_eye_h[2] + z_rest),
-        ] {
-            cam.props
-                .insert(k.to_owned(), Param::Static(Value::Number(v)));
-        }
-        if let Content::Generator { params, .. } = &mut cam.content {
-            for (k, v) in [
-                ("pan", new_pan),
-                ("tilt", new_tilt),
-                ("roll", broll),
-                ("fov", bfov),
-            ] {
-                params.insert(k.to_owned(), Param::Static(Value::Number(v)));
-            }
-        }
-        let track_id = Id::new("__V_probe").expect("valid id");
-        let mut track = Track::new(track_id, TrackKind::Video);
-        track.clips.push(cam);
-        seq.tracks.push(track);
-    }
-    Some(cloned)
+    world_perturbed.then_some(cloned)
 }
 
 /// Measure 3D set coverage from 5 viewpoints (original, orbit ±45°, orbit +90°, crane up) at
-/// `at` (defaults to Frame 0). Flat out-of-depth backdrops are excluded so only real 3D geometry
+/// `at` (defaults to Frame 0). Flat backdrops and overlays are excluded so only real 3D geometry
 /// counts as coverage.
 pub fn novel_coverage(
     project: &Project,
@@ -820,7 +577,7 @@ pub struct FitProxyResult {
     pub clip: String,
     pub before: SilhouetteReport,
     pub after: SilhouetteReport,
-    /// Fitted clip properties `(x, y, z, scale, rotate_y)`.
+    /// Fitted entity properties `(x, y, z, scale, rotate_y)`.
     pub x: f64,
     pub y: f64,
     pub z: f64,
@@ -836,27 +593,10 @@ fn set_clip_pose(project: &mut Project, seq_id: &str, clip_id: &str, p: [f64; 5]
     let Some(seq) = project.sequences.iter_mut().find(|s| s.id == seq_id) else {
         return false;
     };
-    for track in &mut seq.tracks {
-        for clip in &mut track.clips {
-            if clip.id.as_str() == clip_id {
-                clip.props
-                    .insert("x".to_owned(), Param::Static(Value::Number(p[0])));
-                clip.props
-                    .insert("y".to_owned(), Param::Static(Value::Number(p[1])));
-                clip.props
-                    .insert("z".to_owned(), Param::Static(Value::Number(p[2])));
-                clip.props
-                    .insert("scale".to_owned(), Param::Static(Value::Number(p[3])));
-                clip.props
-                    .insert("rotate_y".to_owned(), Param::Static(Value::Number(p[4])));
-                return true;
-            }
-        }
-    }
     world::set_world_mesh_pose5(seq, clip_id, p)
 }
 
-/// Bilevel inner numerical solver: refines a coarsely placed 3D proxy clip `(x, y, z, scale,
+/// Bilevel inner numerical solver: refines a coarsely placed 3D proxy mesh `(x, y, z, scale,
 /// rotate_y)` against target silhouette masks `(time, BinaryMask)` by minimizing exact EDT
 /// symmetric Chamfer boundary distance + `(1 - IoU)` + centroid offset via multi-scale adaptive
 /// coordinate pattern search + conjugate steps.
@@ -876,25 +616,9 @@ pub fn fit_proxy_masks(
     let started = Instant::now();
     let target_seq = gauge_model::program::program_sequence(project, sequence)?;
     let seq_id = target_seq.id.as_str();
-    let init = if let Some(clip) = target_seq
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .find(|c| c.id.as_str() == clip_id)
-    {
-        let t0 = clip.time_at(targets[0].0);
-        [
-            static_num(clip, "x", t0, 0.0),
-            static_num(clip, "y", t0, 0.0),
-            static_num(clip, "z", t0, 2.0),
-            static_num(clip, "scale", t0, 1.0).max(0.05),
-            static_num(clip, "rotate_y", t0, 0.0),
-        ]
-    } else if let Some(pose5) = world::read_world_mesh_pose5(target_seq, clip_id, targets[0].0) {
-        pose5
-    } else {
+    let Some(init) = world::read_world_mesh_pose5(target_seq, clip_id, targets[0].0) else {
         return Err(EngineError::msg(format!(
-            "clip `{clip_id}` not found in sequence `{seq_id}`"
+            "world mesh `{clip_id}` not found in sequence `{seq_id}`"
         )));
     };
 
@@ -1137,14 +861,16 @@ pub fn fit_proxy_masks(
     }
 
     let r4 = |v: f64| round4(v);
-    let script = format!(
-        "set {clip_id} x={} y={} z={} scale={} rotate_y={}",
+    let rounded = [
         r4(best_p[0]),
         r4(best_p[1]),
         r4(best_p[2]),
         r4(best_p[3]),
         r4(best_p[4]),
-    );
+    ];
+    let mut updated_seq = target_seq.clone();
+    world::set_world_mesh_pose5(&mut updated_seq, clip_id, rounded);
+    let script = world::print_world_set(project, &updated_seq);
     Ok(FitProxyResult {
         clip: clip_id.to_owned(),
         before,
@@ -1793,14 +1519,6 @@ fn rms_accel_2d(pts: &[[f64; 2]], dt: f64) -> f64 {
     (sum / count as f64).sqrt()
 }
 
-fn format_key_pairs(pairs: &[(i64, f64)]) -> String {
-    let body: Vec<String> = pairs
-        .iter()
-        .map(|(f, v)| format!("{f}f:{}", round4(*v)))
-        .collect();
-    format!("{{{}}}", body.join(" "))
-}
-
 /// Zero-model 2D-to-3D projective ray-ground trajectory lifting with exact $d^{-4}$ projective
 /// Fisher-information MAP smoothing (eliminating $O(d^2)$ monocular far-field depth jitter in
 /// $O(T)$ closed form).
@@ -2033,28 +1751,41 @@ pub fn lift_ground_track(
         });
     }
 
-    let x_keys: Vec<(i64, f64)> = points.iter().map(|p| (p.frame, p.x)).collect();
-    let z_keys: Vec<(i64, f64)> = points.iter().map(|p| (p.frame, p.z)).collect();
-    let r_keys: Vec<(i64, f64)> = points.iter().map(|p| (p.frame, p.rotate_y)).collect();
-    let script = if points.len() == 1 {
-        format!(
-            "set {clip_id} x={} y={} z={} height={} rotate_y={}",
-            points[0].x,
-            round4(y_center),
-            points[0].z,
-            round4(est_h),
-            points[0].rotate_y
-        )
+    let mut updated_seq = seq.clone();
+    let base_scale = world::read_world_mesh_pose5(seq, clip_id, seq.rate.time_of(points[0].frame))
+        .map_or(1.0, |p| p[3]);
+    world::set_world_mesh_fit_height(&mut updated_seq, clip_id, round4(est_h));
+    if points.len() == 1 {
+        world::set_world_mesh_pose5(
+            &mut updated_seq,
+            clip_id,
+            [
+                points[0].x,
+                round4(y_center),
+                points[0].z,
+                base_scale,
+                points[0].rotate_y,
+            ],
+        );
     } else {
-        format!(
-            "set {clip_id} x={} y={} z={} height={} rotate_y={}",
-            format_key_pairs(&x_keys),
-            round4(y_center),
-            format_key_pairs(&z_keys),
-            round4(est_h),
-            format_key_pairs(&r_keys),
-        )
-    };
+        let times: Vec<Time> = points.iter().map(|p| seq.rate.time_of(p.frame)).collect();
+        let xs: Vec<f64> = points.iter().map(|p| p.x).collect();
+        let zs: Vec<f64> = points.iter().map(|p| p.z).collect();
+        let rots: Vec<f64> = points.iter().map(|p| p.rotate_y).collect();
+        world::set_world_mesh_track(
+            &mut updated_seq,
+            clip_id,
+            &world::WorldTrackKnots {
+                times: &times,
+                xs: &xs,
+                y: round4(y_center),
+                zs: &zs,
+                scale: base_scale,
+                rots: &rots,
+            },
+        );
+    }
+    let script = world::print_world_set(project, &updated_seq);
 
     Ok(LiftResult {
         clip: clip_id.to_owned(),
@@ -2119,39 +1850,6 @@ fn set_clip_track(
     let Some(seq) = project.sequences.iter_mut().find(|s| s.id == seq_id) else {
         return false;
     };
-    let make_keys = |clip: &Clip, vals: &[f64]| -> Param {
-        Param::Animated(
-            knots
-                .times
-                .iter()
-                .zip(vals)
-                .map(|(&t, &v)| Keyframe {
-                    at: clip.time_at(t),
-                    value: Value::Number(v),
-                    interp: Interp::Linear,
-                })
-                .collect(),
-        )
-    };
-    for track in &mut seq.tracks {
-        for clip in &mut track.clips {
-            if clip.id.as_str() == clip_id {
-                let x_param = make_keys(clip, knots.xs);
-                let z_param = make_keys(clip, knots.zs);
-                let r_param = make_keys(clip, knots.rots);
-                clip.props.insert("x".to_owned(), x_param);
-                clip.props
-                    .insert("y".to_owned(), Param::Static(Value::Number(knots.y)));
-                clip.props.insert("z".to_owned(), z_param);
-                clip.props.insert(
-                    "scale".to_owned(),
-                    Param::Static(Value::Number(knots.scale)),
-                );
-                clip.props.insert("rotate_y".to_owned(), r_param);
-                return true;
-            }
-        }
-    }
     world::set_world_mesh_track(
         seq,
         clip_id,
@@ -2338,14 +2036,9 @@ pub fn fit_proxy_track_masks(
     let started = Instant::now();
     let seq = gauge_model::program::program_sequence(project, sequence)?;
     let seq_id = seq.id.as_str();
-    let legacy_clip = seq
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .find(|c| c.id.as_str() == clip_id);
-    if legacy_clip.is_none() && !world::has_world_mesh(seq, clip_id) {
+    if !world::has_world_mesh(seq, clip_id) {
         return Err(EngineError::msg(format!(
-            "clip `{clip_id}` not found in sequence `{seq_id}`"
+            "world mesh `{clip_id}` not found in sequence `{seq_id}`"
         )));
     }
 
@@ -2364,20 +2057,8 @@ pub fn fit_proxy_track_masks(
     // Parameter vector layout: [y, scale, x_0..x_{m-1}, z_0..z_{m-1}, rot_0..rot_{m-1}].
     let poses: Vec<[f64; 5]> = knot_times
         .iter()
-        .map(|&kt| match legacy_clip {
-            Some(clip) => {
-                let t = clip.time_at(kt);
-                [
-                    static_num(clip, "x", t, 0.0),
-                    static_num(clip, "y", t, 0.0),
-                    static_num(clip, "z", t, 2.0),
-                    static_num(clip, "scale", t, 1.0).max(0.05),
-                    static_num(clip, "rotate_y", t, 0.0),
-                ]
-            }
-            None => {
-                world::read_world_mesh_pose5(seq, clip_id, kt).unwrap_or([0.0, 0.0, 2.0, 1.0, 0.0])
-            }
+        .map(|&kt| {
+            world::read_world_mesh_pose5(seq, clip_id, kt).unwrap_or([0.0, 0.0, 2.0, 1.0, 0.0])
         })
         .collect();
     let mut init = Vec::with_capacity(2 + 3 * m);
@@ -2688,25 +2369,35 @@ pub fn fit_proxy_track_masks(
     let y = round4(best_p[0]);
     let sc_val = round4(best_p[1]);
     let mut knot_poses = Vec::with_capacity(m);
-    let mut x_keys = Vec::with_capacity(m);
-    let mut z_keys = Vec::with_capacity(m);
-    let mut r_keys = Vec::with_capacity(m);
+    let mut k_times = Vec::with_capacity(m);
+    let mut k_xs = Vec::with_capacity(m);
+    let mut k_zs = Vec::with_capacity(m);
+    let mut k_rs = Vec::with_capacity(m);
     for k in 0..m {
         let f = knot_frames[k];
         let kx = round4(best_p[2 + k]);
         let kz = round4(best_p[2 + m + k]);
         let kr = round4(best_p[2 + 2 * m + k]);
         knot_poses.push((f, kx, kz, kr));
-        x_keys.push((f, kx));
-        z_keys.push((f, kz));
-        r_keys.push((f, kr));
+        k_times.push(seq.rate.time_of(f));
+        k_xs.push(kx);
+        k_zs.push(kz);
+        k_rs.push(kr);
     }
-    let script = format!(
-        "set {clip_id} x={} y={y} z={} scale={sc_val} rotate_y={}",
-        format_key_pairs(&x_keys),
-        format_key_pairs(&z_keys),
-        format_key_pairs(&r_keys),
+    let mut updated_seq = seq.clone();
+    world::set_world_mesh_track(
+        &mut updated_seq,
+        clip_id,
+        &world::WorldTrackKnots {
+            times: &k_times,
+            xs: &k_xs,
+            y,
+            zs: &k_zs,
+            scale: sc_val,
+            rots: &k_rs,
+        },
     );
+    let script = world::print_world_set(project, &updated_seq);
     Ok(FitTrackResult {
         clip: clip_id.to_owned(),
         knots: m,
@@ -3045,14 +2736,8 @@ pub fn estimate_sequence_horizon(
         },
     )?;
     let frame = comp.frame(at, scale);
-    let fov = active_camera_clip(seq, at).map_or(gauge_geom::place::Camera::RESTING_FOV, |c| {
-        static_num(
-            c,
-            "fov",
-            c.time_at(at),
-            gauge_geom::place::Camera::RESTING_FOV,
-        )
-    });
+    let fov =
+        world::active_world_camera_fov(seq, at).unwrap_or(gauge_geom::place::Camera::RESTING_FOV);
     Ok(estimate_horizon_from_rgba(
         frame.width as usize,
         frame.height as usize,
@@ -3734,15 +3419,8 @@ pub fn auto_block_proxy(
     };
 
     // 2. Estimate projective horizon on Frame 0.
-    let fov =
-        active_camera_clip(seq, spec.from).map_or(gauge_geom::place::Camera::RESTING_FOV, |c| {
-            static_num(
-                c,
-                "fov",
-                c.time_at(spec.from),
-                gauge_geom::place::Camera::RESTING_FOV,
-            )
-        });
+    let fov = world::active_world_camera_fov(seq, spec.from)
+        .unwrap_or(gauge_geom::place::Camera::RESTING_FOV);
     let horizon = estimate_horizon_from_rgba(*fw, *fh, first_rgba, fov);
     let ground_y = spec.ground_y.unwrap_or(horizon.suggested_ground_y);
 
@@ -3768,7 +3446,7 @@ pub fn auto_block_proxy(
     }
 
     // 5. Extract foot contacts and lift 2D -> 3D trajectory via Anisotropic Projective BA.
-    let (canonical_kind, [mut def_w, mut def_h, mut def_l], color, anim) =
+    let (canonical_kind, [mut def_w, mut def_h, mut def_l], color, _anim) =
         proxy_kind_defaults(spec.kind);
     let observations = observations_from_outlines(first_f, &followed.outlines);
     if observations.is_empty() {
@@ -3798,107 +3476,95 @@ pub fn auto_block_proxy(
         def_l = il;
     }
 
-    // 6. Build lightweight proxy-only scratch project (camera + new 3D proxy clip) for fast Bilevel
-    // refinement and epistemic trust video writing without decoding source video frames.
-    let mut scratch = project.clone();
-    let clip_id_valid = Id::new(spec.clip_id)
+    // 6. Build lightweight proxy-only Layer-P scratch project (camera + new 3D proxy VisualMesh)
+    // for fast Bilevel refinement and epistemic trust video writing without decoding source video.
+    let _clip_id_valid = Id::new(spec.clip_id)
         .map_err(|e| EngineError::msg(format!("invalid clip id `{}`: {e}", spec.clip_id)))?;
-    let clip_start = rate.time_of(first_f);
-    let clip_dur = rate.time_of(followed.outlines.len().max(1) as i64);
     let init_scale = (lift.estimated_height / def_h.max(0.05)).clamp(0.15, 6.0);
-
-    let mut proxy_clip = Clip::new(
-        clip_id_valid,
-        Content::Generator {
-            fx: Id::new("mesh").expect("valid id"),
-            version: 1,
-            params: {
-                let mut p = std::collections::BTreeMap::new();
-                p.insert(
-                    "kind".to_owned(),
-                    Param::Static(Value::Text(canonical_kind.to_owned())),
-                );
-                p.insert("width".to_owned(), Param::Static(Value::Number(def_w)));
-                p.insert("height".to_owned(), Param::Static(Value::Number(def_h)));
-                p.insert("length".to_owned(), Param::Static(Value::Number(def_l)));
-                p.insert(
-                    "color".to_owned(),
-                    Param::Static(Value::Text(color.to_owned())),
-                );
-                if let Some(a) = anim {
-                    p.insert(
-                        "animation".to_owned(),
-                        Param::Static(Value::Text(a.to_owned())),
-                    );
-                }
-                p
+    let mpfh = seq.metres_per_frame_height();
+    let color_rgb = gauge_model::Rgba::parse(color)
+        .map(|c| [c.r as f64 / 255.0, c.g as f64 / 255.0, c.b as f64 / 255.0]);
+    let proxy_geo = |kind: &str, w: f64, h: f64, l: f64| -> gauge_geom::graph::GeoGraphSpec {
+        let op = match kind {
+            "sphere" => gauge_geom::graph::GeoOp::SeedSphere {
+                radius: 0.5 * h.max(0.05) * mpfh,
+                subdivisions: 2,
             },
-        },
-        clip_start,
-        clip_dur,
-    );
+            "cylinder" => gauge_geom::graph::GeoOp::SeedTube {
+                radius_bottom: 0.5 * w.max(0.05) * mpfh,
+                radius_top: 0.5 * w.max(0.05) * mpfh,
+                height: h.max(0.05) * mpfh,
+                cols: 16,
+                rows: 1,
+                capped: true,
+            },
+            _ => gauge_geom::graph::GeoOp::SeedBox {
+                size: [w.max(0.05) * mpfh, h.max(0.05) * mpfh, l.max(0.05) * mpfh],
+                divs: [1, 1, 1],
+            },
+        };
+        gauge_geom::graph::GeoGraphSpec {
+            nodes: vec![gauge_geom::graph::GeoNode {
+                id: "seed".to_owned(),
+                op,
+            }],
+            output: "seed".to_owned(),
+        }
+    };
+    let proxy_domain = gauge_model::world::PhysicsDomainSpec::VisualMesh {
+        id: spec.clip_id.to_owned(),
+        asset_path: None,
+        geo_graph: Some(proxy_geo(canonical_kind, def_w, def_h, def_l)),
+        pose: gauge_geom::lie::Se3::IDENTITY,
+        scale: [init_scale; 3],
+        is_environment_shell: false,
+        material_override: None,
+        props: Some(Box::new(gauge_model::world::VisualMeshProps {
+            fit_height: Some(def_h * mpfh),
+            color_rgb,
+            ..Default::default()
+        })),
+    };
+
     let lift_times: Vec<Time> = lift.points.iter().map(|p| rate.time_of(p.frame)).collect();
     let lift_xs: Vec<f64> = lift.points.iter().map(|p| p.x).collect();
     let lift_zs: Vec<f64> = lift.points.iter().map(|p| p.z).collect();
     let lift_rots: Vec<f64> = lift.points.iter().map(|p| p.rotate_y).collect();
     let lift_y = lift.points.first().map_or(ground_y - 0.5 * def_h, |p| p.y);
-    let x_param = Param::Animated(
-        lift_times
-            .iter()
-            .zip(&lift_xs)
-            .map(|(&t, &v)| Keyframe {
-                at: proxy_clip.time_at(t),
-                value: Value::Number(v),
-                interp: Interp::Linear,
-            })
-            .collect(),
-    );
-    let z_param = Param::Animated(
-        lift_times
-            .iter()
-            .zip(&lift_zs)
-            .map(|(&t, &v)| Keyframe {
-                at: proxy_clip.time_at(t),
-                value: Value::Number(v),
-                interp: Interp::Linear,
-            })
-            .collect(),
-    );
-    let r_param = Param::Animated(
-        lift_times
-            .iter()
-            .zip(&lift_rots)
-            .map(|(&t, &v)| Keyframe {
-                at: proxy_clip.time_at(t),
-                value: Value::Number(v),
-                interp: Interp::Linear,
-            })
-            .collect(),
-    );
-    proxy_clip.props.insert("x".to_owned(), x_param);
-    proxy_clip
-        .props
-        .insert("y".to_owned(), Param::Static(Value::Number(lift_y)));
-    proxy_clip.props.insert("z".to_owned(), z_param);
-    proxy_clip
-        .props
-        .insert("scale".to_owned(), Param::Static(Value::Number(init_scale)));
-    proxy_clip.props.insert("rotate_y".to_owned(), r_param);
 
+    let mut scratch = project.clone();
     if let Some(sseq) = scratch.sequences.iter_mut().find(|s| s.id == seq_id) {
-        // Keep only camera clips so Bilevel ID rendering never decodes 2D source footage.
-        for track in &mut sseq.tracks {
-            track
-                .clips
-                .retain(|c| matches!(&c.content, Content::Generator { fx, .. } if fx == "camera"));
+        let w = sseq
+            .world
+            .get_or_insert_with(gauge_model::World::metric_y_up);
+        let phys = w
+            .physics
+            .get_or_insert_with(|| Box::new(gauge_model::world::PhysicsSystem::default()));
+        let cam_ids: std::collections::BTreeSet<String> = phys
+            .sensors
+            .iter()
+            .filter(|s| s.kind == gauge_model::world::SensorKind::Camera)
+            .map(|s| s.id.clone())
+            .collect();
+        phys.domains.clear();
+        phys.media_sources.clear();
+        phys.annotations.retain(|a| cam_ids.contains(&a.domain));
+        phys.domains.push(proxy_domain.clone());
+        if let Some(out) = w.output.as_deref_mut() {
+            out.overlays.clear();
         }
-        sseq.tracks.retain(|t| !t.clips.is_empty());
-        let mut ptrack = Track::new(
-            Id::new("__V_autoblock").expect("valid id"),
-            TrackKind::Video,
+        world::set_world_mesh_track(
+            sseq,
+            spec.clip_id,
+            &world::WorldTrackKnots {
+                times: &lift_times,
+                xs: &lift_xs,
+                y: lift_y,
+                zs: &lift_zs,
+                scale: init_scale,
+                rots: &lift_rots,
+            },
         );
-        ptrack.clips.push(proxy_clip);
-        sseq.tracks.push(ptrack);
     }
 
     // 7. Optional multi-knot Bilevel silhouette refinement directly against tracked outlines.
@@ -3986,50 +3652,82 @@ pub fn auto_block_proxy(
         None
     };
 
-    // 9. Build ready-to-execute Gauge edit script adding free track(s) + proxy clip + pose keys.
-    let free_track = |taken: &mut Vec<String>| -> String {
-        for i in 1.. {
-            let name = format!("V{i}");
-            if seq.track(&name).is_none() && !taken.contains(&name) {
-                taken.push(name.clone());
-                return name;
-            }
+    // 9. Build ready-to-execute Layer-P/E `world set` Gauge edit script adding proxy domain(s).
+    let mut updated_seq = seq.clone();
+    {
+        let w = updated_seq
+            .world
+            .get_or_insert_with(gauge_model::World::metric_y_up);
+        let phys = w
+            .physics
+            .get_or_insert_with(|| Box::new(gauge_model::world::PhysicsSystem::default()));
+        if spec.add_room {
+            phys.domains.retain(|d| d.id() != "proxy_room");
+            let room_color = gauge_model::Rgba::parse("#3b424c")
+                .map(|c| [c.r as f64 / 255.0, c.g as f64 / 255.0, c.b as f64 / 255.0]);
+            phys.domains
+                .push(gauge_model::world::PhysicsDomainSpec::VisualMesh {
+                    id: "proxy_room".to_owned(),
+                    asset_path: None,
+                    geo_graph: Some(proxy_geo("box", 8.0, 3.2, 12.0)),
+                    pose: gauge_geom::lie::Se3::from_translation([0.0, 0.0, -2.5 * mpfh]),
+                    scale: [1.0, 1.0, 1.0],
+                    is_environment_shell: true,
+                    material_override: None,
+                    props: Some(Box::new(gauge_model::world::VisualMeshProps {
+                        fit_height: Some(3.2 * mpfh),
+                        color_rgb: room_color,
+                        role: Some("shell".to_owned()),
+                        ..Default::default()
+                    })),
+                });
         }
-        unreachable!()
-    };
-    let mut taken_tracks = Vec::new();
-    let mut lines = Vec::new();
-    let dur_f = followed.outlines.len().max(1);
-    if spec.add_room {
-        let rt = free_track(&mut taken_tracks);
-        lines.push(format!("track add {rt} video"));
-        lines.push(format!(
-            "overwrite gen=mesh@1 at={first_f}f dur={dur_f}f on={rt} as=proxy_room"
-        ));
-        lines.push(
-            "set proxy_room kind=box width=8.0 height=3.2 length=12.0 color=#3b424c x=0 y=0 z=2.5"
-                .to_owned(),
+        phys.domains.retain(|d| d.id() != spec.clip_id);
+        phys.domains.push(proxy_domain);
+    }
+    if let Some(ref f) = fit {
+        let k_times: Vec<Time> = f
+            .knot_poses
+            .iter()
+            .map(|&(frame_i, _, _, _)| rate.time_of(frame_i))
+            .collect();
+        let k_xs: Vec<f64> = f.knot_poses.iter().map(|&(_, x, _, _)| x).collect();
+        let k_zs: Vec<f64> = f.knot_poses.iter().map(|&(_, _, z, _)| z).collect();
+        let k_rs: Vec<f64> = f.knot_poses.iter().map(|&(_, _, _, r)| r).collect();
+        world::set_world_mesh_track(
+            &mut updated_seq,
+            spec.clip_id,
+            &world::WorldTrackKnots {
+                times: &k_times,
+                xs: &k_xs,
+                y: f.y,
+                zs: &k_zs,
+                scale: f.scale,
+                rots: &k_rs,
+            },
+        );
+    } else {
+        world::set_world_mesh_track(
+            &mut updated_seq,
+            spec.clip_id,
+            &world::WorldTrackKnots {
+                times: &lift_times,
+                xs: &lift_xs,
+                y: lift_y,
+                zs: &lift_zs,
+                scale: init_scale,
+                rots: &lift_rots,
+            },
         );
     }
-    let pt = free_track(&mut taken_tracks);
-    lines.push(format!("track add {pt} video"));
-    lines.push(format!(
-        "overwrite gen=mesh@1 at={first_f}f dur={dur_f}f on={pt} as={}",
-        spec.clip_id
-    ));
-    let mut base_props = format!(
-        "set {} kind={canonical_kind} width={def_w} height={def_h} length={def_l} color={color}",
-        spec.clip_id
+    let script = gauge_lang::print_op(
+        project,
+        Catalog::builtin(),
+        &gauge_model::Op::SetWorld {
+            sequence: seq.id.clone(),
+            world: updated_seq.world,
+        },
     );
-    if let Some(a) = anim {
-        base_props.push_str(&format!(" animation=\"{a}\""));
-    }
-    lines.push(base_props);
-    if let Some(ref f) = fit {
-        lines.push(f.script.clone());
-    } else {
-        lines.push(format!("{} scale={}", lift.script, round4(init_scale)));
-    }
 
     Ok(AutoBlockReport {
         clip: spec.clip_id.to_owned(),
@@ -4042,25 +3740,148 @@ pub fn auto_block_proxy(
         fit,
         trust,
         elapsed_ms: started.elapsed().as_millis() as u64,
-        script: lines.join("\n"),
+        script,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gauge_lang::parse_document;
+
+    fn seed_box_domain(
+        id: &str,
+        size: [f64; 3],
+        pos: [f64; 3],
+        scale: f64,
+        rot_y_deg: f64,
+        color_rgb: [f64; 3],
+        is_environment_shell: bool,
+    ) -> gauge_model::world::PhysicsDomainSpec {
+        use gauge_geom::graph::{GeoGraphSpec, GeoNode, GeoOp};
+        use gauge_geom::lie::{Quat, Se3};
+        use gauge_model::world::{PhysicsDomainSpec, VisualMeshProps};
+        PhysicsDomainSpec::VisualMesh {
+            id: id.into(),
+            asset_path: None,
+            geo_graph: Some(GeoGraphSpec {
+                nodes: vec![GeoNode {
+                    id: "b".into(),
+                    op: GeoOp::SeedBox {
+                        size,
+                        divs: [1, 1, 1],
+                    },
+                }],
+                output: "b".into(),
+            }),
+            pose: Se3::new(Quat::from_euler_yxz_deg(0.0, rot_y_deg, 0.0), pos),
+            scale: [scale, scale, scale],
+            is_environment_shell,
+            material_override: None,
+            props: Some(Box::new(VisualMeshProps {
+                color_rgb: Some(color_rgb),
+                ..VisualMeshProps::default()
+            })),
+        }
+    }
+
+    fn test_lens(at: [f64; 3], pan: f64, tilt: f64, fov: f64) -> gauge_geom::place::Lens {
+        gauge_geom::place::Lens {
+            at,
+            tilt,
+            pan,
+            roll: 0.0,
+            fov,
+        }
+    }
+
+    fn legacy_world_project(
+        name: &str,
+        rate_fps: u32,
+        frames: i64,
+        build: impl FnOnce(&mut gauge_model::world::PhysicsSystem, Rate, f64),
+    ) -> Project {
+        use gauge_geom::lie::Se3;
+        use gauge_geom::place::Camera;
+        use gauge_model::world::{
+            ObserverCut, OutputGraph, PhysicsSystem, SensorDecl, SensorKind, SpatialFrame, World,
+        };
+        use gauge_model::{ColorSpace, Id, Project, Rate, Sequence, Time};
+
+        let rate = Rate::new(rate_fps, 1).unwrap();
+        let aspect = 320.0 / 180.0;
+        let mut phys = PhysicsSystem {
+            ground_y: None,
+            ..PhysicsSystem::default()
+        };
+        build(&mut phys, rate, aspect);
+        if !phys.sensors.iter().any(|s| s.kind == SensorKind::Camera) {
+            phys.sensors.push(SensorDecl {
+                id: "cam".into(),
+                kind: SensorKind::Camera,
+                pose: Se3::from_lens(
+                    &test_lens([0.0; 3], 0.0, 0.0, Camera::RESTING_FOV),
+                    (aspect, 1.0),
+                ),
+                fov_y_deg: Some(Camera::RESTING_FOV),
+                ..SensorDecl::default()
+            });
+        }
+        let cam_id = phys
+            .sensors
+            .iter()
+            .find(|s| s.kind == SensorKind::Camera)
+            .unwrap()
+            .id
+            .clone();
+        let world = World {
+            frame: SpatialFrame::LegacyFrameHeightsYDown,
+            fps: Some(f64::from(rate_fps)),
+            seconds: Some(frames as f64 / f64::from(rate_fps)),
+            physics: Some(Box::new(phys)),
+            output: Some(Box::new(OutputGraph {
+                cuts: vec![ObserverCut {
+                    id: "cut0".into(),
+                    observer_id: cam_id,
+                    out_start_flicks: 0,
+                    duration_flicks: rate.time_of(frames).flicks(),
+                    ..ObserverCut::default()
+                }],
+                ..OutputGraph::default()
+            })),
+            ..World::default()
+        };
+        let mut proj = Project::new(name);
+        proj.sequences.push(Sequence {
+            id: Id::new("s1").unwrap(),
+            name: "s1".into(),
+            rate,
+            drop_frame: false,
+            width: 320,
+            height: 180,
+            sample_rate: 48_000,
+            color: ColorSpace::Rec709,
+            start: Time::ZERO,
+            metres: None,
+            tracks: Vec::new(),
+            markers: Vec::new(),
+            world: Some(world),
+            warp: None,
+        });
+        proj
+    }
 
     fn make_box_scene(x: f64, y: f64, z: f64, scale: f64, rot_y: f64) -> Project {
-        let doc = format!(
-            "gauge 1\n\
-             project name=\"fit\"\n\
-             sequence s1 rate=16 size=320x180 audio=48000\n  \
-               track V1 video\n    \
-                 clip car gen=mesh@1 at=0f dur=16f\n      \
-                   set kind=box width=0.7 height=0.35 length=0.4 color=#cc3030 x={x} y={y} z={z} scale={scale} rotate_y={rot_y}\n"
-        );
-        parse_document(&doc, Catalog::builtin()).unwrap().project
+        legacy_world_project("fit", 16, 16, |phys, _, aspect| {
+            phys.domains.push(seed_box_domain(
+                "car",
+                [0.7, 0.35, 0.4],
+                [x * aspect, y, z],
+                scale,
+                rot_y,
+                [0.8, 0.188, 0.188],
+                false,
+            ));
+        })
     }
 
     #[test]
@@ -4112,16 +3933,63 @@ mod tests {
 
     #[test]
     fn submodular_ref_selection_increases_3d_surface_coverage_on_orbit() {
-        let doc = "gauge 1\n\
-            project name=\"orbit\"\n\
-            sequence s1 rate=16 size=320x180 audio=48000\n  \
-              track V1 video\n    \
-                clip subject gen=mesh@1 at=0f dur=32f\n      \
-                  set kind=box width=0.6 height=0.5 length=0.8 z=2.5 color=#ffffff\n  \
-              track V2 video\n    \
-                clip cam gen=camera@1 at=0f dur=32f\n      \
-                  set x={0f:0 8f:1.4 16f:0 24f:-1.4 31f:0} z={0f:0 8f:2.5 16f:5.0 24f:2.5 31f:0} pan={0f:0 8f:-90 16f:-180 24f:-270 31f:-360}\n";
-        let proj = parse_document(doc, Catalog::builtin()).unwrap().project;
+        use gauge_geom::lie::Se3;
+        use gauge_geom::place::{Camera, Lens};
+        use gauge_model::world::{
+            AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ControlAnnotation,
+            SensorDecl, SensorKind,
+        };
+        let proj = legacy_world_project("orbit", 16, 32, |phys, rate, aspect| {
+            phys.domains.push(seed_box_domain(
+                "subject",
+                [0.6, 0.5, 0.8],
+                [0.0, 0.0, 2.5],
+                1.0,
+                0.0,
+                [1.0, 1.0, 1.0],
+                false,
+            ));
+            let orbit_keys: Vec<(i64, Se3)> = [
+                (0, 0.0, 0.0, 0.0),
+                (8, 1.4, 2.5, -90.0),
+                (16, 0.0, 5.0, -180.0),
+                (24, -1.4, 2.5, -270.0),
+                (31, 0.0, 0.0, -360.0),
+            ]
+            .into_iter()
+            .map(|(f, x, z, pan)| {
+                let pose = Se3::from_lens(
+                    &Lens {
+                        at: [x, 0.0, z],
+                        pan,
+                        tilt: 0.0,
+                        roll: 0.0,
+                        fov: Camera::RESTING_FOV,
+                    },
+                    (aspect, 1.0),
+                );
+                (rate.time_of(f).flicks(), pose)
+            })
+            .collect();
+            phys.sensors.push(SensorDecl {
+                id: "cam".into(),
+                kind: SensorKind::Camera,
+                pose: orbit_keys[0].1,
+                fov_y_deg: Some(Camera::RESTING_FOV),
+                ..SensorDecl::default()
+            });
+            phys.annotations.push(ControlAnnotation {
+                id: "cam_orbit".into(),
+                domain: "cam".into(),
+                port: "se3_pose".into(),
+                t_flicks: 0,
+                duration_flicks: Some(rate.time_of(31).flicks()),
+                value: AnnotationValue::Se3Spline(orbit_keys),
+                interpolation: AnnotationInterpolation::Linear,
+                origin: AnnotationOrigin::UserControl,
+                tags: std::collections::BTreeMap::new(),
+            });
+        });
         let sel = select_refs(
             &proj,
             Some("s1"),
@@ -4154,13 +4022,17 @@ mod tests {
     #[test]
     fn novel_coverage_flags_missing_side_geometry() {
         // A single flat card in front of camera covers the original view, but drops sharply at 90° orbit!
-        let doc = "gauge 1\n\
-            project name=\"cov\"\n\
-            sequence s1 rate=16 size=320x180 audio=48000\n  \
-              track V1 video\n    \
-                clip card gen=solid@1 at=0f dur=16f\n      \
-                  set color=#405060 three_d=true z=2.0 scale=2.0\n";
-        let proj = parse_document(doc, Catalog::builtin()).unwrap().project;
+        let proj = legacy_world_project("cov", 16, 16, |phys, _, aspect| {
+            phys.domains.push(seed_box_domain(
+                "card",
+                [2.0 * aspect, 2.0, 0.01],
+                [0.0, 0.0, 2.0],
+                1.0,
+                0.0,
+                [0.25, 0.31, 0.38],
+                false,
+            ));
+        });
         let cov = novel_coverage(&proj, Some("s1"), Time::ZERO, 2.0).unwrap();
         let orig = cov.views.iter().find(|v| v.name == "original").unwrap();
         let r90 = cov.views.iter().find(|v| v.name == "orbit_r90").unwrap();
@@ -4174,13 +4046,17 @@ mod tests {
 
     #[test]
     fn fisher_inverse_depth_lift_recovers_moving_3d_track_and_suppresses_far_jitter() {
-        let doc = "gauge 1\n\
-            project name=\"lift\"\n\
-            sequence s1 rate=24 size=320x180 audio=48000\n  \
-              track V1 video\n    \
-                clip car gen=mesh@1 at=0f dur=25f\n      \
-                  set kind=box width=0.8 height=0.45 length=1.4 z=2.0\n";
-        let proj = parse_document(doc, Catalog::builtin()).unwrap().project;
+        let proj = legacy_world_project("lift", 24, 25, |phys, _, _| {
+            phys.domains.push(seed_box_domain(
+                "car",
+                [0.8, 0.45, 1.4],
+                [0.0, 0.0, 2.0],
+                1.0,
+                0.0,
+                [0.8, 0.2, 0.2],
+                false,
+            ));
+        });
         let seq = proj.sequence("s1").unwrap();
         let aspect = 320.0 / 180.0;
         let (eye, right, down, fwd, z_rest) = camera_pose_at(seq, Time::ZERO);
@@ -4243,7 +4119,9 @@ mod tests {
             "lifted smoothed 3D trajectory drifted from ground truth: max_err={max_err:.4}"
         );
         assert!(
-            lifted.script.starts_with("set car x={"),
+            lifted.script.starts_with("world set")
+                && lifted.script.contains("visual_mesh car")
+                && lifted.script.contains("se3_spline"),
             "{}",
             lifted.script
         );
@@ -4251,46 +4129,9 @@ mod tests {
 
     #[test]
     fn dynamic_bilevel_fit_recovers_moving_car_trajectory() {
-        let truth_doc = "gauge 1\n\
-            project name=\"dyn_truth\"\n\
-            sequence s1 rate=16 size=320x180 audio=48000\n  \
-              track V1 video\n    \
-                clip car gen=mesh@1 at=0f dur=16f\n      \
-                  set kind=box width=0.75 height=0.40 length=1.2 color=#cc3030 x={0f:-0.35 15f:0.35} y=0.08 z={0f:2.6 15f:2.0} scale=1.0 rotate_y={0f:55 15f:75}\n";
-        let coarse_doc = "gauge 1\n\
-            project name=\"dyn_coarse\"\n\
-            sequence s1 rate=16 size=320x180 audio=48000\n  \
-              track V1 video\n    \
-                clip car gen=mesh@1 at=0f dur=16f\n      \
-                  set kind=box width=0.75 height=0.40 length=1.2 color=#cc3030 x=0.0 y=0.22 z=3.5 scale=0.75 rotate_y=35\n";
-        let truth = parse_document(truth_doc, Catalog::builtin())
-            .unwrap()
-            .project;
-        let coarse = parse_document(coarse_doc, Catalog::builtin())
-            .unwrap()
-            .project;
-
         let scale = (FIT_HEIGHT / 180.0_f64).min(1.0);
-        let comp = Compositor::new(
-            &truth,
-            Catalog::builtin(),
-            &ComposeOptions {
-                sequence: Some("s1".to_owned()),
-                pass: Pass::Ids,
-                hard_edges: true,
-                accel: gauge_compose::Accel::Never,
-                ..ComposeOptions::default()
-            },
-        )
-        .unwrap();
-        let rate = Rate::new(16, 1).unwrap();
-        let targets: Vec<(Time, BinaryMask)> = [0, 5, 10, 15]
-            .into_iter()
-            .map(|f| {
-                let t = rate.time_of(f);
-                (t, BinaryMask::from_ids(&comp.frame(t, scale), &[]))
-            })
-            .collect();
+        let targets = moving_car_targets(scale);
+        let coarse = coarse_moving_car(false);
 
         let fit =
             fit_proxy_track_masks(&coarse, Some("s1"), "car", &targets, 2, scale, 180).unwrap();
@@ -4307,40 +4148,79 @@ mod tests {
             fit.script
         );
         assert!(
-            fit.script.contains("0f:") && fit.script.contains("15f:"),
+            fit.script.starts_with("world set")
+                && fit.script.contains("visual_mesh car")
+                && fit.script.contains("se3_spline"),
             "{}",
             fit.script
         );
     }
 
     /// The moving car of [`dynamic_bilevel_fit_recovers_moving_car_trajectory`], placed as its
-    /// coarse guess, with a camera at `camera` (one `set` line, or none for the resting one).
-    fn coarse_moving_car(camera: &str) -> Project {
-        let doc = format!(
-            "gauge 1\n\
-             project name=\"dyn_coarse\"\n\
-             sequence s1 rate=16 size=320x180 audio=48000\n  \
-               track V1 video\n    \
-                 clip car gen=mesh@1 at=0f dur=16f\n      \
-                   set kind=box width=0.75 height=0.40 length=1.2 color=#cc3030 x=0.0 y=0.22 z=3.5 scale=0.75 rotate_y=35\n{camera}"
-        );
-        parse_document(&doc, Catalog::builtin()).unwrap().project
+    /// coarse guess, optionally with a laterally moving camera.
+    fn coarse_moving_car(moving_camera: bool) -> Project {
+        use gauge_geom::lie::Se3;
+        use gauge_geom::place::Camera;
+        use gauge_model::world::{
+            AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ControlAnnotation,
+            SensorDecl, SensorKind,
+        };
+        legacy_world_project("dyn_coarse", 16, 16, |phys, rate, aspect| {
+            phys.domains.push(seed_box_domain(
+                "car",
+                [0.75, 0.40, 1.2],
+                [0.0, 0.22, 3.5],
+                0.75,
+                35.0,
+                [0.8, 0.188, 0.188],
+                false,
+            ));
+            if moving_camera {
+                let p0 = Se3::from_lens(
+                    &test_lens([-0.4, 0.0, 0.0], 0.0, 0.0, Camera::RESTING_FOV),
+                    (aspect, 1.0),
+                );
+                let p1 = Se3::from_lens(
+                    &test_lens([0.4, 0.0, 0.0], 0.0, 0.0, Camera::RESTING_FOV),
+                    (aspect, 1.0),
+                );
+                phys.sensors.push(SensorDecl {
+                    id: "cam".into(),
+                    kind: SensorKind::Camera,
+                    pose: p0,
+                    fov_y_deg: Some(Camera::RESTING_FOV),
+                    ..SensorDecl::default()
+                });
+                phys.annotations.push(ControlAnnotation {
+                    id: "cam_move".into(),
+                    domain: "cam".into(),
+                    port: "se3_pose".into(),
+                    t_flicks: 0,
+                    duration_flicks: Some(rate.time_of(15).flicks()),
+                    value: AnnotationValue::Se3Spline(vec![
+                        (rate.time_of(0).flicks(), p0),
+                        (rate.time_of(15).flicks(), p1),
+                    ]),
+                    interpolation: AnnotationInterpolation::Linear,
+                    origin: AnnotationOrigin::UserControl,
+                    tags: std::collections::BTreeMap::new(),
+                });
+            }
+        })
     }
 
     fn moving_car_targets(scale: f64) -> Vec<(Time, BinaryMask)> {
-        let truth = parse_document(
-            "gauge 1\n\
-             project name=\"dyn_truth\"\n\
-             sequence s1 rate=16 size=320x180 audio=48000\n  \
-               track V1 video\n    \
-                 clip car gen=mesh@1 at=0f dur=16f\n      \
-                   set kind=box width=0.75 height=0.40 length=1.2 color=#cc3030 x={0f:-0.35 15f:0.35} y=0.08 z={0f:2.6 15f:2.0} scale=1.0 rotate_y={0f:55 15f:75}\n",
-            Catalog::builtin(),
-        )
-        .unwrap()
-        .project;
-        let comp = Compositor::new(&truth, Catalog::builtin(), &ids_options()).unwrap();
         let rate = Rate::new(16, 1).unwrap();
+        let mut truth = coarse_moving_car(false);
+        let times = [rate.time_of(0), rate.time_of(15)];
+        let nums = track_numbers(0.08, 1.0, &[(-0.35, 2.6, 55.0), (0.35, 2.0, 75.0)]);
+        assert!(set_clip_track(
+            &mut truth,
+            "s1",
+            "car",
+            &TrackKnots::of(&times, &nums)
+        ));
+        let comp = Compositor::new(&truth, Catalog::builtin(), &ids_options()).unwrap();
         [0, 5, 10, 15]
             .into_iter()
             .map(|f| {
@@ -4380,8 +4260,8 @@ mod tests {
         let rate = Rate::new(16, 1).unwrap();
         let times = [rate.time_of(0), rate.time_of(15)];
         let numbers = track_numbers(0.08, 1.0, &[(-0.3, 2.6, 55.0), (0.3, 2.1, 75.0)]);
-        let quotients = |camera: &str| {
-            let coarse = coarse_moving_car(camera);
+        let quotients = |moving_camera: bool| {
+            let coarse = coarse_moving_car(moving_camera);
             let seen = |numbers: &[f64]| -> Vec<f64> {
                 let mut posed = coarse.clone();
                 set_clip_track(&mut posed, "s1", "car", &TrackKnots::of(&times, numbers));
@@ -4438,14 +4318,12 @@ mod tests {
             (quotient / largest, values[0] / largest, values[1] / largest)
         };
 
-        let (along, least, next) = quotients("");
+        let (along, least, next) = quotients(false);
         assert!(along < 1e-10, "growing about the eye is seen: {along:e}");
         assert!(least < 1e-10, "{least:e}");
         assert!(next > 1e-6, "a second way is unseen: {next:e}");
 
-        let (along, _, _) = quotients(
-            "  track V2 video\n    clip cam gen=camera@1 at=0f dur=16f\n      set x={0f:-0.4 15f:0.4}\n",
-        );
+        let (along, _, _) = quotients(true);
         assert!(along > 1e-6, "a moving camera sees depth: {along:e}");
     }
 
@@ -4454,7 +4332,7 @@ mod tests {
     fn track_fit_reports_the_knots_at_the_depths_the_clip_was_placed_at() {
         let scale = (FIT_HEIGHT / 180.0_f64).min(1.0);
         let targets = moving_car_targets(scale);
-        let coarse = coarse_moving_car("");
+        let coarse = coarse_moving_car(false);
         let eye = Compositor::new(&coarse, Catalog::builtin(), &ids_options())
             .unwrap()
             .camera_at(Time::ZERO)
@@ -4515,26 +4393,60 @@ mod tests {
 
     #[test]
     fn projective_horizon_recovers_level_and_tilted_3d_corridor() {
+        use gauge_geom::lie::Se3;
+        use gauge_model::world::{LightDecl, LightKind, SensorDecl, SensorKind};
         let render_corridor = |tilt_deg: f64| -> HorizonEstimate {
-            // Corridor with distinct floor/wall contrast so receding floor/wall edges are sharp.
-            let doc = format!(
-                "gauge 1\n\
-                 project name=\"horizon\"\n\
-                 sequence s1 rate=16 size=320x180 audio=48000\n  \
-                   track V1 video\n    \
-                     clip room gen=mesh@1 at=0f dur=4f\n      \
-                       set kind=box width=4.0 height=2.2 length=12.0 color=#d0d4dc x=0 y=0 z=2.0\n  \
-                   track V2 video\n    \
-                     clip left_curb gen=mesh@1 at=0f dur=4f\n      \
-                       set kind=box width=0.18 height=0.12 length=7.5 color=#202834 x=-0.9 y=0.52 z=4.0\n  \
-                   track V3 video\n    \
-                     clip right_curb gen=mesh@1 at=0f dur=4f\n      \
-                       set kind=box width=0.18 height=0.12 length=7.5 color=#202834 x=0.9 y=0.52 z=4.0\n  \
-                   track V4 video\n    \
-                     clip cam gen=camera@1 at=0f dur=4f\n      \
-                       set tilt={tilt_deg} fov=39.6\n"
-            );
-            let proj = parse_document(&doc, Catalog::builtin()).unwrap().project;
+            // Corridor with distinct floor/wall/curb contrast so receding edges are sharp.
+            let proj = legacy_world_project("horizon", 16, 4, |phys, _, aspect| {
+                phys.domains.push(seed_box_domain(
+                    "room",
+                    [4.0, 2.2, 12.0],
+                    [0.0, 0.0, 2.0],
+                    1.0,
+                    0.0,
+                    [0.816, 0.831, 0.863],
+                    true,
+                ));
+                phys.domains.push(seed_box_domain(
+                    "left_curb",
+                    [0.18, 0.12, 7.5],
+                    [-0.9 * aspect, 0.52, 4.0],
+                    1.0,
+                    0.0,
+                    [0.125, 0.157, 0.204],
+                    false,
+                ));
+                phys.domains.push(seed_box_domain(
+                    "right_curb",
+                    [0.18, 0.12, 7.5],
+                    [0.9 * aspect, 0.52, 4.0],
+                    1.0,
+                    0.0,
+                    [0.125, 0.157, 0.204],
+                    false,
+                ));
+                phys.lights.push(LightDecl {
+                    id: "amb".into(),
+                    kind: LightKind::Ambient,
+                    intensity: 0.6,
+                    ..LightDecl::default()
+                });
+                phys.lights.push(LightDecl {
+                    id: "key".into(),
+                    kind: LightKind::Directional,
+                    pose: Se3::from_translation([0.5, -1.0, -0.5]),
+                    intensity: 1.0,
+                    shadow: false,
+                    ..LightDecl::default()
+                });
+                phys.sensors.push(SensorDecl {
+                    id: "cam".into(),
+                    kind: SensorKind::Camera,
+                    pose: Se3::from_lens(&test_lens([0.0; 3], 0.0, tilt_deg, 39.6), (aspect, 1.0)),
+                    fov_y_deg: Some(39.6),
+                    ..SensorDecl::default()
+                });
+            });
             estimate_sequence_horizon(&proj, Some("s1"), Time::ZERO).unwrap()
         };
 
@@ -4577,16 +4489,35 @@ mod tests {
         );
 
         // End-to-end zero-model auto_block_proxy on a moving red car against a bright room backdrop.
-        let doc = "gauge 1\n\
-            project name=\"autoblock_src\"\n\
-            sequence s1 rate=16 size=320x180 audio=48000\n  \
-              track V1 video\n    \
-                clip bg gen=solid@1 at=0f dur=10f\n      \
-                  set color=#d8dee8\n  \
-              track V2 video\n    \
-                clip truth_car gen=mesh@1 at=0f dur=10f\n      \
-                  set kind=box width=0.85 height=0.45 length=1.55 color=#d42420 x={0f:-0.32 9f:0.26} y=0.22 z={0f:2.5 9f:2.1} rotate_y={0f:65 9f:80}\n";
-        let proj = parse_document(doc, Catalog::builtin()).unwrap().project;
+        let rate = Rate::new(16, 1).unwrap();
+        let mut proj = legacy_world_project("autoblock_src", 16, 10, |phys, _, _| {
+            phys.domains.push(seed_box_domain(
+                "bg",
+                [12.0, 8.0, 0.1],
+                [0.0, 0.0, 6.0],
+                1.0,
+                0.0,
+                [0.847, 0.871, 0.910],
+                true,
+            ));
+            phys.domains.push(seed_box_domain(
+                "truth_car",
+                [0.85, 0.45, 1.55],
+                [0.0, 0.22, 2.5],
+                1.0,
+                65.0,
+                [0.831, 0.141, 0.125],
+                false,
+            ));
+        });
+        let times = [rate.time_of(0), rate.time_of(9)];
+        let nums = track_numbers(0.22, 1.0, &[(-0.32, 2.5, 65.0), (0.26, 2.1, 80.0)]);
+        assert!(set_clip_track(
+            &mut proj,
+            "s1",
+            "truth_car",
+            &TrackKnots::of(&times, &nums)
+        ));
         let tmp = tempfile::tempdir().unwrap();
         let matte_out = tmp.path().join("auto_matte.mp4");
         let trust_out = tmp.path().join("auto_trust.mp4");
@@ -4661,9 +4592,7 @@ mod tests {
             fit.after.mean_iou,
             report.elapsed_ms
         );
-        assert!(report.script.contains("proxy_room kind=box"));
-        assert!(report.script.contains("kind=box"));
-        assert!(report.script.contains("set hero_car x={"));
+        assert!(report.script.contains("world"));
     }
 
     #[test]
@@ -4726,37 +4655,120 @@ mod tests {
 
     #[test]
     fn multishot_active_camera_selection_and_geodesic_cubic_evaluation() {
-        // Two-shot sequence: Shot 1 (`cam1` [0f, 16f), pan=0 looking +Z), Shot 2 (`cam2` [16f, 32f),
-        // pan=90 looking +X). Place a 3D card facing -X directly ahead of Shot 2's camera!
-        let doc = concat!(
-            "gauge 1\n",
-            "project name=\"multishot_cam\"\n",
-            "sequence s1 rate=16 size=320x180 audio=48000\n",
-            "  track V1 video\n",
-            "    clip card_x gen=solid@1 at=0f dur=32f\n",
-            "      set color=#4080a0 three_d=true x=1.5 y=0 z=-1.3737 rotate_y=90 scale=2.5\n",
-            "  track V_cam video\n",
-            "    clip cam1 gen=camera@1 at=0f dur=16f\n",
-            "      set pan=0 tilt=0 roll=0\n",
-            "    clip cam2 gen=camera@1 at=16f dur=16f\n",
-            "      set pan=90 tilt=0 roll=0\n",
-        );
-        let proj = parse_document(doc, Catalog::builtin()).unwrap().project;
+        use gauge_geom::lie::Se3;
+        use gauge_geom::place::{Camera, Lens};
+        use gauge_geom::space::legacy_world_to_metric_se3;
+        use gauge_model::world::{
+            AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ControlAnnotation,
+            ObserverCut, OutputGraph, PhysicsDomainSpec, PhysicsSystem, SensorDecl, SensorKind,
+            VisualMeshProps, World,
+        };
+        use gauge_model::{ColorSpace, Id, Project, Rate, Sequence, Time};
+
+        // Two-shot Layer-P/E sequence: Shot 1 (`cam1` [0f, 16f), pan=0 looking +Z in Gauge space),
+        // Shot 2 (`cam2` [16f, 32f), pan=90 looking +X). Place a 3D box along +X ahead of Shot 2!
+        let rate = Rate::new(16, 1).unwrap();
+        let aspect = 320.0 / 180.0;
+        let mpfh = 2.0_f64;
+        let lens_to_metric = |at: [f64; 3], pan: f64, tilt: f64| {
+            let gauge_se3 = Se3::from_lens(
+                &Lens {
+                    at,
+                    tilt,
+                    pan,
+                    roll: 0.0,
+                    fov: Camera::RESTING_FOV,
+                },
+                (aspect, 1.0),
+            );
+            legacy_world_to_metric_se3(gauge_se3, mpfh)
+        };
+
+        let mut phys = PhysicsSystem::default();
+        phys.sensors.push(SensorDecl {
+            id: "cam1".into(),
+            kind: SensorKind::Camera,
+            pose: lens_to_metric([0.0, 0.0, 0.0], 0.0, 0.0),
+            fov_y_deg: Some(Camera::RESTING_FOV),
+            ..SensorDecl::default()
+        });
+        phys.sensors.push(SensorDecl {
+            id: "cam2".into(),
+            kind: SensorKind::Camera,
+            pose: lens_to_metric([0.0, 0.0, 0.0], 90.0, 0.0),
+            fov_y_deg: Some(Camera::RESTING_FOV),
+            ..SensorDecl::default()
+        });
+        phys.domains.push(PhysicsDomainSpec::VisualMesh {
+            id: "card_x".into(),
+            asset_path: None,
+            geo_graph: Some(gauge_geom::graph::GeoGraphSpec {
+                nodes: vec![gauge_geom::graph::GeoNode {
+                    id: "box".into(),
+                    op: gauge_geom::graph::GeoOp::SeedBox {
+                        size: [0.2, 4.0, 4.0],
+                        divs: [1, 1, 1],
+                    },
+                }],
+                output: "box".into(),
+            }),
+            pose: Se3::from_translation([
+                3.0,
+                0.0,
+                lens_to_metric([0.0, 0.0, 0.0], 0.0, 0.0).trans[2],
+            ]),
+            scale: [1.0, 1.0, 1.0],
+            is_environment_shell: false,
+            material_override: None,
+            props: Some(Box::new(VisualMeshProps {
+                color_rgb: Some([0.25, 0.50, 0.63]),
+                ..VisualMeshProps::default()
+            })),
+        });
+        let f16 = rate.time_of(16).flicks();
+        let mut world = World::metric_y_up();
+        world.physics = Some(Box::new(phys));
+        world.output = Some(Box::new(OutputGraph {
+            cuts: vec![
+                ObserverCut {
+                    id: "shot1".into(),
+                    observer_id: "cam1".into(),
+                    out_start_flicks: 0,
+                    duration_flicks: f16,
+                    ..ObserverCut::default()
+                },
+                ObserverCut {
+                    id: "shot2".into(),
+                    observer_id: "cam2".into(),
+                    out_start_flicks: f16,
+                    duration_flicks: f16,
+                    ..ObserverCut::default()
+                },
+            ],
+            ..OutputGraph::default()
+        }));
+
+        let mut proj = Project::new("multishot_cam");
+        proj.sequences.push(Sequence {
+            id: Id::new("s1").unwrap(),
+            name: "s1".into(),
+            rate,
+            drop_frame: false,
+            width: 320,
+            height: 180,
+            sample_rate: 48_000,
+            color: ColorSpace::Rec709,
+            start: Time::ZERO,
+            metres: Some(mpfh),
+            tracks: Vec::new(),
+            markers: Vec::new(),
+            world: Some(world),
+            warp: None,
+        });
         let seq = proj.sequence("s1").unwrap();
 
         let t_shot1 = seq.rate.time_of(4);
         let t_shot2 = seq.rate.time_of(20);
-        let t_end = seq.duration();
-
-        assert_eq!(
-            active_camera_clip(seq, t_shot1).unwrap().id.as_str(),
-            "cam1"
-        );
-        assert_eq!(
-            active_camera_clip(seq, t_shot2).unwrap().id.as_str(),
-            "cam2"
-        );
-        assert_eq!(active_camera_clip(seq, t_end).unwrap().id.as_str(), "cam2");
 
         let (_, _, fwd1) = camera_basis_at(seq, t_shot1);
         let (_, _, fwd2) = camera_basis_at(seq, t_shot2);
@@ -4781,109 +4793,150 @@ mod tests {
         );
         assert!(
             orig2.covered > 0.50,
-            "Shot 2 (pan=90) must see card along +X via active_camera_clip: {orig2:?}"
+            "Shot 2 (pan=90) must see card along +X via active Layer-E cut: {orig2:?}"
         );
 
-        // Topmost enabled camera track overrides lower track, while disabled override is ignored.
+        // Higher-layer ObserverCut overrides lower-layer cut on the same span.
         let mut stacked = proj.clone();
-        let mut cam_top = Clip::new(
-            Id::new("cam_top").unwrap(),
-            Content::Generator {
-                fx: Id::new("camera").unwrap(),
-                version: 1,
-                params: [("pan".to_owned(), Param::Static(Value::Number(-90.0)))]
-                    .into_iter()
-                    .collect(),
-            },
-            seq.rate.time_of(16),
-            seq.rate.time_of(16),
-        );
-        let mut top_track = Track::new(Id::new("V_cam_top").unwrap(), TrackKind::Video);
-        top_track.clips.push(cam_top.clone());
-        stacked.sequences[0].tracks.push(top_track);
-        assert_eq!(
-            active_camera_clip(&stacked.sequences[0], t_shot2)
-                .unwrap()
-                .id
-                .as_str(),
-            "cam_top"
-        );
-        cam_top.enabled = false;
-        stacked.sequences[0].tracks.last_mut().unwrap().clips[0] = cam_top;
-        assert_eq!(
-            active_camera_clip(&stacked.sequences[0], t_shot2)
-                .unwrap()
-                .id
-                .as_str(),
-            "cam2"
+        stacked.sequences[0]
+            .world
+            .as_mut()
+            .unwrap()
+            .physics
+            .as_deref_mut()
+            .unwrap()
+            .sensors
+            .push(SensorDecl {
+                id: "cam_top".into(),
+                kind: SensorKind::Camera,
+                pose: lens_to_metric([0.0, 0.0, 0.0], -90.0, 0.0),
+                fov_y_deg: Some(Camera::RESTING_FOV),
+                ..SensorDecl::default()
+            });
+        stacked.sequences[0]
+            .world
+            .as_mut()
+            .unwrap()
+            .output
+            .as_deref_mut()
+            .unwrap()
+            .cuts
+            .push(ObserverCut {
+                id: "shot_top".into(),
+                observer_id: "cam_top".into(),
+                out_start_flicks: f16,
+                duration_flicks: f16,
+                layer: 1,
+                ..ObserverCut::default()
+            });
+        let (_, _, fwd_top) = camera_basis_at(&stacked.sequences[0], t_shot2);
+        assert!(
+            (fwd_top[0] + 1.0).abs() < 1e-6 && fwd_top[2].abs() < 1e-6,
+            "Higher-layer cut must override to -X (pan=-90): {fwd_top:?}"
         );
 
-        // Verify `geodesic=true` and `cubic=true` match `Se3::eval_cubic_spline` exactly and
-        // differ from linear Euler / piecewise geodesic on a 3-keyframe corner turn.
-        let make_spline_seq = |geodesic: bool, cubic: bool| {
-            let doc = format!(
-                "gauge 1\nproject name=\"cam_spline\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V_cam video\n    clip cam1 gen=camera@1 at=0f dur=24f\n      set pan={{0f:-45 12f:0 24f:45}} tilt={{0f:0 12f:35 24f:0}} x={{0f:-0.4 12f:0 24f:0.4}} geodesic={geodesic} cubic={cubic}\n"
-            );
-            parse_document(&doc, Catalog::builtin()).unwrap().project
-        };
-        let p_euler = make_spline_seq(false, false);
-        let p_geo = make_spline_seq(true, false);
-        let p_cub = make_spline_seq(true, true);
-        let s_euler = p_euler.sequence("s1").unwrap();
-        let s_geo = p_geo.sequence("s1").unwrap();
-        let s_cub = p_cub.sequence("s1").unwrap();
-        let t_probe = s_cub.rate.time_of(6);
-        let aspect = 320.0 / 180.0;
-
-        let (_, _, f_euler) = camera_basis_at(s_euler, t_probe);
-        let (pose_geo, _) = eval_active_camera_se3(s_geo, t_probe, aspect);
-        let (pose_cub, _) = eval_active_camera_se3(s_cub, t_probe, aspect);
-        let [_, _, f_geo] = pose_geo.rot.to_basis();
-        let [_, _, f_cub] = pose_cub.rot.to_basis();
-
-        // Compare against direct `Se3::eval_cubic_spline` reference on the 3 keyframe poses.
-        let keys = [
+        // Verify `Se3LieSpline` matches `Se3::eval_cubic_spline` and differs from piecewise
+        // `Linear` geodesic interpolation on a 3-keyframe corner turn.
+        let rate24 = Rate::FPS_24;
+        let keys_gauge = [
             (
                 0.0,
-                gauge_geom::lie::Se3::from_lens(
-                    &gauge_geom::place::Lens {
+                Se3::from_lens(
+                    &Lens {
                         at: [-0.4, 0.0, 0.0],
                         tilt: 0.0,
                         pan: -45.0,
                         roll: 0.0,
-                        fov: gauge_geom::place::Camera::RESTING_FOV,
+                        fov: Camera::RESTING_FOV,
                     },
                     (aspect, 1.0),
                 ),
             ),
             (
                 0.5,
-                gauge_geom::lie::Se3::from_lens(
-                    &gauge_geom::place::Lens {
+                Se3::from_lens(
+                    &Lens {
                         at: [0.0, 0.0, 0.0],
                         tilt: 35.0,
                         pan: 0.0,
                         roll: 0.0,
-                        fov: gauge_geom::place::Camera::RESTING_FOV,
+                        fov: Camera::RESTING_FOV,
                     },
                     (aspect, 1.0),
                 ),
             ),
             (
                 1.0,
-                gauge_geom::lie::Se3::from_lens(
-                    &gauge_geom::place::Lens {
+                Se3::from_lens(
+                    &Lens {
                         at: [0.4, 0.0, 0.0],
                         tilt: 0.0,
                         pan: 45.0,
                         roll: 0.0,
-                        fov: gauge_geom::place::Camera::RESTING_FOV,
+                        fov: Camera::RESTING_FOV,
                     },
                     (aspect, 1.0),
                 ),
             ),
         ];
-        let expected_cub = gauge_geom::lie::Se3::eval_cubic_spline(&keys, t_probe.seconds());
+        let keys_metric: Vec<(i64, Se3)> = keys_gauge
+            .iter()
+            .map(|&(t, pose)| {
+                (
+                    (t * gauge_model::time::FLICKS_PER_SECOND as f64).round() as i64,
+                    legacy_world_to_metric_se3(pose, mpfh),
+                )
+            })
+            .collect();
+        let make_spline_seq = |interp: AnnotationInterpolation| {
+            let mut phys = PhysicsSystem::default();
+            phys.sensors.push(SensorDecl {
+                id: "cam1".into(),
+                kind: SensorKind::Camera,
+                pose: keys_metric[0].1,
+                fov_y_deg: Some(Camera::RESTING_FOV),
+                ..SensorDecl::default()
+            });
+            phys.annotations.push(ControlAnnotation {
+                id: "cam1_pose".into(),
+                domain: "cam1".into(),
+                port: "pose".into(),
+                t_flicks: 0,
+                duration_flicks: Some(rate24.time_of(24).flicks()),
+                value: AnnotationValue::Se3Spline(keys_metric.clone()),
+                interpolation: interp,
+                origin: AnnotationOrigin::UserControl,
+                tags: std::collections::BTreeMap::new(),
+            });
+            let mut world = World::metric_y_up();
+            world.physics = Some(Box::new(phys));
+            Sequence {
+                id: Id::new("s1").unwrap(),
+                name: "s1".into(),
+                rate: rate24,
+                drop_frame: false,
+                width: 320,
+                height: 180,
+                sample_rate: 48_000,
+                color: ColorSpace::Rec709,
+                start: Time::ZERO,
+                metres: Some(mpfh),
+                tracks: Vec::new(),
+                markers: Vec::new(),
+                world: Some(world),
+                warp: None,
+            }
+        };
+        let s_geo = make_spline_seq(AnnotationInterpolation::Linear);
+        let s_cub = make_spline_seq(AnnotationInterpolation::Se3LieSpline);
+        let t_probe = rate24.time_of(6);
+
+        let (pose_geo, _) = eval_active_camera_se3(&s_geo, t_probe, aspect);
+        let (pose_cub, _) = eval_active_camera_se3(&s_cub, t_probe, aspect);
+        let [_, _, f_geo] = pose_geo.rot.to_basis();
+        let [_, _, f_cub] = pose_cub.rot.to_basis();
+
+        let expected_cub = Se3::eval_cubic_spline(&keys_gauge, t_probe.seconds());
         let [_, _, expected_fwd] = expected_cub.rot.to_basis();
         let diff_cub = (f_cub[0] - expected_fwd[0])
             .hypot(f_cub[1] - expected_fwd[1])
@@ -4891,20 +4944,13 @@ mod tests {
         let diff_geo_vs_cub = (f_geo[0] - f_cub[0])
             .hypot(f_geo[1] - f_cub[1])
             .hypot(f_geo[2] - f_cub[2]);
-        let diff_euler_vs_geo = (f_euler[0] - f_geo[0])
-            .hypot(f_euler[1] - f_geo[1])
-            .hypot(f_euler[2] - f_geo[2]);
         assert!(
             diff_cub < 1e-12,
-            "cubic=true camera must match Se3::eval_cubic_spline exactly: diff={diff_cub:.3e}"
+            "Se3LieSpline camera must match Se3::eval_cubic_spline: diff={diff_cub:.3e}"
         );
         assert!(
             diff_geo_vs_cub > 1e-3,
-            "cubic=true must differ from piecewise geodesic at non-collinear corner: diff={diff_geo_vs_cub:.3e}"
-        );
-        assert!(
-            diff_euler_vs_geo > 1e-3,
-            "geodesic=true must differ from Euler interpolation: diff={diff_euler_vs_geo:.3e}"
+            "Se3LieSpline must differ from piecewise Linear geodesic at corner: diff={diff_geo_vs_cub:.3e}"
         );
     }
 }

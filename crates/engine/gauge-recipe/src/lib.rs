@@ -886,31 +886,18 @@ fn notes(project: &gauge_model::Project, recipe: &Recipe, catalog: &model::Catal
                     m.enabled && m.kind == gauge_model::world::MediaSourceKind::VideoScreen
                 })
             });
-        let clips = || drawn.tracks.iter().flat_map(|track| &track.clips);
-        if has_world_depth || clips().any(gauge_model::Clip::in_depth) {
+        if has_world_depth {
             continue;
         }
         // What the step draws of it, as the note says it.
-        let its_clips = match only_filmed {
-            true => "none of the clips of it a model films is in depth",
-            false => "none of its clips is in depth",
+        let its_entities = match only_filmed {
+            true => "none of its filmed world entities is in depth",
+            false => "none of its world entities is in depth",
         };
-        let nested: Vec<&str> = clips()
-            .filter_map(|clip| match &clip.content {
-                gauge_model::Content::Sequence { sequence, .. } => Some(sequence.as_str()),
-                _ => None,
-            })
-            .collect();
-        notes.push(match nested.first() {
-            Some(inner) => format!(
-                "the {} of sequence `{sequence}` into `{{{to}}}` is black: {its_clips}, and a nested sequence is drawn flat, as one clip: render `{inner}` itself",
-                pass.name()
-            ),
-            None => format!(
-                "the {} of sequence `{sequence}` into `{{{to}}}` is black: {its_clips} (`three_d=true`, or a `gen=mesh` clip)",
-                pass.name()
-            ),
-        });
+        notes.push(format!(
+            "the {} of sequence `{sequence}` into `{{{to}}}` is black: {its_entities} (add a Layer-P `VisualMesh`, `VisualText`, or `VideoScreen`)",
+            pass.name()
+        ));
     }
     for step in &recipe.steps {
         let Step::Generate(ask) = step else {
@@ -923,9 +910,8 @@ fn notes(project: &gauge_model::Project, recipe: &Recipe, catalog: &model::Catal
                 .and_then(|signal| signal.steady())
             {
                 notes.push(format!(
-                    "signal `{signal}` is {} on every frame, which says nothing of when: keyframe its `{value}`, as `set {signal} {value}={{0f:0 24f:1}}`",
+                    "signal `{signal}` is {} on every frame, which says nothing of when: keyframe its annotation values",
                     plain(held),
-                    value = gauge_model::SIGNAL_VALUE,
                 ));
             }
         }

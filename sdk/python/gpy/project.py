@@ -524,30 +524,11 @@ def _is_document(text: str) -> bool:
 # plate (`plate`). `--clean-bg` stills keep the meshes of the last two.
 ROLES = ("foreground", "shell", "plate")
 
-# A mesh named this way, with no role written, reads as a shell, as it did before roles: the
-# one place such a name still means anything.
-_LEGACY_SHELL_PREFIX = "bg_shell"
-
-
 def _coerce_role(value: Any) -> str:
     role = str(value).strip()
     if role not in ROLES:
         raise ValueError(f"clip `role` must be one of {ROLES}, got {value!r}")
     return role
-
-
-def _role_unsaid(clip_id: str, content: str) -> str:
-    """The role a clip whose line writes none has."""
-    mesh = content.split("@", 1)[0] == "gen=mesh"
-    return "shell" if mesh and clip_id.startswith(_LEGACY_SHELL_PREFIX) else "foreground"
-
-
-def _role_written(clip: _ClipNode) -> str | None:
-    """The role a clip's line writes: its own where it is not a thing in front, and where an
-    unwritten one would read as another, so a document says each role itself."""
-    if clip.role is None or clip.role == "foreground" == _role_unsaid(clip.id, clip.content):
-        return None
-    return clip.role
 
 
 class _Unsaid:
@@ -2894,204 +2875,6 @@ def world_lines(world: dict[str, Any] | None, depth: int = 1) -> list[str]:
     return lines
 
 
-def _coerce_enabled(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    text = str(value).strip().lower()
-    if text in ("true", "false"):
-        return text == "true"
-    raise ValueError(f"clip `enabled` must be True or False, got {value!r}")
-
-
-def _fmt_speed(value: Any, rate: float = 30.0) -> str:
-    """Format a clip speed (constant float/int, ratio string `'1/2'`, raw ramp `'{...}'`, or dict)."""
-    if isinstance(value, str):
-        s = value.strip()
-        if not s:
-            raise ValueError("speed string must not be empty")
-        return s
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return _fmt_num(value)
-    if isinstance(value, dict):
-        parts: list[str] = []
-        for t, val in value.items():
-            ts = _fmt_time(t, rate)
-            if isinstance(val, tuple) and len(val) == 2:
-                v_raw, interp = val
-                v_str = v_raw.strip() if isinstance(v_raw, str) else _fmt_num(v_raw)
-                parts.append(f"{ts}:{v_str}:{interp}")
-            else:
-                v_str = val.strip() if isinstance(val, str) else _fmt_num(val)
-                parts.append(f"{ts}:{v_str}")
-        return "{" + " ".join(parts) + "}"
-    return _fmt_value(value, rate, key="speed")
-
-
-def _fmt_mask_outline_val(kind: str, val: Any, *, quote_points: bool) -> str:
-    if kind in ("rect", "ellipse"):
-        if isinstance(val, str):
-            return val.strip()
-        vals = [float(v) for v in val]
-        if len(vals) != 4:
-            raise ValueError(f"mask `{kind}` expects 4 numbers")
-        return ",".join(_fmt_num(v) for v in vals)
-    # kind == "points"
-    if isinstance(val, str):
-        s = val.strip()
-        return _quote(s) if quote_points else s.replace(" ", ";")
-    sep = " " if quote_points else ";"
-    pts = sep.join(",".join(_fmt_num(float(c)) for c in pt) for pt in val)
-    return _quote(pts) if quote_points else pts
-
-
-def _fmt_mask_outline(
-    *,
-    rect: Iterable[float] | str | dict[Any, Any] | None = None,
-    ellipse: Iterable[float] | str | dict[Any, Any] | None = None,
-    points: Iterable[Iterable[float]] | str | dict[Any, Any] | None = None,
-    rate: float = 30.0,
-) -> tuple[str, str]:
-    given = sum(x is not None for x in (rect, ellipse, points))
-    if given != 1:
-        raise ValueError("mask requires exactly one of `rect`, `ellipse`, or `points`")
-    if rect is not None:
-        kind, raw = "rect", rect
-    elif ellipse is not None:
-        kind, raw = "ellipse", ellipse
-    else:
-        assert points is not None
-        kind, raw = "points", points
-    if isinstance(raw, dict):
-        parts: list[str] = []
-        for t, val in raw.items():
-            ts = _fmt_time(t, rate)
-            if (
-                isinstance(val, tuple)
-                and len(val) == 2
-                and isinstance(val[1], str)
-                and (not isinstance(val[0], (int, float)))
-            ):
-                outline_s = _fmt_mask_outline_val(kind, val[0], quote_points=False)
-                parts.append(f"{ts}:{outline_s}:{val[1]}")
-            else:
-                outline_s = _fmt_mask_outline_val(kind, val, quote_points=False)
-                parts.append(f"{ts}:{outline_s}")
-        return kind, "{" + " ".join(parts) + "}"
-    return kind, _fmt_mask_outline_val(kind, raw, quote_points=True)
-
-
-@dataclass
-class _ClipNode:
-    id: str
-    content: str
-    at: str
-    dur: str
-    track: str
-    props: dict[str, Any] = field(default_factory=dict)
-    effects: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
-    masks: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
-    parent: str | None = None
-    name: str | None = None
-    enabled: bool = True
-    # The clip's role (`ROLES`), or None to leave a live clip's as its document has it.
-    role: str | None = None
-    speed_val: Any = None
-    link_group: str | None = None
-
-
-class ClipRef:
-    """Handle to a placed clip supporting fluent `.fx(...)`, `.mask(...)`, `.speed(...)`, `.set(...)`, `.parent_to(...)`, and `.disable()`."""
-
-    def __init__(self, seq: Sequence, node: _ClipNode) -> None:
-        self._seq = seq
-        self._node = node
-
-    @property
-    def id(self) -> str:
-        return self._node.id
-
-    def set(self, **props: Any) -> ClipRef:
-        """Set clip parameters. `enabled=False` turns the clip off (it stays in the document),
-        and `role="shell"` or `"plate"` makes a mesh part of a 4D world's environment."""
-        if "enabled" in props:
-            self._node.enabled = _coerce_enabled(props.pop("enabled"))
-        if "role" in props:
-            self._node.role = _coerce_role(props.pop("role"))
-        self._node.props.update(props)
-        return self
-
-    def disable(self) -> ClipRef:
-        """Keep the clip in the document but out of the picture and the sound (`enabled=false`)."""
-        self._node.enabled = False
-        return self
-
-    def enable(self) -> ClipRef:
-        self._node.enabled = True
-        return self
-
-    def speed(self, value: float | int | dict[Any, Any] | str) -> ClipRef:
-        """Set constant speed (`2.0`, `0.5`, `-1.0`) or speed ramp keyframes (`{0: 1.0, 24: 0.25}`)."""
-        self._node.speed_val = value
-        return self
-
-    def mask(
-        self,
-        name: str,
-        *,
-        rect: Iterable[float] | str | dict[Any, Any] | None = None,
-        ellipse: Iterable[float] | str | dict[Any, Any] | None = None,
-        points: Iterable[Iterable[float]] | str | dict[Any, Any] | None = None,
-        closed: bool | None = None,
-        mode: str | None = None,
-        inverted: bool | None = None,
-        feather: Any = None,
-        opacity: Any = None,
-        expansion: Any = None,
-    ) -> ClipRef:
-        """Attach a vector mask (`rect`, `ellipse`, or `points`) to this clip."""
-        outline_key, outline_val = _fmt_mask_outline(
-            rect=rect, ellipse=ellipse, points=points, rate=float(self._seq.rate)
-        )
-        spec: dict[str, Any] = {
-            "_outline_key": outline_key,
-            "_outline_val": outline_val,
-        }
-        if closed is not None:
-            spec["closed"] = bool(closed)
-        if mode is not None:
-            spec["mode"] = str(mode)
-        if inverted is not None:
-            spec["inverted"] = bool(inverted)
-        if feather is not None:
-            spec["feather"] = feather
-        if opacity is not None:
-            spec["opacity"] = opacity
-        if expansion is not None:
-            spec["expansion"] = expansion
-        self._node.masks.append((str(name), spec))
-        return self
-
-    def fx(self, effect: str | Any, **params: Any) -> ClipRef:
-        self._node.effects.append(_coerce_fx(effect, params))
-        return self
-
-    def parent_to(self, parent: ClipRef | str) -> ClipRef:
-        self._node.parent = parent.id if isinstance(parent, ClipRef) else str(parent)
-        return self
-
-
-def _coerce_fx(effect: str | Any, params: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    from .kernel import AudioKernel, Kernel, Transition
-
-    if isinstance(effect, Transition):
-        raise TypeError(
-            "expected a Kernel, AudioKernel, or effect id string, not a Transition (use seq.transition(..., fx=...))"
-        )
-    if isinstance(effect, (Kernel, AudioKernel)):
-        return (effect.fx, {**effect.params, **params})
-    return (str(effect), dict(params))
-
-
 def _fmt_warp_cmd(warp: dict[str, Any], rate: float, *, compose: bool = False) -> str:
     knot_parts: list[str] = []
     for obs, world, interp in warp["knots"]:
@@ -3106,21 +2889,6 @@ def _fmt_warp_cmd(warp: dict[str, Any], rate: float, *, compose: bool = False) -
     if warp.get("after") is not None and abs(float(warp["after"]) - 1.0) > 1e-12:
         cmd += f" after={_fmt_num(warp['after'])}"
     return cmd
-
-
-@dataclass
-class _Track:
-    id: str
-    kind: str  # "video" | "audio" | "subtitle"
-    name: str | None = None
-    enabled: bool = True
-    locked: bool = False
-    muted: bool = False
-    solo: bool = False
-    role: str | None = None
-    params: dict[str, Any] = field(default_factory=dict)
-    effects: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
-    clips: list[_ClipNode] = field(default_factory=list)
 
 
 class Sequence:
@@ -3148,12 +2916,6 @@ class Sequence:
         self.metres = metres
         self.color = color
         self.start = start
-        self._tracks: dict[str, _Track] = {}
-        self._track_order: list[str] = []
-        self._transitions: list[tuple[str, str, str, str, str, str, str, dict[str, Any]]] = []
-        self._markers: list[dict[str, Any]] = []
-        self._links: list[tuple[list[str], str | None]] = []
-        self._attaches: list[tuple[list[str], str]] = []
         self._warps: list[dict[str, Any]] = []
         self._auto_idx = 0
         # The sequence's 4D world (`world_lines`' form), None for none, or `UNSAID` to leave a
@@ -3194,670 +2956,6 @@ class Sequence:
         self._warps.append({"knots": parsed, "before": before, "after": after})
         return self
 
-    def track(
-        self,
-        id: str,
-        kind: str = "video",
-        name: str | None = None,
-        *,
-        enabled: bool | None = None,
-        locked: bool | None = None,
-        muted: bool | None = None,
-        solo: bool | None = None,
-        role: str | None = None,
-        gain: Any = None,
-        pan: Any = None,
-        effects: Iterable[Any] | None = None,
-        **params: Any,
-    ) -> _Track:
-        p = dict(params)
-        if gain is not None:
-            p["gain"] = gain
-        if pan is not None:
-            p["pan"] = pan
-        if id not in self._tracks:
-            self._tracks[id] = _Track(
-                id=id,
-                kind=kind,
-                name=name,
-                enabled=True if enabled is None else bool(enabled),
-                locked=False if locked is None else bool(locked),
-                muted=False if muted is None else bool(muted),
-                solo=False if solo is None else bool(solo),
-                role=role,
-                params=p,
-            )
-            self._track_order.append(id)
-        else:
-            tr = self._tracks[id]
-            if tr.kind != kind:
-                raise ValueError(
-                    f"track `{id}` already exists with kind `{tr.kind}`, cannot reuse as `{kind}`"
-                )
-            if name is not None:
-                tr.name = name
-            if enabled is not None:
-                tr.enabled = bool(enabled)
-            if locked is not None:
-                tr.locked = bool(locked)
-            if muted is not None:
-                tr.muted = bool(muted)
-            if solo is not None:
-                tr.solo = bool(solo)
-            if role is not None:
-                tr.role = role
-            if p:
-                tr.params.update(p)
-        tr = self._tracks[id]
-        if effects:
-            for fx_item in effects:
-                if isinstance(fx_item, tuple) and len(fx_item) == 2 and isinstance(fx_item[1], dict):
-                    self.track_fx(id, fx_item[0], **fx_item[1])
-                else:
-                    self.track_fx(id, fx_item)
-        return tr
-
-    def track_fx(self, track_id: str, effect: str | Any, **params: Any) -> _Track:
-        """Append an insert effect (including [`AudioKernel`]) to an audio track."""
-        if track_id not in self._tracks:
-            self.track(track_id, kind="audio")
-        tr = self._tracks[track_id]
-        tr.effects.append(_coerce_fx(effect, params))
-        return tr
-
-    def _place(
-        self,
-        id: str | None,
-        content: str,
-        at: str | int | float,
-        dur: str | int | float,
-        track: str,
-        kind: str = "video",
-        track_name: str | None = None,
-        parent: ClipRef | str | None = None,
-        name: str | None = None,
-        props: dict[str, Any] | None = None,
-    ) -> ClipRef:
-        tr = self.track(track, kind=kind, name=track_name)
-        cid = self._project._claim_id(id) if id else self._next_id("c")
-        clip_props = dict(props or {})
-        # `enabled` and `role` are a clip's attributes, not a generator's parameters: every
-        # builder takes `enabled=False` and `role=`.
-        enabled = _coerce_enabled(clip_props.pop("enabled", True))
-        role = _coerce_role(clip_props.pop("role")) if clip_props.get("role") is not None else None
-        clip_props.pop("role", None)
-        node = _ClipNode(
-            id=cid,
-            content=content,
-            at=_fmt_time(at, float(self.rate)),
-            dur=_fmt_time(dur, float(self.rate)),
-            track=track,
-            props=clip_props,
-            parent=parent.id if isinstance(parent, ClipRef) else parent,
-            name=name,
-            enabled=enabled,
-            role=role,
-        )
-        tr.clips.append(node)
-        return ClipRef(self, node)
-
-    def mesh(
-        self,
-        id: str | None = None,
-        *,
-        file: str | Path | None = None,
-        kind: str | None = None,
-        geo: Any = None,
-        at: str | int | float = "0f",
-        dur: str | int | float = "48f",
-        track: str = "V2",
-        parent: ClipRef | str | None = None,
-        unlit: str | bool | None = None,
-        handles: str | None = None,
-        geodesic: bool | None = None,
-        cubic: bool | None = None,
-        **props: Any,
-    ) -> ClipRef:
-        p = dict(props)
-        if file is not None:
-            p["file"] = Path(file)
-        if kind is not None:
-            p["kind"] = kind
-        if geo is not None:
-            if hasattr(geo, "to_json"):
-                p["geo"] = geo.to_json()
-            elif isinstance(geo, dict):
-                p["geo"] = json.dumps(geo, separators=(",", ":"), allow_nan=False)
-            else:
-                p["geo"] = str(geo)
-        if unlit is not None:
-            if isinstance(unlit, bool):
-                p["unlit"] = "true" if unlit else "false"
-            else:
-                mode = str(unlit).strip().lower()
-                if mode not in ("auto", "true", "false"):
-                    raise ValueError(f"mesh `unlit` must be 'auto', 'true', or 'false', got {unlit!r}")
-                p["unlit"] = mode
-        if handles is not None:
-            p["handles"] = str(handles)
-        if geodesic is not None:
-            p["geodesic"] = bool(geodesic)
-        if cubic is not None:
-            p["cubic"] = bool(cubic)
-        p.setdefault("three_d", True)
-        return self._place(id or self._next_id("mesh"), "gen=mesh@1", at, dur, track, parent=parent, props=p)
-
-    def shape(
-        self,
-        id: str | None = None,
-        *,
-        kind: str = "rect",
-        at: str | int | float = "0f",
-        dur: str | int | float = "48f",
-        track: str = "V1",
-        parent: ClipRef | str | None = None,
-        **props: Any,
-    ) -> ClipRef:
-        p = {"kind": kind, **props}
-        return self._place(id or self._next_id("shp"), "gen=shape@1", at, dur, track, parent=parent, props=p)
-
-    def solid(
-        self,
-        id: str | None = None,
-        *,
-        color: str = "#000000",
-        at: str | int | float = "0f",
-        dur: str | int | float = "48f",
-        track: str = "V1",
-        parent: ClipRef | str | None = None,
-        **props: Any,
-    ) -> ClipRef:
-        p = {"color": color, **props}
-        return self._place(id or self._next_id("sol"), "gen=solid@1", at, dur, track, parent=parent, props=p)
-
-    def adjustment(
-        self,
-        id: str | None = None,
-        *,
-        at: str | int | float = "0f",
-        dur: str | int | float = "48f",
-        track: str = "V4",
-        parent: ClipRef | str | None = None,
-        **props: Any,
-    ) -> ClipRef:
-        return self._place(
-            id or self._next_id("adj"), "gen=adjustment@1", at, dur, track, parent=parent, props=props
-        )
-
-    def title(
-        self,
-        text: str,
-        id: str | None = None,
-        *,
-        at: str | int | float = "0f",
-        dur: str | int | float = "48f",
-        track: str = "V5",
-        **props: Any,
-    ) -> ClipRef:
-        p = {"text": str(text), **props}
-        if "spans" in p and isinstance(p["spans"], (list, tuple)):
-            p["spans"] = json.dumps(list(p["spans"]), separators=(",", ":"))
-        return self._place(id or self._next_id("txt"), "gen=title@1", at, dur, track, props=p)
-
-    def pill_subtitle(
-        self,
-        text: str,
-        *,
-        at: str | int | float,
-        dur: str | int | float,
-        prefix: str = "sub",
-        bg_track: str = "V4",
-        txt_track: str = "V5",
-        x: float = 0.0,
-        y: float = 0.38,
-        bg: str = "#141422",
-        bg_opacity: float = 0.86,
-        color: str = "#ffffff",
-        size: float = 0.044,
-        weight: int = 700,
-    ) -> tuple[ClipRef, ClipRef]:
-        """Place a clean pill backdrop + centered text clip pair."""
-        units = sum(0.62 if ord(ch) < 128 else 1.05 for ch in text)
-        pw = max(0.20, min(1.65, units * size + 0.09))
-        ph = max(0.06, min(0.26, size * 1.55 + 0.044))
-        c_bg = self.shape(
-            self._next_id(f"{prefix}_bg"),
-            kind="rect",
-            at=at,
-            dur=dur,
-            track=bg_track,
-            x=x,
-            y=y,
-            width=pw,
-            height=ph,
-            round=0.022,
-            fill=bg,
-            opacity=bg_opacity,
-        )
-        c_txt = self.title(
-            text,
-            id=self._next_id(f"{prefix}_txt"),
-            at=at,
-            dur=dur,
-            track=txt_track,
-            x=x,
-            y=y,
-            size=size,
-            color=color,
-            weight=weight,
-        )
-        return (c_bg, c_txt)
-
-    def video(
-        self,
-        media_id: str,
-        id: str | None = None,
-        *,
-        at: str | int | float = "0f",
-        dur: str | int | float = "48f",
-        src: str | int | float = "0f",
-        track: str = "V1",
-        **props: Any,
-    ) -> ClipRef:
-        content = f"media={media_id} src={_fmt_time(src, float(self.rate))}"
-        return self._place(id or self._next_id("vid"), content, at, dur, track, props=props)
-
-    def seq_clip(
-        self,
-        seq_id: str,
-        id: str | None = None,
-        *,
-        at: str | int | float = "0f",
-        dur: str | int | float = "48f",
-        src: str | int | float = "0f",
-        track: str = "V1",
-        **props: Any,
-    ) -> ClipRef:
-        content = f"seq={seq_id} src={_fmt_time(src, float(self.rate))}"
-        return self._place(id or self._next_id("sqc"), content, at, dur, track, props=props)
-
-    def audio(
-        self,
-        media_id: str,
-        id: str | None = None,
-        *,
-        at: str | int | float = "0f",
-        dur: str | int | float = "48f",
-        src: str | int | float = "0f",
-        track: str = "A1",
-        **props: Any,
-    ) -> ClipRef:
-        content = f"media={media_id} src={_fmt_time(src, float(self.rate))}"
-        return self._place(
-            id or self._next_id("aud"), content, at, dur, track, kind="audio", props=props
-        )
-
-    def audio_atomic(
-        self,
-        id: str | None = None,
-        *,
-        graph: str | dict[str, Any] | Any | None = None,
-        file: str | Path | None = None,
-        at: str | int | float = "0f",
-        dur: str | int | float = "48f",
-        track: str = "A1",
-        **props: Any,
-    ) -> ClipRef:
-        """Place a `gen=audio.atomic@1` 5-Atom Exterior-GENERIC sound graph clip on an audio track."""
-        p = dict(props)
-        if graph is not None:
-            graph_obj = graph.to_spec() if hasattr(graph, "to_spec") else graph
-            p["graph"] = (
-                graph_obj
-                if isinstance(graph_obj, str)
-                else json.dumps(graph_obj, separators=(",", ":"))
-            )
-        if file is not None:
-            p["file"] = Path(file)
-        return self._place(
-            id or self._next_id("atomic"),
-            "gen=audio.atomic@1",
-            at,
-            dur,
-            track,
-            kind="audio",
-            props=p,
-        )
-
-    def audio_foley(
-        self,
-        id: str | None = None,
-        *,
-        events: str | list[Any] | tuple[Any, ...] | None = None,
-        file: str | Path | None = None,
-        material: str | None = None,
-        scale: float | int | None = None,
-        listener_x: float | int | None = None,
-        listener_y: float | int | None = None,
-        listener_z: float | int | None = None,
-        listener_yaw: float | int | None = None,
-        at: str | int | float = "0f",
-        dur: str | int | float = "48f",
-        track: str = "A1",
-        **props: Any,
-    ) -> ClipRef:
-        """Place a `gen=audio.foley@1` physics-synced modal foley clip on an audio track."""
-        p = dict(props)
-        if events is not None:
-            p["events"] = (
-                events
-                if isinstance(events, str)
-                else json.dumps(list(events), separators=(",", ":"))
-            )
-        if file is not None:
-            p["file"] = Path(file)
-        if material is not None:
-            p["material"] = str(material)
-        if scale is not None:
-            p["scale"] = scale
-        if listener_x is not None:
-            p["listener_x"] = listener_x
-        if listener_y is not None:
-            p["listener_y"] = listener_y
-        if listener_z is not None:
-            p["listener_z"] = listener_z
-        if listener_yaw is not None:
-            p["listener_yaw"] = listener_yaw
-        return self._place(
-            id or self._next_id("fol"), "gen=audio.foley@1", at, dur, track, kind="audio", props=p
-        )
-
-    def camera(
-        self,
-        id: str | None = None,
-        *,
-        at: str | int | float = "0f",
-        dur: str | int | float = "48f",
-        track: str = "CAM",
-        look_at: ClipRef | str | None = None,
-        parent: ClipRef | str | None = None,
-        geodesic: bool | None = None,
-        cubic: bool | None = None,
-        **props: Any,
-    ) -> ClipRef:
-        p = dict(props)
-        if look_at is not None:
-            p["look_at"] = look_at.id if isinstance(look_at, ClipRef) else str(look_at)
-        if geodesic is not None:
-            p["geodesic"] = bool(geodesic)
-        if cubic is not None:
-            p["cubic"] = bool(cubic)
-        cam_id = id if id is not None else ("cam" if "cam" not in self._project._used_ids else self._next_id("cam"))
-        return self._place(
-            cam_id, "gen=camera@1", at, dur, track, track_name="Camera", parent=parent, props=p
-        )
-
-    def light(
-        self,
-        id: str | None = None,
-        *,
-        kind: str = "point",
-        at: str | int | float = "0f",
-        dur: str | int | float = "48f",
-        track: str = "L1",
-        color: str = "#ffffff",
-        intensity: float = 1.0,
-        x: float = 0.0,
-        y: float = 0.0,
-        z: float = 0.0,
-        shadow: float = 0.0,
-        size: float | None = None,
-        image: str | None = None,
-        sh_coeffs: str | list[float] | tuple[float, ...] | None = None,
-        **props: Any,
-    ) -> ClipRef:
-        p: dict[str, Any] = {
-            "kind": kind,
-            "color": color,
-            "intensity": intensity,
-        }
-        if kind not in ("ambient", "sh"):
-            p["x"] = x
-            p["y"] = y
-            p["z"] = z
-            if shadow != 0.0:
-                p["shadow"] = shadow
-        if size is not None:
-            p["size"] = size
-        if image is not None:
-            p["image"] = image
-        if sh_coeffs is not None:
-            if isinstance(sh_coeffs, str):
-                p["sh_coeffs"] = sh_coeffs
-            else:
-                vals = [float(v) for v in sh_coeffs]
-                if len(vals) != 27:
-                    raise ValueError(f"light `sh_coeffs` expects 27 floats, got {len(vals)}")
-                p["sh_coeffs"] = ",".join(_fmt_num(v) for v in vals)
-        if props:
-            p.update(props)
-        return self._place(id or self._next_id("lgt"), "gen=light@1", at, dur, track, props=p)
-
-    def light_rig(
-        self,
-        preset: str = "studio",
-        *,
-        at: str | int | float = "0f",
-        dur: str | int | float = "48f",
-        intensity: float = 1.0,
-        shadow: float = 0.35,
-        prefix: str | None = None,
-        tracks: tuple[str, str, str] = ("L1", "L2", "L3"),
-    ) -> list[ClipRef]:
-        """Place a clean 3-point PBR light rig (`studio`, `dramatic`, `sunset`, `neon`, `daylight`)."""
-        presets = _light_rigs(shadow)
-        key = preset.lower()
-        if key not in presets:
-            raise ValueError(f"unknown light_rig preset `{preset}` (expected {sorted(presets)})")
-        if prefix is None:
-            default_taken = any(
-                f"lgt_{suffix}" in self._project._used_ids for suffix, *_ in presets[key]
-            )
-            eff_prefix = self._next_id("lgt") if default_taken else "lgt"
-        else:
-            eff_prefix = prefix
-        out: list[ClipRef] = []
-        for (suffix, kind, col, base_i, x, y, z, sh, sz), tr in zip(presets[key], tracks):
-            out.append(
-                self.light(
-                    id=f"{eff_prefix}_{suffix}",
-                    kind=kind,
-                    at=at,
-                    dur=dur,
-                    track=tr,
-                    color=col,
-                    intensity=round(base_i * intensity, 4),
-                    x=x,
-                    y=y,
-                    z=z,
-                    shadow=sh,
-                    size=sz,
-                )
-            )
-        return out
-
-    def transition(
-        self,
-        from_clip: ClipRef | str,
-        to_clip: ClipRef | str,
-        *,
-        id: str | None = None,
-        fx: str | Any = "kernel.transition@1",
-        dur: str | int | float = "12f",
-        align: str = "center",
-        track: str | None = None,
-        **params: Any,
-    ) -> str:
-        from .kernel import Kernel, Transition
-
-        if isinstance(fx, Kernel):
-            raise TypeError(
-                "Sequence.transition() expects a Transition or transition id string, not a Kernel (use clip.fx(...))"
-            )
-        if isinstance(fx, Transition):
-            fx_id = fx.fx
-            merged = {**fx.params, **params}
-        else:
-            fx_id = str(fx)
-            merged = dict(params)
-        a = from_clip.id if isinstance(from_clip, ClipRef) else str(from_clip)
-        b = to_clip.id if isinstance(to_clip, ClipRef) else str(to_clip)
-        owner = track
-        if owner is None:
-            if isinstance(from_clip, ClipRef):
-                owner = from_clip._node.track
-            elif isinstance(to_clip, ClipRef):
-                owner = to_clip._node.track
-            else:
-                for tr in self._tracks.values():
-                    if any(c.id in (a, b) for c in tr.clips):
-                        owner = tr.id
-                        break
-        if owner is None:
-            raise ValueError(f"cannot determine owning track for transition from `{a}` to `{b}`")
-        tr_id = id or self._next_id("tr")
-        self._transitions.append(
-            (tr_id, owner, a, b, fx_id, _fmt_time(dur, float(self.rate)), align, merged)
-        )
-        return tr_id
-
-    def particles(
-        self,
-        id: str | None = None,
-        *,
-        at: str | int | float = "0f",
-        dur: str | int | float = "48f",
-        track: str = "V3",
-        parent: ClipRef | str | None = None,
-        **props: Any,
-    ) -> ClipRef:
-        """Place a `gen=particles@1` emitter clip."""
-        return self._place(
-            id or self._next_id("prt"), "gen=particles@1", at, dur, track, parent=parent, props=props
-        )
-
-    def null(
-        self,
-        id: str | None = None,
-        *,
-        at: str | int | float = "0f",
-        dur: str | int | float = "48f",
-        track: str = "V3",
-        parent: ClipRef | str | None = None,
-        **props: Any,
-    ) -> ClipRef:
-        """Place a `gen=null@1` transform parent clip."""
-        return self._place(
-            id or self._next_id("nul"), "gen=null@1", at, dur, track, parent=parent, props=props
-        )
-
-    def signal(
-        self,
-        id: str | None = None,
-        *,
-        value: Any = 0.0,
-        at: str | int | float = "0f",
-        dur: str | int | float = "48f",
-        track: str = "V3",
-        **props: Any,
-    ) -> ClipRef:
-        """Place a `gen=signal@1` control-signal clip (`value` in `0..1`, keyframeable)."""
-        p = {"value": value, **props}
-        return self._place(id or self._next_id("sig"), "gen=signal@1", at, dur, track, props=p)
-
-    def sound(
-        self,
-        id: str | None = None,
-        *,
-        at: str | int | float = "0f",
-        dur: str | int | float = "48f",
-        track: str = "V3",
-        parent: ClipRef | str | None = None,
-        **props: Any,
-    ) -> ClipRef:
-        """Place a `gen=sound@1` audio-reactive visualizer clip."""
-        return self._place(
-            id or self._next_id("snd"), "gen=sound@1", at, dur, track, parent=parent, props=props
-        )
-
-    sound_viz = sound
-
-    def caption(
-        self,
-        text: str,
-        id: str | None = None,
-        *,
-        at: str | int | float = "0f",
-        dur: str | int | float = "48f",
-        track: str = "S1",
-        **props: Any,
-    ) -> ClipRef:
-        """Place a subtitle caption clip (`caption="..."`) on a subtitle track."""
-        return self._place(
-            id or self._next_id("cap"),
-            f"caption={_quote(str(text))}",
-            at,
-            dur,
-            track,
-            kind="subtitle",
-            props=props,
-        )
-
-    def marker(
-        self,
-        at: str | int | float,
-        *,
-        dur: str | int | float | None = None,
-        id: str | None = None,
-        name: str | None = None,
-        color: str | None = None,
-        note: str | None = None,
-    ) -> str:
-        """Add a timeline marker (`marker <id> at=...`)."""
-        mk_id = self._project._claim_id(id) if id else self._next_id("mk")
-        self._markers.append(
-            {
-                "id": mk_id,
-                "at": _fmt_time(at, float(self.rate)),
-                "dur": _fmt_time(dur, float(self.rate)) if dur is not None else None,
-                "name": name,
-                "color": color,
-                "note": note,
-            }
-        )
-        return mk_id
-
-    def link(self, *clips: ClipRef | str, group: str | None = None) -> str:
-        """Link clips together so move/trim/split/delete keep them in sync."""
-        ids = [c.id if isinstance(c, ClipRef) else str(c) for c in clips]
-        if len(ids) < 2:
-            raise ValueError("link() requires at least 2 clips")
-        gid = self._project._claim_id(group) if group else self._next_id("lnk")
-        for tr in self._tracks.values():
-            for node in tr.clips:
-                if node.id in ids:
-                    node.link_group = gid
-        self._links.append((ids, gid))
-        return gid
-
-    def attach(self, *clips: ClipRef | str, to: ClipRef | str) -> None:
-        """Attach clips to follow `to` when `to` moves, slides, or ripples."""
-        ids = [c.id if isinstance(c, ClipRef) else str(c) for c in clips]
-        target = to.id if isinstance(to, ClipRef) else str(to)
-        if not ids:
-            raise ValueError("attach() requires at least 1 clip")
-        self._attaches.append((ids, target))
-
     def _emit_lines(self) -> list[str]:
         w, h = self.size
         rate_f = float(self.rate)
@@ -3876,117 +2974,6 @@ class Sequence:
             lines.extend(world_lines(self.world, 1))
         for warp in self._warps:
             lines.append("  " + _fmt_warp_cmd(warp, rate_f))
-        attached_to: dict[str, str] = {}
-        for ids, target in self._attaches:
-            for cid in ids:
-                attached_to[cid] = target
-        clip_at_map: dict[str, str] = {
-            clip.id: clip.at for tid in self._track_order for clip in self._tracks[tid].clips
-        }
-
-        def _parse_frames(ts: str) -> int | None:
-            s = ts.strip()
-            if s.endswith("f") and (s[:-1].isdigit() or (s.startswith("-") and s[1:-1].isdigit())):
-                return int(s[:-1])
-            return None
-
-        for tid in self._track_order:
-            tr = self._tracks[tid]
-            tl = f"  track {tr.id} {tr.kind}"
-            if tr.name:
-                tl += f" name={_quote(tr.name)}"
-            if not tr.enabled:
-                tl += " enabled=false"
-            if tr.locked:
-                tl += " locked=true"
-            if tr.muted:
-                tl += " muted=true"
-            if tr.solo:
-                tl += " solo=true"
-            if tr.role:
-                tl += f" role={tr.role}"
-            for k, v in tr.params.items():
-                if v is not None:
-                    tl += f" {k}={_fmt_value(v, rate_f, key=k)}"
-            lines.append(tl)
-            for fx_id, fx_params in tr.effects:
-                fkv = " ".join(
-                    f"{k}={_fmt_value(v, rate_f, key=k)}" for k, v in fx_params.items() if v is not None
-                )
-                lines.append(f"    fx {fx_id} {fkv}" if fkv else f"    fx {fx_id}")
-            for clip in tr.clips:
-                at_expr = clip.at
-                if clip.id in attached_to:
-                    target = attached_to[clip.id]
-                    t_at = clip_at_map.get(target)
-                    c_fr = _parse_frames(clip.at)
-                    t_fr = _parse_frames(t_at) if t_at is not None else None
-                    if c_fr is not None and t_fr is not None:
-                        delta = c_fr - t_fr
-                        if delta == 0:
-                            at_expr = f"{target}.start"
-                        elif delta > 0:
-                            at_expr = f"{target}.start+{delta}f"
-                        else:
-                            at_expr = f"{target}.start{delta}f"
-                    elif clip.at in ("0f", "0s"):
-                        at_expr = f"{target}.start"
-                    else:
-                        at_expr = f"{target}.start+{clip.at}"
-                cl = f"    clip {clip.id} {clip.content} at={at_expr} dur={clip.dur}"
-                if clip.speed_val is not None:
-                    cl += f" speed={_fmt_speed(clip.speed_val, rate_f)}"
-                if clip.name:
-                    cl += f" name={_quote(clip.name)}"
-                if not clip.enabled:
-                    cl += " enabled=false"
-                if clip.link_group:
-                    cl += f" link={clip.link_group}"
-                if clip.parent:
-                    cl += f" parent={clip.parent}"
-                if _role_written(clip) is not None:
-                    cl += f" role={clip.role}"
-                lines.append(cl)
-                if clip.props:
-                    kv = " ".join(
-                        f"{k}={_fmt_value(v, rate_f, key=k)}" for k, v in clip.props.items() if v is not None
-                    )
-                    if kv:
-                        lines.append(f"      set {kv}")
-                for mname, mspec in clip.masks:
-                    parts = [f"{mspec['_outline_key']}={mspec['_outline_val']}"]
-                    for mk in ("closed", "mode", "inverted", "feather", "opacity", "expansion"):
-                        if mk in mspec and mspec[mk] is not None:
-                            parts.append(f"{mk}={_fmt_value(mspec[mk], rate_f, key=mk)}")
-                    lines.append(f"      mask {mname} " + " ".join(parts))
-                for fx_id, fx_params in clip.effects:
-                    if fx_params:
-                        fkv = " ".join(
-                            f"{k}={_fmt_value(v, rate_f, key=k)}" for k, v in fx_params.items() if v is not None
-                        )
-                        lines.append(f"      fx {fx_id} {fkv}")
-                    else:
-                        lines.append(f"      fx {fx_id}")
-            for tr_id, owner, a, b, fx, dur, align, params in self._transitions:
-                if owner != tr.id:
-                    continue
-                tl = f"    transition {tr_id} from={a} to={b} fx={fx} dur={dur} align={align}"
-                if params:
-                    tl += " " + " ".join(
-                        f"{k}={_fmt_value(v, rate_f, key=k)}" for k, v in params.items() if v is not None
-                    )
-                lines.append(tl)
-        for mk in self._markers:
-            ml = f"  marker {mk['id']} at={mk['at']}"
-            if mk.get("dur"):
-                ml += f" dur={mk['dur']}"
-            if mk.get("name"):
-                ml += f" name={_quote(mk['name'])}"
-            if mk.get("color"):
-                ml += f" color={mk['color']}"
-            if mk.get("note"):
-                ml += f" note={_quote(mk['note'])}"
-            lines.append(ml)
         return lines
 
 
@@ -4025,147 +3012,16 @@ def _light_rigs(
     }
 
 
-def _frames_on_clock(
-    clock: list[tuple[str, str]], times: list[tuple[str, str]], folder: str | Path | None = None
-) -> list[tuple[int | None, int | None]]:
-    """Each `(at, dur)` this package was given (`48f`, `2.5s`, `01:00:02:00`, `00:01:00;02`) as
-    the first frame and the length in frames the engine counts them as, on a sequence whose
-    line gives it `clock` (its `rate`, `start` and the rest), the frames from the sequence's
-    start as its view counts a live clip's. The engine counts them, in a document of one
-    clip a pair: how a second rounds to a frame and what a drop-frame timecode skips are not
-    written a second time here. None for a time the engine does not read.
-    """
-    if not times:
-        return []
-
-    def word(said: str) -> str:
-        return said if said and not any(ch.isspace() or ch in '"#{}' for ch in said) else _quote(said)
-
-    lines = ["gauge 1", 'project name="times"', "sequence s " + " ".join(f"{k}={word(v)}" for k, v in clock)]
-    for n, (at, dur) in enumerate(times):
-        lines += [f"  track t{n} video", f"    clip k{n} gen=solid@1 at={at} dur={dur}"]
-    try:
-        view, _refused = _read_document_lenient("\n".join(lines) + "\n", str(folder) if folder is not None else None)
-    except DocumentError:
-        return [(None, None)] * len(times)
-    counted: dict[str, tuple[int, int]] = {}
-    for seq in view.get("sequences") or []:
-        for track in seq.get("tracks") or []:
-            for clip in track.get("clips") or []:
-                counted[str(clip["id"])] = (int(clip["startFrame"]), int(clip["durationFrames"]))
-    return [counted.get(f"k{n}", (None, None)) for n in range(len(times))]
-
-
-def _norm_hex_color(text: str) -> str | None:
-    if not _HEX_COLOR_RE.match(text):
-        return None
-    h = text[1:].lower()
-    if len(h) in (3, 4):
-        h = "".join(c * 2 for c in h)
-    if len(h) == 8 and h.endswith("ff"):
-        h = h[:6]
-    return "#" + h
-
-
-def _scalar_prop_matches(ours: Any, live: Any) -> bool:
-    if isinstance(live, list):
-        return False
-    if isinstance(live, bool):
-        if isinstance(ours, bool):
-            return ours is live
-        if isinstance(ours, str) and ours.strip().lower() in ("true", "false"):
-            return (ours.strip().lower() == "true") is live
-        return False
-    if isinstance(ours, bool):
-        return False
-    if isinstance(ours, (int, float)) and isinstance(live, (int, float)):
-        return _fmt_num(ours) == _fmt_num(live)
-    if isinstance(ours, (str, Path)) and isinstance(live, str):
-        s = str(ours)
-        if s == live:
-            return True
-        hc_a, hc_b = _norm_hex_color(s), _norm_hex_color(live)
-        return hc_a is not None and hc_a == hc_b
-    return False
-
-
-def _parse_frame_key(k: Any) -> int | None:
-    if isinstance(k, bool):
-        return None
-    if isinstance(k, int):
-        return k
-    if isinstance(k, str):
-        s = k.strip()
-        if s.endswith("f") and s[:-1].lstrip("+-").isdigit():
-            return int(s[:-1])
-    return None
-
-
-def _prop_matches_live(
-    key: str,
-    ours_val: Any,
-    live_props: dict[str, Any],
-    live_written: dict[str, Any],
-    rate: float,
-) -> bool:
-    """Return True iff `ours_val` already matches the live clip's parameter value in `view`."""
-    if key not in live_props and key not in live_written:
-        return False
-    if isinstance(ours_val, _KeyedText):
-        return key in live_written and str(ours_val) == str(live_written[key])
-    if isinstance(ours_val, dict):
-        if key in live_written and _fmt_value(ours_val, rate, key=key) == str(live_written[key]):
-            return True
-        live_val = live_props.get(key)
-        if not isinstance(live_val, list) or len(live_val) != len(ours_val):
-            return False
-        ours_items: list[tuple[int, Any, str]] = []
-        for kt, kv in ours_val.items():
-            kf = _parse_frame_key(kt)
-            if kf is None:
-                return False
-            if isinstance(kv, tuple) and len(kv) == 2:
-                ours_items.append((kf, kv[0], str(kv[1])))
-            else:
-                ours_items.append((kf, kv, "linear"))
-        ours_items.sort(key=lambda item: item[0])
-        for (kf, kv, ki), lk in zip(ours_items, live_val):
-            if not isinstance(lk, dict):
-                return False
-            if int(lk.get("frame", -1)) != kf:
-                return False
-            if str(lk.get("interp", "linear")) != ki:
-                return False
-            if not _scalar_prop_matches(kv, lk.get("value")):
-                return False
-        return True
-    if key not in live_props:
-        return False
-    return _scalar_prop_matches(ours_val, live_props[key])
-
-
 def _scan_gauge_ids(doc_text: str, folder: str | Path | None = None) -> dict[str, Any]:
-    """The media, sequence, track, clip, transition and retired ids of a document, as the
-    engine reads it (`_read_document_lenient`: a document it refuses is told as far as it
-    reads). An empty text holds none and asks no engine.
-
-    Each clip records its track, its first frame and its length in frames from its sequence's
-    start, its fx stack, whether it is enabled, its parent, its role, and the names and values
-    of the parameters it sets. Each sequence records its clock (what its line gives it but its
-    name), its world (`worlds`, None for none) and, where it still has one, the clip of a world
-    of before (`legacy_anchors`, as the engine's view says it).
+    """The media, sequence, retired ids, clocks and worlds of a document, as the
+    engine reads it (`_read_document_lenient`). An empty text holds none and asks no engine.
     """
     scan: dict[str, Any] = {
         "media": {},
         "sequences": set(),
-        "tracks": {},
-        "markers": {},
-        "clips": {},
-        "transitions": {},
         "retired": set(),
         "clocks": {},
         "worlds": {},
-        "legacy_anchors": {},
     }
     if not doc_text.strip():
         return scan
@@ -4175,61 +3031,18 @@ def _scan_gauge_ids(doc_text: str, folder: str | Path | None = None) -> dict[str
     for seq in view.get("sequences") or []:
         sid = str(seq["id"])
         scan["sequences"].add(sid)
-        tracks = scan["tracks"].setdefault(sid, set())
-        scan["markers"].setdefault(sid, set())
-        clips = scan["clips"].setdefault(sid, {})
-        transitions = scan["transitions"].setdefault(sid, set())
         raw_world = seq.get("world")
         world_dict = dict(raw_world) if isinstance(raw_world, dict) else {}
         extras = _extract_world_extras_from_lines(view, sid)
         for k, v in extras.items():
             world_dict.setdefault(k, v)
         scan["worlds"][sid] = world_dict or None
-        if seq.get("legacyAnchor"):
-            scan["legacy_anchors"][sid] = seq["legacyAnchor"]
-        for track in seq.get("tracks") or []:
-            tid = str(track["id"])
-            tracks.add(tid)
-            transitions.update(str(t["id"]) for t in track.get("transitions") or [])
-            for clip in track.get("clips") or []:
-                prop_values = dict(clip.get("props") or {})
-                written_values = dict(clip.get("written") or {})
-                names = list(prop_values)
-                names += [name for name in written_values if name not in names]
-                clips[str(clip["id"])] = {
-                    "gen": str(clip.get("fx") or "") if clip.get("kind") == "generator" else "",
-                    "name": clip.get("name"),
-                    "track": tid,
-                    "at": int(clip["startFrame"]),
-                    "dur": int(clip["durationFrames"]),
-                    "fx_ids": [f"{fx['fx']}@{fx['version']}" for fx in clip.get("effects") or []],
-                    "masks": set(),
-                    "enabled": bool(clip.get("enabled", True)),
-                    "parent": clip.get("parent") or None,
-                    "props": names,
-                    "prop_values": prop_values,
-                    "written": written_values,
-                    "role": str(clip.get("role") or "foreground"),
-                }
-    cur_seq: str | None = None
-    cur_clip: str | None = None
     for words in view.get("lines") or []:
         bare = [said for key, said in words if key is None]
         if bare[:1] == ["sequence"] and len(bare) > 1 and bare[1] in scan["sequences"]:
-            cur_seq = bare[1]
-            cur_clip = None
             scan["clocks"].setdefault(
                 bare[1], [(key, said) for key, said in words if key not in (None, "name") and said is not None]
             )
-        elif cur_seq is not None and bare[:1] == ["marker"] and len(bare) > 1:
-            scan["markers"].setdefault(cur_seq, set()).add(str(bare[1]))
-            cur_clip = None
-        elif cur_seq is not None and bare[:1] == ["clip"] and len(bare) > 1:
-            cur_clip = str(bare[1])
-        elif cur_seq is not None and cur_clip is not None and bare[:1] == ["mask"] and len(bare) > 1:
-            cinfo = scan["clips"].get(cur_seq, {}).get(cur_clip)
-            if cinfo is not None:
-                cinfo["masks"].add(str(bare[1]))
     return scan
 
 
@@ -4335,32 +3148,14 @@ class Project:
         self,
         existing_doc: str | Path | None = None,
         *,
-        replace_clips: bool = True,
-        exact: bool | Iterable[str] = False,
-        delete_clips: Iterable[str] = (),
-        disable_clips: Iterable[str] = (),
         folder: str | Path | None = None,
     ) -> str:
         """Compile this project into a non-destructive `.gauge` edit script.
 
         When `existing_doc` is supplied (as document text or a `.gauge` file path),
-        already-present media, sequences, and tracks are preserved without interfering
-        with untouched tracks/clips, and matching clip IDs are replaced cleanly when
-        `replace_clips=True`. A clip's `enabled` state always follows this project: a live clip
-        is turned off or back on to match.
-
-        A sequence whose `world` is set writes it (`world set`, or `world remove` for None)
-        where the document's differs; one left `UNSAID` keeps the document's.
-
-        `exact=True` makes each clip this project places match it exactly: parameters the live
-        clip sets but this project does not are reset to their defaults, and a parent this project
-        does not give is let go. Given parameter names instead of `True`, only those are reset.
-        `delete_clips` lists live clip ids to delete (a deleted id is retired for good) and
-        `disable_clips` live clip ids to switch off; ids that are not live, or that this project
-        places, are skipped.
-
-        A document that is there is read by the engine (the `gauge` binary), with the looks of
-        its project's `folder`: its file's own, or the one given beside a document's text.
+        already-present media and sequences are preserved; a sequence whose `world` is set
+        writes it (`world set`, or `world remove` for None) where the document's differs,
+        while one left `UNSAID` keeps the document's.
         """
         if isinstance(existing_doc, Path):
             doc_text = existing_doc.read_text(encoding="utf-8") if existing_doc.is_file() else ""
@@ -4410,275 +3205,18 @@ class Project:
                 lines.append(sset)
             seq_lines: list[str] = []
 
-            known_tracks: set[str] = existing["tracks"].get(sid, set())
-            known_markers: set[str] = existing["markers"].get(sid, set())
-            known_clips: dict[str, dict[str, Any]] = existing["clips"].get(sid, {})
-            known_transitions: set[str] = existing["transitions"].get(sid, set())
-
             rate_f = float(seq.rate)
             for idx, warp in enumerate(seq._warps):
                 seq_lines.append(_fmt_warp_cmd(warp, rate_f, compose=idx > 0))
 
-            locked_tracks: list[str] = []
-            for tid in seq._track_order:
-                tr = seq._tracks[tid]
-                if tid not in known_tracks:
-                    if tid in retired_ids:
-                        raise ValueError(f"track id `{tid}` is permanently retired in existing project.gauge")
-                    tl = f"track add {tr.id} {tr.kind}"
-                    if tr.name:
-                        tl += f" name={_quote(tr.name)}"
-                    seq_lines.append(tl)
-                tset_parts: list[str] = []
-                if not tr.enabled:
-                    tset_parts.append("enabled=false")
-                if tr.muted:
-                    tset_parts.append("muted=true")
-                if tr.solo:
-                    tset_parts.append("solo=true")
-                if tr.role:
-                    tset_parts.append(f"role={tr.role}")
-                for k, v in tr.params.items():
-                    if v is not None:
-                        tset_parts.append(f"{k}={_fmt_value(v, rate_f, key=k)}")
-                if tset_parts:
-                    seq_lines.append(f"track set {tr.id} " + " ".join(tset_parts))
-                for fx_id, fx_params in tr.effects:
-                    fkv = " ".join(
-                        f"{k}={_fmt_value(v, rate_f, key=k)}"
-                        for k, v in fx_params.items()
-                        if v is not None
-                    )
-                    seq_lines.append(
-                        f"track fx {tr.id} add {fx_id} {fkv}" if fkv else f"track fx {tr.id} add {fx_id}"
-                    )
-                if tr.locked:
-                    locked_tracks.append(tr.id)
-
-            parent_links: list[tuple[str, str]] = []
-            # What this project asks of each live clip, in frames of the clock its document
-            # gives the sequence, which is how the engine's view counts where the clip is.
-            asked = [
-                clip
-                for tid in seq._track_order
-                for clip in seq._tracks[tid].clips
-                if replace_clips and clip.id in known_clips
-            ]
-            frames = dict(
-                zip(
-                    (clip.id for clip in asked),
-                    _frames_on_clock(existing["clocks"].get(sid, []), [(c.at, c.dur) for c in asked], folder),
-                )
-            )
-            for tid in seq._track_order:
-                for clip in seq._tracks[tid].clips:
-                    live = known_clips.get(clip.id) if replace_clips else None
-                    if live is not None:
-                        # In-place Lens reconciliation: Gauge permanently retires deleted IDs,
-                        # so live clips update via `move`/`trim`/`set`/`fx set|add` without reuse.
-                        cur_at, cur_dur = live["at"], live["dur"]
-                        tgt_at, tgt_dur = frames[clip.id]
-                        if live["track"] != clip.track or (tgt_at is not None and cur_at != tgt_at):
-                            seq_lines.append(f"move {clip.id} on={clip.track} at={clip.at}")
-                        if tgt_dur is not None and tgt_at is not None and cur_dur != tgt_dur:
-                            seq_lines.append(f"trim {clip.id} out to={tgt_at + tgt_dur}f")
-                        set_parts: list[str] = []
-                        if clip.name and live.get("name") != clip.name:
-                            set_parts.append(f"name={_quote(clip.name)}")
-                        if bool(live.get("enabled", True)) != clip.enabled:
-                            set_parts.append(f"enabled={'true' if clip.enabled else 'false'}")
-                        if clip.role is not None and live.get("role", "foreground") != clip.role:
-                            set_parts.append(f"role={clip.role}")
-                        live_prop_values = live.get("prop_values") or {}
-                        live_written = live.get("written") or {}
-                        for k, v in clip.props.items():
-                            if v is not None and not _prop_matches_live(k, v, live_prop_values, live_written, rate_f):
-                                set_parts.append(f"{k}={_fmt_value(v, rate_f, key=k)}")
-                        if exact:
-                            kept = {k for k, v in clip.props.items() if v is not None}
-                            eligible = None if exact is True else set(exact)
-                            stale = [
-                                k
-                                for k in live.get("props", [])
-                                if k not in kept and (eligible is None or k in eligible)
-                            ]
-                            if stale:
-                                set_parts.append("reset=" + ",".join(stale))
-                            if live.get("parent") and not clip.parent:
-                                set_parts.append('parent=""')
-                        if set_parts:
-                            seq_lines.append(f"set {clip.id} " + " ".join(set_parts))
-                        live_fx: list[str] = list(live["fx_ids"])
-                        used_slots: set[int] = set()
-                        for fx_id, fx_params in clip.effects:
-                            fx_base = fx_id.split("@", 1)[0]
-                            matched_idx: int | None = None
-                            for idx, existing_fx in enumerate(live_fx, start=1):
-                                if idx in used_slots:
-                                    continue
-                                if existing_fx == fx_id or existing_fx.split("@", 1)[0] == fx_base:
-                                    matched_idx = idx
-                                    used_slots.add(idx)
-                                    break
-                            fkv = " ".join(
-                                f"{k}={_fmt_value(v, rate_f, key=k)}"
-                                for k, v in fx_params.items()
-                                if v is not None
-                            )
-                            if matched_idx is not None:
-                                reset_str = ""
-                                if fx_base == "kernel.fx":
-                                    all_kfx = (
-                                        "op", "stdlib", "code", "file", "aux",
-                                        "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7",
-                                        "c0", "c1", "mix",
-                                    )
-                                    to_reset = [
-                                        k for k in all_kfx
-                                        if k not in fx_params or fx_params[k] is None
-                                    ]
-                                    if to_reset:
-                                        reset_str = "reset=" + ",".join(to_reset)
-                                parts = " ".join(p for p in (reset_str, fkv) if p)
-                                if parts:
-                                    seq_lines.append(f"fx {clip.id} set {matched_idx} {parts}")
-                            elif fkv:
-                                seq_lines.append(f"fx {clip.id} add {fx_id} {fkv}")
-                            else:
-                                seq_lines.append(f"fx {clip.id} add {fx_id}")
-                        if clip.speed_val is not None:
-                            seq_lines.append(f"speed {clip.id} {_fmt_speed(clip.speed_val, rate_f)}")
-                        live_masks: set[str] = set(live.get("masks") or ())
-                        for mname, mspec in clip.masks:
-                            mparts = [f"{mspec['_outline_key']}={mspec['_outline_val']}"]
-                            for mk in ("closed", "mode", "inverted", "feather", "opacity", "expansion"):
-                                if mk in mspec and mspec[mk] is not None:
-                                    mparts.append(f"{mk}={_fmt_value(mspec[mk], rate_f, key=mk)}")
-                            mverb = "set" if mname in live_masks else "add"
-                            seq_lines.append(f"mask {clip.id} {mverb} {mname} " + " ".join(mparts))
-                    else:
-                        if clip.id in retired_ids:
-                            raise ValueError(
-                                f"clip id `{clip.id}` is permanently retired in existing project.gauge; pick a fresh id"
-                            )
-                        cl = (
-                            f"overwrite {clip.content} at={clip.at} dur={clip.dur} "
-                            f"on={clip.track} as={clip.id}"
-                        )
-                        if clip.name:
-                            cl += f" name={_quote(clip.name)}"
-                        seq_lines.append(cl)
-                        if clip.speed_val is not None:
-                            seq_lines.append(f"speed {clip.id} {_fmt_speed(clip.speed_val, rate_f)}")
-                        # `overwrite` cannot place a clip switched off; a `set` right after does.
-                        kv = " ".join(
-                            ([] if clip.enabled else ["enabled=false"])
-                            + ([f"role={clip.role}"] if _role_written(clip) is not None else [])
-                            + [
-                                f"{k}={_fmt_value(v, rate_f, key=k)}"
-                                for k, v in clip.props.items()
-                                if v is not None
-                            ]
-                        )
-                        if kv:
-                            seq_lines.append(f"set {clip.id} {kv}")
-                        for mname, mspec in clip.masks:
-                            mparts = [f"{mspec['_outline_key']}={mspec['_outline_val']}"]
-                            for mk in ("closed", "mode", "inverted", "feather", "opacity", "expansion"):
-                                if mk in mspec and mspec[mk] is not None:
-                                    mparts.append(f"{mk}={_fmt_value(mspec[mk], rate_f, key=mk)}")
-                            seq_lines.append(f"mask {clip.id} add {mname} " + " ".join(mparts))
-                        for fx_id, fx_params in clip.effects:
-                            if fx_params:
-                                fkv = " ".join(
-                                    f"{k}={_fmt_value(v, rate_f, key=k)}"
-                                    for k, v in fx_params.items()
-                                    if v is not None
-                                )
-                                seq_lines.append(f"fx {clip.id} add {fx_id} {fkv}")
-                            else:
-                                seq_lines.append(f"fx {clip.id} add {fx_id}")
-                    if clip.parent and (live is None or live.get("parent") != clip.parent):
-                        parent_links.append((clip.id, clip.parent))
-
-            for cid, parent_id in parent_links:
-                seq_lines.append(f"set {cid} parent={parent_id}")
-            for ids, gid in seq._links:
-                ll = "link " + " ".join(ids)
-                if gid:
-                    ll += f" as={gid}"
-                seq_lines.append(ll)
-            for ids, target in seq._attaches:
-                seq_lines.append("attach " + " ".join(ids) + f" to={target}")
-
-            placed = {clip.id for tid in seq._track_order for clip in seq._tracks[tid].clips}
-            for cid in disable_clips:
-                if cid in known_clips and cid not in placed and known_clips[cid].get("enabled", True):
-                    seq_lines.append(f"set {cid} enabled=false")
-            for cid in delete_clips:
-                if cid in known_clips and cid not in placed:
-                    seq_lines.append(f"delete {cid}")
-
             if seq.world is not UNSAID:
-                # A document whose world is still kept in an anchor clip says none itself: the
-                # world it reads as is written, whatever it is.
                 live_world = existing["worlds"].get(sid)
-                legacy = sid in existing["legacy_anchors"]
                 ours = world_lines(seq.world if isinstance(seq.world, dict) else None, 1)
-                if ours and (legacy or ours != world_lines(live_world, 1)):
+                if ours and ours != world_lines(live_world, 1):
                     seq_lines.append("world set" + ours[0].strip()[len("world"):])
                     seq_lines.extend(line[2:] for line in ours[1:])
-                elif not ours and (legacy or live_world):
+                elif not ours and live_world:
                     seq_lines.append("world remove")
-
-            for tr_id, _owner, a, b, fx, dur, align, params in seq._transitions:
-                pkv = " ".join(
-                    f"{k}={_fmt_value(v, rate_f, key=k)}" for k, v in params.items() if v is not None
-                )
-                if replace_clips and tr_id in known_transitions:
-                    tl = f"transition set {tr_id} dur={dur} align={align}"
-                    if fx.split("@", 1)[0] == "kernel.transition":
-                        all_ktr = (
-                            "stdlib", "code",
-                            "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7",
-                            "c0", "c1",
-                        )
-                        to_reset = [
-                            k for k in all_ktr
-                            if k not in params or params[k] is None
-                        ]
-                        if to_reset:
-                            tl += " reset=" + ",".join(to_reset)
-                else:
-                    if tr_id in retired_ids:
-                        raise ValueError(
-                            f"transition id `{tr_id}` is permanently retired in existing project.gauge; pick a fresh id"
-                        )
-                    tl = f"transition add from={a} to={b} fx={fx} dur={dur} align={align} as={tr_id}"
-                if pkv:
-                    tl += " " + pkv
-                seq_lines.append(tl)
-
-            for mk in seq._markers:
-                mk_id = mk["id"]
-                if mk_id in known_markers:
-                    ml = f"marker set {mk_id} at={mk['at']}"
-                else:
-                    ml = f"marker add at={mk['at']}"
-                if mk.get("dur"):
-                    ml += f" dur={mk['dur']}"
-                if mk.get("name"):
-                    ml += f" name={_quote(mk['name'])}"
-                if mk.get("color"):
-                    ml += f" color={mk['color']}"
-                if mk.get("note"):
-                    ml += f" note={_quote(mk['note'])}"
-                if mk_id not in known_markers:
-                    ml += f" as={mk_id}"
-                seq_lines.append(ml)
-
-            for tid in locked_tracks:
-                seq_lines.append(f"track set {tid} locked=true")
 
             if seq_lines:
                 lines.append(f"use {sid}")
@@ -4722,19 +3260,14 @@ class Project:
         author: str = "python-sdk",
         revise: str | None = None,
         dry_run: bool = False,
-        replace_clips: bool = True,
         fallback_direct: bool = False,
         gauged: str | Path | None = None,
-        exact: bool | Iterable[str] = False,
-        delete_clips: Iterable[str] = (),
-        disable_clips: Iterable[str] = (),
     ) -> dict[str, Any]:
-        """Stage Python-authored edits as a reviewable `gauged` proposal without clobbering untouched tracks.
+        """Stage Python-authored edits as a reviewable `gauged` proposal.
 
         Compiles this `Project` into canonical `.gauge` edit operations relative to the existing
         `project.gauge` and pipes them to `gauge edit --script - --propose`. If `fallback_direct=True`
         and `gauged` cannot be reached, applies the same non-destructive edit script directly.
-        `exact`, `delete_clips` and `disable_clips` are passed to `to_edit_script`.
         """
         target = Path(path) if path is not None else (self.dir / "project.gauge")
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -4743,14 +3276,7 @@ class Project:
                 f"gauge 1\nproject name={_quote(self.name)}\n", encoding="utf-8"
             )
         existing_doc = target.read_text(encoding="utf-8")
-        script = self.to_edit_script(
-            existing_doc=existing_doc,
-            folder=target.parent,
-            replace_clips=replace_clips,
-            exact=exact,
-            delete_clips=delete_clips,
-            disable_clips=disable_clips,
-        )
+        script = self.to_edit_script(existing_doc=existing_doc, folder=target.parent)
         if not script.strip():
             return {"ok": True, "mode": "noop", "ops": 0, "diff": ""}
 
@@ -4768,8 +3294,6 @@ class Project:
             res = self._run_gauge(cmd, input_text=script)
             return json.loads(res.stdout)
         except GaugeError as err:
-            # Only where `gauged` itself could not be started or reached, which its code says:
-            # a refusal of the script, of an id or of a project that has moved on is raised.
             if not (fallback_direct and err.engine_unreachable):
                 raise
             direct_cmd = ["edit", str(target), "--script", "-"]
@@ -4925,47 +3449,17 @@ class Project:
         attachments: Iterable[dict[str, Any]] = (),
         scopes: Iterable[str] = (),
         compile_project: bool = True,
-        replace_clips: bool = True,
-        exact: bool | Iterable[str] = False,
-        delete_clips: Iterable[str] = (),
-        disable_clips: Iterable[str] = (),
         gauged: str | Path | None = None,
         gauge_bin: str | Path | None = None,
     ) -> dict[str, Any]:
         """Commit this script's work as ONE transaction (`gauge tx`): one `TransactionEnvelope`
         of the agent's `tx` tool, so all of it is one proposal, accepted, rejected and undone
         as one.
-
-        `mode` is `apply` (the default: a new proposal, accepted at once where the person lets
-        an agent's edits through, and else left staged for their review) or `stage` (a new
-        proposal always left for review); or, of the open `proposal`,
-        `revise` (it is replaced by what this sends, written on the project), `extend` (this is
-        added after what it does), `forward`, `accept`, `reject`, `undo` or `redo`.
-
-        Where `mode` writes (`stage`, `apply`, `revise`, `extend`), its operations are, in
-        order: this project compiled into one `script` op of `to_edit_script()` (with
-        `replace_clips`, `exact`, `delete_clips` and `disable_clips`), then `ops`, each a `tx`
-        op as `observe(op="catalog", help="tx")` lists them. The project is compiled against
-        the document the transaction is written on: for `extend`, the proposal's, so what the
-        proposal already does is not done twice; otherwise the project's. It is left out with
-        `compile_project=False`, or where it changes nothing. The other modes take no
-        operations: nothing is compiled for them, and `ops` or `attachments` given to them are
-        sent, and refused.
-
-        `attachments` are files written on accept, each `{"path": <project-relative place>}`
-        with exactly one of `sha256` (a blob `solve` kept, in its `casArtifacts`), `from` (a
-        project file to copy) or `base64` (the bytes). `base_revision` is the revision it is
-        written on, read with `observe()` when not given; a project that moved on since refuses
-        it (`REVISION_CONFLICT`).
-
-        Where an agent's script runs, the transaction is that agent's: its proposal, and
-        decided only as the agent's own `tx` would decide it. Returns `tx`'s answer.
         """
         writes = mode in ("stage", "apply", "revise", "extend")
         compiles = compile_project and writes
         state: dict[str, Any] | None = None
         if base_revision is None or compiles:
-            # `extend` lowers its ops on the proposal's document, the others on the project's.
             on = proposal if mode == "extend" else None
             state = self.observe(
                 "state",
@@ -4983,10 +3477,6 @@ class Project:
             script = self.to_edit_script(
                 existing_doc=str(state.get("document", "")),
                 folder=self.dir,
-                replace_clips=replace_clips,
-                exact=exact,
-                delete_clips=delete_clips,
-                disable_clips=disable_clips,
             )
             if script.strip():
                 all_ops.append({"op": "script", "script": script})

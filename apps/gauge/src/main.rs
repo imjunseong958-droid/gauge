@@ -132,7 +132,6 @@ fn contract() -> serde_json::Value {
             "defaultGlintGmdl": gauge_engine::resolve_default_glint_gmdl(),
         },
         "schemas": [
-            world_sheet::ANCHOR_SCHEMA,
             world_sheet::SCHEMA,
         ],
         "features": FEATURES,
@@ -314,12 +313,10 @@ enum Command {
         /// Automatically apply safe deterministic fixes (e.g., degenerate pattern units) and re-check.
         #[arg(long)]
         fix: bool,
-        /// Also print the document as the engine reads it (`view`): every sequence's tracks
-        /// and clips with their times in seconds and frames and their parameters' values
-        /// and keyframes (and the keyframes as they are written), the media and the retired
-        /// ids. A document that is refused for what it says, not for how it is written, is
-        /// read too, beside its errors. `-` as the document reads it from stdin, with `--dir`
-        /// as its project folder.
+        /// Also print the document as the engine reads it (`view`): every sequence's 4D
+        /// world (Layer-P physics & Layer-E output graph), media, and retired ids. A document
+        /// that is refused for what it says, not for how it is written, is read too, beside its
+        /// errors. `-` as the document reads it from stdin, with `--dir` as its project folder.
         #[arg(long)]
         view: bool,
         /// With `--view`: tell each clip's pose keys (`poseKeys`) on the frames of this rate

@@ -216,33 +216,6 @@ pub fn missing_glyph_warnings(project: &Project) -> Vec<String> {
                 ));
             }
         };
-        for track in &seq.tracks {
-            for clip in &track.clips {
-                let (kind, text, font, style) = match &clip.content {
-                    gauge_model::Content::Generator { fx, params, .. } if fx == "title" => {
-                        let read_text = |key: &str| -> String {
-                            match params.get(key).map(|p| p.value_at(Time::ZERO)) {
-                                Some(gauge_model::Value::Text(s) | gauge_model::Value::Enum(s)) => {
-                                    s
-                                }
-                                _ => String::new(),
-                            }
-                        };
-                        (
-                            "title",
-                            read_text("text"),
-                            read_text("font"),
-                            read_text("style"),
-                        )
-                    }
-                    gauge_model::Content::Caption { text } => {
-                        ("caption", text.clone(), String::new(), String::new())
-                    }
-                    _ => continue,
-                };
-                push_missing(format!("clip `{}`", clip.id), kind, &text, &font, &style);
-            }
-        }
         if let Some(output) = seq.world.as_ref().and_then(|world| world.output.as_deref()) {
             for ov in &output.overlays {
                 if !ov.enabled
@@ -1202,12 +1175,18 @@ mod tests {
         std::fs::write(&usda_path, gauge_interchange::usd::write_usda(&stage)).expect("write usda");
 
         let source = format!(
-            "gauge 1\n\
-             project name=\"film_aov\"\n\
-             sequence s1 rate=24 size=160x90 audio=48000\n  \
-               track V1 video\n    \
-                 clip hero gen=mesh@1 at=0f dur=24f\n      \
-                   set file=\"{}\" height=0.8 color=#e06040 z=1.8\n",
+            concat!(
+                "gauge 1\n",
+                "project name=\"film_aov\"\n",
+                "sequence s1 rate=24 size=160x90 audio=48000\n",
+                "  world seconds=1\n",
+                "    physics\n",
+                "      sensor cam kind=camera pos=0,0,2.5 q=1,0,0,0 fov=45\n",
+                "      light key kind=directional pos=1,2,3 q=1,0,0,0 color=1,1,1 intensity=1.5\n",
+                "      visual_mesh hero pos=0,0,0 q=1,0,0,0 asset=\"{}\" fit_height=0.8 color=0.878,0.376,0.251\n",
+                "    output\n",
+                "      cut c0 observer=cam out=0 dur=705600000 world=0\n",
+            ),
             usda_path.display().to_string().replace('\\', "/")
         );
         let project = gauge_lang::parse_document(&source, Catalog::builtin())

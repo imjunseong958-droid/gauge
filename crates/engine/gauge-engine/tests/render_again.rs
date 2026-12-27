@@ -18,15 +18,16 @@ use std::time::Duration;
 const TEXT: &str = "gauge 1
 project name=\"t\"
 sequence s1 rate=24 size=640x360 audio=48000
-  track V1 video
-    clip bg gen=solid@1 at=0f dur=6f
-      set color=#3060a0
-  track V2 video
-    clip a gen=solid@1 at=0f dur=6f
-      set color=#e08030 scale=0.6 rotation={0f:5 6f:45} opacity=0.7
-  track V3 video
-    clip b gen=solid@1 at=0f dur=6f
-      set color=#30c060 scale=0.5 x=0.2 y=0.1 rotation={0f:-31 6f:-11} opacity=0.6 blend=screen
+  world seconds=0.25
+    physics gravity=0,0,0 substeps=1
+      visual_mesh box_a pos=0,0,2 q=0.98,0.1,0.15,0.08 scale=0.6,0.6,0.6 color=0.88,0.5,0.19 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[1,1,1],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"
+      light key kind=directional pos=1,-1,0.5 intensity=1.2
+      light fill kind=ambient intensity=0.4 shadow=false
+      sensor cam kind=camera pos=0,0,0 fov=40
+    output
+      cut c1 observer=cam out=0 dur=176400000 world=0
+      overlay bg kind=solid stage=pre_grade start=0 dur=176400000 rect=0,0,1,1 style=\"{\\\"color\\\":\\\"#3060a0\\\"}\"
+      overlay b kind=solid stage=post_grade start=0 dur=176400000 rect=0.2,0.1,0.5,0.5 opacity=0.6 blend=screen style=\"{\\\"color\\\":\\\"#30c060\\\"}\"
 ";
 
 /// `project` rendered to `out` as a master, with nothing kept: every frame is drawn.

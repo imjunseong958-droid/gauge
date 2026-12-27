@@ -5,7 +5,7 @@
 use crate::{Combine, Emitter, Figure, Outline, Paint, Shape};
 use gauge_draw::source::{Extent, PictureSource, Reading, SourceRun};
 use gauge_draw::{Image, Rect};
-use gauge_model::{Catalog, Clip, Content, Effect, Params, Time, SHAPE_OUTLINE};
+use gauge_model::{Catalog, Effect, Params, Time, SHAPE_OUTLINE};
 
 /// The generators of this crate.
 pub const SOURCES: &[&dyn PictureSource] = &[&ShapeSource, &Particles];
@@ -85,16 +85,6 @@ pub fn shape_for_params(params: &Params, effects: &[Effect], run: &SourceRun) ->
     (shape, [(x + across) as f32, y as f32])
 }
 
-/// Evaluate a `gen=shape@1` clip into its [`Shape`] and pixel center for `run`.
-pub fn shape_for_clip(clip: &Clip, run: &SourceRun) -> (Shape, [f32; 2]) {
-    static EMPTY: std::sync::LazyLock<Params> = std::sync::LazyLock::new(Params::new);
-    let params = match &clip.content {
-        Content::Generator { params, .. } => params,
-        _ => &EMPTY,
-    };
-    shape_for_params(params, &clip.effects, run)
-}
-
 /// Evaluate particle `params` into an [`Emitter`] for `run`.
 pub fn emitter_for_params(params: &Params, run: &SourceRun) -> Emitter {
     let height = run.size.1 as f64;
@@ -134,16 +124,6 @@ pub fn emitter_for_params(params: &Params, run: &SourceRun) -> Emitter {
         ],
         seed: read.number("seed").round() as u64,
     }
-}
-
-/// Evaluate a `gen=particles@1` clip into its [`Emitter`] for `run`.
-pub fn emitter_for_clip(clip: &Clip, run: &SourceRun) -> Emitter {
-    static EMPTY: std::sync::LazyLock<Params> = std::sync::LazyLock::new(Params::new);
-    let params = match &clip.content {
-        Content::Generator { params, .. } => params,
-        _ => &EMPTY,
-    };
-    emitter_for_params(params, run)
 }
 
 fn shape_of_params(params: &Params, effects: &[Effect], run: &SourceRun) -> (Shape, f64) {

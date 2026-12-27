@@ -133,6 +133,8 @@ pub(crate) struct EffectPlan {
     kind: Kind,
     params: Vec<Param>,
     kernel: Option<CompiledAudioKernel>,
+    /// Optional `[lo, hi)` output sample window for temporally ranged Layer-E `audio_ops`.
+    pub(crate) window: Option<(i64, i64)>,
 }
 
 impl EffectPlan {
@@ -177,6 +179,7 @@ impl EffectPlan {
             kind,
             params,
             kernel,
+            window: None,
         })
     }
 
@@ -375,6 +378,19 @@ impl Effect {
 
     /// Run on interleaved stereo `frames`, the first of which is sample `at` of the sequence.
     pub(crate) fn run(&mut self, frames: &mut [f32], at: i64) {
+        let total_in = (frames.len() / 2) as i64;
+        let (frames, at) = if let Some((lo, hi)) = self.plan.window {
+            let start = lo.max(at);
+            let end = hi.min(at + total_in);
+            if end <= start {
+                return;
+            }
+            let skip = ((start - at) * 2) as usize;
+            let stop = ((end - at) * 2) as usize;
+            (&mut frames[skip..stop], start)
+        } else {
+            (frames, at)
+        };
         if !self.varies {
             if !self.set {
                 self.plan.values(Time::ZERO, &mut self.values);

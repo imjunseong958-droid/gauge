@@ -1424,31 +1424,34 @@ mod tests {
     #[test]
     fn mixed_cache_name_invalidates_on_scene_digest_and_patch_edit() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let graph_path = dir.path().join("tone.json");
-        let mut g1 = gauge_audio::atomic::atomic_snare_spec(185.0, 1.35, 1.0, 0.25, 5.0);
-        std::fs::write(&graph_path, serde_json::to_vec(&g1).unwrap()).expect("write v1");
+        let make_prog = |gain: f64| {
+            let mut g = gauge_audio::atomic::atomic_snare_spec(185.0, 1.35, 1.0, 0.25, 5.0);
+            g.output_gain = gain;
+            let raw = serde_json::to_string(&g).unwrap().replace('"', "\\\"");
+            let doc = format!(
+                concat!(
+                    "gauge 1\n",
+                    "project name=\"cache_key_check\"\n",
+                    "sequence s1 rate=24 size=640x360 audio=48000\n",
+                    "  world seconds=1\n",
+                    "    physics\n",
+                    "      circuit c1 pos=0,0,0 q=1,0,0,0 graph=\"{}\"\n",
+                    "    output\n",
+                    "      audio_op eq kind=audio.eq3 params=\"{{\\\"low\\\":1.5,\\\"mid\\\":0,\\\"high\\\":1}}\"\n",
+                ),
+                raw
+            );
+            let parsed = gauge_lang::parse_document(&doc, gauge_model::Catalog::builtin()).unwrap();
+            gauge_audio::Program::new_in_dir(
+                &parsed.project,
+                gauge_model::Catalog::builtin(),
+                Some("s1"),
+                Some(dir.path()),
+            )
+            .unwrap()
+        };
 
-        let doc = format!(
-            concat!(
-                "gauge 1\n",
-                "project name=\"cache_key_check\"\n",
-                "sequence s1 rate=24 size=640x360 audio=48000\n",
-                "  track A1 audio\n",
-                "    fx audio.eq3@1 low=1.5 mid=0 high=1\n",
-                "    clip c1 gen=audio.atomic@1 at=0f dur=24f\n",
-                "      set file=\"{}\"\n"
-            ),
-            graph_path.display()
-        );
-        let parsed = gauge_lang::parse_document(&doc, gauge_model::Catalog::builtin()).unwrap();
-        let base_prog = gauge_audio::Program::new_in_dir(
-            &parsed.project,
-            gauge_model::Catalog::builtin(),
-            Some("s1"),
-            Some(dir.path()),
-        )
-        .unwrap();
-
+        let base_prog = make_prog(1.0);
         let key_v1 = name(&base_prog, 0, 24_000, &[]).unwrap();
         let key_scene_a = name(
             &base_prog.clone().with_scene_digest(Some(0x1111)),
@@ -1469,13 +1472,11 @@ mod tests {
             "moving a 3D wall / changing scene_digest must invalidate mixed audio cache key"
         );
 
-        // Mutate the JSON atomic graph sidecar in-place: mixed::name must invalidate immediately.
-        g1.output_gain = 1.42;
-        std::fs::write(&graph_path, serde_json::to_vec_pretty(&g1).unwrap()).expect("write v2");
-        let key_v2 = name(&base_prog, 0, 24_000, &[]).unwrap();
+        let edited_prog = make_prog(1.42);
+        let key_v2 = name(&edited_prog, 0, 24_000, &[]).unwrap();
         assert_ne!(
             key_v1, key_v2,
-            "in-place atomic graph JSON edit must invalidate mixed audio cache key"
+            "mutating Layer-P circuit parameters must invalidate mixed audio cache key"
         );
     }
 }

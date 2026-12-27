@@ -125,8 +125,6 @@ fn gpu_composite_norm(
     frame.composite(canvas, src, &m, whole, opacity, blend)
 }
 
-type GpuAovCallback<'a> = &'a mut dyn FnMut(&mut GpuFrame<'static>, Pass) -> Option<GpuPicture>;
-
 impl Drawing {
     /// Whether the GPU can execute a trackless Layer-E [`OutputGraph`] for `plan` at `(at, scale)`.
     pub(super) fn gpu_can_draw_output_graph(
@@ -243,7 +241,7 @@ impl Drawing {
         }
     }
 
-    /// Execute a trackless Layer-E [`OutputGraph`] natively on GPU.
+    /// Execute a Layer-E [`OutputGraph`] natively on GPU.
     pub(super) fn gpu_draw_output_graph(
         &self,
         frame: &mut GpuFrame<'static>,
@@ -263,35 +261,9 @@ impl Drawing {
         };
         let mut canvas = self.gpu_draw_output_graph_scene(frame, ctx, pass)?;
         if pass == Pass::Picture {
-            canvas = self.gpu_apply_output_graph_post_inner(frame, canvas, ctx, None)?;
+            canvas = self.gpu_apply_output_graph_post_inner(frame, canvas, ctx)?;
         }
         Some(canvas)
-    }
-
-    /// Apply Layer-E master finishing on GPU after hybrid legacy tracks rendered into `canvas`.
-    pub(super) fn gpu_apply_hybrid_output_post(
-        &self,
-        frame: &mut GpuFrame<'static>,
-        canvas: GpuPicture,
-        (index, plan, graph): (usize, &SequencePlan, &OutputGraph),
-        (at, scale): (Time, f64),
-        angle: Option<&gauge_model::Id>,
-        mut multi: Option<&mut MultiPassCache>,
-    ) -> Option<GpuPicture> {
-        let ctx = GpuOutputCtx {
-            plan,
-            graph,
-            at,
-            scale,
-            size: (canvas.w as usize, canvas.h as usize),
-        };
-        let mut render_hybrid_aov = |frame: &mut GpuFrame<'static>, p: Pass| {
-            let cache_ref = multi.as_deref_mut();
-            self.with_pass(p, || {
-                self.gpu_draw_cached(frame, index, at, scale, angle, cache_ref)
-            })
-        };
-        self.gpu_apply_output_graph_post_inner(frame, canvas, ctx, Some(&mut render_hybrid_aov))
     }
 
     fn gpu_apply_output_graph_post_inner(
@@ -299,7 +271,6 @@ impl Drawing {
         frame: &mut GpuFrame<'static>,
         mut canvas: GpuPicture,
         ctx: GpuOutputCtx<'_>,
-        mut custom_aov: Option<GpuAovCallback<'_>>,
     ) -> Option<GpuPicture> {
         let out_flicks = ctx.at.flicks();
         canvas = self.gpu_draw_output_overlays(frame, canvas, ctx, OverlayStage::PreGrade)?;
@@ -313,9 +284,8 @@ impl Drawing {
         if !active_ops.is_empty() {
             let lowered: Vec<Effect> = active_ops.iter().map(|op| op.to_optical_effect()).collect();
             let req = kernel::required_inputs(&lowered);
-            let mut render_aov = |frame: &mut GpuFrame<'static>, p: Pass| match &mut custom_aov {
-                Some(f) => f(frame, p),
-                None => self.gpu_draw_output_graph_scene(frame, ctx, p),
+            let render_aov = |frame: &mut GpuFrame<'static>, p: Pass| {
+                self.gpu_draw_output_graph_scene(frame, ctx, p)
             };
             let depth_aov = if req.contains(InputMask::DEPTH) {
                 Some(render_aov(frame, Pass::Depth)?)
@@ -489,7 +459,7 @@ impl Drawing {
         Some(canvas)
     }
 
-    fn gpu_render_default_world_pass(
+    pub(super) fn gpu_render_default_world_pass(
         &self,
         frame: &mut GpuFrame<'static>,
         plan: &SequencePlan,
@@ -831,11 +801,6 @@ impl Drawing {
         ctx: GpuOutputCtx<'_>,
         aux_id: &str,
     ) -> Option<GpuPicture> {
-        if let Ok(Some(track_pic)) =
-            self.render_aux_track_gpu(frame, ctx.plan, aux_id, ctx.at, ctx.scale)
-        {
-            return Some(track_pic);
-        }
         let _guard = effects::AuxTrackGuard::enter(aux_id)?;
         if let Some(ov) = ctx
             .graph
@@ -978,7 +943,7 @@ impl Drawing {
             }
             OverlayKind::Shape => {
                 let run = SourceRun::new(local_at, (rw, rh));
-                if let Some(data) = build_gpu_shape_params(&ov.params, &[], &run, None)
+                if let Some(data) = build_gpu_shape_params(&ov.params, &[], &run)
                     && let Some(pic) = frame.draw_shape(&data)
                 {
                     return Some(pic);
@@ -990,7 +955,7 @@ impl Drawing {
             }
             OverlayKind::Particles => {
                 let run = SourceRun::new(local_at, (rw, rh));
-                if let Some(data) = build_gpu_particles_params(&ov.params, &run, None)
+                if let Some(data) = build_gpu_particles_params(&ov.params, &run)
                     && let Some(pic) = frame.draw_particles(&data)
                 {
                     return Some(pic);
@@ -1015,21 +980,18 @@ impl Drawing {
     }
 }
 
-/// Build 16x16 tile-binned alive particles from parameter maps for both legacy particle clips and
-/// Layer-E `OverlayKind::Particles`.
+/// Build 16x16 tile-binned alive particles from parameter maps for Layer-E `OverlayKind::Particles`.
 pub(super) fn build_gpu_particles_params(
     params: &Params,
     run: &SourceRun,
-    roi: Option<dod::PixelBox>,
 ) -> Option<gauge_gpu::motion::GpuParticlesData> {
     use gauge_gpu::motion::{GpuParticle, GpuParticlesData, TILE_SIZE};
     const MAX_PARTICLE_TILE_REFS: usize = 4_000_000;
 
-    let (w, h) = roi.map_or(run.picture(), |r| (r.width() as usize, r.height() as usize));
+    let (w, h) = run.picture();
     if w == 0 || h == 0 {
         return None;
     }
-    let (ox, oy) = roi.map_or((0.0f32, 0.0f32), |r| (r.x0 as f32, r.y0 as f32));
     let emitter = gauge_motion::emitter_for_params(params, run);
     let splats = emitter.alive_splats(run.at);
     if splats.is_empty() {
@@ -1050,13 +1012,7 @@ pub(super) fn build_gpu_particles_params(
     let mut p_tiles: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(splats.len());
     let mut total_refs = 0usize;
 
-    for (raw_pos_rad, color) in splats {
-        let pos_rad = [
-            raw_pos_rad[0] - ox,
-            raw_pos_rad[1] - oy,
-            raw_pos_rad[2],
-            raw_pos_rad[3],
-        ];
+    for (pos_rad, color) in splats {
         let reach = pos_rad[2] + 1.0;
         let x_from = (pos_rad[0] - reach).floor().clamp(0.0, w as f32) as usize;
         let x_to = (pos_rad[0] + reach).ceil().clamp(0.0, w as f32) as usize;

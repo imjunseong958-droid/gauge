@@ -25,95 +25,28 @@ impl Drawing {
             1.0
         };
         let before = at - self.step;
-        let mut specs: Vec<(&ClipPlan, Placement, u32)> = Vec::new();
         let mut clips = Vec::new();
-        for track in sequence.tracks.iter().filter(|track| track.shows) {
-            for shown in track.shown.iter().filter(|shown| shown.shows(at)) {
-                let plan = &shown.plan;
-                if !plan.three_d || !matches!(plan.source, Source::Mesh) {
-                    continue;
-                }
-                let time = plan.clip.time_at(at);
-                if number(&param(&plan.clip, "opacity").value_at(time)) <= 0.0 {
-                    continue;
-                }
-                let placement = sequence.placement(plan, at).scaled(scale);
-                specs.push((plan, placement, clips.len() as u32));
-                clips.push(plan.clip.id.to_string());
-            }
-        }
 
-        // Resolve Layer-P world time and observer camera (honoring active OutputGraph cut on
-        // trackless worlds) once so both VisualMesh and SimEnv share one exact metric frustum.
-        let active_cut = sequence
-            .tracks
-            .is_empty()
-            .then(|| {
-                sequence.output.as_ref().and_then(|g| {
-                    let out_flicks = at.flicks();
-                    g.cuts
-                        .iter()
-                        .filter(|c| c.contains_out_flicks(out_flicks))
-                        .max_by_key(|c| c.layer)
-                })
-            })
-            .flatten();
-        let world_at = active_cut.map_or_else(
-            || {
-                sequence
-                    .warp
-                    .as_ref()
-                    .map_or(at, |w| w.eval(at).max(Time::ZERO))
-            },
-            |c| Time::from_flicks(c.out_to_world_flicks(at.flicks())),
-        );
-        let before_world_at = (before >= Time::ZERO).then(|| {
-            active_cut.map_or_else(
-                || {
-                    sequence
-                        .warp
-                        .as_ref()
-                        .map_or(before, |w| w.eval(before).max(Time::ZERO))
-                },
-                |c| Time::from_flicks(c.out_to_world_flicks(before.flicks())),
-            )
-        });
-        let pure_layer_p = specs.is_empty()
-            && sequence.active_camera(at).is_none()
-            && sequence.env_cache.is_some();
+        // Resolve Layer-P world time and observer camera (honoring active OutputGraph cut and
+        // sequence TimeWarp) once so both VisualMesh and SimEnv share one exact metric frustum.
+        let (active_cut, world_at, _) = world_scene::resolve_world_time_and_cut(sequence, at);
+        let before_world_at = (before >= Time::ZERO)
+            .then(|| world_scene::resolve_world_time_and_cut(sequence, before).1);
 
-        let mut env_hidden: std::collections::HashSet<&str> =
-            clips.iter().map(String::as_str).collect();
-        for vm in &sequence.visual_meshes {
-            env_hidden.insert(vm.raw_id.as_str());
-        }
+        let env_hidden: std::collections::HashSet<&str> = sequence
+            .visual_meshes
+            .iter()
+            .map(|vm| vm.raw_id.as_str())
+            .collect();
         let sampled_env = sequence.env_cache.as_ref().and_then(|env_arc| {
-            if pure_layer_p {
-                let mut cache = env_arc
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let obs_id = active_cut.map_or("", |c| c.observer_id.as_str());
-                cache.sample_frame_for_observer_excluding(world_at, obs_id, &env_hidden)
-            } else {
-                let sample = {
-                    let mut cache = env_arc
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    cache.sample_frame_excluding(world_at, &env_hidden)?
-                };
-                let cam = physics::env_cache::resolve_env_camera(
-                    sequence,
-                    &sample,
-                    at,
-                    self.step,
-                    size,
-                    !specs.is_empty(),
-                );
-                Some((sample, cam))
-            }
+            let mut cache = env_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let obs_id = active_cut.map_or("", |c| c.observer_id.as_str());
+            cache.sample_frame_for_observer_excluding(world_at, obs_id, &env_hidden)
         });
 
-        let (scene, last) = if pure_layer_p && let Some((sample, cam)) = sampled_env.as_ref() {
+        let (scene, last) = if let Some((sample, cam)) = sampled_env.as_ref() {
             let span_flicks = self.step.flicks().max(1);
             let states = super::world::resolve_domain_states(
                 sequence,
@@ -152,31 +85,37 @@ impl Drawing {
             });
             (cur_scene, prev_scene)
         } else {
-            let scene = Scene::at(sequence, at, size);
-            let last = (before >= Time::ZERO).then(|| {
-                // `ahead` by a step back: the camera and the parents that show now, as they were.
-                Scene::ahead(sequence, at, Time::ZERO - self.step, size)
+            let default_cam = Camera::of(
+                &Lens {
+                    at: [0.0; 3],
+                    tilt: 0.0,
+                    pan: 0.0,
+                    roll: 0.0,
+                    fov: Camera::RESTING_FOV,
+                },
+                (size.0 as f64, size.1 as f64),
+                None,
+            );
+            let cur_scene = Scene::from_world_parts(
+                default_cam,
+                Vec::new(),
+                mesh::InTheWay::default(),
+                HashMap::new(),
+                Indirect::default(),
+            );
+            let prev_scene = (before >= Time::ZERO).then(|| {
+                Scene::from_world_parts(
+                    default_cam,
+                    Vec::new(),
+                    mesh::InTheWay::default(),
+                    HashMap::new(),
+                    Indirect::default(),
+                )
             });
-            (scene, last)
+            (cur_scene, prev_scene)
         };
 
-        let packed = if !specs.is_empty() {
-            // Where each was a frame back, as the motion pass has where it is a frame on.
-            let earlier: Vec<Placement> = specs
-                .iter()
-                .map(
-                    |(plan, placement, _)| match sequence.moving(plan, at, scale) {
-                        Some(moving) => {
-                            let (there, moved) = moving.to(before);
-                            there.with(moved.then_apply(&placement.to_output))
-                        }
-                        None => *placement,
-                    },
-                )
-                .collect();
-            let moved = last.as_ref().map(|last| (last, earlier.as_slice()));
-            mesh::pack_gpu_tris(&scene, &specs, size, moved, false, true)
-        } else if !sequence.visual_meshes.is_empty() {
+        let packed = if !sequence.visual_meshes.is_empty() {
             world_scene::pack_visual_meshes_for_aovs(
                 &scene,
                 last.as_ref(),
@@ -187,7 +126,7 @@ impl Drawing {
                 &mut clips,
             )
         } else {
-            mesh::pack_gpu_tris(&scene, &[], size, None, false, true)
+            mesh::pack_gpu_tris_direct(&scene, &[], size, last.as_ref(), true)
         };
         let f = |v: Vector| v.map(|value| value as f32);
         let height = scene.camera.height.max(1.0);
@@ -338,7 +277,7 @@ impl Drawing {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.sample_frame(world_at)?
         };
-        let cam = physics::env_cache::resolve_env_camera(seq, &sample, at, self.step, size, false);
+        let cam = physics::env_cache::resolve_env_camera(seq, &sample);
         Some(physics::env_cache::render_sim_env_albedo_pbr(
             &sample, cam, size, gpu,
         ))

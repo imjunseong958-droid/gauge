@@ -57,8 +57,7 @@ pub use kernel::{
 #[cfg(windows)]
 pub use named_pipe::{connect as connect_named_pipe, PipeListener, PipeStream};
 pub use projection::{
-    describe_param, document_view, extract_suggested_scripts, format_value, fx_json, param_json,
-    script_sets, CATALOG_MACROS,
+    describe_param, document_view, format_value, fx_json, param_json, CATALOG_MACROS,
 };
 pub use render::{render_cancel_path, run_render_job};
 pub use store::directory_owned;

@@ -13,7 +13,7 @@ use gauge_model::world::{
     OutputEdit, OutputKernelOp, PhysicsDomainSpec, SensorDecl, SensorKind, SpatialFrame,
     ToricFramingDecl, World,
 };
-use gauge_model::{Catalog, EntityRole, Interp, Op, Param, Project, Sequence, Time, Value as MVal};
+use gauge_model::{Catalog, Interp, Op, Param, Project, Sequence, Time, Value as MVal};
 use serde_json::Value;
 
 use super::{
@@ -85,12 +85,6 @@ pub(crate) fn gauge_camera_to_world_se3(
         fov,
     };
     gauge_pose_to_world(seq, Se3::from_lens(&lens, (aspect, 1.0)))
-}
-
-/// True if `seq` has no legacy tracks and carries a Layer-P/E `World`.
-#[inline]
-pub(crate) fn is_trackless_world(seq: &Sequence) -> bool {
-    seq.tracks.is_empty() && seq.world.is_some()
 }
 
 /// True if `id` names any Layer-P domain, sensor, light, or media source in `seq`.
@@ -359,7 +353,7 @@ pub(crate) fn write_world_camera_script(
         world: Some(world),
     };
     let line = gauge_lang::print_op(project, Catalog::builtin(), &op);
-    if project.sequences.len() > 1 {
+    if project.sequences.len() > 1 && !line.starts_with("use ") {
         format!("use {}\n{line}", seq.id)
     } else {
         line
@@ -408,9 +402,6 @@ fn entity_pose_mut<'a>(
 
 /// Lower `set-pose` directly onto Layer-P `World::physics` when `pose.clip` names a world entity.
 pub(super) fn try_set_pose(state: &Project, pose: &SetPose) -> Option<Result<Vec<Op>, McpError>> {
-    if state.clip(&pose.clip).is_some() {
-        return None;
-    }
     let seq = find_seq_with_entity(state, &pose.clip)?;
     if pose.position.is_none()
         && pose.rotation.is_none()
@@ -532,14 +523,11 @@ pub(super) fn try_set_pose(state: &Project, pose: &SetPose) -> Option<Result<Vec
     }]))
 }
 
-/// Lower `set-camera` onto Layer-P `SensorDecl` (`SensorKind::Camera`) when `camera.clip` is not a legacy clip.
+/// Lower `set-camera` onto Layer-P `SensorDecl` (`SensorKind::Camera`).
 pub(super) fn try_set_camera(
     state: &Project,
     camera: &SetCamera,
 ) -> Option<Result<Vec<Op>, McpError>> {
-    if state.clip(&camera.clip).is_some() {
-        return None;
-    }
     let seq = find_seq_with_entity(state, &camera.clip)
         .or_else(|| state.sequences.iter().find(|s| s.world.is_some()))?;
     let mut world = seq.world.clone()?;
@@ -622,9 +610,6 @@ pub(super) fn try_set_handles(
     state: &Project,
     handles: &SetHandles,
 ) -> Option<Result<Vec<Op>, McpError>> {
-    if state.clip(&handles.clip).is_some() {
-        return None;
-    }
     let seq = find_seq_with_entity(state, &handles.clip)?;
     let mut world = seq.world.clone()?;
     let phys = world.physics_mut();
@@ -644,9 +629,6 @@ pub(super) fn try_set_soft_surface(
     state: &Project,
     surface: &SetSoftSurface,
 ) -> Option<Result<Vec<Op>, McpError>> {
-    if state.clip(&surface.clip).is_some() {
-        return None;
-    }
     let seq = find_seq_with_entity(state, &surface.clip)?;
     let mut world = seq.world.clone()?;
     let phys = world.physics_mut();
@@ -703,29 +685,13 @@ fn parse_hex_color(s: &str) -> Option<[f64; 3]> {
     ])
 }
 
-/// Lower `upsert-light` onto Layer-P `World::physics.lights` when targeting a world light or trackless sequence.
+/// Lower `upsert-light` onto Layer-P `World::physics.lights`.
 pub(super) fn try_upsert_light(
     state: &Project,
     light: &UpsertLight,
 ) -> Option<Result<Vec<Op>, McpError>> {
-    if state.clip(&light.clip).is_some() {
-        return None;
-    }
-    if let Some(track) = light.track.as_deref()
-        && state
-            .sequences
-            .iter()
-            .any(|s| s.tracks.iter().any(|t| t.id == track))
-    {
-        return None;
-    }
     let seq = find_seq_with_entity(state, &light.clip)
-        .or_else(|| state.sequences.iter().find(|s| is_trackless_world(s)))
-        .or_else(|| {
-            (light.track.is_none())
-                .then(|| state.sequences.iter().find(|s| s.world.is_some()))
-                .flatten()
-        })?;
+        .or_else(|| state.sequences.iter().find(|s| s.world.is_some()))?;
     let mut world = seq.world.clone()?;
     let phys = world.physics_mut();
     let idx = phys.lights.iter().position(|l| l.id == light.clip);
@@ -776,22 +742,18 @@ pub(super) fn try_upsert_light(
             decl.sh_coeffs = Some(arr);
         }
     }
-    let _ = (&light.at, &light.dur);
     Some(Ok(vec![Op::SetWorld {
         sequence: seq.id.clone(),
         world: Some(world),
     }]))
 }
 
-/// Lower `upsert-kernel` onto Layer-E `Op::Output` when targeting a trackless sequence / cut.
+/// Lower `upsert-kernel` onto Layer-E `Op::Output`.
 pub(super) fn try_upsert_kernel(
     state: &Project,
     kernel: &UpsertKernel,
 ) -> Option<Result<Vec<Op>, McpError>> {
     if let Some(clip) = kernel.clip.as_deref() {
-        if state.clip(clip).is_some() {
-            return None;
-        }
         let seq = state.sequences.iter().find(|s| {
             s.id.as_str() == clip
                 || clip == "world"
@@ -903,9 +865,6 @@ pub(super) fn try_bind_field(
     state: &Project,
     bind: &BindField,
 ) -> Option<Result<Vec<Op>, McpError>> {
-    if state.clip(&bind.clip).is_some() {
-        return None;
-    }
     let seq = find_seq_with_entity(state, &bind.clip).or_else(|| {
         state.sequences.iter().find(|s| {
             s.world
@@ -956,17 +915,13 @@ pub(super) fn try_bind_field(
 
 /// Lower `set-role` onto Layer-P `VisualMeshProps.role` or `MediaSourceDecl.kind`.
 pub(super) fn try_set_role(state: &Project, role: &SetRole) -> Option<Result<Vec<Op>, McpError>> {
-    if state.clip(&role.clip).is_some() {
-        return None;
-    }
     let seq = find_seq_with_entity(state, &role.clip)?;
     let mut world = seq.world.clone()?;
     let word = match role.role {
-        RoleName::Foreground => EntityRole::Foreground,
-        RoleName::Shell => EntityRole::EnvironmentShell,
-        RoleName::Plate => EntityRole::BackdropPlate,
-    }
-    .id();
+        RoleName::Foreground => "foreground",
+        RoleName::Shell => "shell",
+        RoleName::Plate => "plate",
+    };
     let phys = world.physics_mut();
     let mut updated = false;
     for d in &mut phys.domains {
@@ -994,37 +949,12 @@ pub(super) fn try_set_role(state: &Project, role: &SetRole) -> Option<Result<Vec
     })
 }
 
-/// The clips and Layer-P/E entities a change makes, changes or removes, the buckets they are in,
+/// The Layer-P/E entities a change makes, changes or removes, the buckets they are in,
 /// and where on the program each starts.
 pub(super) fn targets(before: &Project, after: &Project, max_targets: usize) -> Value {
     let mut clips = Vec::new();
     let mut tracks = BTreeSet::new();
     let mut times = Vec::new();
-    for sequence in &after.sequences {
-        let clock = Clock::of_sequence(sequence);
-        for track in &sequence.tracks {
-            for clip in &track.clips {
-                if before.clip(clip.id.as_str()) != Some(clip) && clips.len() < max_targets {
-                    clips.push(clip.id.to_string());
-                    tracks.insert(track.id.to_string());
-                    let time = clock.print_position(clip.start);
-                    if !times.contains(&time) && times.len() < max_targets {
-                        times.push(time);
-                    }
-                }
-            }
-        }
-    }
-    for sequence in &before.sequences {
-        for track in &sequence.tracks {
-            for clip in &track.clips {
-                if after.clip(clip.id.as_str()).is_none() && clips.len() < max_targets {
-                    clips.push(clip.id.to_string());
-                    tracks.insert(track.id.to_string());
-                }
-            }
-        }
-    }
     collect_world_targets(
         before,
         after,
@@ -1271,7 +1201,6 @@ mod tests {
         let after = apply_script(&before, catalog, &script)
             .expect("round-trips through apply_script")
             .project;
-        assert!(after.sequences[0].tracks.is_empty());
         assert!(super::super::changed_range(&before, &after).is_some());
         let t = targets(&before, &after, 16);
         assert!(
@@ -1321,9 +1250,6 @@ mod tests {
         // Light upsert + kernel op + role + handles
         let light_op = UpsertLight {
             clip: "key".to_owned(),
-            track: None,
-            at: None,
-            dur: None,
             kind: Some("point".to_owned()),
             position: Some([1.0, -1.0, 1.0]),
             color: Some("#ffeedd".to_owned()),

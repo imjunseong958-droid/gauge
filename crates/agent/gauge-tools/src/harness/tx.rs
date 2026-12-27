@@ -374,14 +374,11 @@ pub(crate) struct SetSoftSurface {
     pub(crate) friction: Option<f64>,
 }
 
-/// `gen=light@1` (updates `clip` or adds on `track`/`at`/`dur`; `kind`: `point|ambient|directional|environment|sh|bounce`; `bounce` sends the other lights' on from mesh to mesh, `intensity` how much, 0..1, `size` its finest detail in frame heights; `shCoeffs`: 27 numbers).
+/// Layer-P light upsert (`kind`: `point|ambient|directional|environment|sh|bounce`; `bounce` sends the other lights' on from mesh to mesh, `intensity` how much, 0..1, `size` its finest detail in frame heights; `shCoeffs`: 27 numbers).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct UpsertLight {
     pub(crate) clip: String,
-    pub(crate) track: Option<String>,
-    pub(crate) at: Option<String>,
-    pub(crate) dur: Option<String>,
     pub(crate) kind: Option<String>,
     pub(crate) position: Option<[f64; 3]>,
     pub(crate) color: Option<String>,
@@ -1306,21 +1303,9 @@ impl GaugeMcpRouter {
                 }
                 lines(script)
             }
-            TxOp::SetRole(role) => {
-                if let Some(res) = world::try_set_role(state, role) {
-                    return res.map(One::Ops);
-                }
-                let word = match role.role {
-                    RoleName::Foreground => gauge_model::EntityRole::Foreground,
-                    RoleName::Shell => gauge_model::EntityRole::EnvironmentShell,
-                    RoleName::Plate => gauge_model::EntityRole::BackdropPlate,
-                }
-                .id();
-                if state.clip(&role.clip).is_none() {
-                    return Err(invalid(format!("no clip `{}` in the project", role.clip)));
-                }
-                lines(format!("set {} role={word}", role.clip))
-            }
+            TxOp::SetRole(role) => world::try_set_role(state, role)
+                .unwrap_or_else(|| Err(invalid(format!("no world entity `{}`", role.clip))))
+                .map(One::Ops),
             TxOp::SetCast(cast) => {
                 let (_, added) =
                     gauge_engine::recipe::cast::Cast::with_added(&self.dir, &cast.lines)

@@ -4,19 +4,18 @@
 //! that crate and the catalog, not the compositor.
 
 use crate::{Image, Rect};
-use gauge_model::{Catalog, Clip, Content, Effect, FxDef, Params, Rgba, Time, Value};
+use gauge_model::{Catalog, Effect, FxDef, Params, Rgba, Time, Value};
 
 /// Where and when a generator draws.
 #[derive(Clone, Copy, Debug)]
 pub struct SourceRun {
-    /// Clip time.
+    /// Source-local time.
     pub at: Time,
     /// The canvas's size, in the picture's pixels: the sequence's canvas at
     /// the scale drawn. A size in frame heights is of its height.
     pub size: (usize, usize),
     /// How far the picture reaches past the canvas on each side, across and
-    /// down, in its pixels: nothing but for a clip in depth, whose outline
-    /// may go past the frame and still be seen. The canvas is in its middle.
+    /// down, in its pixels. The canvas is in its middle.
     pub beyond: (usize, usize),
 }
 
@@ -50,24 +49,14 @@ impl SourceRun {
 /// A generator drawn on a transparent picture of the canvas and as far past
 /// it as [`SourceRun::beyond`] says, premultiplied linear light.
 pub trait PictureSource: Sync {
-    /// Its id in the catalog, as a document names it (`gen=shape@1`).
+    /// Its id in the catalog (`shape`, `particles`, etc.).
     fn id(&self) -> &'static str;
 
     /// The picture drawn directly from generator `params` and optional `effects` (e.g.
-    /// `shape.outline`), without requiring an NLE [`Clip`] wrapper.
+    /// `shape.outline`).
     fn draw_params(&self, params: &Params, effects: &[Effect], run: &SourceRun) -> Image;
 
-    /// The picture of `clip`, which holds the generator's parameters.
-    fn draw(&self, clip: &Clip, run: &SourceRun) -> Image {
-        static EMPTY: std::sync::LazyLock<Params> = std::sync::LazyLock::new(Params::new);
-        let params = match &clip.content {
-            Content::Generator { params, .. } => params,
-            _ => &EMPTY,
-        };
-        self.draw_params(params, &clip.effects, run)
-    }
-
-    /// Where in that picture `params` draws, without requiring a [`Clip`] wrapper.
+    /// Where in that picture `params` draws, where its numbers say so with nothing drawn.
     fn extent_params(
         &self,
         _params: &Params,
@@ -75,18 +64,6 @@ pub trait PictureSource: Sync {
         _run: &SourceRun,
     ) -> Option<Extent> {
         None
-    }
-
-    /// Where in that picture `clip` draws, where its numbers say so with nothing drawn: none
-    /// for a generator whose picture has to be drawn to know, and for one that draws nothing
-    /// then. It is for one who measures where a clip is and has no use for its picture.
-    fn extent(&self, clip: &Clip, run: &SourceRun) -> Option<Extent> {
-        static EMPTY: std::sync::LazyLock<Params> = std::sync::LazyLock::new(Params::new);
-        let params = match &clip.content {
-            Content::Generator { params, .. } => params,
-            _ => &EMPTY,
-        };
-        self.extent_params(params, &clip.effects, run)
     }
 }
 
@@ -112,19 +89,6 @@ impl<'a> Reading<'a> {
     pub fn params(params: &'a Params, name: &str, time: Time) -> Self {
         Self {
             params: Some(params),
-            def: Catalog::builtin().fx(name),
-            time,
-        }
-    }
-
-    /// The parameters of generator `name` at `time`, from its clip.
-    pub fn generator(clip: &'a Clip, name: &str, time: Time) -> Self {
-        let params = match &clip.content {
-            Content::Generator { params, .. } => Some(params),
-            _ => None,
-        };
-        Self {
-            params,
             def: Catalog::builtin().fx(name),
             time,
         }

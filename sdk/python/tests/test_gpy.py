@@ -99,58 +99,44 @@ class GpyEngineIntegrationTests(unittest.TestCase):
             self.skipTest("gauge binary not built")
         return self.gauge_bin
 
-    def test_sequence_builders_masks_aux_matte_and_27_blends_validate(self) -> None:
+    def test_sequence_world_and_kernel_compile_check_validate(self) -> None:
         gauge_bin = self._require_gauge()
         with tempfile.TemporaryDirectory(prefix="gpy_seq_") as tmp:
-            proj = Project("GpySurface", dir=tmp, rate=24, size=(320, 180))
+            root = Path(tmp)
+            proj = Project("GpySurface", dir=root, rate=24, size=(320, 180))
             seq = proj.sequence("main", metres=2.2, color="rec2100-pq", start="00:00:00:00")
-            seq.track("V4", kind="video", enabled=False)
-            bg = seq.solid("bg", color="#182436", track="V1", at="0f", dur="48f")
-            fg = (
-                seq.title("GAUGE GPY", id="title1", track="V2", at="0f", dur="48f", blend="vivid-light")
-                .mask(
-                    "win",
-                    rect={0: (0.1, 0.1, 0.9, 0.9), 24: ((0.2, 0.2, 0.8, 0.8), "ease")},
-                    feather=6.0,
-                )
-                .fx(Kernel.track_luma("V4", low=0.1, high=0.9, invert=True))
-            )
-            seq.shape("matte", kind="ellipse", track="V4", at="0f", dur="48f", fill="#ffffff")
-            rig = seq.null("rig1", track="V3", at="0f", dur="48f")
-            prt = seq.particles("prt1", track="V5", at="0f", dur="48f", rate=60).parent_to(rig)
-            seq.signal("sig1", value={0: 0.0, 24: 1.0}, track="V6", at="0f", dur="48f")
-            seq.track("V7", kind="video", locked=True)
-            seq.sound("viz1", track="V7", at="0f", dur="48f").speed("1/2")
-            seq.caption("Hello gpy", id="cap1", track="S1", at="0f", dur="24f")
-            seq.marker("12f", id="mk1", name="beat", color="red")
-            seq.link(bg, fg, group="grp1")
-            seq.attach(prt, to=bg)
+            seq.world = {
+                "frame": "metric_y_up",
+                "seconds": 2.0,
+                "physics": {
+                    "sensors": [{"id": "cam", "kind": "camera", "pos": [0.0, 0.0, 2.0], "q_wxyz": [1.0, 0.0, 0.0, 0.0], "fov": 45.0}],
+                },
+                "output": {
+                    "cuts": [{"id": "c0", "observer_id": "cam", "out_start_flicks": 0, "duration_flicks": 1_411_200_000, "world_start_flicks": 0}],
+                    "overlays": [{"id": "cap1", "kind": "subtitle", "text": "Hello gpy", "out_start_flicks": 0, "duration_flicks": 705_600_000}],
+                },
+            }
 
             doc_text = proj.to_gauge()
-            self.assertIn("at=bg.start", doc_text)
-            self.assertIn("speed=1/2", doc_text)
-            self.assertIn("rect={0f:0.1,0.1,0.9,0.9 24f:0.2,0.2,0.8,0.8:ease}", doc_text)
+            self.assertIn("metres=2.2", doc_text)
+            self.assertIn("color=rec2100-pq", doc_text)
+            self.assertIn("world seconds=2", doc_text)
 
             res = proj.check()
             self.assertTrue(res["ok"], res)
             self.assertEqual(res.get("warnings"), [], res)
 
-            # Verify incremental edit script compiles cleanly onto a bare project (deferring locked=true).
+            # Verify incremental edit script compiles cleanly onto a bare project.
             script = proj.to_edit_script(existing_doc='gauge 1\nproject name="GpySurface"\n')
             self.assertIn("metres=2.2", script)
-            self.assertIn("track set V4 enabled=false", script)
-            self.assertIn("mask title1 add win", script)
-            self.assertIn("marker add at=12f", script)
-            self.assertIn("link bg title1 as=grp1", script)
-            self.assertIn("attach prt1 to=bg", script)
-            self.assertGreater(script.index("track set V7 locked=true"), script.index("overwrite gen=sound@1"))
+            self.assertIn("world set", script)
 
-            # Pre-flight DSL check with aux track succeeds.
+            # Pre-flight DSL check with aux observer succeeds.
             cc = compile_check(Kernel.track_luma("V4"), gauge_bin=gauge_bin)
             self.assertTrue(cc["ok"], cc)
 
-            # Real frame render succeeds with disabled aux matte track.
-            out_png = proj.frame(Path(tmp) / "out.png", at="0f")
+            # Real frame render succeeds.
+            out_png = proj.frame(root / "out.png", at="0f")
             self.assertTrue(out_png.is_file())
             self.assertGreater(out_png.stat().st_size, 100)
 
@@ -161,13 +147,16 @@ class GpyEngineIntegrationTests(unittest.TestCase):
         self.assertEqual(wire.get("container", {}).get("magic", {}).get("file"), "GPB2", wire)
 
         with tempfile.TemporaryDirectory(prefix="gpy_gpb2_") as tmp:
-            proj = Project("GpyPosterior", dir=tmp, rate=24, size=(160, 90))
-            seq = proj.sequence("main", metres=1.8)
-            seq.camera("cam", at="0f", dur="6f", z=-1.0, fov=42)
-            seq.mesh("cube", kind="box", at="0f", dur="6f", z=2.0, width=0.5, height=0.5, length=0.5)
-            seq.light("key", kind="point", at="0f", dur="6f", x=-1.0, y=-1.0, z=0.0, intensity=1.5)
+            root = Path(tmp)
+            scene = Scene3D("cube")
+            scene.box(size=(0.5, 0.5, 0.5), mat=Material(color="#cc6633"))
+            w = World(out_dir=root, fps=24.0, duration_s=0.25, size=(160, 90))
+            w.add_scene3d("cube", scene, pos=(0.0, 0.0, -2.0), height=0.5)
+            w.add_light("key", kind="point", pos=(-1.0, 1.0, 0.0), intensity=1.5)
+            w.save()
 
-            out_gpb2 = Path(tmp) / "scene.gpb2"
+            proj = Project("GpyPosterior", dir=root, rate=24, size=(160, 90))
+            out_gpb2 = root / "scene.gpb2"
             packed = proj.pack_gpb2(
                 out_gpb2,
                 frames="0..3",
@@ -268,36 +257,41 @@ class GpyEngineIntegrationTests(unittest.TestCase):
             proj = Project("GpyPhase4", dir=tmp, rate=24, size=(320, 180))
             seq = proj.sequence("main")
             seq.warp([(0, 0), (24, 12, "smoothstep")], after=0.5)
-            seq.track(
-                "A1",
-                kind="audio",
-                solo=True,
-                gain=-2.5,
-                pan=0.1,
-                effects=[ak],
-            )
             g = gpy.AtomicGraph()
             n1 = g.node()
             g.add_capacitor(n1, 1e-4, initial_e=0.5)
             g.add_conductance(n1, 1.0)
             g.tap_node(n1)
-            seq.audio_atomic("a_graph", track="A1", at="0f", dur="48f", graph=g)
-            seq.audio_foley("f_step", track="A3", at="0f", dur="24f", material="wood", scale=1.2)
+            seq.world = {
+                "frame": "metric_y_up",
+                "seconds": 2.0,
+                "physics": {
+                    "domains": [{"id": "a_graph", "kind": "circuit", "graph": g.to_spec()}],
+                },
+                "output": {
+                    "audio_ops": [
+                        {
+                            "id": "k0",
+                            "kind": ak.fx,
+                            "code": ak.params["code"],
+                            "mix": ak.params["mix"],
+                            "params": {"freq": ak.params["freq"]},
+                        }
+                    ],
+                },
+            }
 
             doc_text = proj.to_gauge()
             self.assertIn("warp knots={0f->0f 24f->12f@smoothstep} after=0.5", doc_text)
-            self.assertIn("solo=true", doc_text)
-            self.assertIn("fx audio.kernel@1", doc_text)
-            self.assertIn("gen=audio.atomic@1", doc_text)
-            self.assertIn("gen=audio.foley@1", doc_text)
+            self.assertIn("circuit a_graph", doc_text)
+            self.assertIn('audio_op k0 kind="audio.kernel@1"', doc_text)
 
             res = proj.check()
             self.assertTrue(res["ok"], res)
 
             script = proj.to_edit_script(existing_doc='gauge 1\nproject name="GpyPhase4"\n')
             self.assertIn("warp knots={0f->0f 24f->12f@smoothstep} after=0.5", script)
-            self.assertIn("track set A1 solo=true gain=-2.5 pan=0.1", script)
-            self.assertIn("track fx A1 add audio.kernel@1", script)
+            self.assertIn("world set", script)
 
             cc_ok = compile_check(ak, gauge_bin=gauge_bin)
             self.assertTrue(cc_ok["ok"], cc_ok)

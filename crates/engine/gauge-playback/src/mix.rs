@@ -9,8 +9,7 @@ use ffmpeg_next::util::format::Sample;
 use ffmpeg_next::{decoder, filter, media, ChannelLayout, Rescale};
 use gauge_audio::Program;
 use gauge_audio::RATE as SAMPLE_RATE;
-use gauge_compose::CompiledWorldsheet;
-use gauge_model::{Id, Time, TrackKind};
+use gauge_model::Time;
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
@@ -20,7 +19,7 @@ pub(crate) const CHANNELS: usize = 2;
 /// line seeks an input with reordered pictures (`3 * AV_TIME_BASE / 23`): the first samples heard
 /// come out of a decoder that has warmed up.
 const PREROLL_MICROS: i64 = 3_000_000 / 23;
-/// How much of a file is decoded at once for a read before what is decoded: a clip played
+/// How much of a file is decoded at once for a read before what is decoded: a voice played
 /// backward reads its media backward.
 const BACKWARD: i64 = 4 * SAMPLE_RATE as i64;
 /// How far past what is decoded a read decodes on to, rather than seeking.
@@ -71,49 +70,6 @@ impl Mixer {
     pub fn position(&self) -> f64 {
         self.cursor as f64 / f64::from(SAMPLE_RATE)
     }
-}
-
-/// The sound of the program `plan` is of with only the audio tracks `solo` of
-/// its program sequence heard, for monitoring: the others are muted in a
-/// copy, so a solo mixes exactly as a render of those tracks would, nested
-/// sequences, live foley, 4D BVH acoustics, and `TimeWarp` included, and the
-/// project itself never changes. A track muted in the project stays muted.
-/// `None` when no id in `solo` names an audio track of the program sequence,
-/// and the whole mix plays.
-pub(crate) fn soloed_sounds(plan: &CompiledWorldsheet, solo: &[Id]) -> Option<Option<Program>> {
-    let project = plan.project();
-    let sequence = plan.sequence();
-    let seq_idx = project
-        .sequences
-        .iter()
-        .position(|other| other.id == sequence.id)?;
-    let heard = |kind: TrackKind, id: &Id| kind == TrackKind::Audio && solo.contains(id);
-    if !sequence
-        .tracks
-        .iter()
-        .any(|track| heard(track.kind, &track.id))
-    {
-        return None;
-    }
-    let mut soloed = gauge_model::Project::clone(project);
-    for track in &mut soloed.sequences[seq_idx].tracks {
-        if track.kind == TrackKind::Audio && !heard(track.kind, &track.id) {
-            track.muted = true;
-        }
-    }
-    let compiled = CompiledWorldsheet::compile_in_dir(
-        &soloed,
-        plan.catalog(),
-        Some(sequence.id.as_str()),
-        plan.base_dir(),
-    )
-    .inspect_err(|error| log::warn!("the solo plays no sound: {error}"))
-    .ok();
-    Some(compiled.and_then(|ws| {
-        ws.sound()
-            .inspect_err(|error| log::warn!("the solo plays no sound: {error}"))
-            .ok()
-    }))
 }
 
 /// Media files' sound, as the mixer reads it while it plays: each read as it is needed.

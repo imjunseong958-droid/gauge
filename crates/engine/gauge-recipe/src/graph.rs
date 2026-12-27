@@ -26,7 +26,7 @@ use super::signal::Signal;
 use super::{stored, text::step_lines, within, Recipe, Step};
 use gauge_compose::Pass;
 use gauge_media::error::{EngineError, Result};
-use gauge_model::{Content, Param, Project, Value};
+use gauge_model::Project;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
@@ -661,26 +661,6 @@ impl Building<'_> {
                         }
                     }
                 }
-                for heard in sequence.tracks.iter().flat_map(|track| &track.clips) {
-                    let plays = match &heard.content {
-                        Content::Media { media, .. } => project
-                            .media(media.as_str())
-                            .is_some_and(|media| media.audio.is_some()),
-                        _ => false,
-                    };
-                    let track_of = sequence
-                        .tracks
-                        .iter()
-                        .find(|track| track.clips.iter().any(|clip| clip.id == heard.id));
-                    let on_sound =
-                        track_of.is_some_and(|track| track.kind == gauge_model::TrackKind::Audio);
-                    if plays && on_sound && !sounds.iter().any(|s| s.clip == heard.id.as_str()) {
-                        sounds.push(Sound {
-                            clip: heard.id.to_string(),
-                            name: heard.name.clone().unwrap_or_else(|| heard.id.to_string()),
-                        });
-                    }
-                }
                 sounds
             };
             let world_seq = project.sequences.iter().find(|seq| {
@@ -693,10 +673,9 @@ impl Building<'_> {
                             .is_some_and(|o| o.annotations.iter().any(|a| a.id == clip))
                 })
             });
-            let at = project.locate(clip);
             let read = Signal::read(project, clip);
-            let detail = match (&read, world_seq, at) {
-                (Ok(sig), Some(sequence), _) => {
+            let detail = match (&read, world_seq) {
+                (Ok(sig), Some(sequence)) => {
                     let rate = sequence.rate;
                     let frames = sig.values.len().max(1) as i64;
                     let step = (frames as usize).div_ceil(POINTS).max(1);
@@ -718,49 +697,12 @@ impl Building<'_> {
                         super::plain(rate.fps())
                     )
                 }
-                (Ok(_), None, Some(at)) => {
-                    let sequence = &project.sequences[at.sequence];
-                    let found = project.clip_at(at);
-                    let rate = sequence.rate;
-                    let frames = rate.frames_round(found.duration).max(1);
-                    let value = match &found.content {
-                        Content::Generator { params, .. } => params.get(gauge_model::SIGNAL_VALUE),
-                        _ => None,
-                    };
-                    // What it comes to along its clip, a number a frame, as the document
-                    // would have a model handed it.
-                    let step = (frames as usize).div_ceil(POINTS).max(1);
-                    let at_frame =
-                        |frame: i64| match value.map(|value| value.value_at(rate.time_of(frame))) {
-                            Some(Value::Number(number)) if number.is_finite() => {
-                                (number.clamp(0.0, 1.0) * 1e4).round() / 1e4
-                            }
-                            _ => 0.0,
-                        };
-                    let mut values: Vec<f64> = (0..frames).step_by(step).map(at_frame).collect();
-                    if (frames - 1) % step as i64 != 0 {
-                        values.push(at_frame(frames - 1));
-                    }
-                    said.sequence = Some(sequence.id.to_string());
-                    said.frames = Some(frames);
-                    said.fps = Some(rate.fps());
-                    said.values = Some(values);
-                    said.there = true;
-                    said.sounds = Some(collect_sounds(sequence));
-                    format!(
-                        "{} · {frames} frames at {}",
-                        sequence.id,
-                        super::plain(rate.fps())
-                    )
-                }
-                (Err(why), _, _) => why.clone(),
-                (Ok(_), None, None) => unreachable!("a signal that reads is an annotation or clip"),
+                (Err(why), _) => why.clone(),
+                (Ok(_), None) => unreachable!("a signal that reads is a control annotation"),
             };
             Node {
                 id: format!("signal:{clip}"),
-                title: at
-                    .and_then(|at| project.clip_at(at).name.clone())
-                    .unwrap_or_else(|| clip.to_owned()),
+                title: clip.to_owned(),
                 detail,
                 gives: Gives::Signal,
                 line: None,
@@ -769,7 +711,7 @@ impl Building<'_> {
         })
     }
 
-    /// The node of a clip or Layer-P/E entity whose way across the frame a `generate` line hands over.
+    /// The node of a Layer-P/E entity whose way across the frame a `generate` line hands over.
     fn moves(&mut self, clip: &str) -> String {
         self.read(format!("moves:{clip}"), |building| {
             let project = building.project;
@@ -784,14 +726,13 @@ impl Building<'_> {
                         .is_some_and(|o| o.overlays.iter().any(|ov| ov.id == clip))
                 })
             });
-            let at = project.locate(clip);
             let mut said = MovesNode {
                 clip: clip.to_owned(),
-                there: world_seq.is_some() || at.is_some(),
+                there: world_seq.is_some(),
                 ..MovesNode::default()
             };
-            let detail = match (world_seq, at) {
-                (Some(sequence), _) => {
+            let detail = match world_seq {
+                Some(sequence) => {
                     said.sequence = Some(sequence.id.to_string());
                     said.aspect =
                         Some(f64::from(sequence.width) / f64::from(sequence.height.max(1)));
@@ -807,28 +748,11 @@ impl Building<'_> {
                     }
                     format!("where it goes in {}", sequence.id)
                 }
-                (None, Some(at)) => {
-                    let sequence = &project.sequences[at.sequence];
-                    let found = project.clip_at(at);
-                    said.sequence = Some(sequence.id.to_string());
-                    said.aspect =
-                        Some(f64::from(sequence.width) / f64::from(sequence.height.max(1)));
-                    // The path it is led along, where it has one: its points, as its
-                    // line writes them.
-                    if let Some(Param::Static(Value::Text(path))) = found.props.get("path")
-                        && !path.trim().is_empty()
-                    {
-                        said.path = Some(path.clone());
-                    }
-                    format!("where it goes in {}", sequence.id)
-                }
-                (None, None) => project.no_clip(clip),
+                None => format!("no world entity or overlay `{clip}` in project"),
             };
             Node {
                 id: format!("moves:{clip}"),
-                title: at
-                    .and_then(|at| project.clip_at(at).name.clone())
-                    .unwrap_or_else(|| clip.to_owned()),
+                title: clip.to_owned(),
                 detail,
                 gives: Gives::Path,
                 line: None,

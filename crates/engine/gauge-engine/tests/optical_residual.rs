@@ -8,9 +8,12 @@ const SIMPLE_DOC: &str = concat!(
     "gauge 1\n",
     "project name=\"optical_test\"\n",
     "sequence s1 rate=24 size=32x24 audio=48000\n",
-    "  track V1 video\n",
-    "    clip c1 gen=solid@1 at=0f dur=24f\n",
-    "      set color=#4080c0\n",
+    "  world seconds=1\n",
+    "    physics\n",
+    "      sensor cam kind=camera pos=0,0,2 q=1,0,0,0 fov=45\n",
+    "      visual_mesh c1 pos=0,0,-1 q=1,0,0,0 scale=1,1,1 color=0.25,0.5,0.75 unlit=true graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[4.0,4.0,0.1],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+    "    output\n",
+    "      cut c0 observer=cam out=0 dur=705600000 world=0\n",
 );
 
 #[test]

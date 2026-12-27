@@ -1430,9 +1430,16 @@ impl Project {
                 *path = directory.join(path.as_str()).to_string_lossy().into_owned();
             }
         };
+        let media_ids: Vec<String> = self
+            .media
+            .iter()
+            .map(|m| m.id.as_str().to_owned())
+            .collect();
         for sequence in &mut self.sequences {
             if let Some(world) = &mut sequence.world {
-                world.resolve_paths(&mut resolve_world);
+                world.resolve_paths_skipping_media(&mut resolve_world, |id| {
+                    media_ids.iter().any(|known| known == id)
+                });
             }
             for track in &mut sequence.tracks {
                 for effect in &mut track.effects {

@@ -65,30 +65,6 @@ pub fn spatialize_in_room_3band(
     out
 }
 
-/// Synthesize foley events for a planned DAW voice through a live [`AcousticTransferProvider`].
-pub(crate) fn synthesize_foley_with_provider(
-    events: &[gauge_sim::acoustics::FoleyEvent],
-    duration_sec: f64,
-    listener: gauge_sim::acoustics::FoleyListener,
-    listener_yaw_deg: f64,
-    sequence_id: &str,
-    clip_start: Time,
-    provider: &AcousticTransferProvider,
-) -> Vec<f32> {
-    let listener_hint = gauge_sim::acoustics::listener_to_acoustic(listener, listener_yaw_deg);
-    gauge_sim::acoustics::synthesize_foley_with_transfers(events, duration_sec, |idx, ev| {
-        let abs_time = Time::from_flicks(clip_start.flicks().saturating_add(ev.time().flicks()));
-        let emitter_hint = AcousticEmitter::new(format!("foley_{idx}"), ev.position(), [0.0; 3]);
-        provider(
-            sequence_id,
-            &emitter_hint.id,
-            abs_time,
-            &emitter_hint,
-            &listener_hint,
-        )
-    })
-}
-
 /// Control-rate stride for Layer-P `AcousticTransducer -> AcousticMic` BVH acoustic transfer
 /// updates (256 samples @ 48 kHz = 187.5 Hz, strictly chunk-size invariant).
 const TRANSDUCER_CTRL_STEP: i64 = 256;

@@ -312,6 +312,9 @@ impl OutputKernelOp {
         }
         if let Some(aux) = self.aux.as_deref().filter(|s| !s.is_empty()) {
             params.insert("aux".to_owned(), Param::Static(Value::Text(aux.to_owned())));
+            if let Some(color) = crate::Rgba::parse(aux) {
+                params.insert("c0".to_owned(), Param::Static(Value::Color(color)));
+            }
         }
         if let Some(path) = self.asset_path.as_deref().filter(|s| !s.is_empty()) {
             params.insert(

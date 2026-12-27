@@ -64,11 +64,22 @@ fn parse(text: &str) -> Project {
         .project
 }
 
-/// A project of `media`, whose first sequence has `tracks`.
-fn project(media: &str, tracks: &str) -> Project {
+const SEC: i64 = 705_600_000;
+const FRAME_25: i64 = SEC / 25;
+
+fn bed(id: &str, media: &str, src: i64, start: i64, dur: i64, extra: &str) -> String {
+    format!(
+        "      media_source {id} kind=audio_bed media=\"{media}\" pos=0,0,0 q=1,0,0,0 size=1,1 start={start} source_in={src} dur={dur}{extra}\n"
+    )
+}
+
+/// A project of `media`, whose first sequence has Layer-P audio beds.
+fn project(media: &str, seconds: f64, sources: &str) -> Project {
     parse(&format!(
         "gauge 1\nproject name=\"Streamed\"\n{media}\
-         sequence s1 rate=25 size=64x36 audio=48000\n{tracks}"
+         sequence s1 rate=25 size=64x36 audio=48000\n\
+         \x20 world seconds={seconds}\n\
+         \x20   physics\n{sources}"
     ))
 }
 
@@ -212,10 +223,7 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     // Forward, the whole file once: each block is read once, as it is decoded, so nothing goes
     // in a scratch file.
     let before = sound_decodes();
-    let forward = project(
-        &one,
-        "  track A1 audio\n    clip f1 media=m src=0s at=0s dur=57s\n",
-    );
+    let forward = project(&one, 57.0, &bed("f1", "m", 0, 0, 57 * SEC, ""));
     let heard = mixed(&forward, dir.path(), &cancel).expect("the mix");
     let did = since(before);
     assert!(heard == whole, "the file");
@@ -225,7 +233,7 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     // Backward, from 25 seconds in to 5: blocks 2, 1 and 0 are asked for in that order, and the
     // decode that reaches block 2 keeps the two it passes, in one scratch file. Read backward
     // across block 2's start, the clip asks for block 1 and then block 2 again, by when forty
-    // other blocks have been read, of short clips of forty other files on another track, which
+    // other blocks have been read, of short clips of forty other files on another source, which
     // a render holds no more of in memory: block 2 is still not decoded again.
     let wav = dir.path().join("short.wav");
     let source = "anoisesrc=color=white:sample_rate=48000:seed=7:amplitude=0.2:d=1";
@@ -249,9 +257,7 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     assert!(made.is_some(), "FFmpeg makes the file");
     let short = decoded(&wav);
     let mut others = one.clone();
-    let mut clips = "  track A1 audio\n    clip r1 media=m src=5s at=0s dur=20s speed=-1\n\
-                     \x20 track A2 audio\n"
-        .to_owned();
+    let mut sources = bed("r1", "m", 5 * SEC, 0, 20 * SEC, " rate=-1");
     for other in 0..40 {
         let path = dir.path().join(format!("short{other}.wav"));
         std::fs::copy(&wav, &path).expect("a copy");
@@ -259,13 +265,17 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
             "media w{other} path=\"{}\" rate=25 dur=1s audio=2ch@48000\n",
             path.display()
         ));
-        clips.push_str(&format!(
-            "    clip v{other} media=w{other} src=0f at={}f dur=2f\n",
-            2 * other
+        sources.push_str(&bed(
+            &format!("v{other}"),
+            &format!("w{other}"),
+            0,
+            2 * other * FRAME_25,
+            2 * FRAME_25,
+            "",
         ));
     }
     let before = sound_decodes();
-    let heard = mixed(&project(&others, &clips), dir.path(), &cancel).expect("the mix");
+    let heard = mixed(&project(&others, 20.0, &sources), dir.path(), &cancel).expect("the mix");
     let did = since(before);
     let reversed: Vec<f32> = whole[at(5)..at(25)]
         .as_chunks::<2>()
@@ -315,20 +325,30 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     );
     assert!(made.is_some(), "FFmpeg makes the file");
     let short = decoded(&twelve);
-    let (mut files, mut clips) = (String::new(), "  track A1 audio\n".to_owned());
+    let (mut files, mut sources) = (String::new(), String::new());
     for file in 0..40 {
         let path = dir.path().join(format!("twelve{file}.mkv"));
         std::fs::copy(&twelve, &path).expect("a copy");
         files.push_str(&media(&format!("t{file}"), &path));
-        clips.push_str(&format!(
-            "    clip a{file} media=t{file} src=275f at={}f dur=12f\n\
-             \x20   clip b{file} media=t{file} src=25f at={}f dur=12f\n",
-            24 * file,
-            24 * file + 12
+        sources.push_str(&bed(
+            &format!("a{file}"),
+            &format!("t{file}"),
+            275 * FRAME_25,
+            24 * file * FRAME_25,
+            12 * FRAME_25,
+            "",
+        ));
+        sources.push_str(&bed(
+            &format!("b{file}"),
+            &format!("t{file}"),
+            25 * FRAME_25,
+            (24 * file + 12) * FRAME_25,
+            12 * FRAME_25,
+            "",
         ));
     }
     let before = sound_decodes();
-    let heard = mixed(&project(&files, &clips), dir.path(), &cancel).expect("the mix");
+    let heard = mixed(&project(&files, 38.4, &sources), dir.path(), &cancel).expect("the mix");
     let did = since(before);
     let piece = |from: usize| &short[from * 2 * RATE / 25..(from + 12) * 2 * RATE / 25];
     assert!(heard == [piece(275), piece(25)].concat().repeat(40));
@@ -345,11 +365,14 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     let before = sound_decodes();
     let shuffled = project(
         &one,
-        "  track A1 audio\n\
-         \x20   clip o1 media=m src=41s at=0s dur=2s\n\
-         \x20   clip o2 media=m src=11s at=2s dur=2s\n\
-         \x20   clip o3 media=m src=31s at=4s dur=2s\n\
-         \x20   clip o4 media=m src=1s at=6s dur=2s\n",
+        8.0,
+        &[
+            bed("o1", "m", 41 * SEC, 0, 2 * SEC, ""),
+            bed("o2", "m", 11 * SEC, 2 * SEC, 2 * SEC, ""),
+            bed("o3", "m", 31 * SEC, 4 * SEC, 2 * SEC, ""),
+            bed("o4", "m", SEC, 6 * SEC, 2 * SEC, ""),
+        ]
+        .concat(),
     );
     let heard = mixed(&shuffled, dir.path(), &cancel).expect("the mix");
     let did = since(before);
@@ -365,10 +388,7 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     // Past the end: from 52 seconds in for 20, over the last block and two past it, which are
     // known to be empty once the decode has ended, and are not decoded.
     let before = sound_decodes();
-    let past = project(
-        &one,
-        "  track A1 audio\n    clip e1 media=m src=52s at=0s dur=20s\n",
-    );
+    let past = project(&one, 20.0, &bed("e1", "m", 52 * SEC, 0, 20 * SEC, ""));
     let heard = mixed(&past, dir.path(), &cancel).expect("the mix");
     let did = since(before);
     let mut ended = whole[at(52)..].to_vec();
@@ -378,7 +398,7 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     assert_eq!(did.open, 0, "{did:?}");
 
     // Ten copies of the file, a second of each one after another: each decode ends when its
-    // clip does, so no more run at once than clips the mixer reads at a time, 1.4 seconds of
+    // source does, so no more run at once than sources the mixer reads at a time, 1.4 seconds of
     // them, meets: three.
     let copies: Vec<PathBuf> = (0..10)
         .map(|copy| {
@@ -393,13 +413,18 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
         .map(|(copy, path)| media(&format!("c{copy}"), path))
         .collect();
     let before = sound_decodes();
-    let mut clips = "  track A1 audio\n".to_owned();
+    let mut sources = String::new();
     for copy in 0..10 {
-        clips.push_str(&format!(
-            "    clip k{copy} media=c{copy} src=1s at={copy}s dur=1s\n"
+        sources.push_str(&bed(
+            &format!("k{copy}"),
+            &format!("c{copy}"),
+            SEC,
+            copy * SEC,
+            SEC,
+            "",
         ));
     }
-    let heard = mixed(&project(&all, &clips), dir.path(), &cancel).expect("the mix");
+    let heard = mixed(&project(&all, 10.0, &sources), dir.path(), &cancel).expect("the mix");
     let did = since(before);
     assert!(
         heard == whole[at(1)..at(2)].repeat(10),
@@ -408,14 +433,12 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     assert_eq!(did.streams, 10, "{did:?}");
     assert!(did.most_open <= 3, "{did:?}");
 
-    // All ten at once, on ten tracks, for 25 seconds, with no more than four decodes allowed to
-    // run: each one past the fourth stops the one clips read least lately, which first reads on
-    // to keep the two blocks its clip has still to read. None starts again: each file is
+    // All ten at once, for 25 seconds, with no more than four decodes allowed to
+    // run: each one past the fourth stops the one read least lately, which first reads on
+    // to keep the two blocks it has still to read. None starts again: each file is
     // decoded once as far as it is read, three blocks, thirty in all.
     let overlapping: String = (0..10)
-        .map(|copy| {
-            format!("  track A{copy} audio\n    clip t{copy} media=c{copy} src=0s at=0s dur=25s\n")
-        })
+        .map(|copy| bed(&format!("t{copy}"), &format!("c{copy}"), 0, 0, 25 * SEC, ""))
         .collect();
     let ten: Vec<f32> = whole[..at(25)]
         .iter()
@@ -423,7 +446,7 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
         .collect();
     gauge_render::set_decode_ceiling(Some(4));
     let before = sound_decodes();
-    let heard = mixed(&project(&all, &overlapping), dir.path(), &cancel).expect("the mix");
+    let heard = mixed(&project(&all, 25.0, &overlapping), dir.path(), &cancel).expect("the mix");
     let did = since(before);
     gauge_render::set_decode_ceiling(None);
     assert!(heard == ten, "ten copies, four decodes at a time");
@@ -433,12 +456,12 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
         "{did:?}"
     );
 
-    // All ten at once, on ten tracks, for 25 seconds, across two blocks' borders: more files than
-    // decodes kept running for files no clip reads, and no decode a clip reads is stopped for
+    // All ten at once, for 25 seconds, across two blocks' borders: more files than
+    // decodes kept running for files nothing reads, and no active decode is stopped for
     // another, so all ten run and none starts again. Each file is decoded once as far as it is
     // read: three blocks, thirty in all.
     let before = sound_decodes();
-    let heard = mixed(&project(&all, &overlapping), dir.path(), &cancel).expect("the mix");
+    let heard = mixed(&project(&all, 25.0, &overlapping), dir.path(), &cancel).expect("the mix");
     let did = since(before);
     assert!(heard == ten, "ten copies at once");
     assert_eq!(
@@ -448,21 +471,26 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     );
 
     // The ten in turn, and then again further on: five seconds of each across the first block's
-    // end, and then five across the third's. Past the eighth file a decode no clip reads now is
-    // stopped for the next, once it has read on to keep what its next clip reads, so that it
+    // end, and then five across the third's. Past the eighth file a decode nothing reads now is
+    // stopped for the next, once it has read on to keep what its next slice reads, so that it
     // does not start again: each file is decoded once as far as it is read, blocks 0 to 3, forty
     // in all, however many files take turns. What they keep is in one scratch file.
     let before = sound_decodes();
-    let mut clips = "  track A1 audio\n".to_owned();
-    for (round, from) in [7, 27].into_iter().enumerate() {
-        for copy in 0..10 {
-            let start = 5 * (10 * round + copy);
-            clips.push_str(&format!(
-                "    clip r{round}c{copy} media=c{copy} src={from}s at={start}s dur=5s\n"
+    let mut sources = String::new();
+    for (round, from) in [7i64, 27].into_iter().enumerate() {
+        for copy in 0..10i64 {
+            let start = 5 * (10 * round as i64 + copy);
+            sources.push_str(&bed(
+                &format!("r{round}c{copy}"),
+                &format!("c{copy}"),
+                from * SEC,
+                start * SEC,
+                5 * SEC,
+                "",
             ));
         }
     }
-    let heard = mixed(&project(&all, &clips), dir.path(), &cancel).expect("the mix");
+    let heard = mixed(&project(&all, 100.0, &sources), dir.path(), &cancel).expect("the mix");
     let did = since(before);
     let turns = [
         whole[at(7)..at(12)].repeat(10),
@@ -476,12 +504,7 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     // Kept: a render of three seconds from 45 seconds in keeps the block it reads, not the four
     // its decode passes on the way.
     let kept = dir.path().join("kept");
-    let late = |set: &str| {
-        project(
-            &one,
-            &format!("  track A1 audio\n    clip l1 media=m src=45s at=0s dur=3s\n{set}"),
-        )
-    };
+    let late = |extra: &str| project(&one, 3.0, &bed("l1", "m", 45 * SEC, 0, 3 * SEC, extra));
     let before = sound_decodes();
     render(&late(""), &dir.path().join("late.mov"), &kept);
     let did = since(before);
@@ -489,7 +512,7 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     assert_eq!(kept_blocks(&kept), [BLOCK_BYTES]);
     // Made quieter, it is mixed again from the block kept, with nothing decoded, and is the
     // render of the same that decodes it afresh.
-    let quieter = late("      set gain=-6\n");
+    let quieter = late(" gain=-6");
     let before = sound_decodes();
     render(&quieter, &dir.path().join("quieter.mov"), &kept);
     let did = since(before);
@@ -517,7 +540,8 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     let failed = mixed(
         &project(
             &media("s", &stalled),
-            "  track A1 audio\n    clip q1 media=s src=0s at=0s dur=2s\n",
+            2.0,
+            &bed("q1", "s", 0, 0, 2 * SEC, ""),
         ),
         dir.path(),
         &cancel,
@@ -556,7 +580,8 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     }
     let halts = project(
         &media("h", &halting),
-        "  track A1 audio\n    clip h1 media=h src=40s at=0s dur=2s\n",
+        2.0,
+        &bed("h1", "h", 40 * SEC, 0, 2 * SEC, ""),
     );
     let before = sound_decodes();
     let stop = CancellationToken::new();

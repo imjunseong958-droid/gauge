@@ -7,10 +7,10 @@ use super::{program_position, resolve_project_source_path};
 use crate::{GaugeMcpRouter, McpCode, McpError};
 use gauge_compose::{CameraPlace, Compositor, MeshFile};
 use gauge_lang::Clock;
-use gauge_model::{Content, Project, Sequence};
+use gauge_model::{Project, Sequence};
 use serde_json::{json, Value};
 
-/// The mesh clip or Layer-P `VisualMesh` `look` with `mesh` reads, and what it is read with.
+/// The Layer-P `VisualMesh` `look` with `mesh` reads, and what it is read with.
 struct MeshClip<'a> {
     project: &'a Project,
     /// The project with its media where they are, which `compositor` draws.
@@ -38,10 +38,6 @@ fn locate_mesh_target(
     project: &Project,
     id: &str,
 ) -> Option<(usize, gauge_model::Time, gauge_model::Time)> {
-    if let Some(at) = project.locate(id) {
-        let clip = project.clip_at(at);
-        return Some((at.sequence, clip.start, clip.end()));
-    }
     project.sequences.iter().enumerate().find_map(|(idx, seq)| {
         let has = seq
             .world
@@ -53,7 +49,7 @@ fn locate_mesh_target(
 }
 
 impl GaugeMcpRouter {
-    /// What the file of a mesh clip or Layer-P `VisualMesh` holds, and one of its cameras as keys.
+    /// What the file of a Layer-P `VisualMesh` holds, and one of its cameras as keys.
     pub(super) fn mesh_file(
         &self,
         project: &Project,
@@ -63,8 +59,8 @@ impl GaugeMcpRouter {
         let (sequence_index, start, end) =
             locate_mesh_target(project, &input.clip).ok_or_else(|| {
                 invalid(format!(
-                    "{}{}",
-                    project.no_clip(&input.clip),
+                    "no Layer-P mesh `{}` in the project{}",
+                    input.clip,
                     self.any_pending("proposal")
                 ))
             })?;
@@ -191,8 +187,7 @@ impl GaugeMcpRouter {
         }
         let (other_seq, _, _) = locate_mesh_target(mesh.project, beside).ok_or_else(|| {
             invalid(format!(
-                "{}{}",
-                mesh.project.no_clip(beside),
+                "no Layer-P mesh `{beside}` in the project{}",
                 self.any_pending("proposal")
             ))
         })?;
@@ -377,9 +372,8 @@ impl GaugeMcpRouter {
         Ok((fit.scale, deep))
     }
 
-    /// The line that writes `places` as a camera clip's keys, with `fov` its lens: on the
-    /// camera clip `as` names, or on a new one over the mesh's clip; and whether the camera
-    /// moves.
+    /// The line that writes `places` as a Layer-P camera sensor's trajectory, with `fov` its
+    /// lens: on the camera sensor `as` names, or on `"cam"`, and whether the camera moves.
     fn camera_script(
         &self,
         mesh: &MeshClip,
@@ -387,19 +381,10 @@ impl GaugeMcpRouter {
         fov: f64,
     ) -> Result<(String, bool), McpError> {
         let (project, input, sequence) = (mesh.project, mesh.input, mesh.sequence);
-        let (rate, first, length) = (sequence.rate, mesh.first, mesh.length);
-        let (target, world_cam_id) = match &input.onto {
+        let first = mesh.first;
+        let world_cam_id = match &input.onto {
             Some(id) => {
-                if let Some(at) = project.locate(id) {
-                    let target = project.clip_at(at);
-                    if !matches!(&target.content, Content::Generator { fx, .. } if fx.as_str() == "camera")
-                    {
-                        return Err(invalid(format!(
-                            "`{id}` is not a camera: `as` is a `gen=camera@1` clip or Layer-P camera sensor, or leave it out for a new one"
-                        )));
-                    }
-                    (Some(target), None)
-                } else if sequence
+                if sequence
                     .world
                     .as_ref()
                     .and_then(|w| w.physics.as_deref())
@@ -409,66 +394,36 @@ impl GaugeMcpRouter {
                         })
                     })
                 {
-                    (None, Some(id.clone()))
+                    Some(id.clone())
                 } else {
                     return Err(invalid(format!(
-                        "{}{}",
-                        project.no_clip(id),
+                        "`{id}` is not a Layer-P camera sensor of `{}`{}",
+                        sequence.id,
                         self.any_pending("proposal")
                     )));
                 }
             }
-            None => (None, None),
+            None => None,
         };
-        // A clip's keys count from its own first frame.
-        let origin = target.map_or(first, |target| rate.frames_round(target.start));
         // What a model found of a camera is not as fine as what a file says of its own.
         let fine = if input.from.is_some() { 10.0 } else { 1.0 };
-        let (params, moves) = crate::mesh_camera::params(places, first - origin, fov, fine);
-        if target.is_none()
-            && (world_cam_id.is_some() || super::tx::world::is_trackless_world(sequence))
-        {
-            let cam_id = world_cam_id.unwrap_or_else(|| "cam".to_owned());
-            let keys: Vec<super::tx::world::WorldCameraKey> = places
-                .iter()
-                .enumerate()
-                .map(|(i, p)| super::tx::world::WorldCameraKey {
-                    frame: first + i as i64,
-                    at: [p.x, p.y, p.z],
-                    pan: p.pan,
-                    tilt: p.tilt,
-                    roll: p.roll,
-                    fov: None,
-                })
-                .collect();
-            let script = super::tx::world::write_world_camera_script(
-                project, sequence, &cam_id, &keys, fov, false,
-            );
-            return Ok((script, moves));
-        }
-        let script = match target {
-            Some(target) => format!("set {} {params}", target.id),
-            None => {
-                // A new camera on a new track, which is on top and so is the one that sees.
-                let free = |taken: &dyn Fn(&str) -> bool, stem: &str| {
-                    (1..)
-                        .map(|index| format!("{stem}{index}"))
-                        .find(|name| !taken(name))
-                        .unwrap_or_default()
-                };
-                let on = free(&|name| sequence.track(name).is_some(), "V");
-                let id = free(&|name| project.locate(name).is_some(), "camera");
-                // Where there is more than one sequence, a line that adds says which.
-                let within = if project.sequences.len() > 1 {
-                    format!("use {}\n", sequence.id)
-                } else {
-                    String::new()
-                };
-                format!(
-                    "{within}track add {on} video\noverwrite gen=camera@1 at={first}f dur={length}f on={on} as={id}\nset {id} {params}"
-                )
-            }
-        };
+        let (_, moves) = crate::mesh_camera::params(places, 0, fov, fine);
+        let cam_id = world_cam_id.unwrap_or_else(|| "cam".to_owned());
+        let keys: Vec<super::tx::world::WorldCameraKey> = places
+            .iter()
+            .enumerate()
+            .map(|(i, p)| super::tx::world::WorldCameraKey {
+                frame: first + i as i64,
+                at: [p.x, p.y, p.z],
+                pan: p.pan,
+                tilt: p.tilt,
+                roll: p.roll,
+                fov: None,
+            })
+            .collect();
+        let script = super::tx::world::write_world_camera_script(
+            project, sequence, &cam_id, &keys, fov, false,
+        );
         Ok((script, moves))
     }
 }

@@ -22,9 +22,7 @@ use gauge_engine::render::still::{
     load_project_document_with_catalog, parse_pass, render_frame_png_with_catalog, FrameOptions,
 };
 use gauge_model::Catalog;
-use gauge_runtime::{
-    document_view, extract_suggested_scripts, AuthorKind, EndpointAddress, RuntimeClient,
-};
+use gauge_runtime::{document_view, AuthorKind, EndpointAddress, RuntimeClient};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -1279,7 +1277,7 @@ fn handle_check(
         }
     };
 
-    let mut current_text = match inline_doc {
+    let current_text = match inline_doc {
         Some(text) => text,
         None => {
             if !path.is_file() {
@@ -1303,53 +1301,8 @@ fn handle_check(
         .unwrap_or_else(|| router.directory());
     let catalog = router.catalog();
 
-    let mut applied_scripts: Vec<String> = Vec::new();
-    let mut failed_fixes: Vec<Value> = Vec::new();
-
-    if apply_fixes
-        && let Ok((proj, errors, warnings)) =
-            gauge_lang::parse_document_relaxed(&current_text, &catalog)
-    {
-        let mut all_diags = errors;
-        all_diags.extend(warnings);
-        let fixes = extract_suggested_scripts(&all_diags);
-        if !fixes.is_empty() {
-            let mut working = proj;
-            let mut changed = false;
-            for fix in &fixes {
-                let Some(script) = fix.get("script").and_then(Value::as_str) else {
-                    continue;
-                };
-                match gauge_lang::apply_script(&working, &catalog, script) {
-                    Ok(applied) => {
-                        working = applied.project;
-                        applied_scripts.push(script.to_owned());
-                        changed = true;
-                    }
-                    Err(diags) => {
-                        failed_fixes.push(json!({
-                            "script": script,
-                            "errors": diags.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                        }));
-                    }
-                }
-            }
-            if changed {
-                let updated = gauge_lang::print_document(
-                    &working,
-                    &catalog,
-                    gauge_lang::PrintOptions::default(),
-                );
-                fs::write(&path, &updated).map_err(|error| {
-                    McpError::new(
-                        McpCode::HandlerFailed,
-                        format!("writing {}: {error}", path.display()),
-                    )
-                })?;
-                current_text = updated;
-            }
-        }
-    }
+    let applied_scripts: Vec<String> = Vec::new();
+    let _ = apply_fixes;
 
     match gauge_lang::parse_document(&current_text, &catalog) {
         Ok(mut parsed) => {
@@ -1372,27 +1325,17 @@ fn handle_check(
                     "ok": false,
                     "path": path,
                     "errors": formatted,
-                    "fixes": extract_suggested_scripts(&parsed.warnings),
+                    "fixes": [],
                     "applied_fixes": applied_scripts,
                 });
-                if !failed_fixes.is_empty() {
-                    out["failed_fixes"] = json!(failed_fixes);
-                }
                 if view {
-                    out["view"] = document_view_in(
-                        &parsed.project,
-                        &catalog,
-                        &current_text,
-                        view_fps,
-                        folder,
-                    );
+                    out["view"] =
+                        document_view_in(&parsed.project, &catalog, &current_text, view_fps);
                 }
                 return Ok(out);
             }
-            let fixes = extract_suggested_scripts(&parsed.warnings);
-            let read = view.then(|| {
-                document_view_in(&parsed.project, &catalog, &current_text, view_fps, folder)
-            });
+            let read =
+                view.then(|| document_view_in(&parsed.project, &catalog, &current_text, view_fps));
             parsed.project.resolve_paths(&catalog, folder);
             let missing_media: Vec<Value> = parsed
                 .project
@@ -1406,7 +1349,6 @@ fn handle_check(
                 .sequences
                 .iter()
                 .map(|seq| {
-                    let clips: usize = seq.tracks.iter().map(|t| t.clips.len()).sum();
                     let (domains, sensors, lights, cuts, overlays) =
                         seq.world.as_ref().map_or((0, 0, 0, 0, 0), |w| {
                             let phys = w.physics.as_deref();
@@ -1425,9 +1367,6 @@ fn handle_check(
                         "size": format!("{}x{}", seq.width, seq.height),
                         "rate": seq.rate.fps(),
                         "duration_s": (seq.duration().seconds() * 1000.0).round() / 1000.0,
-                        "tracks": seq.tracks.len(),
-                        "clips": clips,
-                        "markers": seq.markers.len(),
                         "world": {
                             "domains": domains,
                             "sensors": sensors,
@@ -1456,12 +1395,9 @@ fn handle_check(
                 "missing_media": missing_media,
                 "sequences": sequences,
                 "warnings": warnings,
-                "fixes": fixes,
+                "fixes": [],
                 "applied_fixes": applied_scripts,
             });
-            if !failed_fixes.is_empty() {
-                out["failed_fixes"] = json!(failed_fixes);
-            }
             if let Some(read) = read {
                 out["view"] = read;
             }
@@ -1473,7 +1409,6 @@ fn handle_check(
             Ok(out)
         }
         Err(errors) => {
-            let fixes = extract_suggested_scripts(&errors);
             let formatted: Vec<Value> = errors
                 .iter()
                 .map(|diag| {
@@ -1490,74 +1425,37 @@ fn handle_check(
                 "ok": false,
                 "path": path,
                 "errors": formatted,
-                "fixes": fixes,
+                "fixes": [],
                 "applied_fixes": applied_scripts,
             });
-            if !failed_fixes.is_empty() {
-                out["failed_fixes"] = json!(failed_fixes);
-            }
             if view
                 && let Ok((project, _)) =
                     gauge_lang::parse_document_as_far_as_read(&current_text, &catalog)
             {
-                out["view"] = document_view_in(&project, &catalog, &current_text, view_fps, folder);
+                out["view"] = document_view_in(&project, &catalog, &current_text, view_fps);
             }
             Ok(out)
         }
     }
 }
 
-/// [`document_view`] annotated with each sequence's 4D `world` block, legacy anchor lifting, and
-/// non-foreground clip `role`s — matching `gauge check --view`.
+/// [`document_view`] annotated with each sequence's 4D `world` block — matching `gauge check --view`.
 fn document_view_in(
     project: &gauge_model::Project,
     catalog: &Catalog,
     text: &str,
     pose_fps: Option<f64>,
-    folder: &Path,
 ) -> Value {
-    use gauge_lang::legacy::{is_anchor_id, world_json, Lifted};
+    use gauge_lang::legacy::world_json;
     let mut view = document_view(project, catalog, text, pose_fps);
-    let has_anchor = project
-        .sequences
-        .iter()
-        .flat_map(|sequence| &sequence.tracks)
-        .flat_map(|track| &track.clips)
-        .any(|clip| is_anchor_id(clip.id.as_str()));
-    let mut lifted = None;
-    let mut did = Vec::new();
-    if has_anchor {
-        let mut copy = project.clone();
-        did = gauge_engine::analysis::world_sheet::lift_world_anchors(&mut copy, folder);
-        lifted = Some(copy);
-    }
-    let worlds = lifted.as_ref().unwrap_or(project);
     let Some(said) = view.get_mut("sequences").and_then(Value::as_array_mut) else {
         return view;
     };
     for (index, said) in said.iter_mut().enumerate() {
-        if project.sequences.get(index).is_none() {
+        let Some(seq) = project.sequences.get(index) else {
             continue;
-        }
-        said["world"] = worlds.sequences[index]
-            .world
-            .as_ref()
-            .map_or(Value::Null, world_json);
-        let anchor = match did.get(index) {
-            Some(Lifted::Lifted { clip, file }) => {
-                Some(json!({"clip": clip.as_str(), "file": file, "read": "lifted"}))
-            }
-            Some(Lifted::Missing { clip, file }) => {
-                Some(json!({"clip": clip.as_str(), "file": file, "read": "missing"}))
-            }
-            Some(Lifted::Unread { clip, file, why }) => {
-                Some(json!({"clip": clip.as_str(), "file": file, "read": "unread", "why": why}))
-            }
-            Some(Lifted::Nothing) | None => None,
         };
-        if let Some(anchor) = anchor {
-            said["legacyAnchor"] = anchor;
-        }
+        said["world"] = seq.world.as_ref().map_or(Value::Null, world_json);
     }
     view
 }

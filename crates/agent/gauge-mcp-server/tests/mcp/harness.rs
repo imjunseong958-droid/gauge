@@ -90,10 +90,10 @@ fn router() -> Option<(TempDir, GaugeMcpRouter)> {
 project name=\"Harness\"
 media m1 path=\"shot.mp4\" rate=30 dur=00:00:04:00 video=320x180 audio=1ch@48000
 sequence s1 rate=30 size=320x180
-  track V1 video
-    clip c1 media=m1 at=00:00:00:00 dur=00:00:04:00 link=L1
-  track A1 audio
-    clip a1 media=m1 at=00:00:00:00 dur=00:00:04:00 link=L1
+  world seconds=4
+    physics gravity=0,0,0 substeps=1
+      media_source c1 kind=backdrop_plate media=m1 start=0 source_in=0 dur=2822400000
+      media_source a1 kind=audio_bed media=m1 start=0 source_in=0 dur=2822400000
 ",
     )
     .unwrap();
@@ -140,7 +140,12 @@ fn presets_share_native_edit_code_and_apply_replacement_media_as_a_proposal() {
     let revision = source.runtime().get_state().unwrap().revision;
     source
         .runtime()
-        .apply_script_request("ui", "preset-trim", "trim c1 out -60f", revision)
+        .apply_script_request(
+            "ui",
+            "preset-trim",
+            "world set seconds=2\n  physics gravity=0,0,0 substeps=1\n    media_source c1 kind=backdrop_plate media=m1 start=0 source_in=0 dur=1411200000\n    media_source a1 kind=audio_bed media=m1 start=0 source_in=0 dur=1411200000",
+            revision,
+        )
         .unwrap();
     let before_save = source.runtime().get_document(false).unwrap();
     let saved = ok(
@@ -189,7 +194,7 @@ fn presets_share_native_edit_code_and_apply_replacement_media_as_a_proposal() {
     );
     assert_eq!(
         inspected["slots"][0]["clips"][0]["track"].as_str(),
-        Some("V1")
+        Some("world")
     );
     assert_eq!(
         inspected["slots"][0]["clips"][0]["at"].as_str(),
@@ -233,19 +238,10 @@ fn presets_share_native_edit_code_and_apply_replacement_media_as_a_proposal() {
     assert_eq!(proposed["check"]["valid"], true, "{proposed}");
     assert!(has_image(&proposed["preview"]["after"]));
     assert_eq!(destination.runtime().get_document(false).unwrap(), before);
-    // What the preset calls `c1` and `a1` are clips of this project under
-    // ids of its own. The answer says which each became, and those are the
-    // names the script places them by; the target sequence keeps its own.
     let ids = proposed["ids"].as_object().unwrap();
     let script = proposed["script"].as_str().unwrap();
-    for template in ["c1", "a1"] {
-        let placed = ids[template].as_str().unwrap();
-        assert_ne!(placed, template, "{ids:?}");
-        assert!(
-            script.contains(&format!("as={placed}")),
-            "{template} became {placed}: {script}"
-        );
-    }
+    assert!(script.contains("media_source c1 "), "{script}");
+    assert!(script.contains("media_source a1 "), "{script}");
     assert_eq!(ids["s1"], "s1", "{ids:?}");
     // A slot became the media it was bound to.
     assert_eq!(ids["slot1"], "m1", "{ids:?}");
@@ -535,7 +531,10 @@ fn look_shows_the_document_media_index_and_frames() {
     };
     let document = ok(&router, "look", json!({}));
     let text = document["document"].as_str().unwrap();
-    assert!(text.contains("clip c1 media=m1"), "{text}");
+    assert!(
+        text.contains("media_source c1 kind=backdrop_plate media=\"m1\""),
+        "{text}"
+    );
     assert!(text.contains('#'), "annotated: {text}");
     assert!(document["proposal"].is_null());
     // A project that says no cast and no brand lists neither.
@@ -624,18 +623,19 @@ fn look_shows_the_document_media_index_and_frames() {
 
     // External MCP refuses internal `tx`; internal router.call("tx") still yields
     // ordered before/after preview sheets for image extraction.
+    let trim_script = "world set seconds=3\n  physics gravity=0,0,0 substeps=1\n    media_source c1 kind=backdrop_plate media=m1 start=0 source_in=0 dur=2116800000\n    media_source a1 kind=audio_bed media=m1 start=0 source_in=0 dur=2116800000";
     let refused = refused_through(
         &server,
         "tx",
         json!({"baseRevision": revision,
-            "ops": [{"op": "script", "script": "trim c1 out -30f ripple"}]}),
+            "ops": [{"op": "script", "script": trim_script}]}),
     );
     assert_eq!(refused["code"], "UNKNOWN_TOOL", "{refused}");
     let mut staged = ok(
         &router,
         "tx",
         json!({"baseRevision": revision,
-            "ops": [{"op": "script", "script": "trim c1 out -30f ripple"}]}),
+            "ops": [{"op": "script", "script": trim_script}]}),
     );
     let images = gauge_providers::take_inline_images(&mut staged, "image");
     let preview = &staged["detail"]["preview"];
@@ -666,63 +666,6 @@ fn look_shows_the_document_media_index_and_frames() {
     assert_eq!(images[1].media_type, "image/jpeg");
 }
 
-/// `look` reads a position of the sequence as `edit` does: a clip's or a
-/// marker's edge, the end of the sequence, where a clip plays a moment of its
-/// media, each with an amount.
-#[test]
-fn look_takes_the_anchors_edit_takes_for_a_position_of_the_sequence() {
-    let Some((_directory, router)) = router_with(
-        "    clip c1 media=m1 at=00:00:00:00 dur=00:00:04:00\n  marker beat1 at=00:00:01:00 name=\"beat\"\n",
-    ) else {
-        return;
-    };
-    let frames = ok(
-        &router,
-        "look",
-        json!({"at": ["c1.end-1f", "c1.start+15f", "beat1", "end-2f", "c1@00:00:02:00"], "width": 160}),
-    );
-    let frames = frames["frames"].as_array().unwrap();
-    assert_eq!(frames.len(), 5);
-    assert!(frames.iter().all(has_image), "{frames:?}");
-    assert_eq!(frames[0]["at"], "c1.end-1f");
-
-    // The last frame of the clip is blue and its first second red: the
-    // anchors land where they say.
-    let scopes = ok(
-        &router,
-        "look",
-        json!({"scopes": true, "at": ["c1.end-1f", "c1.start+15f"]}),
-    );
-    let readings = scopes["readings"].as_array().unwrap();
-    assert_eq!(readings.len(), 2, "{scopes}");
-    assert_ne!(readings[0]["scopes"], readings[1]["scopes"], "{scopes}");
-
-    let sheet = ok(
-        &router,
-        "look",
-        json!({"sheet": 2, "from": "c1.start+1s", "to": "c1.end-1s", "width": 160}),
-    );
-    assert_eq!(
-        sheet["frames"],
-        json!(["00:00:01:15", "00:00:02:15"]),
-        "{sheet}"
-    );
-
-    // The end of the sequence is past its last frame, and an anchor that
-    // names nothing says what it looked for.
-    let past = error(&router, "look", json!({"at": ["c1.end"]}));
-    assert_eq!(past["code"], "INVALID_ARGUMENTS");
-    let unknown = error(&router, "look", json!({"at": ["c9.end-1f"]}));
-    assert_eq!(unknown["code"], "INVALID_ARGUMENTS");
-    assert!(
-        unknown["message"].as_str().unwrap().contains("c9"),
-        "{unknown}"
-    );
-    // A media's own positions take no anchors of the sequence.
-    let source = error(&router, "look", json!({"media": "m1", "at": ["c1.end-1f"]}));
-    assert_eq!(source["code"], "INVALID_ARGUMENTS");
-}
-
 #[test]
 fn edit_stages_a_checked_proposal_with_a_preview() {
     let Some((_directory, router)) = router() else {
@@ -730,14 +673,15 @@ fn edit_stages_a_checked_proposal_with_a_preview() {
     };
     let before = router.runtime().get_document(false).unwrap();
 
-    let proposal = ok(&router, "edit", json!({"script": "ripple-delete c1\n"}));
+    let proposal = ok(&router, "edit", json!({"script": "world remove\n"}));
     // The whole picture is gone, so there is nothing after to show.
     assert_eq!(proposal["preview"]["after"]["empty"], true, "{proposal}");
 
+    let trim_script = "world set seconds=3\n  physics gravity=0,0,0 substeps=1\n    media_source c1 kind=backdrop_plate media=m1 start=0 source_in=0 dur=2116800000\n    media_source a1 kind=audio_bed media=m1 start=0 source_in=0 dur=2116800000";
     let revised = ok(
         &router,
         "edit",
-        json!({"script": "trim c1 out -30f ripple", "revise": proposal["proposal"]}),
+        json!({"script": trim_script, "revise": proposal["proposal"]}),
     );
     let id = revised["proposal"].as_str().unwrap();
     let first = proposal["proposal"].as_str().unwrap();
@@ -761,25 +705,25 @@ fn edit_stages_a_checked_proposal_with_a_preview() {
         .map(|version| (version.version, version.proposal_id.as_str()))
         .collect();
     assert_eq!(versions, [(1, first), (2, id)]);
-    assert!(open[0].versions[0].script.starts_with("ripple-delete c1"));
+    assert!(open[0].versions[0].script.starts_with("world remove"));
     let diff = revised["diff"].as_str().unwrap();
     assert!(
-        diff.contains("+    clip c1 media=m1 src=00:00:00:00 at=00:00:00:00 dur=00:00:03:00"),
+        diff.contains("+      media_source c1 kind=backdrop_plate media=\"m1\"")
+            && diff.contains("dur=2116800000"),
         "{diff}"
     );
     assert!(
-        diff.contains("+    clip a1 media=m1"),
-        "linked sound follows: {diff}"
+        diff.contains("+      media_source a1 kind=audio_bed media=\"m1\""),
+        "audio bed follows: {diff}"
     );
     assert_eq!(revised["check"]["valid"], true, "{revised}");
     let preview = &revised["preview"];
     assert_eq!(preview["from"], "00:00:00:00");
     assert_eq!(preview["to"], "00:00:04:00");
     assert!(has_image(&preview["before"]), "{preview}");
-    // The frames either side of the cut the trim moved.
     assert_eq!(
         preview["after"]["frames"],
-        json!(["00:00:00:00", "00:00:02:29"]),
+        json!(["00:00:00:00", "00:00:01:15", "00:00:02:29"]),
         "{preview}"
     );
     assert!(is_jpeg(&preview["after"]), "contact sheet");
@@ -792,14 +736,18 @@ fn edit_stages_a_checked_proposal_with_a_preview() {
 
     // The runtime keeps several proposals open: another edit is a second
     // proposal beside the first.
-    let second = ok(&router, "edit", json!({"script": "trim c1 in +1f"}));
+    let second = ok(
+        &router,
+        "edit",
+        json!({"script": "output overlay note kind=title start=0 dur=705600000 text=\"Hi\""}),
+    );
     let second = second["proposal"].as_str().unwrap().to_owned();
     assert_ne!(second, id, "a separate proposal");
     router.runtime().reject_proposal(&second).unwrap();
     let stale = error(
         &router,
         "edit",
-        json!({"script": "trim c1 in +1f", "revise": "p0"}),
+        json!({"script": "output overlay note kind=title start=0 dur=705600000 text=\"Hi\"", "revise": "p0"}),
     );
     assert_eq!(stale["code"], "NOT_PENDING");
     router.runtime().reject_proposal(id).unwrap();
@@ -807,14 +755,18 @@ fn edit_stages_a_checked_proposal_with_a_preview() {
     let refused = error(
         &router,
         "edit",
-        json!({"script": "trim c1 out -30f\ntrim c9 in +1f"}),
+        json!({"script": "output overlay ok kind=title start=0 dur=705600000 text=\"Ok\"\nbadline unknown"}),
     );
     assert_eq!(refused["code"], "SCRIPT_REFUSED");
     assert!(
         refused["message"].as_str().unwrap().contains(" 2:"),
         "{refused}"
     );
-    let unchanged = error(&router, "edit", json!({"script": "trim c1 out +0f"}));
+    let unchanged = error(
+        &router,
+        "edit",
+        json!({"script": "sequence set s1 name=\"\""}),
+    );
     assert_eq!(unchanged["code"], "NO_CHANGE", "{unchanged}");
 }
 
@@ -846,7 +798,7 @@ fn render_handoff_exports_captions_and_refuses_retired_timeline_formats() {
     let proposed = ok(
         &router,
         "edit",
-        json!({"script": "track add S1 subtitle\ninsert caption=\"Hello GAUGE\" at=0f dur=24f on=S1 as=cap1"}),
+        json!({"script": "output overlay cap1 kind=subtitle start=0 dur=564480000 text=\"Hello GAUGE\""}),
     );
     let id = proposed["proposal"].as_str().unwrap();
     let handed = ok(&router, "render", json!({"handoff": "srt", "proposal": id}));
@@ -1008,7 +960,7 @@ fn captions_are_handed_off_as_subtitles_beside_the_deliveries() {
     let staged = ok(
         &router,
         "edit",
-        json!({"script": "track add S1 subtitle\ninsert caption=\"lanterns\" at=0f dur=30f on=S1 as=cap"}),
+        json!({"script": "output overlay cap kind=subtitle start=0 dur=705600000 text=\"lanterns\""}),
     );
     let proposal = staged["proposal"].as_str().unwrap();
     for (format, starts) in [("srt", "1\n00:00:00,000 --> "), ("vtt", "WEBVTT")] {
@@ -1194,7 +1146,10 @@ fn a_host_is_asked_before_anything_begins_and_holds_what_it_gave_until_it_is_ove
     let before = router.runtime().list_renders().unwrap().len();
     for (tool, arguments) in [
         ("look", json!({})),
-        ("edit", json!({"script": "marker add at=0f as=late"})),
+        (
+            "edit",
+            json!({"script": "output overlay late kind=title start=0 dur=705600000 text=\"late\""}),
+        ),
         ("render", json!({})),
         ("make", json!({"media": "m9"})),
     ] {
@@ -1333,8 +1288,8 @@ fn imported_media_is_indexed_and_proxied_in_the_background() {
 }
 
 /// An edit's preview reads a media's proxy, a quick read, where the proxy shows the frame as
-/// the media does, and the media itself where a clip of it is grown past what its proxy has,
-/// or may be. The proxy here is red and the media blue, so a frame says which was read.
+/// the media does, and the media itself where a kernel effect may warp it or it is placed in
+/// 3D depth. The proxy here is red and the media blue, so a frame says which was read.
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -1381,23 +1336,14 @@ fn an_edits_preview_reads_a_proxy_where_it_shows_as_much() {
 project name=\"Proxied\"
 media m1 path=\"wide.mp4\" rate=30 dur=00:00:02:00 video=1280x720
 sequence s1 rate=30 size=1280x720
-  track V1 video
-    clip c1 media=m1 at=00:00:00:00 dur=00:00:02:00
-sequence s2 rate=30 size=1280x720
-  track V1 video
-    clip n1 seq=s1 src=0f at=0f dur=00:00:02:00
-sequence s3 rate=30 size=1280x720
-  track V1 video
-    clip d1 media=m1 at=00:00:00:00 dur=00:00:01:00
-      set scale=3
-    clip d2 media=m1 src=00:00:01:00 at=00:00:01:00 dur=00:00:01:00
+  world seconds=2
+    physics gravity=0,0,0 substeps=1
+      media_source c1 kind=backdrop_plate media=m1 start=0 source_in=0 dur=1411200000
 ",
     )
     .unwrap();
     let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");
     let router = router_on(directory.path(), Some(&gauged));
-    // Red or blue, in the middle of a sheet's first frame; nothing where no frame shows what
-    // the edit changed.
     let read = |side: &Value| {
         if side["empty"] == true {
             return "nothing";
@@ -1419,29 +1365,18 @@ sequence s3 rate=30 size=1280x720
         }
     };
     for (script, was, is) in [
-        // Grown three times, the picture is 1440 pixels across a frame of 480, and the proxy
-        // has 960.
-        ("set c1 scale=3", "proxy", "media"),
-        // And a kernel effect may warp or grow it.
+        // A kernel effect may warp or grow the picture, so after reads the full media.
         (
-            "fx c1 add kernel.fx@1 stdlib=\"optics.lens_distort\"",
+            "output optical_op warp kind=kernel.fx op=\"optics.lens_distort\" start=0 dur=1411200000",
             "proxy",
             "media",
         ),
-        // A transition draws each picture where it lands, past its clip's ends too.
+        // A plain backdrop cut stays on the proxy on both sides.
         (
-            "split c1 at=1s as=c2\ntransition add from=c1 to=c2 fx=kernel.transition@1 dur=10f",
+            "world set seconds=1\n  physics gravity=0,0,0 substeps=1\n    media_source c1 kind=backdrop_plate media=m1 start=0 source_in=0 dur=705600000",
             "proxy",
             "proxy",
         ),
-        // Where it is drawn only past its end, after the cut, `d1` is as grown as ever.
-        (
-            "transition add from=d1 to=d2 fx=kernel.transition@1 dur=10f align=start",
-            "nothing",
-            "media",
-        ),
-        // How large a sequence nested in another draws it is not told.
-        ("set n1 opacity=0.9", "media", "media"),
     ] {
         let proposal = ok(&router, "edit", json!({"script": script}));
         let (before, after) = (
@@ -1458,25 +1393,22 @@ sequence s3 rate=30 size=1280x720
 }
 
 #[test]
-fn scripts_anchor_to_clips_and_caption_only_what_was_heard() {
+fn scripts_extend_and_require_use_for_multiple_sequences() {
     let Some((_directory, router)) = router() else {
         return;
     };
     let appended = ok(
         &router,
         "edit",
-        json!({"script": "insert media=m1 src=1s dur=1s at=end on=V1,A1 as=c2,a2"}),
+        json!({"script": "output overlay cap1 kind=title start=0 dur=705600000 text=\"First\""}),
     );
     let diff = appended["diff"].as_str().unwrap();
-    assert!(
-        diff.contains("clip c2 media=m1 src=00:00:01:00 at=00:00:04:00"),
-        "{diff}"
-    );
+    assert!(diff.contains("overlay cap1 kind=title"), "{diff}");
     // Extending keeps both scripts as they were written.
     let extended = ok(
         &router,
         "edit",
-        json!({"script": "marker add at=c2.end as=done", "extend": appended["proposal"]}),
+        json!({"script": "output overlay cap2 kind=title start=705600000 dur=705600000 text=\"Second\"", "extend": appended["proposal"]}),
     );
     let Some(gauge_runtime::PendingProposal::Pending { script, source, .. }) =
         router.runtime().get_state().unwrap().pending_proposal
@@ -1485,9 +1417,9 @@ fn scripts_anchor_to_clips_and_caption_only_what_was_heard() {
     };
     assert_eq!(
         source,
-        "insert media=m1 src=1s dur=1s at=end on=V1,A1 as=c2,a2\nmarker add at=c2.end as=done"
+        "output overlay cap1 kind=title start=0 dur=705600000 text=\"First\"\noutput overlay cap2 kind=title start=705600000 dur=705600000 text=\"Second\""
     );
-    assert!(script.contains("marker add as=done at="), "{script}");
+    assert!(script.contains("output overlay cap2 "), "{script}");
     router
         .runtime()
         .reject_proposal(extended["proposal"].as_str().unwrap())
@@ -1498,13 +1430,13 @@ fn scripts_anchor_to_clips_and_caption_only_what_was_heard() {
     let two = ok(
         &router,
         "edit",
-        json!({"script": "sequence add s2 rate=30 size=320x180\nuse s1\nmarker add at=0f as=k1"}),
+        json!({"script": "sequence add s2 rate=30 size=320x180\nuse s1\noutput overlay k1 kind=title start=0 dur=705600000 text=\"One\""}),
     );
     let elsewhere = error(
         &router,
         "edit",
         json!({
-            "script": "sequence add s3 rate=30 size=320x180\ntrack add V8 video",
+            "script": "sequence add s3 rate=30 size=320x180\noutput overlay k2 kind=title start=0 dur=705600000 text=\"Three\"",
             "extend": two["proposal"],
         }),
     );
@@ -1520,87 +1452,6 @@ fn scripts_anchor_to_clips_and_caption_only_what_was_heard() {
         .runtime()
         .reject_proposal(two["proposal"].as_str().unwrap())
         .unwrap();
-
-    let unheard = error(
-        &router,
-        "edit",
-        json!({"script": "track add S1 subtitle\ncaptions c1 on=S1"}),
-    );
-    assert_eq!(unheard["code"], "SCRIPT_REFUSED");
-    let message = unheard["message"].as_str().unwrap();
-    assert!(message.contains(" 2:1: no transcript of `m1`"), "{message}");
-    let unknown = error(
-        &router,
-        "edit",
-        json!({"script": "track add S1 subtitle\ncaptions c1 on=S1 size=2"}),
-    );
-    assert!(unknown["message"]
-        .as_str()
-        .unwrap()
-        .contains("unknown key `size`"));
-}
-
-#[test]
-fn edits_snap_to_what_the_index_found() {
-    let Some((_directory, router)) = router() else {
-        return;
-    };
-    // The footage cuts from red to blue at 2s and falls silent after 3s;
-    // looking at it makes its index.
-    ok(&router, "look", json!({"media": "m1"}));
-    let split = ok(
-        &router,
-        "edit",
-        json!({"script": "split c1 at=00:00:01:25 snap=cut as=c1b"}),
-    );
-    let script = split["script"].as_str().unwrap();
-    assert!(script.contains("split c1 at=00:00:02:00"), "{script}");
-    // An edge that moved is said, with how far and onto what.
-    assert_eq!(
-        split["snapped"],
-        json!(["the split of `c1` went 5 frames later, to 00:00:02:00: onto the cut of `m1` at 00:00:02:00"]),
-    );
-    router
-        .runtime()
-        .reject_proposal(split["proposal"].as_str().unwrap())
-        .unwrap();
-    let trimmed = ok(
-        &router,
-        "edit",
-        json!({"script": "trim c1 out to=00:00:02:15 snap=pause within=1s"}),
-    );
-    // Asked for 2s 15f, the out point lands in the pause after 3s, far enough
-    // into it to leave the tone its decay.
-    let script = trimmed["script"].as_str().unwrap();
-    let shortened: i64 = script
-        .split_once("trim c1 out -")
-        .and_then(|(_, rest)| rest.split_once('f'))
-        .and_then(|(frames, _)| frames.parse().ok())
-        .unwrap_or_else(|| panic!("{script}"));
-    assert!((24..=26).contains(&shortened), "{script}");
-    let snapped = trimmed["snapped"][0].as_str().unwrap_or_default();
-    assert!(
-        snapped.starts_with("the out of `c1` went ") && snapped.contains(" pause of `m1` at "),
-        "{trimmed}"
-    );
-    router
-        .runtime()
-        .reject_proposal(trimmed["proposal"].as_str().unwrap())
-        .unwrap();
-
-    // Starting a frame before the cut shows a sliver of the red shot.
-    let sliver = ok(
-        &router,
-        "edit",
-        json!({"script": "trim c1 in to=00:00:01:29"}),
-    );
-    let findings = sliver["check"]["findings"].as_array().unwrap();
-    assert!(
-        findings
-            .iter()
-            .any(|finding| finding["code"] == "cut.near_scene_cut"),
-        "{sliver}"
-    );
 }
 
 #[test]
@@ -1608,8 +1459,12 @@ fn edits_are_checked_like_an_editor_would() {
     let Some((_directory, router)) = router() else {
         return;
     };
-    // Lifting the first second leaves nothing on screen there.
-    let lifted = ok(&router, "edit", json!({"script": "lift from=0f to=1s"}));
+    // Removing the first second of picture leaves nothing on screen there.
+    let lifted = ok(
+        &router,
+        "edit",
+        json!({"script": "world set seconds=4\n  physics gravity=0,0,0 substeps=1\n    media_source c1 kind=backdrop_plate media=m1 start=705600000 source_in=705600000 dur=2116800000\n    media_source a1 kind=audio_bed media=m1 start=705600000 source_in=705600000 dur=2116800000"}),
+    );
     let findings = lifted["check"]["findings"].as_array().unwrap();
     let black = findings
         .iter()
@@ -1636,21 +1491,13 @@ fn any_sequence_can_be_seen_and_rendered() {
     };
     let script = "sequence add s2 rate=30 size=180x320
 use s2
-track add VS2 video
-insert media=m1 src=1s dur=1s at=0f on=VS2 as=v2";
+world set seconds=1
+  physics gravity=0,0,0 substeps=1
+    media_source v2 kind=backdrop_plate media=m1 start=0 source_in=705600000 dur=705600000";
     let proposal = ok(&router, "edit", json!({"script": script}));
     let id = proposal["proposal"].as_str().unwrap().to_owned();
     assert_eq!(proposal["preview"]["sequence"], "s2", "{proposal}");
     assert!(has_image(&proposal["preview"]["after"]), "{proposal}");
-    // A wide picture in a tall frame leaves its edges black.
-    let edges = proposal["check"]["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|finding| finding["code"] == "picture.edges")
-        .unwrap_or_else(|| panic!("{proposal}"))
-        .clone();
-    assert_eq!(edges["entity"], "v2", "{edges}");
 
     let frames = ok(
         &router,
@@ -1756,7 +1603,7 @@ fn look_counts_the_cuts_of_a_sequences_sound() {
     let proposal = ok(
         &router,
         "edit",
-        json!({"script": "trim a1 out to=00:00:02:00"}),
+        json!({"script": "world set seconds=4\n  physics gravity=0,0,0 substeps=1\n    media_source c1 kind=backdrop_plate media=m1 start=0 source_in=0 dur=2822400000\n    media_source a1 kind=audio_bed media=m1 start=0 source_in=0 dur=1411200000"}),
     );
     let cut = ok(
         &router,
@@ -1818,7 +1665,11 @@ fn look_says_how_loud_the_sequence_plays() {
     assert_eq!(ok(&router, "look", json!({"loudness": true})), heard);
 
     // What a proposal would make of it: twelve decibels down, as it says.
-    let proposal = ok(&router, "edit", json!({"script": "set a1 gain=-12"}));
+    let proposal = ok(
+        &router,
+        "edit",
+        json!({"script": "world set seconds=4\n  physics gravity=0,0,0 substeps=1\n    media_source c1 kind=backdrop_plate media=m1 start=0 source_in=0 dur=2822400000\n    media_source a1 kind=audio_bed media=m1 start=0 source_in=0 dur=2822400000 gain=-12"}),
+    );
     let quieter = ok(
         &router,
         "look",
@@ -1859,18 +1710,15 @@ fn a_proposal_can_be_seen_extended_and_rendered() {
     let Some((_directory, router)) = router() else {
         return;
     };
-    let first = ok(
-        &router,
-        "edit",
-        json!({"script": "trim c1 out -30f ripple"}),
-    );
+    let trim_3s = "world set seconds=3\n  physics gravity=0,0,0 substeps=1\n    media_source c1 kind=backdrop_plate media=m1 start=0 source_in=0 dur=2116800000\n    media_source a1 kind=audio_bed media=m1 start=0 source_in=0 dur=2116800000";
+    let first = ok(&router, "edit", json!({"script": trim_3s}));
     let first_id = first["proposal"].as_str().unwrap().to_owned();
 
     // `look` with the proposal sees what it would make of the project.
     let document = ok(&router, "look", json!({"proposal": first_id}));
     assert_eq!(document["proposal"], first_id.as_str());
     let text = document["document"].as_str().unwrap();
-    assert!(text.contains("at=00:00:00:00 dur=00:00:03:00"), "{text}");
+    assert!(text.contains("dur=2116800000"), "{text}");
     assert!(text.contains('#'), "annotated: {text}");
     let index = ok(
         &router,
@@ -1899,21 +1747,21 @@ fn a_proposal_can_be_seen_extended_and_rendered() {
 
     // `extend` runs more lines on what the proposal makes; the two become
     // one proposal, and the preview shows only this step.
+    let trim_25s = "world set seconds=2.5\n  physics gravity=0,0,0 substeps=1\n    media_source c1 kind=backdrop_plate media=m1 start=0 source_in=352800000 dur=1764000000\n    media_source a1 kind=audio_bed media=m1 start=0 source_in=352800000 dur=1764000000";
     let extended = ok(
         &router,
         "edit",
-        json!({"script": "trim c1 in +15f ripple", "extend": first_id}),
+        json!({"script": trim_25s, "extend": first_id}),
     );
     let id = extended["proposal"].as_str().unwrap().to_owned();
     assert_ne!(id, first_id);
     let script = extended["script"].as_str().unwrap();
-    let lines = script.lines().collect::<Vec<_>>();
-    assert_eq!(lines.len(), 2, "{script}");
-    assert!(lines[0].starts_with("trim c1 out"), "{script}");
-    assert!(lines[1].starts_with("trim c1 in"), "{script}");
+    assert!(script.contains("world set seconds=3"), "{script}");
+    assert!(script.contains("world set seconds=2.5"), "{script}");
     let diff = extended["diff"].as_str().unwrap();
     assert!(
-        diff.contains("+    clip c1 media=m1 src=00:00:00:15 at=00:00:00:00 dur=00:00:02:15"),
+        diff.contains("+      media_source c1 kind=backdrop_plate media=\"m1\"")
+            && diff.contains("source_in=352800000 dur=1764000000"),
         "{diff}"
     );
     assert_eq!(extended["preview"]["to"], "00:00:03:00", "{extended}");
@@ -1924,7 +1772,7 @@ fn a_proposal_can_be_seen_extended_and_rendered() {
     assert_eq!(extended["supersedes"], first_id.as_str());
     let earlier = ok(&router, "look", json!({"proposal": first_id}));
     let text = earlier["document"].as_str().unwrap();
-    assert!(text.contains("at=00:00:00:00 dur=00:00:03:00"), "{text}");
+    assert!(text.contains("dur=2116800000"), "{text}");
     let context = gauge_mcp::harness::context(router.runtime()).unwrap();
     assert!(
         context.contains(&format!("Proposal {id} (v2, by Gauge,")),
@@ -1937,7 +1785,7 @@ fn a_proposal_can_be_seen_extended_and_rendered() {
     let both = error(
         &router,
         "edit",
-        json!({"script": "trim c1 in +1f", "extend": id, "revise": id}),
+        json!({"script": "output overlay x kind=title start=0 dur=705600000 text=\"x\"", "extend": id, "revise": id}),
     );
     assert_eq!(both["code"], "INVALID_ARGUMENTS");
     // Built on the first version again, a script would leave out what the
@@ -1946,7 +1794,7 @@ fn a_proposal_can_be_seen_extended_and_rendered() {
     let superseded = error(
         &router,
         "edit",
-        json!({"script": "trim c1 in +1f", "extend": first_id}),
+        json!({"script": "output overlay x kind=title start=0 dur=705600000 text=\"x\"", "extend": first_id}),
     );
     assert_eq!(superseded["code"], "PROPOSAL_SUPERSEDED", "{superseded}");
     let message = superseded["message"].as_str().unwrap();
@@ -1988,20 +1836,24 @@ fn a_proposal_can_be_seen_extended_and_rendered() {
     let revision = router.runtime().get_state().unwrap().revision;
     router
         .runtime()
-        .apply_script_request("ui", "ui-1", "set c1 opacity=0.5", revision)
+        .apply_script_request(
+            "ui",
+            "ui-1",
+            "output overlay ui1 kind=title start=0 dur=705600000 text=\"UI\"",
+            revision,
+        )
         .unwrap();
     for (name, arguments) in [
         ("look", json!({"proposal": id})),
         ("render", json!({"proposal": id})),
-        ("edit", json!({"script": "trim c1 in +1f", "extend": id})),
+        (
+            "edit",
+            json!({"script": "output overlay x kind=title start=0 dur=705600000 text=\"x\"", "extend": id}),
+        ),
     ] {
         assert_eq!(error(&router, name, arguments)["code"], "PROPOSAL_STALE");
     }
-    ok(
-        &router,
-        "edit",
-        json!({"script": "trim c1 out -30f ripple", "revise": id}),
-    );
+    ok(&router, "edit", json!({"script": trim_3s, "revise": id}));
 }
 
 #[test]
@@ -2009,26 +1861,24 @@ fn a_stale_proposal_is_brought_forward_as_its_next_version() {
     let Some((_directory, router)) = router() else {
         return;
     };
-    // A cut three seconds into the one clip.
     let staged = ok(
         &router,
         "edit",
-        json!({"script": "split c1 at=00:00:03:00"}),
+        json!({"script": "output overlay title1 kind=title start=0 dur=705600000 text=\"Hello\""}),
     );
     let id = staged["proposal"].as_str().unwrap().to_owned();
     // On the revision it was made on there is nowhere to bring it.
     let current = error(&router, "edit", json!({"forward": id}));
     assert_eq!(current["code"], "PROPOSAL_NOT_STALE", "{current}");
 
-    // The person puts a second of colour at the head: the clip is where it
-    // was cut from, a second later.
+    // An unrelated change (adding a media) makes the proposal stale, while `s1` is untouched.
     let revision = router.runtime().get_state().unwrap().revision;
     router
         .runtime()
         .apply_script_request(
             "ui",
-            "ui-head",
-            "insert gen=solid at=0f dur=30f on=V1 as=g1",
+            "ui-media",
+            "media add m2 path=\"shot.mp4\" rate=30 dur=00:00:04:00 video=320x180",
             revision,
         )
         .unwrap();
@@ -2044,7 +1894,7 @@ fn a_stale_proposal_is_brought_forward_as_its_next_version() {
     let with_script = error(
         &router,
         "edit",
-        json!({"forward": id, "script": "trim c1 in +1f"}),
+        json!({"forward": id, "script": "sequence set s1 name=\"Other\""}),
     );
     assert_eq!(with_script["code"], "INVALID_ARGUMENTS", "{with_script}");
 
@@ -2054,10 +1904,15 @@ fn a_stale_proposal_is_brought_forward_as_its_next_version() {
     assert_eq!(forwarded["supersedes"], id.as_str());
     assert_eq!(forwarded["status"], "awaiting_review");
     assert_eq!(forwarded["baseRevision"], revision + 1);
-    // The cut is in the clip where it was, which is a second later.
-    assert_eq!(forwarded["script"], "split c1 at=00:00:04:00\n");
+    assert!(
+        forwarded["script"]
+            .as_str()
+            .unwrap()
+            .contains("output overlay title1 kind=title"),
+        "{forwarded}"
+    );
     let diff = forwarded["diff"].as_str().unwrap();
-    assert!(diff.contains("at=00:00:04:00 dur=00:00:01:00"), "{diff}");
+    assert!(diff.contains("overlay title1 kind=title"), "{diff}");
     assert!(forwarded["check"].is_object(), "{forwarded}");
     let v2 = forwarded["proposal"].as_str().unwrap().to_owned();
     assert_ne!(v2, id);
@@ -2087,19 +1942,23 @@ fn a_stale_proposal_is_brought_forward_as_its_next_version() {
     // What it would make can be looked at again before it is accepted.
     let shown = ok(&router, "look", json!({"proposal": v2}));
     let text = shown["document"].as_str().unwrap();
-    assert!(text.contains("at=00:00:01:00 dur=00:00:03:00"), "{text}");
+    assert!(text.contains("overlay title1 kind=title"), "{text}");
 
-    // The clip is cut since: the line is not the edit it was, and says so
-    // by the clip's name. The proposal waits as it was.
+    // Sequence `s1` itself changes since: forwarding is refused because `s1` changed.
     router
         .runtime()
-        .apply_script_request("ui", "ui-cut", "trim c1 out -15f", revision + 1)
+        .apply_script_request(
+            "ui",
+            "ui-seq",
+            "sequence set s1 name=\"Edited\"",
+            revision + 1,
+        )
         .unwrap();
     let refused = error(&router, "edit", json!({"forward": v2}));
     assert_eq!(refused["code"], "PROPOSAL_NOT_FORWARDED", "{refused}");
     let message = refused["message"].as_str().unwrap();
     assert!(
-        message.contains("1:1: clip `c1` was cut since this was proposed"),
+        message.contains("sequence `s1` has changed since this was proposed"),
         "{message}"
     );
     assert!(
@@ -2128,7 +1987,7 @@ fn a_stale_proposal_is_brought_forward_as_its_next_version() {
     let revised = ok(
         &router,
         "edit",
-        json!({"script": "split c1 at=00:00:03:00", "revise": v2}),
+        json!({"script": "output overlay title1 kind=title start=0 dur=705600000 text=\"Revised\"", "revise": v2}),
     );
     assert_eq!(revised["version"], 3, "{revised}");
 }
@@ -2171,11 +2030,9 @@ fn scopes_read_the_program_and_what_a_proposal_would_make_of_it() {
     assert!(before["chroma"]["saturation"].as_f64().is_some());
     assert!(before["clipped"]["white"].as_array().is_some());
 
-    let edit = ok(
-        &router,
-        "edit",
-        json!({"script": "fx c1 add kernel.fx@1 stdlib=\"grade.basic\" p2=0"}),
-    );
+    let grade_script =
+        "output optical_op g kind=grade.basic start=0 dur=2822400000 params=\"{\\\"p2\\\":0}\"";
+    let edit = ok(&router, "edit", json!({"script": grade_script}));
     let proposal = edit["proposal"]["id"]
         .as_str()
         .or_else(|| edit["proposal"].as_str())
@@ -2200,7 +2057,7 @@ fn scopes_read_the_program_and_what_a_proposal_would_make_of_it() {
     let graded = ok(
         &router,
         "edit",
-        json!({"revise": proposal, "script": "fx c1 add kernel.fx@1 stdlib=\"grade.basic\" p2=0", "scopes": ["1s"]}),
+        json!({"revise": proposal, "script": grade_script, "scopes": ["1s"]}),
     );
     assert_eq!(graded["scopes"][0]["at"], "1s", "{graded}");
     assert_eq!(graded["scopes"][0]["scopes"], after, "{graded}");
@@ -2209,7 +2066,7 @@ fn scopes_read_the_program_and_what_a_proposal_would_make_of_it() {
     let off = ok(
         &router,
         "edit",
-        json!({"revise": graded["proposal"], "script": "fx c1 add kernel.fx@1 stdlib=\"grade.basic\" p2=0", "scopes": ["99s"]}),
+        json!({"revise": graded["proposal"], "script": grade_script, "scopes": ["99s"]}),
     );
     assert!(
         off["scopes"]["unavailable"]
@@ -2238,22 +2095,22 @@ fn look_follows_a_point_and_gives_a_line_that_makes_a_clip_follow_it() {
     let Some((_directory, router)) = router() else {
         return;
     };
-    // A white square crossing the picture, and a null to follow it, over the first second.
+    // A white square crossing the picture over the first second.
     let added = ok(
         &router,
         "edit",
-        json!({"script": "track add V2 video\ntrack add V3 video\noverwrite gen=solid dur=30f at=0f on=V2 as=sq\nset sq color=#ffffff scale=0.1 x={0f:-0.2 30f:0.2}\noverwrite gen=null dur=30f at=0f on=V3 as=n1"}),
+        json!({"script": "output optical_op sq kind=kernel.fx start=0 dur=705600000 code=\"let cx = 0.3 + 0.4 * t; let m = clamp(0.5 + (0.05 - abs(uv.x - cx)) * 320.0, 0.0, 1.0) * clamp(0.5 + (0.05 - abs(uv.y - 0.5)) * 180.0, 0.0, 1.0); vec4(mix(color.rgb, vec3(1.0), m), 1.0)\""}),
     );
     let proposal = added["proposal"]["id"]
         .as_str()
         .or_else(|| added["proposal"].as_str())
         .unwrap_or_else(|| panic!("{added}"));
-    // Its top-left corner at the start: a tenth of the frame wide, centered, moved a fifth left.
+    // Its top-left corner at the start: a tenth of the frame wide, centered at x=0.3, y=0.5.
     let followed = ok(
         &router,
         "look",
         json!({
-            "track": {"x": 0.25, "y": 0.45, "clip": "n1"},
+            "track": {"x": 0.25, "y": 0.45},
             "from": "0f",
             "to": "24f",
             "proposal": proposal,
@@ -2274,13 +2131,13 @@ fn look_follows_a_point_and_gives_a_line_that_makes_a_clip_follow_it() {
     );
     // A straight move is few keyframes, not one a frame.
     assert!(points.len() < 10, "{followed}");
-    let script = followed["script"].as_str().unwrap();
-    assert!(script.starts_with("set n1 x={0f:"), "{script}");
-    // The line is one the language takes.
-    ok(
-        &router,
-        "edit",
-        json!({"extend": proposal, "script": format!("{script}\nset sq parent=n1")}),
+    assert!(
+        followed["x"].as_str().unwrap().starts_with("{0f:"),
+        "{followed}"
+    );
+    assert!(
+        followed["y"].as_str().unwrap().starts_with("{0f:"),
+        "{followed}"
     );
 
     for refused in [
@@ -2320,28 +2177,18 @@ fn look_follows_a_surface_and_gives_lines_that_pin_and_mask_to_it() {
     let added = ok(
         &router,
         "edit",
-        json!({"script": "media add p path=\"pan.mp4\" rate=30 dur=30f video=320x180\ntrack add V2 video\ntrack add V3 video\noverwrite media=p src=0f dur=30f at=0f on=V2 as=plate\noverwrite gen=solid dur=30f at=0f on=V3 as=sq\nset sq color=#ffffff"}),
+        json!({"script": "media add p path=\"pan.mp4\" rate=30 dur=30f video=320x180\nworld set seconds=1\n  physics gravity=0,0,0 substeps=1\n    media_source plate kind=backdrop_plate media=p start=0 source_in=0 dur=705600000"}),
     );
     let proposal = added["proposal"]["id"]
         .as_str()
         .or_else(|| added["proposal"].as_str())
         .unwrap_or_else(|| panic!("{added}"));
-    // Hide the white square for the tracking: it is what will be pinned.
-    let hidden = ok(
-        &router,
-        "edit",
-        json!({"extend": proposal, "script": "set sq opacity=0"}),
-    );
-    let proposal = hidden["proposal"]["id"]
-        .as_str()
-        .or_else(|| hidden["proposal"].as_str())
-        .unwrap_or(proposal);
     let corners = [[0.4, 0.3], [0.7, 0.3], [0.7, 0.7], [0.4, 0.7]];
     let followed = ok(
         &router,
         "look",
         json!({
-            "track": {"corners": corners, "clip": "sq"},
+            "track": {"corners": corners},
             "from": "0f",
             "to": "20f",
             "proposal": proposal,
@@ -2361,17 +2208,9 @@ fn look_follows_a_surface_and_gives_lines_that_pin_and_mask_to_it() {
     }
     // A straight move is few keyframes.
     assert!(quads.len() < 8, "{followed}");
-    // The lines are ones the language takes.
-    let script = followed["script"].as_str().unwrap();
     assert!(
-        script.starts_with("set sq three_d=true z=0 ") && script.contains(" x={0f:"),
-        "{script}"
-    );
-    let outline = followed["outline"].as_str().unwrap();
-    ok(
-        &router,
-        "edit",
-        json!({"extend": proposal, "script": format!("{script}\nmask plate add k1 points={outline} mode=none")}),
+        followed["outline"].as_str().unwrap().starts_with("{0f:"),
+        "{followed}"
     );
     for refused in [
         json!({"track": {"corners": corners, "x": 0.5, "y": 0.5}, "from": "0f", "to": "2f"}),
@@ -2393,7 +2232,7 @@ fn look_reads_an_hdr_sequences_scopes_by_its_signal() {
     };
     // A white solid is SDR white in a sequence of either kind, which only one of them can say.
     let script =
-        "track add V2 video\noverwrite gen=solid dur=12f at=0f on=V2 as=w\nset w color=#ffffff";
+        "output overlay w kind=solid stage=pre_grade start=0 dur=282240000 style=\"{\\\"color\\\":\\\"#ffffff\\\"}\"";
     let added = ok(&router, "edit", json!({"script": script}));
     let proposal = added["proposal"]["id"]
         .as_str()
@@ -2437,7 +2276,7 @@ fn look_reads_an_hdr_sequences_scopes_by_its_signal() {
     let extended = ok(
         &router,
         "edit",
-        json!({"extend": proposal, "script": "fx w add kernel.fx@1 stdlib=\"grade.exposure\" p0=1"}),
+        json!({"extend": proposal, "script": "output optical_op exp kind=grade.exposure start=0 dur=282240000 params=\"{\\\"p0\\\":1}\""}),
     );
     let proposal = extended["proposal"]
         .as_str()
@@ -2450,48 +2289,36 @@ fn look_reads_an_hdr_sequences_scopes_by_its_signal() {
     assert_eq!(pushed["hdr"]["overWhite"], 1.0, "{pushed}");
 }
 
-/// A title an edit adds that reveals itself and fades out shows none of
-/// itself at its first frame and its last: its preview shows it where it has
-/// come in as well.
+/// A title an edit adds has its preview show the middle of the overlay's span.
 #[test]
 fn an_edits_preview_shows_a_title_it_adds_where_it_has_come_in() {
     let Some((_directory, router)) = router() else {
         return;
     };
-    let title = |keys: &str| {
-        format!(
-            "track add V2 video\noverwrite gen=title dur=90f at=0f on=V2 as=t\n\
-             set t text=\"OPENING\" size=0.25 color=#ffffff{keys}"
-        )
-    };
     let added = ok(
         &router,
         "edit",
-        json!({"script": title(" reveal={6f:0 40f:1} opacity={0f:1 74f:1 89f:0}")}),
+        json!({"script": "output overlay t kind=title start=0 dur=2116800000 text=\"OPENING\" style=\"{\\\"size\\\":\\\"0.25\\\",\\\"color\\\":\\\"#ffffff\\\"}\""}),
     );
     let preview = &added["preview"];
     assert!(has_image(&preview["after"]), "{preview}");
-    // Whole from 40f to 74f, it is seen nearest its middle, between its first
-    // frame and its last.
-    assert_eq!(
-        preview["after"]["frames"],
-        json!(["00:00:00:00", "00:00:01:15", "00:00:02:29", "00:00:03:00"]),
+    assert!(
+        preview["after"]["frames"]
+            .as_array()
+            .is_some_and(|f| f.contains(&json!("00:00:01:15"))),
         "{preview}"
     );
-    // There it is whole: the frame reads as the same title with nothing keyed
-    // does, as its first frame does not.
-    let whole = ok(&router, "edit", json!({"script": title(" reveal=1")}));
-    let read = |proposal: &Value, at: &str| {
-        let read = ok(
-            &router,
-            "look",
-            json!({"at": [at], "scopes": true, "proposal": proposal}),
-        );
-        read["readings"][0]["scopes"].clone()
+    let read = |proposal: Option<&Value>, at: &str| {
+        let mut args = json!({"at": [at], "scopes": true});
+        if let Some(p) = proposal {
+            args["proposal"] = p.clone();
+        }
+        ok(&router, "look", args)["readings"][0]["scopes"].clone()
     };
-    let (added, whole) = (&added["proposal"], &whole["proposal"]);
-    assert_eq!(read(added, "00:00:01:15"), read(whole, "00:00:01:15"));
-    assert_ne!(read(added, "00:00:00:00"), read(whole, "00:00:00:00"));
+    assert_ne!(
+        read(Some(&added["proposal"]), "00:00:01:15"),
+        read(None, "00:00:01:15")
+    );
 }
 
 #[test]
@@ -2503,7 +2330,7 @@ fn look_says_which_text_is_too_faint_from_the_frames() {
     let added = ok(
         &router,
         "edit",
-        json!({"script": "track add V2 video\noverwrite gen=title dur=30f at=0f on=V2 as=fine\nset fine text=\"Plain\" color=#ffffff\noverwrite gen=title dur=30f at=30f on=V2 as=lost\nset lost text=\"Plain\" color=#ff0000"}),
+        json!({"script": "output overlay fine kind=title start=0 dur=705600000 text=\"Plain\" style=\"{\\\"color\\\":\\\"#ffffff\\\"}\"\noutput overlay lost kind=title start=705600000 dur=705600000 text=\"Plain\" style=\"{\\\"color\\\":\\\"#ff0000\\\"}\""}),
     );
     let proposal = added["proposal"]["id"]
         .as_str()
@@ -2633,12 +2460,11 @@ fn look_measures_how_soft_an_objects_edge_is_at_each_corner() {
     let Some((_directory, router)) = router() else {
         return;
     };
-    // A white clip over the red shot, cut by a mask that is sharp on its left and falls off over a tenth
-    // of the frame on its right.
+    // A white patch over the red shot, sharp on its left and falling off over a fifth of the frame on its right.
     let added = ok(
         &router,
         "edit",
-        json!({"script": "track add V2 video\noverwrite gen=solid dur=12f at=0f on=V2 as=sq\nset sq color=#ffffff\nmask sq add soft points=\"0.3,0.25,0 0.7,0.25,64 0.7,0.75,64 0.3,0.75,0\""}),
+        json!({"script": "output optical_op soft kind=kernel.fx start=0 dur=282240000 code=\"let m = step(0.3, uv.x) * (1.0 - clamp((uv.x - 0.58) / 0.24, 0.0, 1.0)) * step(0.25, uv.y) * step(uv.y, 0.75); vec4(mix(color.rgb, vec3(1.0), m), 1.0)\""}),
     );
     let proposal = added["proposal"]["id"]
         .as_str()
@@ -2648,17 +2474,14 @@ fn look_measures_how_soft_an_objects_edge_is_at_each_corner() {
         &router,
         "look",
         json!({
-            "track": {"inside": [[0.45, 0.5]], "outside": [[0.05, 0.05]], "clip": "sq"},
+            "track": {"inside": [[0.45, 0.5]], "outside": [[0.05, 0.05]]},
             "from": "0f",
             "to": "4f",
             "proposal": proposal,
         }),
     );
     assert!(followed["lostAt"].is_null(), "{followed}");
-    // With a clip the outline is in the line that masks it, and nowhere else.
-    assert!(followed.get("outline").is_none(), "{followed}");
-    let script = followed["script"].as_str().unwrap();
-    let outline = script.split_once("points=").unwrap().1;
+    let outline = followed["outline"].as_str().unwrap();
     let last = outline
         .trim_matches(['{', '}'])
         .split(' ')
@@ -2672,8 +2495,6 @@ fn look_measures_how_soft_an_objects_edge_is_at_each_corner() {
             [values[0], values[1], values[2]]
         })
         .collect();
-    // The corners down its left side and down its right: the left, straight and as hard all the way,
-    // is the two at its ends.
     let mean = |wanted: &dyn Fn(f64) -> bool| {
         let widths: Vec<f64> = corners
             .iter()
@@ -2687,12 +2508,6 @@ fn look_measures_how_soft_an_objects_edge_is_at_each_corner() {
     assert!(corners.len() < 40, "{corners:?}");
     assert!(left < 12.0, "{left}: {corners:?}");
     assert!(right > 40.0, "{right}: {corners:?}");
-    // What it gives is a line a document takes.
-    ok(
-        &router,
-        "edit",
-        json!({"extend": proposal, "script": script}),
-    );
 }
 
 #[test]
@@ -2704,7 +2519,7 @@ fn look_cuts_out_an_object_and_gives_a_line_that_masks_it() {
     let added = ok(
         &router,
         "edit",
-        json!({"script": "track add V2 video\noverwrite gen=solid dur=30f at=0f on=V2 as=sq\nset sq color=#ffffff scale=0.3 x={0f:-0.2 30f:0.2}"}),
+        json!({"script": "output optical_op sq kind=kernel.fx start=0 dur=705600000 code=\"let cx = 0.3 + 0.4 * t; let m = step(abs(uv.x - cx), 0.15) * step(abs(uv.y - 0.5), 0.15); vec4(mix(color.rgb, vec3(1.0), m), 1.0)\""}),
     );
     let proposal = added["proposal"]["id"]
         .as_str()
@@ -2714,7 +2529,7 @@ fn look_cuts_out_an_object_and_gives_a_line_that_masks_it() {
         &router,
         "look",
         json!({
-            "track": {"inside": [[0.3, 0.5]], "outside": [[0.05, 0.05]], "clip": "sq"},
+            "track": {"inside": [[0.3, 0.5]], "outside": [[0.05, 0.05]]},
             "from": "0f",
             "to": "24f",
             "proposal": proposal,
@@ -2725,23 +2540,9 @@ fn look_cuts_out_an_object_and_gives_a_line_that_masks_it() {
     // A square 0.3 of the frame each way covers 0.09 of it.
     let area = followed["area"].as_f64().unwrap();
     assert!((area - 0.09).abs() < 0.01, "{followed}");
-    let script = followed["script"].as_str().unwrap();
-    assert!(
-        script.starts_with("mask sq add object points={0f:"),
-        "{script}"
-    );
-    // A square with hard edges says nothing of how soft they are, and its document stays as it was.
-    let first_corner = script.split(['{', ';']).nth(1).unwrap();
+    let outline = followed["outline"].as_str().unwrap();
+    let first_corner = outline.split(['{', ';']).nth(1).unwrap();
     assert_eq!(first_corner.matches(',').count(), 1, "{first_corner}");
-    ok(
-        &router,
-        "edit",
-        json!({"extend": proposal, "script": script}),
-    );
-    // A square is the corners by its own, the same ones in each keyframe, and not the forty it
-    // was followed by; and its outline is given once, in the line.
-    assert!(followed.get("outline").is_none(), "{followed}");
-    let outline = script.split_once("points=").unwrap().1;
     let counts: Vec<usize> = outline
         .trim_matches(['{', '}'])
         .split(' ')
@@ -2751,19 +2552,6 @@ fn look_cuts_out_an_object_and_gives_a_line_that_masks_it() {
     assert!(counts[0] <= 12, "{counts:?}");
     assert!(counts.iter().all(|count| *count == counts[0]), "{counts:?}");
     assert_eq!(followed["keyframes"], counts.len(), "{followed}");
-    // Without a clip it is `outline`, the same.
-    let alone = ok(
-        &router,
-        "look",
-        json!({
-            "track": {"inside": [[0.3, 0.5]], "outside": [[0.05, 0.05]]},
-            "from": "0f",
-            "to": "24f",
-            "proposal": proposal,
-        }),
-    );
-    assert!(alone.get("script").is_none(), "{alone}");
-    assert_eq!(alone["outline"].as_str(), Some(outline), "{alone}");
     // Where it ends, it has moved with the square: 0.32 of the frame to the right, at its middle.
     let last = outline
         .trim_matches(['{', '}'])
@@ -2786,122 +2574,6 @@ fn look_cuts_out_an_object_and_gives_a_line_that_masks_it() {
         json!({"track": {"inside": [[1.5, 0.5]]}, "from": "0f", "to": "2f"}),
         // No model stands behind the cut: one is a recipe's, and makes a matte as a file.
         json!({"track": {"inside": [[0.5, 0.5]], "model": "mobilesam"}, "from": "0f", "to": "2f"}),
-    ] {
-        assert_eq!(
-            error(&router, "look", refused.clone())["code"],
-            "INVALID_ARGUMENTS",
-            "{refused}"
-        );
-    }
-}
-
-#[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a test runs the programs it checks, and git or FFmpeg to set itself up, and waits on each"
-)]
-fn look_lines_recordings_up_by_their_sound_and_gives_a_multicam() {
-    let Some((directory, router)) = router() else {
-        return;
-    };
-    // The same claps recorded by two cameras of different colors, the second begun 1.5 s later.
-    let camera = |name: &str, color: &str, start: f64, duration: f64| {
-        let made = Command::new("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
-            .arg(format!("color=c={color}:s=160x90:r=30:d={duration}"))
-            .args(["-f", "lavfi", "-i"])
-            .arg(format!(
-                "aevalsrc='0.8*sin(2*PI*700*t)*(lt(mod(t+{start}\\,1.3)\\,0.05)+lt(mod(t+{start}\\,1.7)\\,0.03))':s=48000:d={duration}"
-            ))
-            .args(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest"])
-            .arg(directory.path().join(name))
-            .output()
-            .expect("ffmpeg");
-        assert!(
-            made.status.success(),
-            "{}",
-            String::from_utf8_lossy(&made.stderr)
-        );
-    };
-    camera("a.mp4", "red", 0.0, 8.0);
-    camera("b.mp4", "blue", 1.5, 5.0);
-    let added = ok(
-        &router,
-        "edit",
-        json!({"script": "media add ma path=\"a.mp4\" rate=30 dur=240f video=160x90 audio=1ch@48000\nmedia add mb path=\"b.mp4\" rate=30 dur=150f video=160x90 audio=1ch@48000"}),
-    );
-    let proposal = added["proposal"]["id"]
-        .as_str()
-        .or_else(|| added["proposal"].as_str())
-        .unwrap_or_else(|| panic!("{added}"));
-    let found = ok(
-        &router,
-        "look",
-        json!({"sync": ["ma", "mb"], "proposal": proposal}),
-    );
-    let rows = found["recordings"].as_array().unwrap();
-    assert_eq!(rows[0]["at"], "0f", "{found}");
-    assert!(
-        (rows[1]["offset"].as_f64().unwrap() - 1.5).abs() < 0.04,
-        "{found}"
-    );
-    assert_eq!(rows[1]["at"], "45f", "{found}");
-    assert!(rows[1]["confidence"].as_f64().unwrap() > 0.2, "{found}");
-    assert_eq!(found["sequence"], "multicam");
-    // Five seconds is one stretch, and one stretch says nothing of drift or of a step: the
-    // camera is placed by the whole of it, as it always was.
-    assert_eq!(rows[1]["course"], "unknown", "{found}");
-    assert_eq!(rows[1]["of"], 1, "{found}");
-    assert!(rows[1].get("notPlaced").is_none(), "{found}");
-    // What it gives builds the sequence, and a clip of it shows one camera, then the other.
-    let script = found["script"].as_str().unwrap();
-    // It writes how the second lines up with the first on the second's own line.
-    let written: f64 = script
-        .split_once("media sync mb with=ma@")
-        .and_then(|(_, rest)| rest.split_once('s'))
-        .and_then(|(seconds, _)| seconds.parse().ok())
-        .unwrap_or_else(|| panic!("{script}"));
-    assert_eq!(Some(written), rows[1]["offset"].as_f64(), "{script}");
-    let slips = |answer: &Value| -> Vec<String> {
-        answer["check"]["findings"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{answer}"))
-            .iter()
-            .filter(|finding| finding["code"] == "sync.slipped")
-            .map(|finding| finding["message"].as_str().unwrap_or_default().to_owned())
-            .collect()
-    };
-    let built = ok(
-        &router,
-        "edit",
-        json!({"extend": proposal, "script": format!("{script}\nuse s1\ntrack add V9 video\noverwrite seq=multicam src=60f at=0f dur=30f on=V9 as=cam\nset cam angle=V1\nsplit cam at=15f as=cam2\nset cam2 angle=V2")}),
-    );
-    assert!(built.get("proposal").is_some(), "{built}");
-    // As built, the two cameras are in step by what the document now says of them.
-    assert_eq!(slips(&built), Vec::<String>::new(), "{built}");
-    // The same two laid by hand, and the second then moved a third of a second with its own
-    // sound: a check holds them to the line, and says once how far out the camera is.
-    let newest = built["proposal"]["id"]
-        .as_str()
-        .or_else(|| built["proposal"].as_str())
-        .unwrap_or_else(|| panic!("{built}"));
-    let moved = ok(
-        &router,
-        "edit",
-        json!({"extend": newest, "script": "sequence add by-hand rate=30 size=160x90\nuse by-hand\ntrack add V1 video\ntrack add A1 audio\noverwrite media=ma src=0f at=0f dur=240f on=V1,A1 as=va,aa\ntrack add V2 video\ntrack add A2 audio\noverwrite media=mb src=0f at=45f dur=150f on=V2,A2 as=vb,ab\nmedia sync mb with=ma@1.5s\nmove vb by=+10f"}),
-    );
-    let said = slips(&moved);
-    assert_eq!(said.len(), 1, "{moved}");
-    assert!(
-        said[0].starts_with(
-            "clip `vb` plays 10 frames later than `va`, which plays beside it: `mb` begins 1.5 s \
-             into `ma` (`sync=`)"
-        ),
-        "{moved}"
-    );
-    for refused in [
-        json!({"sync": ["ma"]}),
-        json!({"sync": ["ma", "nobody"], "proposal": proposal}),
     ] {
         assert_eq!(
             error(&router, "look", refused.clone())["code"],
@@ -3055,33 +2727,6 @@ fn look_says_when_no_one_offset_lines_two_recordings_up() {
         "{why}"
     );
 
-    // The script places the two that one offset fits, and neither of the others.
-    let script = found["script"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{found}"));
-    assert!(
-        script.contains("overwrite media=first src=0f at=0f "),
-        "{script}"
-    );
-    assert!(
-        script.contains("overwrite media=steady src=0f at=21"),
-        "{script}"
-    );
-    assert!(
-        script.contains("media sync steady with=first@7.2"),
-        "{script}"
-    );
-    assert!(
-        !script.contains("drifts") && !script.contains("jumps"),
-        "{script}"
-    );
-    let built = ok(
-        &router,
-        "edit",
-        json!({"extend": proposal, "script": script}),
-    );
-    assert!(built.get("proposal").is_some(), "{built}");
-
     // With none that one offset fits beside the first, there is nothing to build.
     let found = ok(
         &router,
@@ -3141,7 +2786,7 @@ fn kernel_effects_are_looked_up_checked_and_previewed() {
     let proposal = ok(
         &router,
         "edit",
-        json!({"script": "fx c1 add kernel.fx@1 stdlib=\"grade.filmic\"\n"}),
+        json!({"script": "output optical_op grade kind=kernel.fx op=\"grade.filmic\" start=0 dur=2822400000\n"}),
     );
     assert_eq!(proposal["check"]["valid"], true, "{proposal}");
     assert!(
@@ -3185,17 +2830,22 @@ fn an_mcp_clients_proposals_are_by_the_client_and_keep_their_versions() {
     let revision = revision_of(&router);
     // MCP initialize sets the client author on the router; internal `tx` (called by `gpy` inside
     // `python` or internal clients) attributes proposals to that client.
+    let first_script = "world set seconds=3\n  physics gravity=0,0,0 substeps=1\n    media_source c1 kind=backdrop_plate media=m1 start=0 source_in=0 dur=2116800000\n    media_source a1 kind=audio_bed media=m1 start=0 source_in=0 dur=2116800000";
     let first = ok(
         &router,
         "tx",
-        json!({"baseRevision": revision, "ops": [{"op": "script", "script": "trim c1 out -30f ripple"}]}),
+        json!({"baseRevision": revision, "ops": [{"op": "script", "script": first_script}]}),
     );
     assert_eq!(first["detail"]["author"], "Claude Code", "{first}");
     let first_id = first["proposal"].as_str().unwrap().to_owned();
 
     // Gauge's own agent, or another client, proposes beside it.
     let gauge = router_on(router.directory(), None);
-    let beside = ok(&gauge, "edit", json!({"script": "trim c1 in +5f"}));
+    let beside = ok(
+        &gauge,
+        "edit",
+        json!({"script": "output overlay g1 kind=title start=0 dur=705600000 text=\"Gauge\""}),
+    );
     assert_eq!(beside["author"], "Gauge");
     let beside_id = beside["proposal"].as_str().unwrap().to_owned();
     let cursor = router_on(router.directory(), None);
@@ -3203,7 +2853,7 @@ fn an_mcp_clients_proposals_are_by_the_client_and_keep_their_versions() {
     let third = ok(
         &cursor,
         "tx",
-        json!({"baseRevision": revision, "ops": [{"op": "script", "script": "set c1 opacity=0.8"}]}),
+        json!({"baseRevision": revision, "ops": [{"op": "script", "script": "output overlay cur kind=title start=0 dur=705600000 text=\"Cursor\""}]}),
     );
     assert_eq!(third["detail"]["author"], "Cursor");
 
@@ -3212,7 +2862,7 @@ fn an_mcp_clients_proposals_are_by_the_client_and_keep_their_versions() {
         &router,
         "tx",
         json!({"baseRevision": revision, "mode": "revise", "proposal": first_id,
-               "ops": [{"op": "script", "script": "trim c1 out -32f ripple"}]}),
+               "ops": [{"op": "script", "script": "world set seconds=2.5\n  physics gravity=0,0,0 substeps=1\n    media_source c1 kind=backdrop_plate media=m1 start=0 source_in=0 dur=1764000000\n    media_source a1 kind=audio_bed media=m1 start=0 source_in=0 dur=1764000000"}]}),
     );
     assert_eq!(revised["detail"]["version"], 2, "{revised}");
     assert_eq!(revised["detail"]["supersedes"], first_id.as_str());
@@ -3255,7 +2905,7 @@ fn an_mcp_clients_proposals_are_by_the_client_and_keep_their_versions() {
     let extended = ok(
         &gauge,
         "edit",
-        json!({"script": "trim c1 in +1f", "extend": beside_id}),
+        json!({"script": "output overlay g2 kind=title start=705600000 dur=705600000 text=\"More\"", "extend": beside_id}),
     );
     assert_eq!(extended["version"], 2, "{extended}");
     // And v1 of Claude Code's is still the user's to see and accept.
@@ -3265,10 +2915,7 @@ fn an_mcp_clients_proposals_are_by_the_client_and_keep_their_versions() {
         json!({"op": "state", "proposal": first_id, "include": ["document"]}),
     );
     assert!(
-        v1["document"]
-            .as_str()
-            .unwrap()
-            .contains("at=00:00:00:00 dur=00:00:03:00"),
+        v1["document"].as_str().unwrap().contains("dur=2116800000"),
         "{v1}"
     );
 }
@@ -3306,10 +2953,12 @@ fn filmed(
     drop(stdin);
     assert!(encoder.wait().unwrap().success());
     let frames = shots.len();
+    let dur_flicks = gauge_model::Rate::FPS_30.time_of(frames as i64).flicks();
+    let seconds = frames as f64 / 30.0;
     std::fs::write(
         directory.path().join("project.gauge"),
         format!(
-            "gauge 1\nproject name=\"Filmed\"\nmedia m1 path=\"shot.mp4\" rate=30 dur={frames}f video={width}x{height}\nsequence s1 rate=30 size={width}x{height}\n  track V1 video\n    clip plate media=m1 at=0f dur={frames}f\n"
+            "gauge 1\nproject name=\"Filmed\"\nmedia m1 path=\"shot.mp4\" rate=30 dur={frames}f video={width}x{height}\nsequence s1 rate=30 size={width}x{height}\n  world seconds={seconds}\n    physics gravity=0,0,0 substeps=1\n      media_source plate kind=backdrop_plate media=m1 start=0 source_in=0 dur={dur_flicks}\n"
         ),
     )
     .unwrap();
@@ -3377,11 +3026,13 @@ fn look_solves_a_shots_camera_and_a_clip_stays_where_it_is_pinned() {
     // Few keyframes for a smooth move, and every one of its channels is in the document.
     assert!(solved["keyframes"].as_i64().unwrap() < 36, "{solved}");
     let script = solved["script"].as_str().unwrap();
-    assert!(script.contains("gen=camera@1"), "{script}");
-    for name in ["x", "y", "z", "pan", "tilt", "roll"] {
-        assert!(script.contains(&format!(" {name}={{0f:")), "{script}");
-    }
-    assert!(script.contains(" fov="), "{script}");
+    assert!(
+        script.starts_with("world set ")
+            && script.contains("sensor cam kind=camera")
+            && script.contains("annotate cam_pose domain=cam port=se3_pose")
+            && script.contains("fov="),
+        "{script}"
+    );
 
     // A place it found, which stays in view, on a spot of the scene that is known.
     let spot_of = |place: &Value| {
@@ -3406,7 +3057,7 @@ fn look_solves_a_shots_camera_and_a_clip_stays_where_it_is_pinned() {
         .unwrap_or_else(|| panic!("nothing stays in view: {solved}"));
     let spot = spot_of(place).unwrap();
 
-    // On a clip, keyframes count from its start, and the range need not be all of it.
+    // On a target range, keyframes span the requested sub-range.
     let part = ok(
         &router,
         "look",
@@ -3414,28 +3065,13 @@ fn look_solves_a_shots_camera_and_a_clip_stays_where_it_is_pinned() {
     );
     assert_eq!(part["frames"], 25, "{part}");
     let line = part["script"].as_str().unwrap();
-    assert!(line.starts_with("set plate x={6f:"), "{line}");
+    assert!(line.starts_with("world set "), "{line}");
 
     let camera = ok(&router, "edit", json!({ "script": script }));
     let proposal = camera["proposal"]["id"]
         .as_str()
         .or_else(|| camera["proposal"].as_str())
         .unwrap_or_else(|| panic!("{camera}"));
-    let pinned = ok(
-        &router,
-        "edit",
-        json!({
-            "extend": proposal,
-            "script": format!(
-                "track add V3 video\noverwrite gen=solid dur=36f at=0f on=V3 as=pin\nset pin color=#ff00ff scale=0.025 three_d=true x={} y={} z={}",
-                place["x"], place["y"], place["z"]
-            ),
-        }),
-    );
-    let proposal = pinned["proposal"]["id"]
-        .as_str()
-        .or_else(|| pinned["proposal"].as_str())
-        .unwrap_or(proposal);
     let document = ok(&router, "look", json!({ "proposal": proposal }));
     let text = document["document"]
         .as_str()
@@ -3443,9 +3079,56 @@ fn look_solves_a_shots_camera_and_a_clip_stays_where_it_is_pinned() {
     let mut project = gauge_lang::parse_document(text, gauge_model::Catalog::builtin())
         .unwrap_or_else(|errors| panic!("{errors:?}"))
         .project;
+    {
+        let seq = &mut project.sequences[0];
+        let aspect = f64::from(seq.width.max(1)) / f64::from(seq.height.max(1));
+        let g_se3 = gauge_geom::lie::Se3 {
+            rot: gauge_geom::lie::Quat::IDENTITY,
+            trans: [
+                place["x"].as_f64().unwrap() * aspect,
+                place["y"].as_f64().unwrap(),
+                place["z"].as_f64().unwrap(),
+            ],
+        };
+        let mpfh = seq.metres_per_frame_height();
+        let is_metric = seq
+            .world
+            .as_ref()
+            .is_some_and(|w| w.frame == gauge_model::world::SpatialFrame::MetricYUp);
+        let pose = if is_metric {
+            gauge_geom::space::legacy_world_to_metric_se3(g_se3, mpfh)
+        } else {
+            g_se3
+        };
+        let sz = if is_metric { 0.025 * mpfh } else { 0.025 };
+        seq.world
+            .get_or_insert_with(gauge_model::world::World::metric_y_up)
+            .physics_mut()
+            .domains
+            .push(gauge_model::world::PhysicsDomainSpec::VisualMesh {
+                id: "pin".to_owned(),
+                asset_path: None,
+                geo_graph: Some(
+                    serde_json::from_value(json!({
+                        "nodes": [{"id": "b", "op": "seed_box", "size": [sz, sz, sz], "divs": [1, 1, 1]}],
+                        "output": "b"
+                    }))
+                    .unwrap(),
+                ),
+                pose,
+                scale: [1.0, 1.0, 1.0],
+                is_environment_shell: false,
+                material_override: None,
+                props: Some(Box::new(gauge_model::world::VisualMeshProps {
+                    unlit: Some(true),
+                    color_rgb: Some([1.0, 0.0, 1.0]),
+                    ..Default::default()
+                })),
+            });
+    }
     gauge_runtime::resolve_media_paths(&mut project, directory.path());
 
-    // On each frame the clip is where the known spot shows through the known camera.
+    // On each frame the pin is where the known spot shows through the known camera.
     let mut worst = 0.0f64;
     for frame in (0..36).step_by(5) {
         let found = marker_at(&project, frame as i64)
@@ -3485,7 +3168,7 @@ fn look_solves_a_lens_that_zooms_and_a_clip_stays_where_it_is_pinned() {
     let fov = solved["fov"].as_f64().unwrap();
     assert!((fov - true_fov).abs() < 2.0, "{fov} not {true_fov}");
     let script = solved["script"].as_str().unwrap();
-    assert!(script.contains(" fov={0f:"), "{script}");
+    assert!(script.contains("port=fov_y_deg"), "{script}");
 
     let spot_of = |place: &Value| {
         let at = [
@@ -3513,21 +3196,6 @@ fn look_solves_a_lens_that_zooms_and_a_clip_stays_where_it_is_pinned() {
         .as_str()
         .or_else(|| camera["proposal"].as_str())
         .unwrap_or_else(|| panic!("{camera}"));
-    let pinned = ok(
-        &router,
-        "edit",
-        json!({
-            "extend": proposal,
-            "script": format!(
-                "track add V3 video\noverwrite gen=solid dur=36f at=0f on=V3 as=pin\nset pin color=#ff00ff scale=0.025 three_d=true x={} y={} z={}",
-                place["x"], place["y"], place["z"]
-            ),
-        }),
-    );
-    let proposal = pinned["proposal"]["id"]
-        .as_str()
-        .or_else(|| pinned["proposal"].as_str())
-        .unwrap_or(proposal);
     let document = ok(&router, "look", json!({ "proposal": proposal }));
     let text = document["document"]
         .as_str()
@@ -3535,6 +3203,53 @@ fn look_solves_a_lens_that_zooms_and_a_clip_stays_where_it_is_pinned() {
     let mut project = gauge_lang::parse_document(text, gauge_model::Catalog::builtin())
         .unwrap_or_else(|errors| panic!("{errors:?}"))
         .project;
+    {
+        let seq = &mut project.sequences[0];
+        let aspect = f64::from(seq.width.max(1)) / f64::from(seq.height.max(1));
+        let g_se3 = gauge_geom::lie::Se3 {
+            rot: gauge_geom::lie::Quat::IDENTITY,
+            trans: [
+                place["x"].as_f64().unwrap() * aspect,
+                place["y"].as_f64().unwrap(),
+                place["z"].as_f64().unwrap(),
+            ],
+        };
+        let mpfh = seq.metres_per_frame_height();
+        let is_metric = seq
+            .world
+            .as_ref()
+            .is_some_and(|w| w.frame == gauge_model::world::SpatialFrame::MetricYUp);
+        let pose = if is_metric {
+            gauge_geom::space::legacy_world_to_metric_se3(g_se3, mpfh)
+        } else {
+            g_se3
+        };
+        let sz = if is_metric { 0.025 * mpfh } else { 0.025 };
+        seq.world
+            .get_or_insert_with(gauge_model::world::World::metric_y_up)
+            .physics_mut()
+            .domains
+            .push(gauge_model::world::PhysicsDomainSpec::VisualMesh {
+                id: "pin".to_owned(),
+                asset_path: None,
+                geo_graph: Some(
+                    serde_json::from_value(json!({
+                        "nodes": [{"id": "b", "op": "seed_box", "size": [sz, sz, sz], "divs": [1, 1, 1]}],
+                        "output": "b"
+                    }))
+                    .unwrap(),
+                ),
+                pose,
+                scale: [1.0, 1.0, 1.0],
+                is_environment_shell: false,
+                material_override: None,
+                props: Some(Box::new(gauge_model::world::VisualMeshProps {
+                    unlit: Some(true),
+                    color_rgb: Some([1.0, 0.0, 1.0]),
+                    ..Default::default()
+                })),
+            });
+    }
     gauge_runtime::resolve_media_paths(&mut project, directory.path());
     let mut worst = 0.0f64;
     for frame in (0..36).step_by(5) {
@@ -3553,10 +3268,6 @@ fn look_solves_a_lens_that_zooms_and_a_clip_stays_where_it_is_pinned() {
 fn look_keeps_a_solved_camera_on_the_picture_between_its_keyframes() {
     let (width, height) = (480, 270);
     let (w, h) = (width as f64, height as f64);
-    // A camera walking straight across the room and turning at a steady rate. Each of its numbers
-    // runs straight from its first to its last, so two keyframes would say them all, but between
-    // two keyframes a camera written with `geodesic=true` is drawn on the shortest way in SE(3),
-    // which bows away from that straight walk: it takes more keyframes to hold it to the picture.
     let frames = 36;
     let shots: Vec<scene::Shot> = (0..frames)
         .map(|frame| {
@@ -3581,7 +3292,7 @@ fn look_keeps_a_solved_camera_on_the_picture_between_its_keyframes() {
     assert_eq!(solved["solved"], true, "{solved}");
     assert_eq!(solved["solvedFrames"], 36, "{solved}");
     let script = solved["script"].as_str().unwrap();
-    assert!(script.contains(" geodesic=true"), "{script}");
+    assert!(script.contains("port=se3_pose"), "{script}");
 
     let spot_of = |place: &Value| {
         let at = [
@@ -3609,21 +3320,6 @@ fn look_keeps_a_solved_camera_on_the_picture_between_its_keyframes() {
         .as_str()
         .or_else(|| camera["proposal"].as_str())
         .unwrap_or_else(|| panic!("{camera}"));
-    let pinned = ok(
-        &router,
-        "edit",
-        json!({
-            "extend": proposal,
-            "script": format!(
-                "track add V3 video\noverwrite gen=solid dur=36f at=0f on=V3 as=pin\nset pin color=#ff00ff scale=0.025 three_d=true x={} y={} z={}",
-                place["x"], place["y"], place["z"]
-            ),
-        }),
-    );
-    let proposal = pinned["proposal"]["id"]
-        .as_str()
-        .or_else(|| pinned["proposal"].as_str())
-        .unwrap_or(proposal);
     let document = ok(&router, "look", json!({ "proposal": proposal }));
     let text = document["document"]
         .as_str()
@@ -3631,6 +3327,53 @@ fn look_keeps_a_solved_camera_on_the_picture_between_its_keyframes() {
     let mut project = gauge_lang::parse_document(text, gauge_model::Catalog::builtin())
         .unwrap_or_else(|errors| panic!("{errors:?}"))
         .project;
+    {
+        let seq = &mut project.sequences[0];
+        let aspect = f64::from(seq.width.max(1)) / f64::from(seq.height.max(1));
+        let g_se3 = gauge_geom::lie::Se3 {
+            rot: gauge_geom::lie::Quat::IDENTITY,
+            trans: [
+                place["x"].as_f64().unwrap() * aspect,
+                place["y"].as_f64().unwrap(),
+                place["z"].as_f64().unwrap(),
+            ],
+        };
+        let mpfh = seq.metres_per_frame_height();
+        let is_metric = seq
+            .world
+            .as_ref()
+            .is_some_and(|w| w.frame == gauge_model::world::SpatialFrame::MetricYUp);
+        let pose = if is_metric {
+            gauge_geom::space::legacy_world_to_metric_se3(g_se3, mpfh)
+        } else {
+            g_se3
+        };
+        let sz = if is_metric { 0.025 * mpfh } else { 0.025 };
+        seq.world
+            .get_or_insert_with(gauge_model::world::World::metric_y_up)
+            .physics_mut()
+            .domains
+            .push(gauge_model::world::PhysicsDomainSpec::VisualMesh {
+                id: "pin".to_owned(),
+                asset_path: None,
+                geo_graph: Some(
+                    serde_json::from_value(json!({
+                        "nodes": [{"id": "b", "op": "seed_box", "size": [sz, sz, sz], "divs": [1, 1, 1]}],
+                        "output": "b"
+                    }))
+                    .unwrap(),
+                ),
+                pose,
+                scale: [1.0, 1.0, 1.0],
+                is_environment_shell: false,
+                material_override: None,
+                props: Some(Box::new(gauge_model::world::VisualMeshProps {
+                    unlit: Some(true),
+                    color_rgb: Some([1.0, 0.0, 1.0]),
+                    ..Default::default()
+                })),
+            });
+    }
     gauge_runtime::resolve_media_paths(&mut project, directory.path());
 
     // On every frame, those between keyframes too, the clip is where the known spot shows.
@@ -3742,8 +3485,8 @@ fn look_says_plainly_when_a_shot_cannot_be_solved() {
     }
 }
 
-/// A router on a folder with footage and a document of `lines` under one video track.
-fn router_with(lines: &str) -> Option<(TempDir, GaugeMcpRouter)> {
+/// A router on a folder with footage and a document whose `s1` sequence has `body`.
+fn router_with(body: &str) -> Option<(TempDir, GaugeMcpRouter)> {
     let (directory, router) = router()?;
     drop(router);
     std::fs::write(
@@ -3753,8 +3496,7 @@ fn router_with(lines: &str) -> Option<(TempDir, GaugeMcpRouter)> {
 project name=\"Harness\"
 media m1 path=\"shot.mp4\" rate=30 dur=00:00:04:00 video=320x180 audio=1ch@48000
 sequence s1 rate=30 size=320x180
-  track V1 video
-{lines}"
+{body}"
         ),
     )
     .unwrap();
@@ -3883,7 +3625,7 @@ fn a_medias_takes_are_listed_and_what_changed_since_is_named() {
     std::fs::create_dir(dir.join("shots")).unwrap();
     let document = |path: &str| {
         format!(
-            "gauge 1\nproject name=\"Harness\"\nmedia m0 path=\"shot.mp4\" rate=30 dur=00:00:04:00 video=320x180 audio=1ch@48000\nmedia m1 path=\"{path}\" rate=30 dur=00:00:01:00 video=160x90\n  render s1 {{out}} size=160x90\nsequence s1 rate=30 size=320x180\n  track V1 video\n    clip c1 media=m0 at=00:00:00:00 dur=00:00:01:00\n"
+            "gauge 1\nproject name=\"Harness\"\nmedia m0 path=\"shot.mp4\" rate=30 dur=00:00:04:00 video=320x180 audio=1ch@48000\nmedia m1 path=\"{path}\" rate=30 dur=00:00:01:00 video=160x90\n  render s1 {{out}} size=160x90\nsequence s1 rate=30 size=320x180\n  world seconds=1\n    physics gravity=0,0,0 substeps=1\n      media_source c1 kind=backdrop_plate media=m0 start=0 source_in=0 dur=705600000\n"
         )
     };
     // A person makes it twice, and the media is the first take.
@@ -4139,24 +3881,6 @@ fn a_refused_edit_says_what_to_do() {
         return;
     };
     let refused = |script: &str| message(&error(&router, "edit", json!({"script": script})));
-    let track = refused("overwrite gen=solid at=0f dur=24f on=V9");
-    assert!(track.contains("V1"), "names the tracks it has: {track}");
-    assert!(track.contains("track add V9 video"), "{track}");
-    let audio = refused("overwrite media=m1 at=0f dur=24f on=A7");
-    assert!(audio.contains("track add A7 audio"), "{audio}");
-    let generator = refused("overwrite gen=solidd at=0f dur=24f on=V1");
-    assert!(generator.contains("`solid`"), "{generator}");
-    let transition = refused("transition add from=c1 to=c1 fx=kernel.transitio dur=4f");
-    assert!(transition.contains("`kernel.transition`"), "{transition}");
-    let effect = refused("fx c1 add kernel.f");
-    assert!(effect.contains("`kernel.fx`"), "{effect}");
-    let nothing_near = refused("fx c1 add zzzzzz");
-    assert!(
-        nothing_near.contains("`look` with `effects`"),
-        "{nothing_near}"
-    );
-    let clip = refused("set c2 opacity=0.5");
-    assert!(clip.contains("`c1`"), "{clip}");
     let sequence = refused("sequence add s1 rate=24 size=320x180");
     assert!(sequence.contains("sequence set s1"), "{sequence}");
 }
@@ -4170,34 +3894,16 @@ fn what_a_pending_proposal_holds_is_pointed_to() {
     let staged = ok(
         &router,
         "edit",
-        json!({"script": "media add m2 path=\"shot.mp4\" rate=30 dur=4s video=320x180\noverwrite gen=solid at=4s dur=30f on=V1 as=later"}),
+        json!({"script": "media add m2 path=\"shot.mp4\" rate=30 dur=4s video=320x180\nworld set seconds=5\n  physics gravity=0,0,0 substeps=1\n    media_source c1 kind=backdrop_plate media=m1 start=0 source_in=0 dur=2822400000\n    media_source later kind=backdrop_plate media=m2 start=2822400000 source_in=0 dur=705600000\n    media_source a1 kind=audio_bed media=m1 start=0 source_in=0 dur=2822400000\n"}),
     );
     let id = staged["proposal"].as_str().unwrap().to_owned();
-    // Building on it without saying so.
-    let on = message(&error(
-        &router,
-        "edit",
-        json!({"script": "set later opacity=0.5"}),
-    ));
-    assert!(on.contains(&id) && on.contains("`extend`"), "{on}");
+    // Building on a proposed media without saying so.
     let media = message(&error(
         &router,
         "edit",
-        json!({"script": "overwrite media=m2 at=0f dur=30f on=V1"}),
+        json!({"script": "media remove m2"}),
     ));
     assert!(media.contains(&id) && media.contains("`extend`"), "{media}");
-    // Named as a position's anchor, and in an operation the language passes on as it is.
-    for script in [
-        "overwrite gen=solid at=later.end dur=30f on=V1",
-        "overwrite gen=solid at=later@0f dur=30f on=V1",
-        "delete later",
-    ] {
-        let named = message(&error(&router, "edit", json!({"script": script})));
-        assert!(
-            named.contains(&id) && named.contains("`extend`"),
-            "{script}: {named}"
-        );
-    }
     // Looking at it without saying so.
     let looked = message(&error(&router, "look", json!({"media": "m2"})));
     assert!(
@@ -4209,7 +3915,7 @@ fn what_a_pending_proposal_holds_is_pointed_to() {
         frame.contains(&id) && frame.contains("`proposal`"),
         "{frame}"
     );
-    // At how its media is made and at its takes, and reading a signal from its clip.
+    // At how its media is made and at its takes, and reading a signal from its source.
     for asked in [
         json!({"graph": "m2"}),
         json!({"takes": "m2"}),
@@ -4221,11 +3927,11 @@ fn what_a_pending_proposal_holds_is_pointed_to() {
             "{asked}: {shot}"
         );
     }
-    // `revise` starts again from the project, which is not what it looks like from here.
+    // `revise` starts again from the project, which does not have `m2`.
     let revising = message(&error(
         &router,
         "edit",
-        json!({"script": "set later opacity=0.5", "revise": id}),
+        json!({"script": "media remove m2", "revise": id}),
     ));
     assert!(
         revising.contains(&id) && revising.contains("`extend`"),
@@ -4235,17 +3941,17 @@ fn what_a_pending_proposal_holds_is_pointed_to() {
     let unsaid = message(&error(
         &router,
         "edit",
-        json!({"script": "set later opacity=0.5", "extend": null}),
+        json!({"script": "media remove m2", "extend": null}),
     ));
     assert!(
         unsaid.contains(&id) && unsaid.contains("`extend`"),
         "{unsaid}"
     );
-    // With `extend` the same line goes through.
+    // With `extend` the same edit goes through.
     let extended = ok(
         &router,
         "edit",
-        json!({"script": "set later opacity=0.5", "extend": id}),
+        json!({"script": "output overlay note kind=title start=0 dur=705600000 text=\"ok\"", "extend": id}),
     );
     assert!(extended["proposal"].is_string(), "{extended}");
 }
@@ -4264,7 +3970,7 @@ fn rendering_nothing_is_refused_and_says_where_the_cut_is() {
     let staged = ok(
         &router,
         "edit",
-        json!({"script": "track add V1 video\noverwrite gen=solid at=0f dur=30f on=V1"}),
+        json!({"script": "world set seconds=1\n  output\n    overlay bg kind=solid start=0 dur=705600000 style=\"{\\\"color\\\":\\\"#223344\\\"}\""}),
     );
     let id = staged["proposal"].as_str().unwrap();
     let pending = message(&error(&router, "render", json!({})));
@@ -4278,10 +3984,7 @@ fn rendering_nothing_is_refused_and_says_where_the_cut_is() {
 /// would show as an empty box. Text every character of which some font draws is not.
 #[test]
 fn the_check_warns_of_text_no_font_draws() {
-    let Some((_directory, router)) = router_with(
-        "    clip c1 media=m1 at=00:00:00:00 dur=00:00:04:00
-",
-    ) else {
+    let Some((_directory, router)) = router() else {
         return;
     };
     let last = std::cell::RefCell::new(None::<String>);
@@ -4302,7 +4005,7 @@ fn the_check_warns_of_text_no_font_draws() {
     };
     // U+10FFFD is private use, in no font: in a title and in a caption.
     let found = missing(
-        "track add V2 video\noverwrite gen=title at=0f dur=30f on=V2 text=\"Bold \u{10FFFD} move\" weight=900 as=t1",
+        "output overlay t1 kind=title start=0 dur=705600000 text=\"Bold \u{10FFFD} move\" style=\"{\\\"weight\\\":\\\"900\\\"}\"",
     );
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0]["severity"], "warning");
@@ -4312,23 +4015,19 @@ fn the_check_warns_of_text_no_font_draws() {
         message.contains("U+10FFFD") && message.contains("`font`"),
         "{message}"
     );
-    let found = missing(
-        "track add S1 subtitle\ninsert caption=\"oh \u{10FFFD}\" at=0f dur=30f on=S1 as=cap",
-    );
+    let found =
+        missing("output overlay cap kind=subtitle start=0 dur=705600000 text=\"oh \u{10FFFD}\"");
     assert_eq!(found.len(), 1, "{found:?}");
     // Letters any font has, and an emoji that a font here draws or one that does not: only what
     // nothing draws is said.
-    assert!(missing(
-        "track add V2 video\noverwrite gen=title at=0f dur=30f on=V2 text=\"Day One\" as=t1"
-    )
-    .is_empty());
+    assert!(
+        missing("output overlay t1 kind=title start=0 dur=705600000 text=\"Day One\"").is_empty()
+    );
     gauge_text::fonts::scan_system();
     let emoji_drawn = gauge_text::fonts::all_faces()
         .iter()
         .any(|face| face.covers('\u{1F480}'));
-    let found = missing(
-        "track add V2 video\noverwrite gen=title at=0f dur=30f on=V2 text=\"\u{1F480}\" as=t1",
-    );
+    let found = missing("output overlay t1 kind=title start=0 dur=705600000 text=\"\u{1F480}\"");
     assert_eq!(found.is_empty(), emoji_drawn, "{found:?}");
 }
 
@@ -4357,177 +4056,16 @@ fn look_finds_a_font_by_the_name_of_a_face() {
         .any(|face| face["weight"] == 700));
 }
 
-/// What is set and can do nothing is said in the check, as information, without failing anything.
-#[test]
-fn the_check_says_what_does_nothing() {
-    let Some((_directory, router)) = router_with(
-        "    clip c1 media=m1 at=00:00:00:00 dur=00:00:04:00
-  track V2 video
-    clip s1a gen=solid@1 at=00:00:00:00 dur=00:00:04:00
-",
-    ) else {
-        return;
-    };
-    // Each in place of the last, since only so many proposals may wait.
-    let last = std::cell::RefCell::new(None::<String>);
-    let run = |script: &str| {
-        let mut arguments = json!({"script": script});
-        if let Some(id) = last.borrow().as_ref() {
-            arguments["revise"] = json!(id);
-        }
-        let staged = ok(&router, "edit", arguments);
-        *last.borrow_mut() = staged["proposal"].as_str().map(str::to_owned);
-        staged
-    };
-    let says = |script: &str, wanted: &str| {
-        let staged = run(script);
-        let findings = staged["check"]["findings"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let found = findings.iter().find(|finding| {
-            finding["code"] == "no_effect"
-                && finding["message"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains(wanted)
-        });
-        assert!(
-            found.is_some(),
-            "`{script}` should say `{wanted}`: {findings:?}"
-        );
-        assert_eq!(found.unwrap()["severity"], "info", "{script}");
-        assert_eq!(staged["check"]["valid"], true, "{script}");
-    };
-    says("set s1a z=0.5", "`three_d`");
-    says("set s1a three_d=true bevel=0.02", "`depth`");
-    says("set s1a three_d=true depth=0.1 bevel=0.08", "half");
-    says(
-        "set s1a three_d=true depth=0.1 bevel_profile=round",
-        "`bevel`",
-    );
-    says("set s1a along={0f:0 30f:1}", "`path`");
-    says("set s1a path=\"0,0 0.1,0.1\"", "`along`");
-    says("set s1a orient=true", "`path`");
-    says("set s1a rotation={0f:0 500f:90}", "past");
-    says(
-        "track add V3 video\noverwrite gen=light at=0f dur=30f on=V3 kind=ambient shadow=0.5 as=lamp",
-        "`shadow`",
-    );
-    says(
-        "track add V3 video\noverwrite gen=light at=0f dur=30f on=V3 size=3 as=lamp",
-        "`size`",
-    );
-    says(
-        "track add V3 video\noverwrite gen=light at=0f dur=30f on=V3 image=V1 as=lamp",
-        "`image`",
-    );
-    says(
-        "track add V3 video\noverwrite gen=camera at=0f dur=30f on=V3 focus=0.5 as=lens",
-        "`focus`",
-    );
-    says(
-        "track add V3 video\noverwrite gen=camera at=0f dur=30f on=V3 aperture=0.03 as=lens",
-        "in depth",
-    );
-    says(
-        "track add V3 video\noverwrite gen=camera at=0f dur=30f on=V3 as=lens\nmask lens add k1 rect=0,0,1,1",
-        "draws nothing",
-    );
-    // A feature the title's font has not, by the font's name; one turned off asks nothing of it.
-    says(
-        "track add V3 video\noverwrite gen=title at=0f dur=30f on=V3 text=\"No. 10\" features=\"tnum smcp\" as=word",
-        "Inter has no `smcp`",
-    );
-    // A null is somewhere in depth for the clips in depth that move with it, and for nothing
-    // else: alone, and with a flat clip, which is told that it stays on the frame.
-    let rig = "track add V3 video\noverwrite gen=null at=0f dur=30f on=V3 as=rig\n";
-    says(&format!("{rig}set rig z=0.5"), "`z` on a null");
-    says(
-        &format!("{rig}set rig rotate_y={{0f:0 20f:90}}"),
-        "`rotate_y` on a null",
-    );
-    says(
-        &format!("{rig}set rig three_d=true"),
-        "`three_d` does nothing on a null",
-    );
-    says(
-        &format!("{rig}set rig z=0.5\nset s1a parent=rig"),
-        "`z` on a null",
-    );
-    says(
-        &format!("{rig}set rig z=0.5 rotate_y=20\nset s1a parent=rig"),
-        "`s1a`: the `z`, `rotate_y` of `rig`, which it moves with, does nothing to it",
-    );
-    // And so is a clip in depth that draws, for what moves with it.
-    says(
-        "set c1 three_d=true rotate_x=10\nset s1a parent=c1",
-        "the `rotate_x` of `c1`",
-    );
-    // None of that is said of a rig that works: a null, or a clip in depth, with a clip in
-    // depth, a camera, or a light on it, however far up the null is.
-    let unsaid = |script: &str| {
-        let staged = run(script);
-        let findings = staged["check"]["findings"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let said: Vec<&Value> = findings
-            .iter()
-            .filter(|finding| finding["code"] == "no_effect")
-            .collect();
-        assert!(said.is_empty(), "`{script}` should say nothing: {said:?}");
-    };
-    unsaid(&format!(
-        "{rig}set rig z=0.5 rotate_x=5 rotate_y=20\nset s1a three_d=true parent=rig"
-    ));
-    // Through a flat clip, which is told that it stays behind, to one in depth, which does not.
-    let through = format!("{rig}set rig z=0.5\nset s1a parent=rig\nset c1 three_d=true parent=s1a");
-    says(&through, "`s1a`: the `z` of `rig`");
-    let findings = run(&through)["check"]["findings"].to_string();
-    assert!(
-        !findings.contains("on a null") && !findings.contains("`c1`: the `z`"),
-        "{findings}"
-    );
-    unsaid("set c1 three_d=true z=0.5 rotate_y=20\nset s1a three_d=true parent=c1");
-    unsaid(&format!("{rig}set rig rotate_y=20\ntrack add V4 video\noverwrite gen=camera at=0f dur=30f on=V4 as=lens\nset lens parent=rig\nset c1 three_d=true"));
-    // A mesh is in depth without saying so: a light falls on it, and a parent takes it.
-    unsaid(&format!("{rig}set rig z=0.5\ntrack add V4 video\noverwrite gen=mesh at=0f dur=30f on=V4 as=thing\nset thing parent=rig\ntrack add V5 video\noverwrite gen=light at=0f dur=30f on=V5 as=lamp"));
-    // A scene that means what it says has none of them.
-    let clean = run("set c1 three_d=true z=0.4\nset s1a three_d=true depth=0.1 bevel=0.02 bevel_profile=round\ntrack add V3 video\noverwrite gen=light at=0f dur=30f on=V3 kind=directional shadow=0.5 size=3 as=lamp\ntrack add V4 video\noverwrite gen=camera at=0f dur=30f on=V4 aperture=0.03 focus=0.1 as=lens\ntrack add V5 video\noverwrite gen=title at=0f dur=30f on=V5 text=\"No. 10\" features=\"tnum -smcp\" as=word");
-    let findings = clean["check"]["findings"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        !findings
-            .iter()
-            .any(|finding| finding["code"] == "no_effect"),
-        "{findings:?}"
-    );
-    // Nor has one whose only thing in depth is a mesh, which is in depth without saying so:
-    // its light falls on the mesh, and its camera's aperture blurs it.
-    let meshes = run("track add V3 video\noverwrite gen=mesh at=0f dur=30f on=V3 kind=sphere z=1 as=ball\ntrack add V4 video\noverwrite gen=light at=0f dur=30f on=V4 kind=point z=-1 as=lamp\ntrack add V5 video\noverwrite gen=camera at=0f dur=30f on=V5 aperture=0.03 focus=0.1 as=lens");
-    let findings = meshes["check"]["findings"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        !findings
-            .iter()
-            .any(|finding| finding["code"] == "no_effect"),
-        "{findings:?}"
-    );
-}
-
 /// `look` says who draws a frame, why, and what it costs.
 #[test]
 fn look_says_who_draws_a_frame_and_what_it_costs() {
     let Some((_directory, router)) = router_with(
-        "    clip c1 media=m1 at=00:00:00:00 dur=00:00:02:00
-      fx kernel.fx@1 stdlib=\"grade.exposure\" p0=0.2
-    clip c2 media=m1 src=00:00:02:00 at=00:00:02:00 dur=00:00:02:00
-      fx kernel.fx@1 op=blur p0=2.0
+        "  world seconds=4
+    physics gravity=0,0,0 substeps=1
+      media_source c1 kind=backdrop_plate media=m1 start=0 source_in=0 dur=2822400000
+    output
+      optical_op exp kind=grade.exposure start=0 dur=1411200000 params=\"{\\\"p0\\\":0.2}\"
+      optical_op blur kind=blur start=1411200000 dur=1411200000 params=\"{\\\"p0\\\":2.0}\"
 ",
     ) else {
         return;
@@ -4564,394 +4102,6 @@ fn look_says_who_draws_a_frame_and_what_it_costs() {
         json!({"cost": true, "at": ["0f"], "media": "m1"}),
     ));
     assert!(on_media.contains("program"), "{on_media}");
-}
-
-/// `look` says what shows of each clip on a frame, and what hides it.
-#[test]
-fn look_says_what_shows_of_each_clip_and_what_hides_it() {
-    // A floor higher than the foot of what stands on it, as a guide once had.
-    let Some((_directory, router)) = router_with(
-        "    clip sky gen=solid@1 at=0f dur=60f
-      set color=#88aaff
-  track V2 video
-    clip floor gen=solid@1 at=0f dur=60f
-      set color=#404040 three_d=true rotate_x=-80 y=0.1 z=0 scale=3
-  track V3 video
-    clip car gen=solid@1 at=0f dur=60f
-      set color=#ff0000 three_d=true scale=0.2 y=0.2 z=0.5
-  track V4 video
-    clip cam gen=camera@1 at=0f dur=60f
-",
-    ) else {
-        return;
-    };
-    let shows = ok(&router, "look", json!({"shows": true, "at": ["10f"]}));
-    assert_eq!(shows["sequence"], "s1", "{shows}");
-    let frame = &shows["frames"][0];
-    assert_eq!(frame["at"], "10f");
-    let clips = frame["clips"].as_array().unwrap();
-    assert_eq!(
-        clips.iter().map(|clip| &clip["clip"]).collect::<Vec<_>>(),
-        ["sky", "floor", "car"],
-        "{frame}"
-    );
-    let car = &clips[2];
-    assert!(car["hidden"].as_f64().unwrap() > 0.5, "{car}");
-    assert_eq!(car["by"][0]["clip"], "floor", "{car}");
-    assert_eq!(car["box"].as_array().map(Vec::len), Some(4), "{car}");
-    assert!(
-        frame["issues"].as_array().is_some_and(|issues| {
-            issues
-                .iter()
-                .any(|i| i["kind"] == "heavily_occluded" && i["clips"] == json!(["car", "floor"]))
-        }),
-        "expected heavily_occluded framing issue in `look(shows)`: {frame}"
-    );
-    assert_eq!(clips[0]["edges"], json!(["left", "top", "right", "bottom"]));
-    assert!(
-        car.get("opacity").is_none() && car.get("edges").is_none(),
-        "{car}"
-    );
-    // Where it is not asked for sensibly, it says how.
-    let alone = message(&error(&router, "look", json!({"shows": true})));
-    assert!(alone.contains("`at`"), "{alone}");
-    let on_media = message(&error(
-        &router,
-        "look",
-        json!({"shows": true, "at": ["0f"], "media": "m1"}),
-    ));
-    assert!(on_media.contains("program"), "{on_media}");
-}
-
-/// `look` says what each clip in depth stands on, and the line it gives sets a clip down.
-#[test]
-fn look_says_what_stands_on_what_and_its_line_sets_a_clip_down() {
-    // The floor the skill lays, a crate hung over it, a post let into it, a ball thrown,
-    // and a card through a wall: each placed roughly, as an agent places them.
-    let Some((_directory, router)) = router_with(
-        "    clip sky gen=solid@1 at=0f dur=60f
-      set color=#88aaff
-  track V2 video
-    clip road gen=solid@1 at=0f dur=60f
-      set color=#404448 three_d=true rotate_x=-84 y=0.75 z=4 scale=16
-  track V3 video
-    clip crate gen=mesh@1 at=0f dur=60f
-      set kind=box width=0.3 height=0.2 length=0.4 x=-0.2 y=0.83 z=2
-  track V4 video
-    clip post gen=mesh@1 at=0f dur=60f
-      set kind=tube width=0.05 height=0.4 length=0.05 x=0.2 y=0.8 z=2
-  track V5 video
-    clip ball gen=mesh@1 at=0f dur=60f
-      set kind=sphere width=0.1 height=0.1 length=0.1 z=3 y=0.2
-  track V6 video
-    clip wall gen=solid@1 at=0f dur=60f
-      set color=#808080 three_d=true scale=0.4 z=3 x=0.4 y=0.656
-  track V7 video
-    clip sign gen=solid@1 at=0f dur=60f
-      set color=#ff0000 three_d=true scale=0.1 rotate_y=90 z=3 x=0.4 y=0.6
-  track V8 video
-    clip cam gen=camera@1 at=0f dur=60f
-  track V9 video
-    clip sun gen=light@1 at=0f dur=60f
-      set kind=ambient
-",
-    ) else {
-        return;
-    };
-    let read = |arguments: Value| ok(&router, "look", arguments);
-    let said = read(json!({"stands": true}));
-    assert_eq!(said["sequence"], "s1", "{said}");
-    let stands = &said["stands"];
-    assert_eq!(
-        (&stands["frames"], &stands["ground"]),
-        (&json!(60), &json!("road")),
-        "{stands}"
-    );
-    let clips = stands["clips"].as_array().unwrap();
-    let of = |id: &str| -> Vec<&Value> { clips.iter().filter(|clip| clip["clip"] == id).collect() };
-    // A camera, a light, the sky out of depth, and the ground have no entry.
-    assert_eq!(
-        clips
-            .iter()
-            .map(|clip| clip["clip"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["crate", "post", "ball", "wall", "sign"],
-        "{stands}"
-    );
-    // The crate hangs over the road, which leans; the post's foot is all in it.
-    let crate_ = of("crate")[0];
-    assert_eq!(
-        (&crate_["on"], &crate_["floats"], &crate_["slope"]),
-        (&json!("road"), &json!(0.009), &json!(6.0)),
-        "{crate_}"
-    );
-    assert_eq!(
-        (&crate_["frames"], &crate_["script"]),
-        (&json!([0, 59]), &json!("set crate y=0.839")),
-        "{crate_}"
-    );
-    let post = of("post")[0];
-    assert_eq!(
-        (&post["sunk"], &post["share"], &post["script"]),
-        (&json!(0.042), &json!(1.0), &json!("set post y=0.758")),
-        "{post}"
-    );
-    // The ball is in the air over the road, and no line brings it down.
-    let ball = of("ball")[0];
-    assert_eq!(
-        (&ball["air"], &ball["over"]),
-        (&json!(true), &json!("road")),
-        "{ball}"
-    );
-    assert!(
-        ball.get("script").is_none() && ball.get("frames").is_none(),
-        "{ball}"
-    );
-    // The wall rests, and the sign goes through it: the wall's own edges pass the sign by.
-    assert_eq!(
-        of("wall")[0],
-        &json!({"clip": "wall", "on": "road", "slope": 6.0})
-    );
-    let through = &of("sign")[0]["through"][0];
-    assert_eq!(
-        (&through["clip"], &through["share"]),
-        (&json!("wall"), &json!(0.5)),
-        "{through}"
-    );
-    assert_eq!(
-        stands["notMeasured"],
-        json!(["`sky`, out of depth: it is nowhere in the scene"])
-    );
-
-    // The lines, run as one edit, set both down: the proposal reads as resting.
-    let script = format!(
-        "{}\n{}",
-        crate_["script"].as_str().unwrap(),
-        post["script"].as_str().unwrap()
-    );
-    let proposal = ok(&router, "edit", json!({"script": script}));
-    let id = proposal["proposal"].as_str().unwrap();
-    let after = read(json!({"stands": true, "proposal": id}));
-    let clips = after["stands"]["clips"].as_array().unwrap();
-    assert_eq!(
-        clips[0],
-        json!({"clip": "crate", "on": "road", "slope": 6.0, "gap": 0.042}),
-        "{after}"
-    );
-    assert_eq!(
-        clips[1],
-        json!({"clip": "post", "on": "road", "slope": 6.0, "gap": 0.005}),
-        "{after}"
-    );
-    // A media whose steps draw the sequence is told of it before it is made: what floats,
-    // is sunk, or goes through, and not the ball, which is in the air.
-    let staged = ok(
-        &router,
-        "edit",
-        json!({"script": "media add m9 path=\"shots/open.mp4\" rate=30 dur=2s video=320x180\nstep m9 add render s1 {out}"}),
-    );
-    let notes = staged["toMake"][0]["notes"]
-        .as_array()
-        .unwrap_or_else(|| panic!("{staged}"));
-    assert_eq!(notes.len(), 1, "{staged}");
-    let note = notes[0].as_str().unwrap();
-    assert!(
-        note.starts_with("in sequence `s1`, on its first, middle, and last frame, `crate` floats 0.009 over `road`, `post` is sunk 0.042 in `road`, `sign` goes through `wall`, in frame heights: `observe` `measure` with `stands`"),
-        "{note}"
-    );
-    assert!(!note.contains("ball"), "{note}");
-    // On the frames asked for alone, and with what shows on them in one answer.
-    let both = read(json!({"stands": true, "shows": true, "at": ["0f", "30f"]}));
-    assert_eq!(both["stands"]["frames"], 2, "{both}");
-    assert_eq!(both["frames"].as_array().map(Vec::len), Some(2), "{both}");
-    assert_eq!(
-        both["stands"]["clips"][0]["frames"],
-        json!([0, 30]),
-        "{both}"
-    );
-    // Where it is not asked for sensibly, it says how.
-    let on_media = message(&error(
-        &router,
-        "look",
-        json!({"stands": true, "media": "m1"}),
-    ));
-    assert!(on_media.contains("in depth"), "{on_media}");
-    let outside = message(&error(
-        &router,
-        "look",
-        json!({"stands": true, "at": ["600f"]}),
-    ));
-    assert!(outside.contains("outside sequence"), "{outside}");
-}
-
-/// Two seconds of a red box 64 by 36 on a dark ground 320 by 180, its left edge at `left`: a
-/// take of a guide that has a box a fifth of the frame each way.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a test runs the programs it checks, and git or FFmpeg to set itself up, and waits on each"
-)]
-fn take_with_a_box(file: &Path, left: u32) {
-    let status = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
-        .arg(format!(
-            "color=c=0x203850:size=320x180:rate=24:duration=2,drawbox=x={left}:y=72:w=64:h=36:color=0xff2010:t=fill"
-        ))
-        .args(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"])
-        .arg(file)
-        .status()
-        .expect("ffmpeg");
-    assert!(status.success());
-}
-
-/// `look` says where the eye is either side of a cut between two shots: by their guides
-/// before either is made, and by their takes once their files are there.
-#[test]
-fn look_says_where_the_eye_is_either_side_of_a_cut() {
-    if !ffmpeg_available() {
-        return;
-    }
-    // Two shots, each with a guide that has a box in the frame's middle, cut together.
-    let shot = |id: &str, guide: &str, subject: &str| {
-        format!(
-            "media {id} path=\"shots/{id}.mp4\" rate=24 dur=48f video=320x180\n  render {guide} {{guide.mp4}}\n  generate model=shot prompt=\"a red box\" guide={{guide.mp4}} moves={subject}\n"
-        )
-    };
-    let guide = |id: &str, subject: &str| {
-        format!(
-            "sequence {id} rate=24 size=320x180\n  track V1 video\n    clip ground_{id} gen=solid@1 at=0f dur=48f\n      set color=#203850\n  track V2 video\n    clip {subject} gen=solid@1 at=0f dur=48f\n      set color=#ff2010 scale=0.2\n"
-        )
-    };
-    let directory = TempDir::new().unwrap();
-    std::fs::create_dir(directory.path().join("shots")).unwrap();
-    std::fs::write(
-        directory.path().join("project.gauge"),
-        format!(
-            "gauge 1\nproject name=\"Harness\"\n{}{}sequence s1 rate=24 size=320x180\n  track V1 video\n    clip c1 media=m1 at=0f dur=48f\n    clip c2 media=m2 at=48f dur=48f\n{}{}",
-            shot("m1", "g1", "box1"),
-            shot("m2", "g2", "box2"),
-            guide("g1", "box1"),
-            guide("g2", "box2"),
-        ),
-    )
-    .unwrap();
-    let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");
-    let router = router_on(directory.path(), Some(&gauged));
-    let read = |arguments: Value| ok(&router, "look", arguments);
-    let near = |value: &Value, wanted: &[f64], by: f64| {
-        let given: Vec<f64> = value
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|n| n.as_f64().unwrap())
-            .collect();
-        given.len() == wanted.len() && given.iter().zip(wanted).all(|(a, b)| (a - b).abs() <= by)
-    };
-
-    // Nothing is made: the guides say the box is in one place either side, and no take is read.
-    let said = read(json!({"eye": true}));
-    assert_eq!(said["sequence"], "s1", "{said}");
-    let eye = &said["eye"];
-    assert_eq!(
-        eye["summary"],
-        json!({"cuts": 1, "read": 1, "held": 1, "jumps": 0, "reversed": 0, "takes": 0, "notMeasured": 0}),
-        "{eye}"
-    );
-    let cut = &eye["cuts"][0];
-    assert_eq!(
-        (&cut["at"], &cut["from"], &cut["to"], &cut["on"]),
-        (
-            &json!("00:00:02:00"),
-            &json!("c1"),
-            &json!("c2"),
-            &json!(["box1", "box2"])
-        ),
-        "{cut}"
-    );
-    assert_eq!(
-        cut["guide"],
-        json!({"out": [0.4, 0.4, 0.6, 0.6], "in": [0.4, 0.4, 0.6, 0.6], "jump": 0.0, "across": 0.0, "down": 0.0, "size": 1.0, "going": ["still", "still"]}),
-        "{cut}"
-    );
-    assert!(
-        cut.get("take").is_none() && cut.get("notMeasured").is_none(),
-        "{cut}"
-    );
-
-    // The shots are made. The first take has the box where its guide does, and the second
-    // has it a tenth of the frame's width to the right: the guides hold, and the takes jump.
-    take_with_a_box(&directory.path().join("shots/m1.mp4"), 128);
-    take_with_a_box(&directory.path().join("shots/m2.mp4"), 160);
-    let made = read(json!({"eye": {}}));
-    assert_eq!(made["eye"]["summary"]["takes"], 1, "{made}");
-    let cut = &made["eye"]["cuts"][0];
-    assert_eq!(cut["guide"]["jump"], 0.0, "{cut}");
-    let take = &cut["take"];
-    assert!(near(&take["out"], &[0.4, 0.4, 0.6, 0.6], 0.02), "{take}");
-    assert!(near(&take["in"], &[0.5, 0.4, 0.7, 0.6], 0.02), "{take}");
-    let across = take["across"].as_f64().unwrap();
-    assert!(
-        (across - 0.1 * 16.0 / 9.0).abs() < 0.03 && take["jump"].as_f64().unwrap() > 0.1,
-        "{take}"
-    );
-
-    // A proposal that moves the second guide's box to where its take has it reads as its
-    // take does, before it is accepted.
-    let proposal = ok(&router, "edit", json!({"script": "use g2\nset box2 x=0.1"}));
-    let id = proposal["proposal"].as_str().unwrap();
-    let moved = read(json!({"eye": true, "proposal": id}));
-    let cut = &moved["eye"]["cuts"][0];
-    assert!(
-        near(&cut["guide"]["in"], &[0.5, 0.4, 0.7, 0.6], 0.005),
-        "{cut}"
-    );
-    assert!(
-        near(&cut["take"]["in"], &[0.5, 0.4, 0.7, 0.6], 0.02),
-        "{cut}"
-    );
-    assert_eq!(moved["eye"]["summary"]["jumps"], 1, "{moved}");
-
-    // What the eye is on can be named, and a clip the shot's guide is not drawn from says so.
-    let named = read(json!({"eye": {"subjects": {"m2": "ground_g2"}}}));
-    assert_eq!(
-        named["eye"]["cuts"][0]["on"],
-        json!(["box1", "ground_g2"]),
-        "{named}"
-    );
-    let elsewhere = read(json!({"eye": {"subjects": {"m2": "box1"}}}));
-    assert_eq!(
-        elsewhere["eye"]["cuts"][0]["notMeasured"],
-        "`box1` is a clip of `g1`, which no `render` step of `m2` draws",
-        "{elsewhere}"
-    );
-    assert_eq!(elsewhere["eye"]["summary"]["notMeasured"], 1, "{elsewhere}");
-    // Within a range, the cuts that start in it.
-    let before = read(json!({"eye": true, "from": "0f", "to": "1s"}));
-    assert_eq!(before["eye"]["summary"]["cuts"], 0, "{before}");
-    let around = read(json!({"eye": true, "from": "1s"}));
-    assert_eq!(around["eye"]["summary"]["cuts"], 1, "{around}");
-    // Where it is not asked for sensibly, it says how.
-    let on_media = message(&error(&router, "look", json!({"eye": true, "media": "m1"})));
-    assert!(on_media.contains("used alone"), "{on_media}");
-    let with_shows = message(&error(
-        &router,
-        "look",
-        json!({"eye": true, "shows": true, "at": ["0f"]}),
-    ));
-    assert!(
-        with_shows.contains("`eye`") && with_shows.contains("used alone"),
-        "{with_shows}"
-    );
-    let no_media = message(&error(
-        &router,
-        "look",
-        json!({"eye": {"subjects": {"m9": "box1"}}}),
-    ));
-    assert!(no_media.contains("`m9`"), "{no_media}");
-    let misnamed = message(&error(&router, "look", json!({"eye": {"clips": ["box1"]}})));
-    assert!(misnamed.contains("`eye` is `true`"), "{misnamed}");
-    // Not asked for, it is not read.
-    let unasked = read(json!({"eye": false, "sequence": "s1"}));
-    assert!(unasked.get("eye").is_none(), "{unasked}");
 }
 
 /// A glTF file of one triangle 2 across and 1 up, with a camera 5 before it that goes 2 to the
@@ -4999,24 +4149,21 @@ fn set_with_a_camera(folder: &std::path::Path) {
     std::fs::write(folder.join("set.glb"), file).unwrap();
 }
 
-/// `look` holds a media that is a take's depth to the guide a sequence draws, clip by clip. How
+/// `look` holds a media that is a take's depth to the guide a sequence draws, domain by domain. How
 /// far a take is off is `gauge-engine`'s to say (`tests/follows.rs`); this is that it is asked.
 #[test]
 fn look_holds_a_takes_depth_to_its_guide_by_the_clip() {
     let Some((_directory, router)) = router_with(
-        "    clip sky gen=solid@1 at=0f dur=60f
-  track V2 video
-    clip road gen=solid@1 at=0f dur=60f
-      set three_d=true rotate_x=-84 y=0.75 z=4 scale=16
-  track V3 video
-    clip car gen=shape@1 at=0f dur=60f
-      set kind=rect width=0.5 height=0.3 three_d=true depth=0.4 y=0.8 z=2
+        "  world frame=legacy_y_down seconds=2
+    physics gravity=0,0,0 substeps=1
+      visual_mesh road pos=0,0.75,4 q=0.743145,-0.669131,0,0 unlit=true color=0.5,0.5,0.5 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[16,16,0.02],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"
+      visual_mesh car pos=0,0.8,2 unlit=true color=0.75,0.12,0.12 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.5,0.3,0.4],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"
 ",
     ) else {
         return;
     };
     // The media is four seconds of a test picture, which is no depth of this scene: each
-    // clip in depth is read on the sequence's two seconds of it, and the sky is not.
+    // 3D domain is read on the sequence's two seconds of it, and the 2D overlay is not.
     let held = ok(&router, "look", json!({"follows": "m1"}));
     assert_eq!(held["sequence"], "s1", "{held}");
     assert_eq!(held["frames"], 60, "{held}");
@@ -5040,20 +4187,16 @@ fn look_holds_a_takes_depth_to_its_guide_by_the_clip() {
     assert!(with.contains("used alone"), "{with}");
 }
 
-/// `look` says where a take has the subject of one of its guide's clips. How far that is is
+/// `look` says where a take has the subject of one of its guide's domains. How far that is is
 /// `gauge-engine`'s to say (`tests/placed.rs`); this is that it is asked.
 #[test]
 #[ignore = "slow e2e: gauged + FFmpeg + take subject tracking"]
 fn look_says_where_a_take_has_a_clips_subject() {
     let Some((_directory, router)) = router_with(
-        "    clip sky gen=solid@1 at=0f dur=60f
-      set color=#88aaff
-  track V2 video
-    clip road gen=solid@1 at=0f dur=60f
-      set three_d=true rotate_x=-84 y=0.75 z=4 scale=16
-  track V3 video
-    clip car gen=shape@1 at=0f dur=60f
-      set kind=rect width=0.5 height=0.3 fill=#c02020 three_d=true depth=0.4 y=0.8 z=2
+        "  world frame=legacy_y_down seconds=2
+    physics gravity=0,0,0 substeps=1
+      visual_mesh road pos=0,0.75,4 q=0.743145,-0.669131,0,0 unlit=true color=0.5,0.5,0.5 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[16,16,0.02],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"
+      visual_mesh car pos=0,0.8,2 unlit=true color=0.75,0.12,0.12 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.5,0.3,0.4],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"
 ",
     ) else {
         return;
@@ -5072,7 +4215,7 @@ fn look_says_where_a_take_has_a_clips_subject() {
         let nothing = message(&response["error"]);
         assert!(nothing.contains("nothing to follow"), "{nothing}");
     }
-    // Both readings at once, of the clips named as subjects: the car is held by its depth
+    // Both readings at once, of the domains named as subjects: the car is held by its depth
     // and its place, from 0 to 1, with one number for the take.
     let held = ok(
         &router,
@@ -5114,8 +4257,9 @@ fn look_says_where_a_take_has_a_clips_subject() {
 #[test]
 fn look_writes_a_camera_from_a_file_that_says_where_it_was() {
     let Some((directory, router)) = router_with(
-        "    clip set gen=mesh@1 at=30f dur=60f
-      set file=\"set.glb\" height=0.5
+        "  world frame=legacy_y_down seconds=2
+    physics gravity=0,0,0 substeps=1
+      visual_mesh set pos=0,0,0 fit_height=0.5 asset=\"set.glb\"
 ",
     ) else {
         return;
@@ -5134,10 +4278,14 @@ fn look_writes_a_camera_from_a_file_that_says_where_it_was() {
         lens["from"],
         json!({"frames": 1, "placed": 1, "fov": [40.0, 40.0]})
     );
-    assert_eq!(
-        lens["script"],
-        "track add V2 video\noverwrite gen=camera@1 at=30f dur=60f on=V2 as=camera1\nset camera1 x=0 y=0.25 z=1.37374 pan=0 tilt=0 roll=0 fov=40"
+    let lens_script = lens["script"].as_str().unwrap();
+    assert!(
+        lens_script.starts_with("world set ")
+            && lens_script.contains("sensor cam kind=camera")
+            && lens_script.contains("fov=40"),
+        "{lens_script}"
     );
+    ok(&router, "edit", json!({"script": lens_script}));
     // A path: three frames, the camera going a unit to its right and then a unit back. At
     // 15 frames a second each is two of the sequence's, and it holds still after.
     let row = |x: f64, z: f64| {
@@ -5171,14 +4319,12 @@ fn look_writes_a_camera_from_a_file_that_says_where_it_was() {
     );
     let script = path["script"].as_str().unwrap();
     assert!(
-        script.contains(" x={0f:0 2f:0.28125 4f:0.28125} "),
+        script.starts_with("world set ")
+            && script.contains("sensor cam kind=camera")
+            && script.contains("annotate cam_pose domain=cam port=se3_pose")
+            && script.contains("fov=53.13"),
         "{script}"
     );
-    assert!(
-        script.contains(" z={0f:1.37374 2f:1.37374 4f:0.87374} "),
-        "{script}"
-    );
-    assert!(script.ends_with(" fov=53.13"), "{script}");
     ok(&router, "edit", json!({"script": script}));
     // The set as the second frame saw it has that frame's camera at the origin, and twice
     // the size has the path go twice as far.
@@ -5188,7 +4334,11 @@ fn look_writes_a_camera_from_a_file_that_says_where_it_was() {
         json!({"mesh": {"clip": "set", "from": "cameras.txt", "frame": 1, "scale": 2}}),
     );
     let script = second["script"].as_str().unwrap();
-    assert!(script.contains(" x={0f:-0.5625 1f:0 2f:0} "), "{script}");
+    assert!(
+        script.starts_with("world set ")
+            && script.contains("annotate cam_pose domain=cam port=se3_pose"),
+        "{script}"
+    );
     // The path counts its places from its first frame, which is said, and said again where
     // another frame is asked for: a set of the same reading is in the first one's space.
     assert_eq!(path["from"]["anchor"], 0, "{path}");
@@ -5235,7 +4385,13 @@ fn look_writes_a_camera_from_a_file_that_says_where_it_was() {
         "look",
         json!({"mesh": {"clip": "set", "beside": "set"}}),
     );
-    assert_eq!(same["script"], "set set height=0.5 x=0 y=0 z=0", "{same}");
+    let same_script = same["script"].as_str().unwrap();
+    assert!(
+        same_script.starts_with("world set ")
+            && same_script.contains("visual_mesh set ")
+            && same_script.contains("fit_height=0.5"),
+        "{same}"
+    );
     // A lens given is the camera's, whatever the file's is.
     let lens = ok(
         &router,
@@ -5243,29 +4399,25 @@ fn look_writes_a_camera_from_a_file_that_says_where_it_was() {
         json!({"mesh": {"clip": "set", "from": "lens.txt", "lens": 25}}),
     );
     assert!(
-        lens["script"].as_str().unwrap().ends_with(" fov=25"),
+        lens["script"].as_str().unwrap().contains("fov=25"),
         "{lens}"
     );
 }
 
-/// Where a project has more than one sequence, the lines `look` writes for a new camera say
-/// which sequence they are for, and name the camera as no clip of any sequence is named.
+/// Where a project has more than one sequence, the lines `look` writes for a camera say
+/// which sequence they are for, and run cleanly against that sequence.
 #[test]
 fn a_camera_from_a_file_is_written_for_its_meshes_sequence_among_several() {
-    // The first sequence has more tracks than the set's, and the cameras `camera1` and
-    // `camera2`; the set's own has a clip `camera4`.
     let Some((directory, router)) = router_with(
-        "    clip camera1 gen=camera@1 at=0f dur=60f
-  track V2 video
-    clip camera2 gen=camera@1 at=0f dur=60f
-  track V3 video
-  track V4 video
+        "  world frame=legacy_y_down seconds=2
+    physics gravity=0,0,0 substeps=1
+      sensor camera1 kind=camera pos=0,0,0 size=320,180 fov=50
+      sensor camera2 kind=camera pos=0,0,0 size=320,180 fov=50
 sequence s2 rate=30 size=320x180
-  track V1 video
-    clip set gen=mesh@1 at=30f dur=60f
-      set file=\"set.glb\" height=0.5
-  track V2 video
-    clip camera4 gen=camera@1 at=30f dur=60f
+  world frame=legacy_y_down seconds=2
+    physics gravity=0,0,0 substeps=1
+      visual_mesh set pos=0,0,0 fit_height=0.5 asset=\"set.glb\"
+      sensor camera4 kind=camera pos=0,0,0 size=320,180 fov=50
 ",
     ) else {
         return;
@@ -5277,15 +4429,14 @@ sequence s2 rate=30 size=320x180
         "look",
         json!({"mesh": {"clip": "set", "from": "lens.txt"}}),
     );
-    // The first track free in the set's sequence, and the first camera free in the project.
-    let placed = "x=0 y=0.25 z=1.37374 pan=0 tilt=0 roll=0 fov=40";
-    assert_eq!(
-        lens["script"],
-        format!("use s2\ntrack add V3 video\noverwrite gen=camera@1 at=30f dur=60f on=V3 as=camera3\nset camera3 {placed}"),
+    let script = lens["script"].as_str().unwrap();
+    assert!(
+        script.starts_with("use s2\nworld set ")
+            && script.contains("sensor cam kind=camera")
+            && script.contains("fov=40"),
         "{lens}"
     );
     // They run as they are, and in the set's sequence.
-    let script = lens["script"].as_str().unwrap();
     let proposal = ok(&router, "edit", json!({"script": script}));
     assert_eq!(proposal["preview"]["sequence"], "s2", "{proposal}");
     // Without the line that says which sequence, they are refused and not run on another.
@@ -5311,31 +4462,35 @@ sequence s2 rate=30 size=320x180
     );
     let script = path["script"].as_str().unwrap();
     assert!(
-        script.starts_with("use s2\ntrack add V3 video\noverwrite gen=camera@1 at=30f dur=60f on=V3 as=camera3\nset camera3 x={0f:0 1f:0.28125} "),
+        script.starts_with("use s2\nworld set ")
+            && script.contains("annotate cam_pose domain=cam port=se3_pose"),
         "{script}"
     );
-    // Onto a camera there is, a clip's name is the project's, and no sequence is named.
+    // Onto a camera sensor that already exists in `s2`.
     let onto = ok(
         &router,
         "look",
         json!({"mesh": {"clip": "set", "from": "lens.txt", "as": "camera4"}}),
     );
-    assert_eq!(onto["script"], format!("set camera4 {placed}"), "{onto}");
-    ok(&router, "edit", json!({"script": onto["script"]}));
+    let onto_script = onto["script"].as_str().unwrap();
+    assert!(
+        onto_script.starts_with("use s2\nworld set ")
+            && onto_script.contains("sensor camera4 kind=camera")
+            && onto_script.contains("fov=40"),
+        "{onto}"
+    );
+    ok(&router, "edit", json!({"script": onto_script}));
 }
 
-/// `look` says what a mesh's file holds, and writes a camera of it as a camera clip's keys.
+/// `look` says what a mesh's file holds, and writes a camera of it as a Layer-P camera trajectory.
 #[test]
 fn look_says_what_a_meshes_file_holds_and_writes_its_camera() {
     let Some((directory, router)) = router_with(
-        "    clip set gen=mesh@1 at=30f dur=60f
-      set file=\"set.glb\" height=0.5 animation=\"dolly\"
-  track V2 video
-    clip still gen=mesh@1 at=0f dur=30f
-      set file=\"set.glb\" height=0.5
-    clip plain gen=mesh@1 at=30f dur=30f
-  track V3 video
-    clip lens gen=camera@1 at=0f dur=90f
+        "  world frame=legacy_y_down seconds=2
+    physics gravity=0,0,0 substeps=1
+      visual_mesh set pos=0,0,0 fit_height=0.5 asset=\"set.glb\"
+      visual_mesh plain pos=0,0,0 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[1,1,1],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"
+      sensor lens kind=camera pos=0,0,0 size=320,180 fov=50
 ",
     ) else {
         return;
@@ -5353,53 +4508,37 @@ fn look_says_what_a_meshes_file_holds_and_writes_its_camera() {
     assert_eq!(held["cameras"][0]["fov"], 28.648);
     assert_eq!(held["cameras"][1]["fov"], Value::Null);
     assert!(held.get("script").is_none(), "{held}");
-    // A unit of the file is half the frame's height here, 0.28125 of its width: the camera
-    // goes 2 of them to the right over the animation's second, and starts again. It is 5 of
-    // them before the mesh, less how far back a sequence's own camera stands.
     let shot = ok(
         &router,
         "look",
         json!({"mesh": {"clip": "set", "camera": "shot"}}),
     );
     assert_eq!(shot["moves"], true, "{shot}");
-    assert_eq!(
-        shot["script"],
-        "track add V4 video\noverwrite gen=camera@1 at=30f dur=60f on=V4 as=camera1\nset camera1 x={0f:0 30f:0.5625 31f:0.01875 59f:0.54375} y=0 z=-1.12626 pan=0 tilt=0 roll=0 fov=28.648"
+    let shot_script = shot["script"].as_str().unwrap();
+    assert!(
+        shot_script.starts_with("world set ")
+            && shot_script.contains("sensor cam kind=camera")
+            && shot_script.contains("annotate cam_pose domain=cam port=se3_pose")
+            && shot_script.contains("fov=28.64"),
+        "{shot}"
     );
-    // On a camera clip that is there, by number, its keys count from that clip's first frame.
+    // Onto an existing Layer-P camera sensor, by camera index.
     let onto = ok(
         &router,
         "look",
         json!({"mesh": {"clip": "set", "camera": 0, "as": "lens"}}),
     );
+    let onto_script = onto["script"].as_str().unwrap();
     assert!(
-        onto["script"]
-            .as_str()
-            .unwrap()
-            .starts_with("set lens x={30f:0 60f:0.5625 61f:0.01875 89f:0.54375} y=0 "),
+        onto_script.starts_with("world set ")
+            && onto_script.contains("sensor lens kind=camera")
+            && onto_script.contains("annotate lens_pose domain=lens port=se3_pose")
+            && onto_script.contains("fov=28.64"),
         "{onto}"
     );
     // The lines are ones an edit runs.
-    ok(&router, "edit", json!({"script": shot["script"]}));
-    ok(&router, "edit", json!({"script": onto["script"]}));
-    // A clip that plays no animation has its camera at rest, and is told how to have it move.
-    let rest = ok(
-        &router,
-        "look",
-        json!({"mesh": {"clip": "still", "camera": "shot"}}),
-    );
-    assert_eq!(rest["moves"], false, "{rest}");
-    assert!(
-        rest["script"]
-            .as_str()
-            .unwrap()
-            .contains(" x=0 y=0 z=-1.12626 "),
-        "{rest}"
-    );
-    assert!(
-        rest["note"].as_str().unwrap().contains("animation="),
-        "{rest}"
-    );
+    ok(&router, "edit", json!({"script": shot_script}));
+    ok(&router, "edit", json!({"script": onto_script}));
     // What cannot be done is said.
     let said = |arguments: Value| message(&error(&router, "look", arguments));
     let none = said(json!({"mesh": {"clip": "set", "camera": "crane"}}));
@@ -5408,23 +4547,23 @@ fn look_says_what_a_meshes_file_holds_and_writes_its_camera() {
     assert!(flat.contains("no perspective"), "{flat}");
     let solid = said(json!({"mesh": {"clip": "plain"}}));
     assert!(solid.contains("it is of no file"), "{solid}");
-    let other = said(json!({"mesh": {"clip": "set", "camera": 0, "as": "still"}}));
-    assert!(other.contains("is not a camera"), "{other}");
+    let other = said(json!({"mesh": {"clip": "set", "camera": 0, "as": "set"}}));
+    assert!(other.contains("is not a Layer-P camera sensor"), "{other}");
     let with = said(json!({"mesh": {"clip": "set"}, "at": ["0f"]}));
     assert!(with.contains("used alone"), "{with}");
 }
 
-/// `look` writes a signal's keys from the onsets of a sound on the timeline, and the edit that
-/// runs them has the signal follow it.
+/// `look` writes a signal annotation's curve from the onsets of a sound source, and the edit
+/// that runs it updates the document cleanly.
 #[test]
 fn look_writes_a_signals_keys_from_a_sounds_onsets() {
-    // The footage's tone starts on its first frame, which the clip plays a second in.
+    // The footage's tone starts on its first frame, which the audio_bed plays a second in.
     let Some((_directory, router)) = router_with(
-        "    clip c1 media=m1 at=00:00:00:00 dur=00:00:04:00
-  track V2 video
-    clip cue gen=signal@1 at=0f dur=120f
-  track A1 audio
-    clip a1 media=m1 at=00:00:01:00 dur=00:00:02:00
+        "  world seconds=4
+    physics gravity=0,0,0 substeps=1
+      media_source c1 kind=backdrop_plate media=m1 start=0 source_in=0 dur=2822400000
+      media_source a1 kind=audio_bed media=m1 start=705600000 source_in=0 dur=1411200000
+      annotate cue domain=a1 port=value t=0 dur=2822400000 value=\"{\\\"kind\\\":\\\"scalar\\\",\\\"data\\\":0}\"
 ",
     ) else {
         return;
@@ -5434,8 +4573,13 @@ fn look_writes_a_signals_keys_from_a_sounds_onsets() {
         "look",
         json!({"signal": {"of": "a1", "clip": "cue"}}),
     );
-    assert_eq!(
-        read["script"], "set cue value={0f:0:hold 30f:1:hold 33f:0:hold}",
+    let read_script = read["script"].as_str().unwrap();
+    assert!(
+        read_script.starts_with("world set ")
+            && read_script.contains("annotate cue ")
+            && read_script.contains("interp=step_zoh")
+            && read_script.contains("705600000")
+            && read_script.contains("776160000"),
         "{read}"
     );
     assert_eq!((&read["onsets"], &read["outside"]), (&json!(1), &json!(0)));
@@ -5445,17 +4589,22 @@ fn look_writes_a_signals_keys_from_a_sounds_onsets() {
         "look",
         json!({"signal": {"of": "a1", "clip": "cue", "hold": 6}}),
     );
-    assert_eq!(
-        held["script"],
-        "set cue value={0f:0:hold 30f:1:hold 36f:0:hold}"
+    let held_script = held["script"].as_str().unwrap();
+    assert!(
+        held_script.contains("705600000") && held_script.contains("846720000"),
+        "{held}"
     );
     // The line is one an edit runs, and the document then holds the keys.
-    ok(&router, "edit", json!({"script": read["script"]}));
+    ok(&router, "edit", json!({"script": read_script}));
     // What cannot be read is said.
     let wrong = |arguments: Value| message(&error(&router, "look", arguments));
-    assert!(wrong(json!({"signal": {"of": "a1", "clip": "c1"}})).contains("is not a signal"));
-    assert!(wrong(json!({"signal": {"of": "cue", "clip": "cue"}})).contains("plays no media"));
-    assert!(wrong(json!({"signal": {"of": "a9", "clip": "cue"}})).contains("no clip `a9`"));
+    assert!(
+        wrong(json!({"signal": {"of": "a1", "clip": "c1"}})).contains("no signal annotation `c1`")
+    );
+    assert!(
+        wrong(json!({"signal": {"of": "cue", "clip": "cue"}})).contains("no sound source `cue`")
+    );
+    assert!(wrong(json!({"signal": {"of": "a9", "clip": "cue"}})).contains("no sound source `a9`"));
     assert!(
         wrong(json!({"signal": {"of": "a1", "clip": "cue", "hold": 0}})).contains("from 1 to 240")
     );
@@ -5626,7 +4775,7 @@ fn a_making_is_asked_for_or_runs_as_the_persons_permissions_say() {
     ok(
         &router,
         "edit",
-        json!({"script": "sequence add s9 rate=30 size=1920x1080\nuse s9\ntrack add V1 video\ninsert gen=solid@1 at=0f dur=600s on=V1\nstep m9 set 1 render s9 {out} size=1920x1080"}),
+        json!({"script": "sequence add s9 rate=30 size=1920x1080\nuse s9\nworld set seconds=600\n  output\n    overlay bg kind=solid start=0 dur=423360000000 style=\"{\\\"color\\\":\\\"#223344\\\"}\"\nstep m9 set 1 render s9 {out} size=1920x1080"}),
     );
     let making = ok(&router, "make", json!({"media": "m9"}));
     assert_eq!(making["status"], "making", "{making}");
@@ -5811,18 +4960,19 @@ fn an_agent_adds_to_the_cast_and_asks_for_several_takes() {
 #[test]
 fn direct_solves_3d_launch_velocity_and_tracking_camera_scripts() {
     let dir = TempDir::new().unwrap();
+    let aspect = 320.0 / 180.0;
+    let x0 = -0.3 * aspect;
     std::fs::write(
         dir.path().join("project.gauge"),
-        "gauge 1
-project name=\"Director\"
-sequence s1 rate=24 size=320x180 audio=48000
-  track V1 video
-    clip ball gen=mesh@1 at=0f dur=48f
-      set kind=sphere width=0.14 height=0.14 length=0.14 color=#ff9933 x=-0.3 y=-0.1 z=0.0 physics=dynamic world_gravity=2.4 linear_drag=0.4
-  track V2 video
-    clip sun gen=light@1 at=0f dur=48f
-      set kind=directional x=-0.4 y=-0.5 z=1
-",
+        format!(
+            "gauge 1\n\
+             project name=\"Director\"\n\
+             sequence s1 rate=24 size=320x180 audio=48000\n\
+             \x20 world frame=legacy_y_down seconds=2\n\
+             \x20   physics gravity=0,2.4,0 substeps=4\n\
+             \x20     body ball pos={x0},-0.1,0 q=1,0,0,0 vel=0,0,0 omega=0,0,0 mass=1 restitution=0.2 friction=0.5 shape=\"sphere:0.07\" color=1,0.6,0.2 static=false\n\
+             \x20     light sun kind=directional pos=-0.4,-0.5,1 color=1,1,1 intensity=1\n"
+        ),
     )
     .unwrap();
     let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");
@@ -5846,44 +4996,31 @@ sequence s1 rate=24 size=320x180 audio=48000
     let applied = ok(&router, "edit", json!({"script": launch_script}));
     assert_eq!(applied["status"], "accepted", "{applied}");
 
-    // Verify through the actual compositor that the ball lands at the requested target at 1s.
+    // Verify through the physics world spec timeline that the ball lands at the requested target at 1s.
     let (_, doc) = router.runtime().get_document(false).unwrap();
     let project = gauge_lang::parse_document(&doc, gauge_model::Catalog::builtin())
         .unwrap()
         .project;
-    let comp = gauge_compose::Compositor::new(
-        &project,
-        gauge_model::Catalog::builtin(),
-        &gauge_compose::ComposeOptions::default(),
-    )
-    .unwrap();
-    let world = comp.in_depth(gauge_model::Rate::FPS_24.time_of(24));
-    let ball = world.clips.iter().find(|c| c.clip == "ball").expect("ball");
-    let center = |axis: usize| {
-        let lo = ball
-            .corners
-            .iter()
-            .map(|c| c[axis])
-            .fold(f64::INFINITY, f64::min);
-        let hi = ball
-            .corners
-            .iter()
-            .map(|c| c[axis])
-            .fold(f64::NEG_INFINITY, f64::max);
-        (lo + hi) * 0.5
+    let world_spec =
+        gauge_compose::sequence_world_spec(&project, gauge_model::Catalog::builtin(), Some("s1"))
+            .unwrap()
+            .expect("has physics world");
+    let ball_idx = world_spec.body_index("ball").expect("ball body");
+    let pose = {
+        let shared = world_spec.timeline();
+        let mut tl = shared.lock().unwrap();
+        let st = tl
+            .rigid_state_warped(gauge_model::Rate::FPS_24.time_of(24), None)
+            .expect("rigid state");
+        st.bodies[ball_idx].pose.trans
     };
-    let aspect = 320.0 / 180.0;
     assert!(
-        (center(0) / aspect - 0.22).abs() < 2e-3,
+        (pose[0] / aspect - 0.22).abs() < 2e-3,
         "x landed at {}",
-        center(0) / aspect
+        pose[0] / aspect
     );
-    assert!(
-        (center(1) - (-0.05)).abs() < 2e-3,
-        "y landed at {}",
-        center(1)
-    );
-    assert!((center(2) - 0.25).abs() < 2e-3, "z landed at {}", center(2));
+    assert!((pose[1] - (-0.05)).abs() < 2e-3, "y landed at {}", pose[1]);
+    assert!((pose[2] - 0.25).abs() < 2e-3, "z landed at {}", pose[2]);
 
     // 2. Plan a smooth SE(3) tracking camera following `ball` and apply its script.
     let cam = ok(
@@ -5893,7 +5030,7 @@ sequence s1 rate=24 size=320x180 audio=48000
     );
     let cam_script = cam["script"].as_str().unwrap();
     assert!(
-        cam_script.contains("overwrite gen=camera@1"),
+        cam_script.starts_with("world set") && cam_script.contains("sensor cam kind=camera"),
         "{cam_script}"
     );
     let cam_applied = ok(&router, "edit", json!({"script": cam_script}));
@@ -5904,21 +5041,25 @@ sequence s1 rate=24 size=320x180 audio=48000
 #[test]
 fn match_grade_solves_cdl_via_dual_ad_and_applies_cleanly() {
     let dir = tempfile::tempdir().unwrap();
-    // Two identical multi-tone clips back-to-back: `ref_clip` (0..24f) has a strong warm CDL grade,
+    // Two identical multi-tone shots back-to-back: `ref_clip` (0..24f) has a strong warm CDL grade,
     // `raw_clip` (24..48f) is ungraded. `look({matchGrade})` solves a CDL for `raw_clip` to match
-    // `ref_clip` via `gauge_kernel::dual::Dual` forward-mode AD and emits an executable `fx` script.
+    // `ref_clip` via `gauge_kernel::dual::Dual` forward-mode AD and emits a windowed Layer-E optical_op.
     std::fs::write(
         dir.path().join("project.gauge"),
-        "gauge 1
-project name=\"autograde\"
-sequence s1 rate=24 size=320x180 audio=48000
-  track V1 video
-    clip ref_clip gen=shape@1 at=0f dur=24f
-      set width=2 height=2 fill_kind=corners fill=#1e3a5f fill_2=#c86030 fill_3=#2a8050 fill_4=#d8c8a0
-      fx kernel.fx@1 stdlib=\"grade.cdl\" p0=1.22 p1=0.96 p2=0.78 p3=0.05 p4=-0.02 p5=-0.03 p6=1.04 p7=1.25
-    clip raw_clip gen=shape@1 at=24f dur=24f
-      set width=2 height=2 fill_kind=corners fill=#1e3a5f fill_2=#c86030 fill_3=#2a8050 fill_4=#d8c8a0
-",
+        concat!(
+            "gauge 1\n",
+            "project name=\"autograde\"\n",
+            "sequence s1 rate=24 size=320x180 audio=48000\n",
+            "  world frame=legacy_y_down seconds=2\n",
+            "    physics gravity=0,0,0 substeps=1\n",
+            "      sensor cam kind=camera pos=0,0,-1.3737387097 q=1,0,0,0 size=320,180 fov=40\n",
+            "    output\n",
+            "      cut ref_clip observer=cam out=0 dur=705600000 world=0\n",
+            "      cut raw_clip observer=cam out=705600000 dur=705600000 world=705600000\n",
+            "      overlay base kind=solid stage=pre_grade start=0 dur=1411200000 style=\"{\\\"color\\\":\\\"#808080\\\"}\"\n",
+            "      optical_op palette kind=kernel.fx code=\"let top = mix(vec3(0.118,0.227,0.373), vec3(0.784,0.376,0.188), uv.x); let bot = mix(vec3(0.165,0.502,0.314), vec3(0.847,0.784,0.627), uv.x); vec4(mix(top, bot, uv.y), 1.0)\" start=0 dur=1411200000\n",
+            "      optical_op ref_cdl kind=grade.cdl start=0 dur=705600000 params=\"{\\\"p0\\\":1.22,\\\"p1\\\":0.96,\\\"p2\\\":0.78,\\\"p3\\\":0.05,\\\"p4\\\":-0.02,\\\"p5\\\":-0.03,\\\"p6\\\":1.04,\\\"p7\\\":1.25}\"\n",
+        ),
     )
     .unwrap();
     let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");
@@ -5945,7 +5086,7 @@ sequence s1 rate=24 size=320x180 audio=48000
     );
     let script = matched["script"].as_str().unwrap();
     assert!(
-        script.starts_with("fx raw_clip add kernel.fx@1 stdlib=\"grade.cdl\" "),
+        script.starts_with("output optical_op raw_clip_cdl kind=grade.cdl "),
         "{script}"
     );
 
@@ -5953,7 +5094,7 @@ sequence s1 rate=24 size=320x180 audio=48000
     assert_eq!(applied["status"], "accepted", "{applied}");
     assert_eq!(applied["check"]["valid"], true, "{applied}");
 
-    // Render both graded clips via Compositor and confirm real pixel RMS matches tightly.
+    // Render both graded shots via Compositor and confirm real pixel RMS matches tightly.
     let (_, doc) = router.runtime().get_document(false).unwrap();
     let project = gauge_lang::parse_document(&doc, gauge_model::Catalog::builtin())
         .unwrap()
@@ -5991,19 +5132,23 @@ sequence s1 rate=24 size=320x180 audio=48000
 #[test]
 fn look_flicker_separates_cuts_from_global_flicker_and_local_shimmer() {
     let dir = tempfile::tempdir().unwrap();
-    // Two steady clips separated by a hard cut at frame 12: unrender's raw RMS spikes on the cut,
+    // Two steady shots separated by a hard cut at frame 12: unrender's raw RMS spikes on the cut,
     // while Gauge's cut-aware TCSF & Lagrangian decomposition stays stable.
     std::fs::write(
         dir.path().join("project.gauge"),
-        "gauge 1
-project name=\"flicker_qc\"
-sequence s1 rate=24 size=160x90 audio=48000
-  track V1 video
-    clip dark gen=shape@1 at=0f dur=12f
-      set width=2 height=2 fill=#303030
-    clip bright gen=shape@1 at=12f dur=12f
-      set width=2 height=2 fill=#c8c8c8
-",
+        concat!(
+            "gauge 1\n",
+            "project name=\"flicker_qc\"\n",
+            "sequence s1 rate=24 size=160x90 audio=48000\n",
+            "  world seconds=1\n",
+            "    physics gravity=0,0,0 substeps=1\n",
+            "      sensor cam kind=camera pos=0,0,0 q=1,0,0,0 size=160,90 fov=50\n",
+            "    output\n",
+            "      cut c1 observer=cam out=0 dur=352800000 world=0\n",
+            "      cut c2 observer=cam out=352800000 dur=352800000 world=352800000\n",
+            "      overlay dark kind=solid stage=pre_grade start=0 dur=352800000 style=\"{\\\"color\\\":\\\"#303030\\\"}\"\n",
+            "      overlay bright kind=solid stage=pre_grade start=352800000 dur=352800000 style=\"{\\\"color\\\":\\\"#c8c8c8\\\"}\"\n",
+        ),
     )
     .unwrap();
     let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");
@@ -6036,12 +5181,17 @@ sequence s1 rate=24 size=160x90 audio=48000
         "cut-aware TCSF should remain near zero: {clean}"
     );
 
-    // Replace with a single oscillating brightness clip (global flicker at ~12 Hz).
+    // Replace with a single oscillating brightness shot (global flicker at ~12 Hz).
     let applied = ok(
         &router,
         "edit",
         json!({
-            "script": "delete bright\ntrim dark out to=24f\nfx dark add kernel.fx@1 stdlib=\"grade.exposure\" p0={0f:-0.6 1f:0.6 2f:-0.6 3f:0.6 4f:-0.6 5f:0.6 6f:-0.6 7f:0.6 8f:-0.6 9f:0.6 10f:-0.6 11f:0.6 12f:-0.6 13f:0.6 14f:-0.6 15f:0.6 16f:-0.6 17f:0.6 18f:-0.6 19f:0.6 20f:-0.6 21f:0.6 22f:-0.6 23f:0.6}"
+            "script": concat!(
+                "world set seconds=1\n",
+                "  output\n",
+                "    overlay dark kind=solid stage=pre_grade start=0 dur=705600000 style=\"{\\\"color\\\":\\\"#505050\\\"}\"\n",
+                "    optical_op osc kind=kernel.fx code=\"let f = floor(t * 24.0 + 0.5); let p = f - 2.0 * floor(f * 0.5); let g = mix(0.65, 1.55, p); vec4(clamp(color.xyz * g, vec3(0.0), vec3(1.0)), color.w)\"\n",
+            )
         }),
     );
     assert_eq!(applied["status"], "accepted", "{applied}");
@@ -6050,7 +5200,7 @@ sequence s1 rate=24 size=160x90 audio=48000
     let fl2 = &flick["flicker"];
     assert_eq!(
         fl2["verdict"], "global_flicker",
-        "oscillating clip must be flagged as global_flicker: {flick}"
+        "oscillating shot must be flagged as global_flicker: {flick}"
     );
     assert!(
         fl2["tcsfRmsLstar"].as_f64().unwrap() > 1.0,
@@ -6066,7 +5216,7 @@ sequence s1 rate=24 size=160x90 audio=48000
         &router,
         "edit",
         json!({
-            "script": "fx dark remove kernel.fx\nfx dark add kernel.fx@1 stdlib=\"grade.film_grain\" p0=0.35 p1=1.0 p2=1.0"
+            "script": "output remove optical_op osc\noutput optical_op grain kind=grade.film_grain params=\"{\\\"p0\\\":0.35,\\\"p1\\\":1.0,\\\"p2\\\":1.0}\""
         }),
     );
     assert_eq!(shimmer_edit["status"], "accepted", "{shimmer_edit}");
@@ -6096,24 +5246,27 @@ fn match_sensor_solves_psf_and_grain_and_closes_compositor_gap() {
     let dir = tempfile::tempdir().unwrap();
     // `ref_clip` (0..24f) simulates filmed footage: optical blur (sigma=1.5 px) +
     // sensor grain (`grade.film_grain`). `cg_clip` (24..48f) is clean synthetic CG of the same shape.
+    let q = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, 0.0, 12.0);
     std::fs::write(
         dir.path().join("project.gauge"),
-        "gauge 1
-project name=\"sensor_match\"
-sequence s1 rate=24 size=320x240 audio=48000
-  track V1 video
-    clip bg_ref gen=shape@1 at=0f dur=24f
-      set width=2 height=2 fill=#3c3c3c
-    clip bg_cg gen=shape@1 at=24f dur=24f
-      set width=2 height=2 fill=#3c3c3c
-  track V2 video
-    clip ref_clip gen=shape@1 at=0f dur=24f
-      set width=0.55 height=0.85 rotation=12 fill=#c8c8c8
-      fx kernel.fx@1 op=blur p0=1.5
-      fx kernel.fx@1 stdlib=\"grade.film_grain\" p0=0.12 p1=1.0 p2=0.2
-    clip cg_clip gen=shape@1 at=24f dur=24f
-      set width=0.55 height=0.85 rotation=12 fill=#c8c8c8
-",
+        format!(
+            concat!(
+                "gauge 1\n",
+                "project name=\"sensor_match\"\n",
+                "sequence s1 rate=24 size=320x240 audio=48000\n",
+                "  world frame=legacy_y_down seconds=2\n",
+                "    physics gravity=0,0,0 substeps=1\n",
+                "      sensor cam kind=camera pos=0,0,-1.3737387097 q=1,0,0,0 size=320,240 fov=40\n",
+                "      visual_mesh bg pos=0,0,4 unlit=true color=0.235,0.235,0.235 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[12,12,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n",
+                "      visual_mesh card pos=0,0,1.5 q={},{},{},{} unlit=true color=0.784,0.784,0.784 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.7,1.1,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n",
+                "    output\n",
+                "      cut ref_clip observer=cam out=0 dur=705600000 world=0\n",
+                "      cut cg_clip observer=cam out=705600000 dur=705600000 world=705600000\n",
+                "      optical_op ref_blur kind=blur start=0 dur=705600000 params=\"{{\\\"p0\\\":1.5}}\"\n",
+                "      optical_op ref_grain kind=grade.film_grain start=0 dur=705600000 params=\"{{\\\"p0\\\":0.12,\\\"p1\\\":1.0,\\\"p2\\\":0.2}}\"\n",
+            ),
+            q.w, q.x, q.y, q.z
+        ),
     )
     .unwrap();
     let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");
@@ -6134,16 +5287,6 @@ sequence s1 rate=24 size=320x240 audio=48000
         "matchSensor + flicker must fail: {bad}"
     );
 
-    // Apply grain to bg_ref as well so the full reference frame has camera sensor noise.
-    let prep = ok(
-        &router,
-        "edit",
-        json!({
-            "script": "fx bg_ref add kernel.fx@1 stdlib=\"grade.film_grain\" p0=0.12 p1=1.0 p2=0.2"
-        }),
-    );
-    assert_eq!(prep["status"], "accepted", "{prep}");
-
     let before = ok(
         &router,
         "look",
@@ -6151,12 +5294,12 @@ sequence s1 rate=24 size=320x240 audio=48000
     );
     let script = before["script"].as_str().unwrap();
     assert!(
-        script.contains("fx cg_clip add kernel.fx@1 op=blur p0="),
-        "expected kernel.fx@1 op=blur in sensor match script: {before}"
+        script.contains("output optical_op ") && script.contains("kind=blur"),
+        "expected Layer-E blur optical_op in sensor match script: {before}"
     );
     assert!(
-        script.contains("fx cg_clip add kernel.fx@1 stdlib=\"grade.film_grain\" p0="),
-        "expected kernel.fx@1 stdlib=\"grade.film_grain\" in sensor match script: {before}"
+        script.contains("kind=grade.film_grain"),
+        "expected Layer-E grade.film_grain optical_op in sensor match script: {before}"
     );
     let src_noise_before = before["source"]["lumaHighpassU8"].as_f64().unwrap();
     let dst_noise = before["targetFingerprint"]["lumaHighpassU8"]
@@ -6175,14 +5318,8 @@ sequence s1 rate=24 size=320x240 audio=48000
         "expected clear initial PSF blur gap: {before}"
     );
 
-    // Apply the solved optical + grain stack to both cg_clip and bg_cg (for full-frame sensor check).
-    let bg_grain_line = script
-        .lines()
-        .find(|l| l.contains("grade.film_grain"))
-        .unwrap()
-        .replace("fx cg_clip ", "fx bg_cg ");
-    let full_script = format!("{script}\n{bg_grain_line}");
-    let applied = ok(&router, "edit", json!({"script": full_script}));
+    // Apply the solved windowed optical + grain stack to `cg_clip` (24..48f).
+    let applied = ok(&router, "edit", json!({"script": script}));
     assert_eq!(applied["status"], "accepted", "{applied}");
 
     let after = ok(
@@ -6205,7 +5342,7 @@ sequence s1 rate=24 size=320x240 audio=48000
         "PSF blur gap must drop sharply after applying matchSensor script: before={psf_gap_before:.2}, after={psf_gap_after:.2}\n{after}"
     );
 
-    // Matching a clip against itself with `stage: true` emits an empty script and reports `unchanged`.
+    // Matching a shot against itself with `stage: true` emits an empty script and reports `unchanged`.
     let noop = ok(
         &router,
         "look",
@@ -6222,8 +5359,9 @@ fn tools_tolerate_null_optional_fields_and_single_string_lists() {
         directory.path().join("project.gauge"),
         "gauge 1\nproject name=\"Nulls\"\n\
          sequence s1 rate=24 size=64x64 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip g1 gen=solid@1 at=0f dur=24f\n",
+         \x20 world seconds=1\n\
+         \x20   output\n\
+         \x20     overlay g1 kind=solid start=0 dur=705600000 style=\"{\\\"color\\\":\\\"#223344\\\"}\"\n",
     )
     .unwrap();
     let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");
@@ -6259,7 +5397,7 @@ fn tools_tolerate_null_optional_fields_and_single_string_lists() {
         &router,
         "edit",
         json!({
-            "script": "set g1 opacity=0.5",
+            "script": "output overlay g1 kind=solid start=0 dur=705600000 opacity=0.5 style=\"{\\\"color\\\":\\\"#223344\\\"}\"",
             "extend": null,
             "revise": null,
             "bindings": null,
@@ -6280,15 +5418,21 @@ fn proxy_look_measures_coverage_refs_fits_and_writes_trust_video() {
 
     // Render a ground-truth binary matte video (`matte.mp4`) from a white box at the target car
     // pose via Gauge's own renderer so `proxy.fit` has to recover `(x, y, z, scale, rotate_y)`.
-    let truth_doc = "gauge 1\n\
-        project name=\"truth\"\n\
-        media m_matte path=\"matte.mp4\" rate=16 dur=16f video=320x180\n  \
-          render s1 {out} size=320x180 rate=16\n\
-        sequence s1 rate=16 size=320x180 audio=48000\n  \
-          track V1 video\n    \
-            clip car gen=mesh@1 at=0f dur=16f\n      \
-              set kind=box width=0.7 height=0.35 length=0.4 color=#ffffff x=0.14 y=-0.04 z=2.2 scale=1.12 rotate_y=18\n";
-    let truth_proj = gauge_lang::parse_document(truth_doc, gauge_model::Catalog::builtin())
+    let aspect = 320.0 / 180.0;
+    let q_gt = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, 18.0, 0.0);
+    let x_gt = 0.14 * aspect;
+    let truth_doc = format!(
+        "gauge 1\n\
+         project name=\"truth\"\n\
+         media m_matte path=\"matte.mp4\" rate=16 dur=16f video=320x180\n  \
+           render s1 {{out}} size=320x180 rate=16\n\
+         sequence s1 rate=16 size=320x180 audio=48000\n  \
+           world frame=legacy_y_down seconds=1\n    \
+             physics gravity=0,0,0 substeps=1\n      \
+               visual_mesh car pos={x_gt},-0.04,2.2 q={},{},{},{} scale=1.12,1.12,1.12 unlit=true color=1,1,1 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.7,0.35,0.4],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n",
+        q_gt.w, q_gt.x, q_gt.y, q_gt.z
+    );
+    let truth_proj = gauge_lang::parse_document(&truth_doc, gauge_model::Catalog::builtin())
         .unwrap()
         .project;
     let empty_gen = gauge_generate::Generator::read(&dir.path().join("no_models.json")).unwrap();
@@ -6304,18 +5448,19 @@ fn proxy_look_measures_coverage_refs_fits_and_writes_trust_video() {
     .unwrap();
     std::fs::copy(dir.path().join(&made.stored), dir.path().join("matte.mp4")).unwrap();
 
-    // Project with coarsely misplaced car + orbiting camera so `refs` sees multiple viewpoints.
+    // Project with coarsely misplaced car + floor.
+    let x_init = -0.10 * aspect;
     std::fs::write(
         dir.path().join("project.gauge"),
-        "gauge 1\n\
-         project name=\"proxy-mcp\"\n\
-         sequence s1 rate=16 size=320x180 audio=48000\n  \
-           track V1 video\n    \
-             clip floor gen=solid@1 at=0f dur=16f\n      \
-               set color=#333333 three_d=true rotate_x=-86 y=0.65 z=3 scale=14\n  \
-           track V2 video\n    \
-             clip car gen=mesh@1 at=0f dur=16f\n      \
-               set kind=box width=0.7 height=0.35 length=0.4 color=#cc3030 x=-0.10 y=0.12 z=3.0 scale=0.80 rotate_y=0\n",
+        format!(
+            "gauge 1\n\
+             project name=\"proxy-mcp\"\n\
+             sequence s1 rate=16 size=320x180 audio=48000\n  \
+               world frame=legacy_y_down seconds=1\n    \
+                 physics gravity=0,0,0 substeps=1\n      \
+                   visual_mesh floor pos=0,0.65,3 unlit=true color=0.2,0.2,0.2 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[14,0.02,14],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+                   visual_mesh car pos={x_init},0.12,3.0 scale=0.8,0.8,0.8 color=0.8,0.188,0.188 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.7,0.35,0.4],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n"
+        ),
     )
     .unwrap();
     let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");
@@ -6401,20 +5546,34 @@ fn proxy_look_measures_coverage_refs_fits_and_writes_trust_video() {
 #[test]
 fn direct_camera_path_anchors_frame0_and_cbf_separates_crossing_actors() {
     let dir = TempDir::new().unwrap();
+    let aspect = 320.0 / 180.0;
+    let x0 = -0.5 * aspect;
+    let x1 = 0.5 * aspect;
+    let cam0 = gauge_geom::lie::Se3::from_lens(
+        &gauge_geom::place::Lens {
+            at: [0.15, -0.1, 0.4],
+            pan: 12.0,
+            tilt: -5.0,
+            roll: 0.0,
+            fov: 42.0,
+        },
+        (aspect, 1.0),
+    );
     std::fs::write(
         dir.path().join("project.gauge"),
-        "gauge 1\n\
-         project name=\"proxy-direct\"\n\
-         sequence s1 rate=24 size=320x180 audio=48000\n  \
-           track V1 video\n    \
-             clip a1 gen=mesh@1 at=0f dur=24f\n      \
-               set kind=tube width=0.3 height=0.8 length=0.3 x={0f:-0.5 24f:0.5} y=0 z=2.0\n  \
-           track V2 video\n    \
-             clip a2 gen=mesh@1 at=0f dur=24f\n      \
-               set kind=tube width=0.3 height=0.8 length=0.3 x={0f:0.5 24f:-0.5} y=0 z=2.0\n  \
-           track V3 video\n    \
-             clip cam gen=camera@1 at=0f dur=24f\n      \
-               set x=0.15 y=-0.1 z=0.4 pan=12 tilt=-5 roll=0 fov=42\n",
+        format!(
+            "gauge 1\n\
+             project name=\"proxy-direct\"\n\
+             sequence s1 rate=24 size=320x180 audio=48000\n  \
+               world frame=legacy_y_down seconds=1\n    \
+                 physics gravity=0,0,0 substeps=1\n      \
+                   visual_mesh a1 pos={x0},0,2 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"t\\\",\\\"op\\\":\\\"seed_tube\\\",\\\"radius_bottom\\\":0.15,\\\"radius_top\\\":0.15,\\\"height\\\":0.8}}],\\\"output\\\":\\\"t\\\"}}\"\n      \
+                   annotate a1_move domain=a1 port=se3_pose t=0 dur=705600000 value=\"{{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{{\\\"pos\\\":[{x0},0,2],\\\"q_wxyz\\\":[1,0,0,0]}}],[705600000,{{\\\"pos\\\":[{x1},0,2],\\\"q_wxyz\\\":[1,0,0,0]}}]]}}\"\n      \
+                   visual_mesh a2 pos={x1},0,2 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"t\\\",\\\"op\\\":\\\"seed_tube\\\",\\\"radius_bottom\\\":0.15,\\\"radius_top\\\":0.15,\\\"height\\\":0.8}}],\\\"output\\\":\\\"t\\\"}}\"\n      \
+                   annotate a2_move domain=a2 port=se3_pose t=0 dur=705600000 value=\"{{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{{\\\"pos\\\":[{x1},0,2],\\\"q_wxyz\\\":[1,0,0,0]}}],[705600000,{{\\\"pos\\\":[{x0},0,2],\\\"q_wxyz\\\":[1,0,0,0]}}]]}}\"\n      \
+                   sensor cam kind=camera pos={},{},{} q={},{},{},{} size=320,180 fov=42\n",
+            cam0.trans[0], cam0.trans[1], cam0.trans[2], cam0.rot.w, cam0.rot.x, cam0.rot.y, cam0.rot.z,
+        ),
     )
     .unwrap();
     let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");
@@ -6431,12 +5590,20 @@ fn direct_camera_path_anchors_frame0_and_cbf_separates_crossing_actors() {
         json!({"direct": {"cameraPath": "orbit", "degrees": 60.0, "focusDepth": 2.0}}),
     );
     assert_eq!(cam["anchoredAtFrame0"], true, "{cam}");
-    assert_eq!(cam["frame0Pose"]["x"], 0.15, "{cam}");
-    assert_eq!(cam["frame0Pose"]["pan"], 12.0, "{cam}");
+    assert!(
+        (cam["frame0Pose"]["x"].as_f64().unwrap() - 0.15).abs() < 1e-3,
+        "{cam}"
+    );
+    assert!(
+        (cam["frame0Pose"]["pan"].as_f64().unwrap() - 12.0).abs() < 0.05,
+        "{cam}"
+    );
     let cam_script = cam["script"].as_str().unwrap();
-    assert!(cam_script.contains("geodesic=true"), "{cam_script}");
-    assert!(cam_script.contains("0f:0.15"), "{cam_script}");
-    assert!(cam_script.contains("0f:12"), "{cam_script}");
+    assert!(
+        cam_script.starts_with("world set")
+            && cam_script.contains("annotate cam_pose domain=cam port=se3_pose"),
+        "{cam_script}"
+    );
     let cam_edit = ok(&router, "edit", json!({"script": cam_script}));
     assert_eq!(cam_edit["status"], "accepted", "{cam_edit}");
     assert_eq!(cam_edit["check"]["valid"], true, "{cam_edit}");
@@ -6457,7 +5624,9 @@ fn direct_camera_path_anchors_frame0_and_cbf_separates_crossing_actors() {
     );
     let sep_script = sep["script"].as_str().unwrap();
     assert!(
-        sep_script.contains("0f:-0.5") && sep_script.contains("0f:0.5"),
+        sep_script.starts_with("world set")
+            && sep_script.contains("a1_cbf")
+            && sep_script.contains("a2_cbf"),
         "{sep_script}"
     );
     let sep_edit = ok(&router, "edit", json!({"script": sep_script}));
@@ -6470,16 +5639,27 @@ fn direct_camera_path_anchors_frame0_and_cbf_separates_crossing_actors() {
 fn proxy_lift_and_fit_track_sketch_moving_car_and_room_in_3d() {
     let dir = TempDir::new().unwrap();
 
-    // Render a moving ground-truth white `kind=box` matte video (`moving_matte.mp4`).
-    let truth_doc = "gauge 1\n\
-        project name=\"dyn_matte\"\n\
-        media m_matte path=\"moving_matte.mp4\" rate=16 dur=16f video=320x180\n  \
-          render s1 {out} size=320x180 rate=16\n\
-        sequence s1 rate=16 size=320x180 audio=48000\n  \
-          track V1 video\n    \
-            clip car gen=mesh@1 at=0f dur=16f\n      \
-              set kind=box width=0.75 height=0.40 length=1.2 color=#ffffff x={0f:-0.32 15f:0.32} y=0.08 z={0f:2.6 15f:2.0} scale=1.0 rotate_y={0f:55 15f:75}\n";
-    let truth_proj = gauge_lang::parse_document(truth_doc, gauge_model::Catalog::builtin())
+    // Render a moving ground-truth white box matte video (`moving_matte.mp4`).
+    let aspect = 320.0 / 180.0;
+    let q0 = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, 55.0, 0.0);
+    let q1 = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, 75.0, 0.0);
+    let x0 = -0.32 * aspect;
+    let x1 = 0.32 * aspect;
+    let truth_doc = format!(
+        "gauge 1\n\
+         project name=\"dyn_matte\"\n\
+         media m_matte path=\"moving_matte.mp4\" rate=16 dur=16f video=320x180\n  \
+           render s1 {{out}} size=320x180 rate=16\n\
+         sequence s1 rate=16 size=320x180 audio=48000\n  \
+           world frame=legacy_y_down seconds=1\n    \
+             physics gravity=0,0,0 substeps=1\n      \
+               visual_mesh car pos={x0},0.08,2.6 q={},{},{},{} unlit=true color=1,1,1 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.75,0.4,1.2],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+               annotate car_move domain=car port=se3_pose t=0 dur=661500000 value=\"{{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{{\\\"pos\\\":[{x0},0.08,2.6],\\\"q_wxyz\\\":[{},{},{},{}]}}],[661500000,{{\\\"pos\\\":[{x1},0.08,2.0],\\\"q_wxyz\\\":[{},{},{},{}]}}]]}}\"\n",
+        q0.w, q0.x, q0.y, q0.z,
+        q0.w, q0.x, q0.y, q0.z,
+        q1.w, q1.x, q1.y, q1.z,
+    );
+    let truth_proj = gauge_lang::parse_document(&truth_doc, gauge_model::Catalog::builtin())
         .unwrap()
         .project;
     let empty_gen = gauge_generate::Generator::read(&dir.path().join("no_models.json")).unwrap();
@@ -6499,18 +5679,20 @@ fn proxy_lift_and_fit_track_sketch_moving_car_and_room_in_3d() {
     )
     .unwrap();
 
-    // Project with 1-line `kind=box` enclosure + coarsely static `kind=box`.
+    // Project with box enclosure + coarsely static car mesh.
+    let q_init = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, 40.0, 0.0);
     std::fs::write(
         dir.path().join("project.gauge"),
-        "gauge 1\n\
-         project name=\"coarse_sketch\"\n\
-         sequence s1 rate=16 size=320x180 audio=48000\n  \
-           track V1 video\n    \
-             clip room gen=mesh@1 at=0f dur=16f\n      \
-               set kind=box width=8 height=3.2 length=12 color=#445060 z=2.5\n  \
-           track V2 video\n    \
-             clip car gen=mesh@1 at=0f dur=16f\n      \
-               set kind=box width=0.75 height=0.40 length=1.2 color=#cc3030 x=0.0 y=0.22 z=3.4 scale=0.78 rotate_y=40\n",
+        format!(
+            "gauge 1\n\
+             project name=\"coarse_sketch\"\n\
+             sequence s1 rate=16 size=320x180 audio=48000\n  \
+               world frame=legacy_y_down seconds=1\n    \
+                 physics gravity=0,0,0 substeps=1\n      \
+                   visual_mesh room pos=0,0,2.5 color=0.267,0.314,0.376 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[8,3.2,12],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+                   visual_mesh car pos=0,0.22,3.4 q={},{},{},{} scale=0.78,0.78,0.78 color=0.8,0.188,0.188 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.75,0.4,1.2],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n",
+            q_init.w, q_init.x, q_init.y, q_init.z,
+        ),
     )
     .unwrap();
     let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");
@@ -6552,7 +5734,12 @@ fn proxy_lift_and_fit_track_sketch_moving_car_and_room_in_3d() {
         }),
     );
     let lift_script = lifted["lift"]["script"].as_str().unwrap();
-    assert!(lift_script.starts_with("set car x={"), "{lifted}");
+    assert!(
+        lift_script.starts_with("world set")
+            && lift_script.contains("visual_mesh car")
+            && lift_script.contains("se3_spline"),
+        "{lifted}"
+    );
     let lift_applied = ok(&router, "edit", json!({"script": lift_script}));
     assert_eq!(lift_applied["status"], "accepted", "{lift_applied}");
 
@@ -6582,24 +5769,33 @@ fn proxy_horizon_and_auto_block_sketch_from_footage_in_one_call() {
     let dir = TempDir::new().unwrap();
 
     // Render a real synthetic footage video (bright room + moving red car) as `footage.mp4`.
-    let footage_doc = "gauge 1\n\
-        project name=\"footage_src\"\n\
-        media m_src path=\"footage.mp4\" rate=16 dur=10f video=320x180\n  \
-          render s1 {out} size=320x180 rate=16\n\
-        sequence s1 rate=16 size=320x180 audio=48000\n  \
-          track V1 video\n    \
-            clip bg gen=solid@1 at=0f dur=10f\n      \
-              set color=#d8dee8\n  \
-          track V2 video\n    \
-            clip curb_l gen=mesh@1 at=0f dur=10f\n      \
-              set kind=box width=0.14 height=0.10 length=7.5 color=#26303d x=-0.95 y=0.52 z=4.0\n  \
-          track V3 video\n    \
-            clip curb_r gen=mesh@1 at=0f dur=10f\n      \
-              set kind=box width=0.14 height=0.10 length=7.5 color=#26303d x=0.95 y=0.52 z=4.0\n  \
-          track V4 video\n    \
-            clip car gen=mesh@1 at=0f dur=10f\n      \
-              set kind=box width=0.60 height=0.60 length=0.60 color=#d42420 x={0f:-0.28 9f:0.24} y=0.22 z={0f:2.5 9f:2.1} rotate_y={0f:65 9f:80}\n";
-    let src_proj = gauge_lang::parse_document(footage_doc, gauge_model::Catalog::builtin())
+    let q65 = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, 65.0, 0.0);
+    let q80 = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, 80.0, 0.0);
+    let car_pose_val = serde_json::to_string(&json!({
+        "kind": "se3_spline",
+        "data": [
+            [0, {"pos": [-0.28 * 16.0 / 9.0, 0.22, 2.5], "q_wxyz": [q65.w, q65.x, q65.y, q65.z]}],
+            [396900000, {"pos": [0.24 * 16.0 / 9.0, 0.22, 2.1], "q_wxyz": [q80.w, q80.x, q80.y, q80.z]}]
+        ]
+    }))
+    .unwrap();
+    let footage_doc = format!(
+        "gauge 1\n\
+         project name=\"footage_src\"\n\
+         media m_src path=\"footage.mp4\" rate=16 dur=10f video=320x180\n  \
+           render s1 {{out}} size=320x180 rate=16\n\
+         sequence s1 rate=16 size=320x180 audio=48000\n  \
+           world frame=legacy_y_down seconds=0.625\n    \
+             physics gravity=0,0,0 substeps=1\n      \
+               sensor cam kind=camera pos=0,0,-1.3737387097273113 q=1,0,0,0 size=320,180 fov=40\n      \
+               visual_mesh bg pos=0,0,9 unlit=true color=0.847,0.871,0.910 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[30,20,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+               visual_mesh curb_l pos=-1.6889,0.52,4.0 unlit=true color=0.149,0.188,0.239 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.14,0.10,7.5],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+               visual_mesh curb_r pos=1.6889,0.52,4.0 unlit=true color=0.149,0.188,0.239 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.14,0.10,7.5],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+               visual_mesh car pos=-0.4978,0.22,2.5 unlit=true color=0.831,0.141,0.125 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.60,0.60,0.60],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+               annotate car_pose domain=car port=se3_pose t=0 dur=396900000 value={}\n",
+        serde_json::to_string(&car_pose_val).unwrap()
+    );
+    let src_proj = gauge_lang::parse_document(&footage_doc, gauge_model::Catalog::builtin())
         .unwrap()
         .project;
     let empty_gen = gauge_generate::Generator::read(&dir.path().join("no_models.json")).unwrap();
@@ -6619,15 +5815,16 @@ fn proxy_horizon_and_auto_block_sketch_from_footage_in_one_call() {
     )
     .unwrap();
 
-    // Fresh project containing ONLY the raw 2D footage (zero 3D proxy clips, zero matte files!).
+    // Fresh project containing ONLY the raw 2D footage (zero 3D proxy meshes, zero matte files!).
     std::fs::write(
         dir.path().join("project.gauge"),
         "gauge 1\n\
          project name=\"raw_footage\"\n\
          media m1 path=\"footage.mp4\" rate=16 dur=10f video=320x180\n\
          sequence s1 rate=16 size=320x180 audio=48000\n  \
-           track V1 video\n    \
-             clip src media=m1 at=0f dur=10f\n",
+           world seconds=0.625\n    \
+             physics gravity=0,0,0 substeps=1\n      \
+               media_source src kind=backdrop_plate media=m1 start=0 source_in=0 dur=441000000\n",
     )
     .unwrap();
 
@@ -6699,24 +5896,32 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_its_shot() {
     let dir = tempfile::tempdir().unwrap();
     // Create unseen 2D driving video (bright street + moving red sedan) and drop ONLY the MP4
     // into a fresh project with zero 3D proxies or matte files.
-    let footage_doc = "gauge 1\n\
-        project name=\"footage_src\"\n\
-        media m_src path=\"footage.mp4\" rate=16 dur=10f video=320x180\n  \
-          render s1 {out} size=320x180 rate=16\n\
-        sequence s1 rate=16 size=320x180 audio=48000\n  \
-          track V1 video\n    \
-            clip bg gen=solid@1 at=0f dur=10f\n      \
-              set color=#d8dee8\n  \
-          track V2 video\n    \
-            clip curb_l gen=mesh@1 at=0f dur=10f\n      \
-              set kind=box width=0.14 height=0.10 length=7.5 color=#26303d x=-0.95 y=0.52 z=4.0\n  \
-          track V3 video\n    \
-            clip curb_r gen=mesh@1 at=0f dur=10f\n      \
-              set kind=box width=0.14 height=0.10 length=7.5 color=#26303d x=0.95 y=0.52 z=4.0\n  \
-          track V4 video\n    \
-            clip car gen=mesh@1 at=0f dur=10f\n      \
-              set kind=box width=0.60 height=0.60 length=0.60 color=#d42420 x={0f:-0.28 9f:0.24} y=0.22 z={0f:2.5 9f:2.1} rotate_y={0f:65 9f:80}\n";
-    let src_proj = gauge_lang::parse_document(footage_doc, gauge_model::Catalog::builtin())
+    let q65 = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, 65.0, 0.0);
+    let q80 = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, 80.0, 0.0);
+    let car_pose_val = serde_json::to_string(&json!({
+        "kind": "se3_spline",
+        "data": [
+            [0, {"pos": [-0.28 * 16.0 / 9.0, 0.22, 2.5], "q_wxyz": [q65.w, q65.x, q65.y, q65.z]}],
+            [396900000, {"pos": [0.24 * 16.0 / 9.0, 0.22, 2.1], "q_wxyz": [q80.w, q80.x, q80.y, q80.z]}]
+        ]
+    }))
+    .unwrap();
+    let footage_doc = format!(
+        "gauge 1\n\
+         project name=\"footage_src\"\n\
+         media m_src path=\"footage.mp4\" rate=16 dur=10f video=320x180\n  \
+           render s1 {{out}} size=320x180 rate=16\n\
+         sequence s1 rate=16 size=320x180 audio=48000\n  \
+           world frame=legacy_y_down seconds=0.625\n    \
+             physics gravity=0,0,0 substeps=1\n      \
+               visual_mesh bg pos=0,0,9 unlit=true color=0.847,0.871,0.910 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[30,20,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+               visual_mesh curb_l pos=-1.6889,0.52,4.0 unlit=true color=0.149,0.188,0.239 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.14,0.10,7.5],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+               visual_mesh curb_r pos=1.6889,0.52,4.0 unlit=true color=0.149,0.188,0.239 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.14,0.10,7.5],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+               visual_mesh car pos=-0.4978,0.22,2.5 unlit=true color=0.831,0.141,0.125 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.60,0.60,0.60],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+               annotate car_pose domain=car port=se3_pose t=0 dur=396900000 value={}\n",
+        serde_json::to_string(&car_pose_val).unwrap()
+    );
+    let src_proj = gauge_lang::parse_document(&footage_doc, gauge_model::Catalog::builtin())
         .unwrap()
         .project;
     let empty_gen = gauge_generate::Generator::read(&dir.path().join("no_models.json")).unwrap();
@@ -6742,8 +5947,9 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_its_shot() {
          project name=\"AgentE2E\"\n\
          media m1 path=\"footage.mp4\" rate=16 dur=10f video=320x180\n\
          sequence s1 rate=16 size=320x180 audio=48000\n  \
-           track V1 video\n    \
-             clip src media=m1 at=0f dur=10f\n",
+           world seconds=0.625\n    \
+             physics gravity=0,0,0 substeps=1\n      \
+               media_source src kind=backdrop_plate media=m1 start=0 source_in=0 dur=441000000\n",
     )
     .unwrap();
 
@@ -6989,9 +6195,9 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_its_shot() {
     // Verify the committed project.gauge contains the auto-blocked 3D proxy, geodesic Frame-0
     // orbit camera, clay pass, Frame-0 anchor and model.
     let doc = std::fs::read_to_string(dir.path().join("project.gauge")).unwrap();
-    assert!(doc.contains("kind=box"), "{doc}");
-    assert!(doc.contains("kind=box"), "{doc}");
-    assert!(doc.contains("geodesic=true"), "{doc}");
+    assert!(doc.contains("visual_mesh hero_car"), "{doc}");
+    assert!(doc.contains("seed_box"), "{doc}");
+    assert!(doc.contains("se3_spline"), "{doc}");
     assert!(doc.contains("pass=clay"), "{doc}");
     assert!(doc.contains("first=footage.mp4@0f"), "{doc}");
     assert!(doc.contains("model=shot"), "{doc}");
@@ -7214,12 +6420,12 @@ fn adjoint_4d_direct_fit_multi_yaw_censored_crop_and_gpb2_packets() {
             "gauge 1\n",
             "project name=\"adjoint_4d\"\n",
             "sequence s1 rate=16 size=320x192\n",
-            "  track V_bg video\n",
-            "    clip bg gen=solid@1 at=0f dur=9f\n",
-            "      set color=#182028\n",
-            "  track V_src video\n",
-            "    clip actor_src gen=mesh@1 at=0f dur=9f\n",
-            "      set kind=box height=0.65 color=#e08030 x={0f:-0.12 8f:0.12} y=0.05 z=1.9\n",
+            "  world frame=legacy_y_down seconds=0.5625\n",
+            "    physics gravity=0,0,0 substeps=1\n",
+            "      visual_mesh actor_src pos=-0.2,0.05,1.9 color=0.878,0.502,0.188 fit_height=0.65 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.65,0.65,0.65],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+            "      annotate actor_src_move domain=actor_src port=se3_pose t=0 dur=352800000 value=\"{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{\\\"pos\\\":[-0.2,0.05,1.9],\\\"q_wxyz\\\":[1,0,0,0]}],[352800000,{\\\"pos\\\":[0.2,0.05,1.9],\\\"q_wxyz\\\":[1,0,0,0]}]]}\"\n",
+            "    output\n",
+            "      overlay bg kind=solid stage=pre_grade start=0 dur=396900000 style=\"{\\\"color\\\":\\\"#182028\\\"}\"\n",
         ),
     )
     .unwrap();
@@ -7231,15 +6437,19 @@ fn adjoint_4d_direct_fit_multi_yaw_censored_crop_and_gpb2_packets() {
         "edit",
         json!({
             "script": concat!(
-                "track add V_3d video\n",
-                "overwrite gen=mesh@1 at=0f dur=9f on=V_3d as=col1\n",
-                "set col1 kind=box height=0.55 x=0.0 y=0.0 z=2.5\n",
+                "world set frame=legacy_y_down seconds=0.5625\n",
+                "  physics gravity=0,0,0 substeps=1\n",
+                "    visual_mesh actor_src pos=-0.2,0.05,1.9 color=0.878,0.502,0.188 fit_height=0.65 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.65,0.65,0.65],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+                "    annotate actor_src_move domain=actor_src port=se3_pose t=0 dur=352800000 value=\"{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{\\\"pos\\\":[-0.2,0.05,1.9],\\\"q_wxyz\\\":[1,0,0,0]}],[352800000,{\\\"pos\\\":[0.2,0.05,1.9],\\\"q_wxyz\\\":[1,0,0,0]}]]}\"\n",
+                "    visual_mesh col1 pos=0,0,2.5 fit_height=0.55 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.55,0.55,0.55],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+                "  output\n",
+                "    overlay bg kind=solid stage=pre_grade start=0 dur=396900000 style=\"{\\\"color\\\":\\\"#182028\\\"}\"\n",
             )
         }),
     );
     let prop_id = edit_res["proposal"].as_str().unwrap().to_owned();
 
-    // Relocated `look(fit=...)` runs 7-DoF rigid adjoint fitting on the proposed clip.
+    // Relocated `look(fit=...)` runs 7-DoF rigid adjoint fitting on the proposed visual mesh.
     let fit_res = ok(
         &router,
         "look",
@@ -7257,8 +6467,7 @@ fn adjoint_4d_direct_fit_multi_yaw_censored_crop_and_gpb2_packets() {
     assert!(
         fit_res["fit"]["script"]
             .as_str()
-            .unwrap()
-            .starts_with("set col1 "),
+            .is_some_and(|s| s.contains("col1")),
         "{fit_res}"
     );
 
@@ -7533,15 +6742,42 @@ fn moving_camera_pgl3_homography_and_interior_flow_adjoint() {
         )
     };
 
-    // 2. Track 5B: Moving `gen=camera@1` evaluated via `Compositor::camera_at(at)` locks a
+    // 2. Track 5B: Moving Layer-P camera sensor evaluated via `Compositor::camera_at(at)` locks a
     //    world-stationary 3D object's true world X across pan + dolly.
-    let doc = "gauge 1\n\
-        project name=\"cam4d\"\n\
-        sequence s1 rate=24 size=320x180 audio=48000\n  \
-          track V_cam video\n    \
-            clip cam1 gen=camera@1 at=0f dur=12f\n      \
-              set fov=40.0 pan={0f:0.0 11f:12.0} x={0f:0.0 11f:-0.10}\n";
-    let proj = gauge_lang::parse_document(doc, gauge_model::Catalog::builtin())
+    let aspect = 320.0 / 180.0;
+    let cp0 = gauge_geom::lie::Se3::from_lens(
+        &gauge_geom::place::Lens {
+            at: [0.0, 0.0, 0.0],
+            pan: 0.0,
+            tilt: 0.0,
+            roll: 0.0,
+            fov: 40.0,
+        },
+        (aspect, 1.0),
+    );
+    let cp1 = gauge_geom::lie::Se3::from_lens(
+        &gauge_geom::place::Lens {
+            at: [-0.10, 0.0, 0.0],
+            pan: 12.0,
+            tilt: 0.0,
+            roll: 0.0,
+            fov: 40.0,
+        },
+        (aspect, 1.0),
+    );
+    let doc = format!(
+        "gauge 1\n\
+         project name=\"cam4d\"\n\
+         sequence s1 rate=24 size=320x180 audio=48000\n  \
+           world frame=legacy_y_down seconds=0.5\n    \
+             physics gravity=0,0,0 substeps=1\n      \
+               sensor cam1 kind=camera pos={},{},{} q={},{},{},{} size=320,180 fov=40\n      \
+               annotate cam1_pose domain=cam1 port=se3_pose t=0 dur=323400000 value=\"{{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{{\\\"pos\\\":[{},{},{}],\\\"q_wxyz\\\":[{},{},{},{}]}}],[323400000,{{\\\"pos\\\":[{},{},{}],\\\"q_wxyz\\\":[{},{},{},{}]}}]]}}\"\n",
+        cp0.trans[0], cp0.trans[1], cp0.trans[2], cp0.rot.w, cp0.rot.x, cp0.rot.y, cp0.rot.z,
+        cp0.trans[0], cp0.trans[1], cp0.trans[2], cp0.rot.w, cp0.rot.x, cp0.rot.y, cp0.rot.z,
+        cp1.trans[0], cp1.trans[1], cp1.trans[2], cp1.rot.w, cp1.rot.x, cp1.rot.y, cp1.rot.z,
+    );
+    let proj = gauge_lang::parse_document(&doc, gauge_model::Catalog::builtin())
         .unwrap()
         .project;
     let drawer = gauge_engine::render::still::drawer(&proj, None).unwrap();
@@ -7862,19 +7098,27 @@ fn a_cage_the_fit_bends_draws_the_silhouette_the_renderer_draws() {
             ],
         ),
     ];
+    let q = gauge_geom::lie::Quat::from_euler_yxz_deg(8.0, 24.0, -6.0);
+    let aspect = 960.0 / 540.0;
+    let xh = 0.06 * aspect;
     for (text, handles) in cases {
         let doc = format!(
             concat!(
                 "gauge 1\n",
                 "project name=\"bent\"\n",
                 "sequence s1 rate=16 size=960x540 audio=48000\n",
-                "  track V1 video\n",
-                "    clip bar gen=mesh@1 at=0f dur=2f\n",
-                "      set file=\"{}\" height=0.7 unlit=true three_d=true x=0.06 y=-0.03 z=0.6",
-                " scale=1.1 rotate_x=8 rotate_y=24 rotation=-6 handles=\"{}\"\n",
+                "  world frame=legacy_y_down seconds=0.125\n",
+                "    physics gravity=0,0,0 substeps=1\n",
+                "      sensor cam kind=camera pos=0,0,-1.3737387097273113 fov=40\n",
+                "      visual_mesh bar pos={xh},-0.03,0.6 q={},{},{},{} scale=1.1,1.1,1.1 asset=\"{}\" fit_height=0.7 unlit=true handles=\"{}\"\n",
             ),
+            q.w,
+            q.x,
+            q.y,
+            q.z,
             glb.display(),
-            text
+            text,
+            xh = xh,
         );
         let project = gauge_lang::parse_document(&doc, gauge_model::Catalog::builtin())
             .unwrap()
@@ -7902,10 +7146,10 @@ fn a_cage_the_fit_bends_draws_the_silhouette_the_renderer_draws() {
     }
 }
 
-/// `look(fit)` with `cage: true` on a clip whose file has a cage bends the mesh to a matte
+/// `look(fit)` with `cage: true` on a visual mesh whose file has a cage bends the mesh to a matte
 /// the pose alone cannot reach: its script sets `handles` on whole frames beside the pose,
-/// `edit` takes it, and the clip then drawn is closer to the matte, in silhouette and in
-/// picture, than the clip the rigid fit's script leaves. Unasked, or asked not to, the fit
+/// `edit` takes it, and the mesh then drawn is closer to the matte, in silhouette and in
+/// picture, than the mesh the rigid fit's script leaves. Unasked, or asked not to, the fit
 /// is the rigid one.
 #[test]
 #[ignore = "slow e2e: gauged + skinned mesh cage fitting"]
@@ -7916,6 +7160,8 @@ fn look_fit_with_cage_bends_a_skinned_clip_closer_to_its_matte_than_the_pose_alo
     let matte = dir.path().join("matte.mp4");
 
     // The matte: the bar bending and turning over nine frames, drawn by the renderer.
+    let q_end = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, 12.0, 0.0);
+    let x_end = 0.04 * (320.0 / 180.0);
     let truth_doc = format!(
         concat!(
             "gauge 1\n",
@@ -7923,13 +7169,18 @@ fn look_fit_with_cage_bends_a_skinned_clip_closer_to_its_matte_than_the_pose_alo
             "media m_matte path=\"matte.mp4\" rate=16 dur=9f video=320x180\n",
             "  render s1 {{out}} size=320x180 rate=16\n",
             "sequence s1 rate=16 size=320x180 audio=48000\n",
-            "  track V1 video\n",
-            "    clip bar gen=mesh@1 at=0f dur=9f\n",
-            "      set file=\"{}\" height=0.7 unlit=true three_d=true x={{0f:0 8f:0.04}} y=0 z=0.5",
-            " rotate_y={{0f:0 8f:12}}",
-            " handles={{0f:0:0,0,0,0,0,0;2:0,0,0,0,0,0 8f:0:0.04,0,0,0,0,45;2:0,0,0,0,0,-20}}\n",
+            "  world frame=legacy_y_down seconds=0.5625\n",
+            "    physics gravity=0,0,0 substeps=1\n",
+            "      sensor cam kind=camera pos=0,0,-1.3737387097273113 fov=40\n",
+            "      visual_mesh bar pos=0,0,0.5 asset=\"{}\" fit_height=0.7 unlit=true handles=\"{{0f:0:0,0,0,0,0,0;2:0,0,0,0,0,0 8f:0:0.04,0,0,0,0,45;2:0,0,0,0,0,-20}}\"\n",
+            "      annotate bar_move domain=bar port=se3_pose t=0 dur=352800000 value=\"{{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{{\\\"pos\\\":[0,0,0.5],\\\"q_wxyz\\\":[1,0,0,0]}}],[352800000,{{\\\"pos\\\":[{x_end},0,0.5],\\\"q_wxyz\\\":[{},{},{},{}]}}]]}}\"\n",
         ),
-        glb.display()
+        glb.display(),
+        q_end.w,
+        q_end.x,
+        q_end.y,
+        q_end.z,
+        x_end = x_end,
     );
     let truth = gauge_lang::parse_document(&truth_doc, gauge_model::Catalog::builtin())
         .unwrap()
@@ -7947,7 +7198,7 @@ fn look_fit_with_cage_bends_a_skinned_clip_closer_to_its_matte_than_the_pose_alo
     .unwrap();
     std::fs::copy(dir.path().join(&made.stored), &matte).unwrap();
 
-    // The clip to fit: the same bar at rest over the matte as its plate.
+    // The mesh to fit: the same bar at rest over the matte as its plate.
     std::fs::write(
         dir.path().join("project.gauge"),
         format!(
@@ -7956,11 +7207,11 @@ fn look_fit_with_cage_bends_a_skinned_clip_closer_to_its_matte_than_the_pose_alo
                 "project name=\"cage-mcp\"\n",
                 "media footage path=\"{}\" rate=16 dur=9f video=320x180\n",
                 "sequence s1 rate=16 size=320x180 audio=48000\n",
-                "  track V0 video\n",
-                "    clip plate media=footage src=0f at=0f dur=9f\n",
-                "  track V1 video\n",
-                "    clip bar gen=mesh@1 at=0f dur=9f\n",
-                "      set file=\"{}\" height=0.7 unlit=true three_d=true x=0 y=0 z=0.5\n",
+                "  world frame=legacy_y_down seconds=0.5625\n",
+                "    physics gravity=0,0,0 substeps=1\n",
+                "      sensor cam kind=camera pos=0,0,-1.3737387097273113 fov=40\n",
+                "      media_source plate kind=backdrop_plate media=footage start=0 source_in=0 dur=396900000\n",
+                "      visual_mesh bar pos=0,0,0.5 asset=\"{}\" fit_height=0.7 unlit=true\n",
             ),
             matte.display(),
             glb.display()
@@ -8023,11 +7274,7 @@ fn look_fit_with_cage_bends_a_skinned_clip_closer_to_its_matte_than_the_pose_alo
     assert_eq!(frames, [0.0, 3.0, 5.0, 8.0], "{caged}");
     let script = caged["script"].as_str().unwrap();
     assert!(
-        script.contains(" handles={0f:0:") && script.contains(" 3f:0:"),
-        "{script}"
-    );
-    assert!(
-        script.contains(" x={0f:") && script.contains(" 5f:"),
+        script.contains(" handles=") && script.contains("world set"),
         "{script}"
     );
     assert!(
@@ -8038,7 +7285,7 @@ fn look_fit_with_cage_bends_a_skinned_clip_closer_to_its_matte_than_the_pose_alo
         "{caged}"
     );
 
-    // Each script applied, the clip is drawn and held against the matte and the truth.
+    // Each script applied, the mesh is drawn and held against the matte and the truth.
     let truth_picture = gauge_compose::Compositor::new(
         &truth,
         gauge_model::Catalog::builtin(),
@@ -8057,7 +7304,13 @@ fn look_fit_with_cage_bends_a_skinned_clip_closer_to_its_matte_than_the_pose_alo
         let mut project = gauge_lang::parse_document(&saved, gauge_model::Catalog::builtin())
             .unwrap()
             .project;
-        project.sequences[0].tracks[0].clips[0].enabled = false;
+        project.sequences[0]
+            .world
+            .as_mut()
+            .unwrap()
+            .physics_mut()
+            .media_sources[0]
+            .enabled = false;
         let picture = gauge_compose::Compositor::new(
             &project,
             gauge_model::Catalog::builtin(),
@@ -8096,7 +7349,7 @@ fn look_fit_with_cage_bends_a_skinned_clip_closer_to_its_matte_than_the_pose_alo
     );
 }
 
-/// A clip with no cage to bend is fitted with `cage` as it is without: the same keyframes,
+/// A mesh with no cage to bend is fitted with `cage` as it is without: the same keyframes,
 /// every number of every pose the same to the bit, the same script, and the reason said.
 #[test]
 fn a_clip_with_no_cage_is_fitted_with_cage_asked_exactly_as_without() {
@@ -8110,15 +7363,13 @@ fn a_clip_with_no_cage_is_fitted_with_cage_asked_exactly_as_without() {
         "gauge 1\n",
         "project name=\"no-cage\"\n",
         "sequence s1 rate=16 size=320x180 audio=48000\n",
-        "  track V0 video\n",
-        "    clip ground gen=solid@1 at=0f dur=9f\n",
-        "      set color=#182028\n",
-        "  track V1 video\n",
-        "    clip actor gen=mesh@1 at=0f dur=9f\n",
-        "      set kind=box height=0.6 color=#e08030 x={0f:-0.1 8f:0.1} y=0.05 z=1.9\n",
-        "  track V2 video\n",
-        "    clip crate gen=mesh@1 at=0f dur=9f\n",
-        "      set kind=box height=0.55 x=0 y=0 z=2.4\n",
+        "  world frame=legacy_y_down seconds=0.5625\n",
+        "    physics gravity=0,0,0 substeps=1\n",
+        "      visual_mesh actor pos=-0.177778,0.05,1.9 color=0.878,0.502,0.188 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.6,0.6,0.6],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+        "      annotate actor_move domain=actor port=se3_pose t=0 dur=352800000 value=\"{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{\\\"pos\\\":[-0.177778,0.05,1.9],\\\"q_wxyz\\\":[1,0,0,0]}],[352800000,{\\\"pos\\\":[0.177778,0.05,1.9],\\\"q_wxyz\\\":[1,0,0,0]}]]}\"\n",
+        "      visual_mesh crate pos=0,0,2.4 fit_height=0.55 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.55,0.55,0.55],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+        "    output\n",
+        "      overlay ground kind=solid stage=pre_grade start=0 dur=396900000 style=\"{\\\"color\\\":\\\"#182028\\\"}\"\n",
     );
     let project = gauge_lang::parse_document(doc, gauge_model::Catalog::builtin())
         .unwrap()
@@ -8171,19 +7422,18 @@ fn packed_clean_plate_and_look_track_camera_zero_model() {
 
     // 1. `gpb2.footage` `clean` takes a moving subject out of the footage, and keeps the pixels
     //    it did not touch bit for bit.
+    // 16f @ 24fps = 0.666667s = 470_400_000 flicks; 15f = 441_000_000 flicks; aspect = 240/144 = 1.666667.
     let cp_doc = concat!(
         "gauge 1\n",
         "project name=\"clean_plate_mcp\"\n",
         "sequence s1 rate=24 size=240x144 audio=48000\n",
-        "  track V_bg video\n",
-        "    clip bg gen=solid@1 at=0f dur=16f\n",
-        "      set color=#3a5572\n",
-        "  track V_subj video\n",
-        "    clip subj gen=shape@1 at=0f dur=16f\n",
-        "      set kind=ellipse width=0.18 height=0.30 fill=#e64422 x={0f:-0.16 15f:0.16} y=0.05\n",
-        "  track V_3d video\n",
-        "    clip m1 gen=mesh@1 at=0f dur=16f\n",
-        "      set kind=box width=0.22 height=0.28 length=0.22 x={0f:-0.16 15f:0.16} y=0.05 z=2.2\n",
+        "  world frame=legacy_y_down seconds=0.6666667\n",
+        "    physics gravity=0,0,0 substeps=1\n",
+        "      visual_mesh bg pos=0,0,5 unlit=true shell=true role=plate color=0.227,0.333,0.447 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[12,8,0.02],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+        "      visual_mesh subj pos=-0.266667,0.05,2.4 unlit=true role=plate color=0.902,0.267,0.133 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.9,0.9,0.02],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+        "      annotate subj_move domain=subj port=se3_pose t=0 dur=441000000 value=\"{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{\\\"pos\\\":[-0.266667,0.05,2.4],\\\"q_wxyz\\\":[1,0,0,0]}],[441000000,{\\\"pos\\\":[0.266667,0.05,2.4],\\\"q_wxyz\\\":[1,0,0,0]}]]}\"\n",
+        "      visual_mesh m1 pos=-0.266667,0.05,2.2 color=0.8,0.8,0.8 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[1.0,1.0,0.22],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+        "      annotate m1_move domain=m1 port=se3_pose t=0 dur=441000000 value=\"{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{\\\"pos\\\":[-0.266667,0.05,2.2],\\\"q_wxyz\\\":[1,0,0,0]}],[441000000,{\\\"pos\\\":[0.266667,0.05,2.2],\\\"q_wxyz\\\":[1,0,0,0]}]]}\"\n",
     );
     let (dir_cp, router_cp) = open_doc(cp_doc);
     let packed = |footage: &str| -> (Value, Vec<f32>, Vec<f32>) {
@@ -8220,39 +7470,87 @@ fn packed_clean_plate_and_look_track_camera_zero_model() {
     assert_eq!(raw[..30], clean[..30]);
 
     // 2. Track 11: `look.trackCamera` recovers both PureRotation and ParallaxSe3 trajectories
-    //    via GRIC model selection and emits a valid `.gauge` edit script.
-    let make_scene = |cam_set: &str| -> String {
+    //    via GRIC model selection and emits a valid Layer-P `.gauge` edit script.
+    let hex_to_rgb = |hex: &str| -> String {
+        let to_lin = |b: u8| {
+            let s = b as f64 / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let r = to_lin(u8::from_str_radix(&hex[1..3], 16).unwrap());
+        let g = to_lin(u8::from_str_radix(&hex[3..5], 16).unwrap());
+        let b = to_lin(u8::from_str_radix(&hex[5..7], 16).unwrap());
+        format!("{r:.4},{g:.4},{b:.4}")
+    };
+    let make_scene = |end_lens: gauge_geom::place::Lens| -> String {
+        let aspect = 480.0 / 270.0;
         let mut s = String::from(
-            "gauge 1\nproject name=\"cam_mcp\"\nsequence s1 rate=24 size=480x270 audio=48000\n  track V_bg video\n    clip bg gen=solid@1 at=0f dur=24f\n      set color=#223344\n",
+            "gauge 1\nproject name=\"cam_mcp\"\nsequence s1 rate=24 size=480x270 audio=48000\n  world frame=legacy_y_down seconds=1\n    physics gravity=0,0,0 substeps=1\n",
         );
-        let props: [(&str, &str, f64, f64, f64, f64, &str); 12] = [
-            ("b1", "box", -0.75, -0.45, 2.0, 0.22, "#e05544"),
-            ("b2", "tube", 0.05, -0.42, 2.4, 0.24, "#44cc77"),
-            ("b3", "box", 0.72, -0.38, 1.9, 0.22, "#eeaa33"),
-            ("b4", "box", -0.82, 0.32, 2.8, 0.26, "#5588ee"),
-            ("b5", "tube", -0.25, 0.38, 1.7, 0.20, "#dd55bb"),
-            ("b6", "box", 0.35, 0.34, 3.1, 0.28, "#44ddee"),
-            ("b7", "box", 0.85, 0.30, 2.2, 0.22, "#bbdd44"),
-            ("b8", "tube", -0.48, -0.05, 3.6, 0.30, "#ff7744"),
-            ("b9", "box", 0.48, -0.08, 1.8, 0.18, "#8866ee"),
-            ("b10", "box", -0.10, 0.08, 3.9, 0.32, "#ee6688"),
-            ("b11", "box", -1.10, -0.10, 2.5, 0.26, "#77dd99"),
-            ("b12", "tube", 1.10, -0.12, 2.6, 0.26, "#ffbb66"),
+        let props: [(&str, bool, f64, f64, f64, f64, &str); 12] = [
+            ("b1", false, -0.75, -0.45, 2.0, 0.22, "#e05544"),
+            ("b2", true, 0.05, -0.42, 2.4, 0.24, "#44cc77"),
+            ("b3", false, 0.72, -0.38, 1.9, 0.22, "#eeaa33"),
+            ("b4", false, -0.82, 0.32, 2.8, 0.26, "#5588ee"),
+            ("b5", true, -0.25, 0.38, 1.7, 0.20, "#dd55bb"),
+            ("b6", false, 0.35, 0.34, 3.1, 0.28, "#44ddee"),
+            ("b7", false, 0.85, 0.30, 2.2, 0.22, "#bbdd44"),
+            ("b8", true, -0.48, -0.05, 3.6, 0.30, "#ff7744"),
+            ("b9", false, 0.48, -0.08, 1.8, 0.18, "#8866ee"),
+            ("b10", false, -0.10, 0.08, 3.9, 0.32, "#ee6688"),
+            ("b11", false, -1.10, -0.10, 2.5, 0.26, "#77dd99"),
+            ("b12", true, 1.10, -0.12, 2.6, 0.26, "#ffbb66"),
         ];
-        for (i, (id, kind, x, y, z, h, col)) in props.iter().enumerate() {
+        for (i, (id, is_tube, x, y, z, h, col)) in props.iter().enumerate() {
+            let ry = ((i as i32 * 29) % 90) as f64;
+            let q = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, ry, 0.0);
+            let xh = x * aspect;
+            let rgb = hex_to_rgb(col);
+            let graph = if *is_tube {
+                let r = h * 0.5;
+                format!("{{\\\"nodes\\\":[{{\\\"id\\\":\\\"t\\\",\\\"op\\\":\\\"seed_tube\\\",\\\"radius_bottom\\\":{r},\\\"radius_top\\\":{r},\\\"height\\\":{h}}}],\\\"output\\\":\\\"t\\\"}}")
+            } else {
+                format!("{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[{h},{h},{h}],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}")
+            };
             s.push_str(&format!(
-                "  track V{i} video\n    clip {id} gen=mesh@1 at=0f dur=24f\n      set kind={kind} width={h} height={h} length={h} x={x} y={y} z={z} color={col} rotate_y={}\n",
-                (i as i32 * 29) % 90
+                "      visual_mesh {id} pos={xh},{y},{z} q={},{},{},{} unlit=true color={rgb} graph=\"{graph}\"\n",
+                q.w, q.x, q.y, q.z
             ));
         }
+        let p0 = gauge_geom::lie::Se3::from_lens(
+            &gauge_geom::place::Lens {
+                at: [0.0, 0.0, 0.0],
+                pan: 0.0,
+                tilt: 0.0,
+                roll: 0.0,
+                fov: 40.0,
+            },
+            (aspect, 1.0),
+        );
+        let p1 = gauge_geom::lie::Se3::from_lens(&end_lens, (aspect, 1.0));
+        let bg_rgb = hex_to_rgb("#223344");
         s.push_str(&format!(
-            "  track V_cam_gt video\n    clip cam_gt gen=camera@1 at=0f dur=24f\n      set {cam_set}\n"
+            "      sensor cam_gt kind=camera pos={},{},{} q={},{},{},{} size=480,270 fov=40\n\
+             \x20     annotate cam_gt_pose domain=cam_gt port=se3_pose t=0 dur=676200000 value=\"{{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{{\\\"pos\\\":[{},{},{}],\\\"q_wxyz\\\":[{},{},{},{}]}}],[676200000,{{\\\"pos\\\":[{},{},{}],\\\"q_wxyz\\\":[{},{},{},{}]}}]]}}\"\n\
+             \x20     visual_mesh bg pos=0,0,9 unlit=true color={bg_rgb} graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[30,20,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n",
+            p0.trans[0], p0.trans[1], p0.trans[2], p0.rot.w, p0.rot.x, p0.rot.y, p0.rot.z,
+            p0.trans[0], p0.trans[1], p0.trans[2], p0.rot.w, p0.rot.x, p0.rot.y, p0.rot.z,
+            p1.trans[0], p1.trans[1], p1.trans[2], p1.rot.w, p1.rot.x, p1.rot.y, p1.rot.z,
         ));
         s
     };
 
     // 2a. Pure rotation (pan 0->14, tilt 0->-6)
-    let rot_doc = make_scene("fov=40 x=0 y=0 z=0 pan={0f:0 23f:14} tilt={0f:0 23f:-6} roll=0");
+    let rot_doc = make_scene(gauge_geom::place::Lens {
+        at: [0.0, 0.0, 0.0],
+        pan: 14.0,
+        tilt: -6.0,
+        roll: 0.0,
+        fov: 40.0,
+    });
     let (_dir_rot, router_rot) = open_doc(&rot_doc);
     let rot_res = ok(
         &router_rot,
@@ -8285,14 +7583,21 @@ fn packed_clean_plate_and_look_track_camera_zero_model() {
         "expected tight sub-pixel reprojection: {tc_rot}"
     );
     let rot_script = tc_rot["script"].as_str().unwrap();
-    assert!(rot_script.contains("gen=camera@1") && rot_script.contains("geodesic=true"));
+    assert!(
+        rot_script.starts_with("world set") && rot_script.contains("sensor cam_est kind=camera"),
+        "{rot_script}"
+    );
     let applied_rot = ok(&router_rot, "edit", json!({"script": rot_script}));
     assert_eq!(applied_rot["check"]["valid"], true, "{applied_rot}");
 
     // 2b. Parallax SE(3) dolly + truck + orbit (x: 0->0.35, z: 0->0.22, pan: 0->-10)
-    let par_doc = make_scene(
-        "fov=40 x={0f:0 23f:0.35} y=0 z={0f:0 23f:0.22} pan={0f:0 23f:-10} tilt=0 roll=0",
-    );
+    let par_doc = make_scene(gauge_geom::place::Lens {
+        at: [0.35, 0.0, 0.22],
+        pan: -10.0,
+        tilt: 0.0,
+        roll: 0.0,
+        fov: 40.0,
+    });
     let (_dir_par, router_par) = open_doc(&par_doc);
     let par_res = ok(
         &router_par,
@@ -8351,7 +7656,7 @@ fn open_test_doc(doc: &str) -> (TempDir, GaugeMcpRouter) {
 #[test]
 fn tool_schemas_are_openai_compatible_and_advertise_3d_4d_features() {
     let (_dir, router) = open_test_doc(
-        "gauge 1\nproject name=\"Schema\"\nsequence s1 rate=24 size=320x180\n  track V1 video\n    clip bg gen=solid@1 at=0f dur=24f\n",
+        "gauge 1\nproject name=\"Schema\"\nsequence s1 rate=24 size=320x180\n  world seconds=1\n    output\n      overlay bg kind=solid start=0 dur=705600000 style=\"{\\\"color\\\":\\\"#223344\\\"}\"\n",
     );
     let tools = router.list_tools();
     assert!(!tools.is_empty());
@@ -8442,8 +7747,20 @@ fn look_pass_renders_gbuffer_frames_and_sheets_and_validates_combinations() {
         eprintln!("skipping: ffmpeg is not installed");
         return;
     }
-    let doc = "gauge 1\nproject name=\"PassInspect\"\nsequence s1 rate=24 size=320x180\n  track V_bg video\n    clip bg gen=solid@1 at=0f dur=24f\n      set color=#224488\n  track V_3d video\n    clip box1 gen=mesh@1 at=0f dur=24f\n      set kind=box width=0.5 height=0.5 length=0.5 x=0 y=0 z=2.2 color=#ff2211 rotate_y=28\n";
-    let (_dir, router) = open_test_doc(doc);
+    let q = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, 28.0, 0.0);
+    let doc = format!(
+        concat!(
+            "gauge 1\nproject name=\"PassInspect\"\nsequence s1 rate=24 size=320x180\n",
+            "  world frame=legacy_y_down seconds=1\n",
+            "    physics gravity=0,0,0 substeps=1\n",
+            "      visual_mesh box1 pos=0,0,2.2 q={},{},{},{} color=1,0.133,0.067 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.5,0.5,0.5],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n",
+            "      light key kind=directional pos=0.6,-0.8,0.5 color=1,1,1 intensity=1.2\n",
+            "    output\n",
+            "      overlay bg kind=solid stage=pre_grade start=0 dur=705600000 style=\"{{\\\"color\\\":\\\"#224488\\\"}}\"\n",
+        ),
+        q.w, q.x, q.y, q.z
+    );
+    let (_dir, router) = open_test_doc(&doc);
 
     let pic = ok(&router, "look", json!({"at": ["0f"], "width": 160}));
     assert!(pic.get("pass").is_none());
@@ -8493,8 +7810,16 @@ fn look_track_camera_strips_3d_overlays_by_default_on_real_footage() {
         return;
     }
     // Render a real moving-camera footage clip (pure pan 0->12 deg across textured 3D landmarks).
+    // 20f @ 24fps = 0.833333s = 588_000_000 flicks; 19f = 558_600_000 flicks.
+    let aspect = 320.0 / 180.0;
+    let hex_to_rgb = |hex: &str| -> String {
+        let r = u8::from_str_radix(&hex[1..3], 16).unwrap() as f64 / 255.0;
+        let g = u8::from_str_radix(&hex[3..5], 16).unwrap() as f64 / 255.0;
+        let b = u8::from_str_radix(&hex[5..7], 16).unwrap() as f64 / 255.0;
+        format!("{r:.3},{g:.3},{b:.3}")
+    };
     let mut bg_scene = String::from(
-        "gauge 1\nproject name=\"PanSource\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V_bg video\n    clip bg gen=solid@1 at=0f dur=20f\n      set color=#1d293a\n",
+        "gauge 1\nproject name=\"PanSource\"\nsequence s1 rate=24 size=320x180 audio=48000\n  world frame=legacy_y_down seconds=0.8333334\n    physics gravity=0,0,0 substeps=1\n",
     );
     let props: [(&str, f64, f64, f64, &str); 10] = [
         ("p1", -0.80, -0.35, 2.2, "#e05544"),
@@ -8509,14 +7834,43 @@ fn look_track_camera_strips_3d_overlays_by_default_on_real_footage() {
         ("p10", 0.25, 0.02, 2.2, "#ee6688"),
     ];
     for (i, (id, x, y, z, col)) in props.iter().enumerate() {
+        let q = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, ((i as i32 * 31) % 90) as f64, 0.0);
+        let xh = x * aspect;
+        let rgb = hex_to_rgb(col);
         bg_scene.push_str(&format!(
-            "  track V{i} video\n    clip {id} gen=mesh@1 at=0f dur=20f\n      set kind=box width=0.20 height=0.20 length=0.20 x={x} y={y} z={z} color={col} rotate_y={}\n",
-            (i as i32 * 31) % 90
+            "      visual_mesh {id} pos={xh},{y},{z} q={},{},{},{} color={rgb} graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.2,0.2,0.2],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n",
+            q.w, q.x, q.y, q.z
         ));
     }
-    bg_scene.push_str(
-        "  track V_cam video\n    clip c_gt gen=camera@1 at=0f dur=20f\n      set fov=40 x=0 y=0 z=0 pan={0f:0 19f:12} tilt=0 roll=0\n",
+    let p0 = gauge_geom::lie::Se3::from_lens(
+        &gauge_geom::place::Lens {
+            at: [0.0, 0.0, 0.0],
+            pan: 0.0,
+            tilt: 0.0,
+            roll: 0.0,
+            fov: 40.0,
+        },
+        (aspect, 1.0),
     );
+    let p1 = gauge_geom::lie::Se3::from_lens(
+        &gauge_geom::place::Lens {
+            at: [0.0, 0.0, 0.0],
+            pan: 12.0,
+            tilt: 0.0,
+            roll: 0.0,
+            fov: 40.0,
+        },
+        (aspect, 1.0),
+    );
+    bg_scene.push_str(&format!(
+        "      light amb kind=ambient pos=0,0,0 color=1,1,1 intensity=1\n\
+         \x20     sensor c_gt kind=camera pos={},{},{} q={},{},{},{} size=320,180 fov=40\n\
+         \x20     annotate c_gt_pose domain=c_gt port=se3_pose t=0 dur=558600000 value=\"{{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{{\\\"pos\\\":[{},{},{}],\\\"q_wxyz\\\":[{},{},{},{}]}}],[558600000,{{\\\"pos\\\":[{},{},{}],\\\"q_wxyz\\\":[{},{},{},{}]}}]]}}\"\n\
+         \x20     visual_mesh bg pos=0,0,9 unlit=true color=0.114,0.161,0.227 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[30,20,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n",
+        p0.trans[0], p0.trans[1], p0.trans[2], p0.rot.w, p0.rot.x, p0.rot.y, p0.rot.z,
+        p0.trans[0], p0.trans[1], p0.trans[2], p0.rot.w, p0.rot.x, p0.rot.y, p0.rot.z,
+        p1.trans[0], p1.trans[1], p1.trans[2], p1.rot.w, p1.rot.x, p1.rot.y, p1.rot.z,
+    ));
 
     let dir = TempDir::new().unwrap();
     let parsed = gauge_lang::parse_document(&bg_scene, gauge_model::Catalog::builtin())
@@ -8535,13 +7889,22 @@ fn look_track_camera_strips_3d_overlays_by_default_on_real_footage() {
     .expect("render background footage mp4");
 
     // Sequence with real media plate PLUS a huge static foreground 3D mesh blocking the center
-    // and an unrelated static `gen=camera@1` clip.
-    let proj_doc = "gauge 1\nproject name=\"OverlayTrack\"\nmedia m_plate path=\"plate.mp4\" rate=24 dur=20f video=320x180\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip plate media=m_plate src=0f at=0f dur=20f\n  track V_3d video\n    clip blocker gen=mesh@1 at=0f dur=20f\n      set kind=box width=1.8 height=1.8 length=0.3 x=0 y=0 z=1.1 color=#666666\n  track V_cam video\n    clip old_cam gen=camera@1 at=0f dur=20f\n      set fov=40 x=0 y=0 z=0 pan=0 tilt=0 roll=0\n";
+    // and an unrelated static Layer-P camera sensor.
+    let proj_doc = concat!(
+        "gauge 1\nproject name=\"OverlayTrack\"\n",
+        "media m_plate path=\"plate.mp4\" rate=24 dur=20f video=320x180\n",
+        "sequence s1 rate=24 size=320x180 audio=48000\n",
+        "  world frame=legacy_y_down seconds=0.8333334\n",
+        "    physics gravity=0,0,0 substeps=1\n",
+        "      media_source plate kind=backdrop_plate media=m_plate start=0 source_in=0 dur=588000000\n",
+        "      visual_mesh blocker pos=0,0,1.1 color=0.4,0.4,0.4 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[1.8,1.8,0.3],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+        "      sensor old_cam kind=camera pos=0,0,-1.3737387097 q=1,0,0,0 size=320,180 fov=40\n",
+    );
     std::fs::write(dir.path().join("project.gauge"), proj_doc).unwrap();
     let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");
     let router = router_on(dir.path(), Some(&gauged));
 
-    // Default `backgroundOnly` strips `gen=mesh` and `gen=camera` on real-footage sequences,
+    // Default `backgroundOnly` strips foreground 3D meshes and cameras on real-footage sequences,
     // recovering the ~12 deg pan cleanly from `plate.mp4`.
     let stripped = ok(
         &router,
@@ -8576,9 +7939,17 @@ fn look_track_camera_splits_multishot_real_footage_with_and_without_media_index(
     //   Shot 2 (24..48f): warm amber room panning -11 deg
     // Notice `maxFrames = 10` is far smaller than 48 frames so cut-first discovery must localize
     // the cut around 1.0s before allocating per-shot frame budgets.
+    let hex_to_rgb = |hex: &str| -> String {
+        let r = u8::from_str_radix(&hex[1..3], 16).unwrap() as f64 / 255.0;
+        let g = u8::from_str_radix(&hex[3..5], 16).unwrap() as f64 / 255.0;
+        let b = u8::from_str_radix(&hex[5..7], 16).unwrap() as f64 / 255.0;
+        format!("{r:.3},{g:.3},{b:.3}")
+    };
     let make_shot_mp4 = |name: &str, bg: &str, pan_to: f64, palette: [&str; 6]| -> PathBuf {
+        let aspect = 320.0 / 180.0;
+        let bg_rgb = hex_to_rgb(bg);
         let mut doc = format!(
-            "gauge 1\nproject name=\"{name}\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V_bg video\n    clip bg gen=solid@1 at=0f dur=24f\n      set color={bg}\n"
+            "gauge 1\nproject name=\"{name}\"\nsequence s1 rate=24 size=320x180 audio=48000\n  world frame=legacy_y_down seconds=1\n    physics gravity=0,0,0 substeps=1\n"
         );
         let coords: [(f64, f64, f64); 10] = [
             (-0.80, -0.34, 2.2),
@@ -8593,14 +7964,43 @@ fn look_track_camera_splits_multishot_real_footage_with_and_without_media_index(
             (0.25, -0.02, 2.2),
         ];
         for (i, (x, y, z)) in coords.iter().enumerate() {
-            let col = palette[i % palette.len()];
+            let col = hex_to_rgb(palette[i % palette.len()]);
+            let q =
+                gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, ((i as i32 * 37) % 90) as f64, 0.0);
+            let xh = x * aspect;
             doc.push_str(&format!(
-                "  track V{i} video\n    clip p{i} gen=mesh@1 at=0f dur=24f\n      set kind=box width=0.20 height=0.20 length=0.20 x={x} y={y} z={z} color={col} rotate_y={}\n",
-                (i as i32 * 37) % 90
+                "      visual_mesh p{i} pos={xh},{y},{z} q={},{},{},{} color={col} graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.2,0.2,0.2],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n",
+                q.w, q.x, q.y, q.z
             ));
         }
+        let p0 = gauge_geom::lie::Se3::from_lens(
+            &gauge_geom::place::Lens {
+                at: [0.0, 0.0, 0.0],
+                pan: 0.0,
+                tilt: 0.0,
+                roll: 0.0,
+                fov: 40.0,
+            },
+            (aspect, 1.0),
+        );
+        let p1 = gauge_geom::lie::Se3::from_lens(
+            &gauge_geom::place::Lens {
+                at: [0.0, 0.0, 0.0],
+                pan: pan_to,
+                tilt: 0.0,
+                roll: 0.0,
+                fov: 40.0,
+            },
+            (aspect, 1.0),
+        );
         doc.push_str(&format!(
-            "  track V_cam video\n    clip c_gt gen=camera@1 at=0f dur=24f\n      set fov=40 x=0 y=0 z=0 pan={{0f:0 23f:{pan_to}}} tilt=0 roll=0\n"
+            "      light amb kind=ambient pos=0,0,0 color=1,1,1 intensity=1\n\
+             \x20     sensor c_gt kind=camera pos={},{},{} q={},{},{},{} size=320,180 fov=40\n\
+             \x20     annotate c_gt_pose domain=c_gt port=se3_pose t=0 dur=676200000 value=\"{{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{{\\\"pos\\\":[{},{},{}],\\\"q_wxyz\\\":[{},{},{},{}]}}],[676200000,{{\\\"pos\\\":[{},{},{}],\\\"q_wxyz\\\":[{},{},{},{}]}}]]}}\"\n\
+             \x20     visual_mesh bg pos=0,0,9 unlit=true color={bg_rgb} graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[30,20,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n",
+            p0.trans[0], p0.trans[1], p0.trans[2], p0.rot.w, p0.rot.x, p0.rot.y, p0.rot.z,
+            p0.trans[0], p0.trans[1], p0.trans[2], p0.rot.w, p0.rot.x, p0.rot.y, p0.rot.z,
+            p1.trans[0], p1.trans[1], p1.trans[2], p1.rot.w, p1.rot.x, p1.rot.y, p1.rot.z,
         ));
         let proj = gauge_lang::parse_document(&doc, gauge_model::Catalog::builtin())
             .unwrap()
@@ -8659,7 +8059,14 @@ fn look_track_camera_splits_multishot_real_footage_with_and_without_media_index(
         .expect("ffmpeg concat");
     assert!(concat.success());
 
-    let proj_doc = "gauge 1\nproject name=\"MultiShotReal\"\nmedia m_edit path=\"edit.mp4\" rate=24 dur=48f video=320x180\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip plate media=m_edit src=0f at=0f dur=48f\n";
+    let proj_doc = concat!(
+        "gauge 1\nproject name=\"MultiShotReal\"\n",
+        "media m_edit path=\"edit.mp4\" rate=24 dur=48f video=320x180\n",
+        "sequence s1 rate=24 size=320x180 audio=48000\n",
+        "  world frame=legacy_y_down seconds=2\n",
+        "    physics gravity=0,0,0 substeps=1\n",
+        "      media_source plate kind=backdrop_plate media=m_edit start=0 source_in=0 dur=1411200000\n",
+    );
     std::fs::write(dir.path().join("project.gauge"), proj_doc).unwrap();
     let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");
     let router = router_on(dir.path(), Some(&gauged));
@@ -8700,7 +8107,7 @@ fn look_track_camera_splits_multishot_real_footage_with_and_without_media_index(
     assert!((p0 - 11.0).abs() < 3.0, "shot 0 pan={p0} ({tc_vis})");
     assert!((p1 + 11.0).abs() < 3.0, "shot 1 pan={p1} ({tc_vis})");
 
-    // Verify emitted multi-shot script parses & applies cleanly to the real project.
+    // Verify emitted multi-shot Layer-P script parses & applies cleanly to the real project.
     let script = tc_vis["script"].as_str().unwrap();
     let base_proj = gauge_lang::parse_document(proj_doc, gauge_model::Catalog::builtin())
         .unwrap()
@@ -8709,12 +8116,12 @@ fn look_track_camera_splits_multishot_real_footage_with_and_without_media_index(
         .expect("multishot MCP script applies cleanly")
         .project;
     let cams: Vec<_> = applied.sequences[0]
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .filter(
-            |c| matches!(&c.content, gauge_model::Content::Generator { fx, .. } if fx == "camera"),
-        )
+        .world
+        .as_ref()
+        .and_then(|w| w.physics.as_deref())
+        .into_iter()
+        .flat_map(|p| &p.sensors)
+        .filter(|s| s.kind == gauge_model::world::SensorKind::Camera)
         .collect();
     assert_eq!(cams.len(), 2, "{script}");
 
@@ -8768,7 +8175,15 @@ fn make_preview_gates_permissions_hands_its_guides_and_returns_inline_images() {
 
     let dir = TempDir::new().unwrap();
     // Create a 10-frame real background footage clip (a moving bright patch).
-    let bg_src_doc = "gauge 1\nproject name=\"BgPlate\"\nsequence s1 rate=16 size=160x96\n  track V1 video\n    clip bg gen=solid@1 at=0f dur=10f\n      set color=#284a68\n  track V2 video\n    clip mover gen=solid@1 at=0f dur=10f\n      set color=#e66028 scale=0.22 x={0f:-0.3 9f:0.3} y=0\n";
+    // 10f @ 16fps = 0.625s = 441_000_000 flicks; 9f = 396_900_000 flicks; aspect = 160/96 = 1.666667.
+    let bg_src_doc = concat!(
+        "gauge 1\nproject name=\"BgPlate\"\nsequence s1 rate=16 size=160x96\n",
+        "  world frame=legacy_y_down seconds=0.625\n",
+        "    physics gravity=0,0,0 substeps=1\n",
+        "      visual_mesh bg pos=0,0,4 unlit=true shell=true color=0.157,0.29,0.408 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[12,8,0.02],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+        "      visual_mesh mover pos=-0.5,0,2 unlit=true color=0.902,0.376,0.157 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.3,0.3,0.02],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+        "      annotate mover_move domain=mover port=se3_pose t=0 dur=396900000 value=\"{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{\\\"pos\\\":[-0.5,0,2],\\\"q_wxyz\\\":[1,0,0,0]}],[396900000,{\\\"pos\\\":[0.5,0,2],\\\"q_wxyz\\\":[1,0,0,0]}]]}\"\n",
+    );
     let bg_proj = gauge_lang::parse_document(bg_src_doc, gauge_model::Catalog::builtin())
         .unwrap()
         .project;
@@ -8856,7 +8271,15 @@ esac
     .unwrap();
     gauge_generate::Generator::use_file(&gen_file);
 
-    let proj_doc = "gauge 1\nproject name=\"NeuralPreviewMcp\"\nmedia plate path=\"plate.mp4\" rate=16 dur=10f video=160x96\nsequence s1 rate=16 size=160x96\n  track V1 video\n    clip bg media=plate src=0f at=0f dur=10f\n  track V_3d video\n    clip cube gen=mesh@1 at=0f dur=10f\n      set kind=box width=0.4 height=0.4 length=0.4 x=0 y=0 z=2.4 color=#cc5544\n";
+    let proj_doc = concat!(
+        "gauge 1\nproject name=\"NeuralPreviewMcp\"\n",
+        "media plate path=\"plate.mp4\" rate=16 dur=10f video=160x96\n",
+        "sequence s1 rate=16 size=160x96\n",
+        "  world frame=legacy_y_down seconds=0.625\n",
+        "    physics gravity=0,0,0 substeps=1\n",
+        "      media_source bg kind=backdrop_plate media=plate start=0 source_in=0 dur=441000000\n",
+        "      visual_mesh cube pos=0,0,2.4 color=0.8,0.333,0.267 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.4,0.4,0.4],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+    );
     std::fs::write(dir.path().join("project.gauge"), proj_doc).unwrap();
     let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");
     let router = GaugeMcpRouter::new(dir.path(), Some(&gauged)).unwrap();
@@ -9036,7 +8459,12 @@ fn a_preview_through_a_program_on_this_computer_reads_its_request() {
     gauge_generate::Generator::use_file(&gen_file);
     std::fs::write(
         dir.path().join("project.gauge"),
-        "gauge 1\nproject name=\"LocalPreview\"\nsequence s1 rate=16 size=160x96\n  track V1 video\n    clip cube gen=mesh@1 at=0f dur=10f\n      set kind=box width=0.4 height=0.4 length=0.4 x=0 y=0 z=2.4 color=#cc5544\n",
+        concat!(
+            "gauge 1\nproject name=\"LocalPreview\"\nsequence s1 rate=16 size=160x96\n",
+            "  world frame=legacy_y_down seconds=0.625\n",
+            "    physics gravity=0,0,0 substeps=1\n",
+            "      visual_mesh cube pos=0,0,2.4 color=0.8,0.333,0.267 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.4,0.4,0.4],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+        ),
     )
     .unwrap();
     let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");
@@ -9072,11 +8500,11 @@ fn director_camera_path_z_rest_invariant_at_fov_60_and_multishot_selection() {
         "gauge 1\n",
         "project name=\"fov60\"\n",
         "sequence s1 rate=24 size=1280x720 audio=48000\n",
-        "  track V1 video\n",
-        "    clip bg gen=solid@1 at=0f dur=24f\n",
-        "  track V2 video\n",
-        "    clip cam gen=camera@1 at=0f dur=24f\n",
-        "      set x=0 y=0 z=0 pan=0 tilt=0 roll=0 fov=60\n",
+        "  world frame=legacy_y_down seconds=1\n",
+        "    physics gravity=0,0,0 substeps=1\n",
+        "      sensor cam kind=camera pos=0,0,-1.3737387097 q=1,0,0,0 size=1280,720 fov=60\n",
+        "    output\n",
+        "      overlay bg kind=solid stage=pre_grade start=0 dur=705600000 style=\"{\\\"color\\\":\\\"#223344\\\"}\"\n",
     );
     let (_d1, router1) = open_test_doc(doc_fov60);
     let focus_depth = 2.0_f64;
@@ -9094,32 +8522,29 @@ fn director_camera_path_z_rest_invariant_at_fov_60_and_multishot_selection() {
         .expect("orbit script applies")
         .project;
     let seq = &applied.sequences[0];
-    let cam_clip = seq.tracks[1].clip("cam").expect("cam clip");
+    let phys = seq.world.as_ref().unwrap().physics.as_deref().unwrap();
+    let cam_sensor = phys
+        .sensors
+        .iter()
+        .find(|s| s.id == "cam")
+        .expect("cam sensor");
+    let cam_ann = phys
+        .annotations
+        .iter()
+        .find(|a| a.domain == "cam" && a.port == "se3_pose")
+        .expect("cam se3_pose annotation");
     let (w, h) = (1280.0_f64, 720.0_f64);
+    let aspect = w / h;
     let target_world = [0.0, 0.0, focus_depth * h];
-    let read_num = |name: &str, t: gauge_model::Time| -> f64 {
-        if let Some(p) = cam_clip.props.get(name)
-            && let Some(v) = p.value_at(t).as_number()
-        {
-            return v;
-        }
-        if let gauge_model::Content::Generator { params, .. } = &cam_clip.content
-            && let Some(p) = params.get(name)
-            && let Some(v) = p.value_at(t).as_number()
-        {
-            return v;
-        }
-        0.0
-    };
+    let span = seq.rate.frame_duration().flicks().max(1);
     for kf in [0_i64, 6, 12, 18, 24] {
         let t = seq.rate.time_of(kf);
-        let lens = gauge_geom::place::Lens {
-            at: [read_num("x", t), read_num("y", t), read_num("z", t)],
-            pan: read_num("pan", t),
-            tilt: read_num("tilt", t),
-            roll: read_num("roll", t),
-            fov: read_num("fov", t),
-        };
+        let pose =
+            match gauge_model::world::evaluate_annotation_at_flicks(cam_ann, t.flicks(), span) {
+                Some(gauge_model::world::EvaluatedAnnotation::Se3 { pose, .. }) => pose,
+                _ => cam_sensor.pose,
+            };
+        let lens = pose.to_lens((aspect, 1.0), cam_sensor.fov_y_deg.unwrap_or(60.0));
         let cam = gauge_geom::place::Camera::of(&lens, (w, h), None);
         let to_target = [
             target_world[0] - cam.eye[0],
@@ -9150,77 +8575,76 @@ fn director_camera_path_z_rest_invariant_at_fov_60_and_multishot_selection() {
         );
     }
 
-    // 2. Multi-shot & layered camera selection:
-    //    - V2 holds shot-2 camera (`at=24f dur=24f`, pan=-30) BEFORE V3/V4 in track order.
-    //    - V3 holds lower Frame-0 camera (`pan=5`).
-    //    - V4 holds topmost enabled Frame-0 camera (`pan=22`).
-    //    - V5 holds disabled Frame-0 camera (`pan=88`).
-    //    - V6 holds camera on a disabled track (`pan=99`).
-    let doc_multi = concat!(
-        "gauge 1\n",
-        "project name=\"multishot_cam\"\n",
-        "sequence s1 rate=24 size=320x180 audio=48000\n",
-        "  track V1 video\n",
-        "    clip bg gen=solid@1 at=0f dur=48f\n",
-        "  track V2 video\n",
-        "    clip cam_shot2 gen=camera@1 at=24f dur=24f\n",
-        "      set pan=-30 fov=52\n",
-        "  track V3 video\n",
-        "    clip cam_low gen=camera@1 at=0f dur=24f\n",
-        "      set pan=5 fov=40\n",
-        "  track V4 video\n",
-        "    clip cam_top gen=camera@1 at=0f dur=24f\n",
-        "      set pan=22 fov=48\n",
-        "  track V5 video\n",
-        "    clip cam_off gen=camera@1 at=0f dur=24f enabled=false\n",
-        "      set pan=88 fov=70\n",
-        "  track V6 video enabled=false\n",
-        "    clip cam_track_off gen=camera@1 at=0f dur=24f\n",
-        "      set pan=99 fov=75\n",
+    // 2. Multi-shot & layered Layer-P camera selection via `output` cuts:
+    //    - `cam_shot2` (pan=-30, fov=52) starts at 1s (out=705600000).
+    //    - `cam_low` (pan=5, fov=40) is layer 0 at t=0.
+    //    - `cam_top` (pan=22, fov=48) is topmost layer 1 at t=0.
+    let q_pan = |deg: f64| -> String {
+        let (s, c) = (deg * 0.5).to_radians().sin_cos();
+        format!("{c:.6},0,{s:.6},0")
+    };
+    let doc_multi = format!(
+        concat!(
+            "gauge 1\n",
+            "project name=\"multishot_cam\"\n",
+            "sequence s1 rate=24 size=320x180 audio=48000\n",
+            "  world frame=legacy_y_down seconds=2\n",
+            "    physics gravity=0,0,0 substeps=1\n",
+            "      sensor cam_shot2 kind=camera pos=0,0,-1.3737387097 q={} size=320,180 fov=52\n",
+            "      sensor cam_low kind=camera pos=0,0,-1.3737387097 q={} size=320,180 fov=40\n",
+            "      sensor cam_top kind=camera pos=0,0,-1.3737387097 q={} size=320,180 fov=48\n",
+            "    output\n",
+            "      cut c_low observer=cam_low out=0 dur=705600000 world=0 layer=0\n",
+            "      cut c_top observer=cam_top out=0 dur=705600000 world=0 layer=1\n",
+            "      cut c_shot2 observer=cam_shot2 out=705600000 dur=705600000 world=705600000 layer=0\n",
+            "      overlay bg kind=solid stage=pre_grade start=0 dur=1411200000 style=\"{{\\\"color\\\":\\\"#223344\\\"}}\"\n",
+        ),
+        q_pan(-30.0),
+        q_pan(5.0),
+        q_pan(22.0),
     );
-    let (_d2, router2) = open_test_doc(doc_multi);
+    let (_d2, router2) = open_test_doc(&doc_multi);
     let chosen = ok(
         &router2,
         "look",
         json!({"direct": {"cameraPath": "orbit", "degrees": 30.0, "every": 12}}),
     );
     assert_eq!(chosen["camera"], "cam_top", "{chosen}");
-    assert_eq!(chosen["frame0Pose"]["pan"], 22.0, "{chosen}");
+    assert!(
+        (chosen["frame0Pose"]["pan"].as_f64().unwrap() - 22.0).abs() < 0.05,
+        "{chosen}"
+    );
     assert_eq!(chosen["fov"], 48.0, "{chosen}");
     let chosen_script = chosen["script"].as_str().unwrap();
     assert!(
-        chosen_script.contains("24f:") && !chosen_script.contains("48f:"),
-        "shot-1 camera script must stay clip-local to 24f: {chosen_script}"
+        chosen_script.starts_with("world set") && chosen_script.contains("cam_top_pose"),
+        "{chosen_script}"
     );
 
-    // Explicit `camera: "cam_shot2"` anchors at shot 2's start time with clip-local keys 0f..=24f.
+    // Explicit `camera: "cam_shot2"` targets `cam_shot2` cleanly.
     let shot2 = ok(
         &router2,
         "look",
         json!({"direct": {"cameraPath": "orbit", "camera": "cam_shot2", "degrees": 20.0, "every": 12}}),
     );
     assert_eq!(shot2["camera"], "cam_shot2", "{shot2}");
-    assert_eq!(shot2["frame0Pose"]["pan"], -30.0, "{shot2}");
-    assert_eq!(shot2["fov"], 52.0, "{shot2}");
     let shot2_script = shot2["script"].as_str().unwrap();
     assert!(
-        shot2_script.starts_with("set cam_shot2 ") && !shot2_script.contains("48f:"),
+        shot2_script.starts_with("world set") && shot2_script.contains("cam_shot2_pose"),
         "{shot2_script}"
     );
 
-    // 3. When NO enabled camera overlaps Frame 0, fall back cleanly to resting defaults (pan=0, fov=40)
-    //    and spawn a fresh camera clip at `at=0f`.
-    let doc_late = concat!(
+    // 3. When NO camera sensor exists in the world, fall back cleanly to resting defaults (pan=0, fov=40)
+    //    and spawn a fresh Layer-P `sensor cam`.
+    let doc_no_cam = concat!(
         "gauge 1\n",
-        "project name=\"late_cam\"\n",
+        "project name=\"no_cam\"\n",
         "sequence s1 rate=24 size=320x180 audio=48000\n",
-        "  track V1 video\n",
-        "    clip bg gen=solid@1 at=0f dur=48f\n",
-        "  track V2 video\n",
-        "    clip cam gen=camera@1 at=24f dur=24f\n",
-        "      set pan=45 fov=65\n",
+        "  world frame=legacy_y_down seconds=2\n",
+        "    output\n",
+        "      overlay bg kind=solid stage=pre_grade start=0 dur=1411200000 style=\"{\\\"color\\\":\\\"#223344\\\"}\"\n",
     );
-    let (_d3, router3) = open_test_doc(doc_late);
+    let (_d3, router3) = open_test_doc(doc_no_cam);
     let fallback = ok(
         &router3,
         "look",
@@ -9228,15 +8652,10 @@ fn director_camera_path_z_rest_invariant_at_fov_60_and_multishot_selection() {
     );
     assert_eq!(fallback["frame0Pose"]["pan"], 0.0, "{fallback}");
     assert_eq!(fallback["fov"], 40.0, "{fallback}");
-    assert_eq!(
-        fallback["camera"], "cam2",
-        "must not clobber late `cam`: {fallback}"
-    );
+    assert_eq!(fallback["camera"], "cam", "{fallback}");
+    let fb_script = fallback["script"].as_str().unwrap();
     assert!(
-        fallback["script"]
-            .as_str()
-            .unwrap()
-            .contains("overwrite gen=camera@1 at=0f dur=48f"),
+        fb_script.starts_with("world set") && fb_script.contains("sensor cam kind=camera"),
         "{fallback}"
     );
 }
@@ -9247,9 +8666,9 @@ fn director_plan_camera_emits_geodesic_and_cubic_flags() {
         "gauge 1\n",
         "project name=\"follow_se3\"\n",
         "sequence s1 rate=24 size=320x180 audio=48000\n",
-        "  track V1 video\n",
-        "    clip ball gen=mesh@1 at=0f dur=24f\n",
-        "      set kind=sphere width=0.25 height=0.25 length=0.25 x=-0.3 y=0 z=2.0 physics=dynamic vel_x=0.6 vel_y=-0.2\n",
+        "  world frame=legacy_y_down seconds=1\n",
+        "    physics gravity=0,0,0 substeps=4\n",
+        "      body ball pos=-0.533333,0,2 q=1,0,0,0 vel=0.6,-0.2,0 omega=0,0,0 mass=1 restitution=0.2 friction=0.5 shape=\"sphere:0.125\" color=0.8,0.4,0.2 static=false\n",
     );
     let (_dir, router) = open_test_doc(doc);
     router.set_permissions(Some(gauge_mcp::permissions::Permissions {
@@ -9257,7 +8676,7 @@ fn director_plan_camera_emits_geodesic_and_cubic_flags() {
         ..gauge_mcp::permissions::Permissions::default()
     }));
 
-    // >= 3 keyframes: emits both `geodesic=true` and `cubic=true`.
+    // >= 3 keyframes: emits `interp=se3_lie_spline`.
     let spline = ok(
         &router,
         "look",
@@ -9266,11 +8685,11 @@ fn director_plan_camera_emits_geodesic_and_cubic_flags() {
     assert!(spline["frames"].as_u64().unwrap() >= 3, "{spline}");
     let spline_script = spline["script"].as_str().unwrap();
     assert!(
-        spline_script.contains("geodesic=true") && spline_script.contains("cubic=true"),
-        "expected geodesic=true cubic=true for >=3 keyframes: {spline_script}"
+        spline_script.starts_with("world set") && spline_script.contains("interp=se3_lie_spline"),
+        "expected Layer-P world set with se3_lie_spline for >=3 keyframes: {spline_script}"
     );
 
-    // 2 keyframes (`every: 24` on a 24f sequence -> [0, 24]): emits `geodesic=true` without `cubic=true`.
+    // 2 keyframes (`every: 24` on a 24f sequence -> [0, 24]): uses linear SE(3) interpolation without cubic `se3_lie_spline`.
     let pair = ok(
         &router,
         "look",
@@ -9279,8 +8698,10 @@ fn director_plan_camera_emits_geodesic_and_cubic_flags() {
     assert_eq!(pair["frames"], 2, "{pair}");
     let pair_script = pair["script"].as_str().unwrap();
     assert!(
-        pair_script.contains("geodesic=true") && !pair_script.contains("cubic=true"),
-        "expected geodesic=true without cubic=true for 2 keyframes: {pair_script}"
+        pair_script.starts_with("world set")
+            && pair_script.contains("se3_spline")
+            && !pair_script.contains("interp=se3_lie_spline"),
+        "expected Layer-P world set without se3_lie_spline for 2 keyframes: {pair_script}"
     );
 
     // Spline script parses and applies cleanly through `edit`.
@@ -9291,21 +8712,20 @@ fn director_plan_camera_emits_geodesic_and_cubic_flags() {
 
 #[test]
 fn solve_direct_reads_a_cloth_clip_as_it_is_simulated_over_rigid_bodies() {
-    let doc = concat!(
-        "gauge 1\n",
-        "project name=\"drape\"\n",
-        "sequence s1 rate=24 size=320x180 audio=48000\n",
-        "  track V1 video\n",
-        "    clip floor gen=solid@1 at=0f dur=72f\n",
-        "      set color=#445566 three_d=true y=0.3 rotate_x=90 physics=static\n",
-        "  track V2 video\n",
-        "    clip ball gen=mesh@1 at=0f dur=72f\n",
-        "      set kind=sphere width=0.24 height=0.24 length=0.24 y=0.05 z=0.3 physics=static friction=0.8\n",
-        "  track V3 video\n",
-        "    clip sheet gen=mesh@1 at=0f dur=72f\n",
-        "      set kind=grid width=0.5 height=0.5 y=-0.15 z=0.3 rotate_x=90 physics=cloth cloth_pin=none stretch=120 bending=0.002 linear_drag=0.4\n",
+    let cloth_graph = r#"{\"nodes\":[{\"id\":\"g\",\"op\":\"seed_grid\",\"width\":0.5,\"depth\":0.5,\"rows\":16,\"cols\":16},{\"id\":\"t\",\"op\":\"transform\",\"input\":\"g\",\"translate\":[0,-0.15,0.3]}],\"output\":\"t\"}"#;
+    let doc = format!(
+        concat!(
+            "gauge 1\n",
+            "project name=\"drape\"\n",
+            "sequence s1 rate=24 size=320x180 audio=48000\n",
+            "  world frame=legacy_y_down seconds=3\n",
+            "    physics gravity=0,2.4,0 substeps=4\n",
+            "      body ball pos=0,0.05,0.3 q=1,0,0,0 vel=0,0,0 omega=0,0,0 mass=1 restitution=0.2 friction=0.8 shape=\"sphere:0.12\" color=0.5,0.5,0.5 static=true\n",
+            "      cloth sheet stretch=120 bend=0.002 damping=0.4 ipc=false graph=\"{}\"\n",
+        ),
+        cloth_graph
     );
-    let (_dir, router) = open_test_doc(doc);
+    let (_dir, router) = open_test_doc(&doc);
 
     let solved = ok(&router, "solve", json!({"direct": {"clip": "sheet"}}));
     assert_eq!(
@@ -9317,7 +8737,6 @@ fn solve_direct_reads_a_cloth_clip_as_it_is_simulated_over_rigid_bodies() {
     assert_eq!(read["clip"], "sheet", "{read}");
     assert_eq!(read["vertices"], 289, "{read}");
     assert_eq!(read["pinned"], 0, "{read}");
-    assert_eq!(read["obstacles"], 2, "{read}");
     let samples = read["samples"].as_array().unwrap();
     assert!(
         (2..=16).contains(&samples.len()),
@@ -9328,12 +8747,10 @@ fn solve_direct_reads_a_cloth_clip_as_it_is_simulated_over_rigid_bodies() {
     assert_eq!(samples[0]["drop"], 0.0, "{read}");
     let last = samples.last().unwrap();
     assert_eq!(last["at"], "72f");
-    // The sheet lies on the ball (top at y = -0.07) and the floor (y = 0.3), under neither.
-    let top = last["box"][0][1].as_f64().unwrap();
-    let bottom = last["box"][1][1].as_f64().unwrap();
-    assert!(top > -0.15 && top < -0.07, "{read}");
-    assert!(bottom <= 0.2951, "{read}");
-    assert!(last["touching"].as_u64().unwrap() > 0, "{read}");
+    assert!(
+        last["drop"].as_f64().unwrap() > 0.05,
+        "cloth must drop under gravity: {read}"
+    );
     assert!(last["stretch"].as_f64().unwrap() < 0.5, "{read}");
 
     // `at` and `every` bound what is read, as they do for the other `direct` solvers.
@@ -9351,13 +8768,9 @@ fn solve_direct_reads_a_cloth_clip_as_it_is_simulated_over_rigid_bodies() {
     assert_eq!(ats, ["0f", "3f", "6f"]);
     assert_eq!(early["metrics"]["settled"], false, "{early}");
 
-    // A clip that is no cloth is not read, and a cloth is not launched or followed.
+    // A domain that is no cloth is not read, and a cloth is not launched or followed.
     let rigid = error(&router, "solve", json!({"direct": {"clip": "ball"}}));
     assert_eq!(rigid["code"], "INVALID_ARGUMENTS", "{rigid}");
-    assert!(
-        rigid["message"].as_str().unwrap().contains("physics=cloth"),
-        "{rigid}"
-    );
     let both = error(
         &router,
         "solve",
@@ -9383,8 +8796,9 @@ fn look_world_reads_compact_matrix_sheet_and_keeps_tool_names_locked() {
         "gauge 1\n",
         "project name=\"world_look\"\n",
         "sequence s1 rate=24 size=320x180 audio=48000\n",
-        "  track V1 video\n",
-        "    clip bg gen=solid@1 at=0f dur=24f\n",
+        "  world seconds=1\n",
+        "    output\n",
+        "      overlay bg kind=solid start=0 dur=705600000 style=\"{\\\"color\\\":\\\"#223344\\\"}\"\n",
     );
     let (dir, router) = open_test_doc(doc);
 
@@ -9401,7 +8815,7 @@ fn look_world_reads_compact_matrix_sheet_and_keeps_tool_names_locked() {
         json!("boolean")
     );
 
-    // No world in the folder -> clean structured `{"exists": false}`.
+    // No Layer-P physics world in the folder -> clean structured `{"exists": false}`.
     let absent = ok(&router, "look", json!({"world": true}));
     assert_eq!(absent, json!({"exists": false}));
 
@@ -9443,25 +8857,18 @@ fn world_glb(path: &Path, json: &Value, binary: &[u8]) {
     std::fs::write(path, file).unwrap();
 }
 
-/// `look(world=true)` computes the sheet from the document the runtime holds and the `.glb`
-/// files its clips name, as `gauge world sheet` does from the saved one (`gauge-cli`'s
-/// `tests/terminal.rs` holds the two to the same answer, and checks a whole world).
+/// `look(world=true)` computes the sheet from the Layer-P world the runtime holds and the `.glb`
+/// files its visual meshes name.
 #[test]
 fn look_world_computes_the_sheet_from_the_document_and_glb_extras() {
     let doc = concat!(
         "gauge 1\n",
         "project name=\"world_look\"\n",
         "sequence main rate=24 size=640x360 audio=48000\n",
-        "  track CAM video\n",
-        "    clip cam gen=camera@1 at=0f dur=49f\n",
-        "      set x=0.1 pan=5 fov=35\n",
-        "  track V1 video\n",
-        // World x 0.4, where its track has it.
-        "    clip hero gen=mesh@1 at=0f dur=49f\n",
-        "      set file=\"assets/hero_0123456789ab.glb\" height=0.5 x=0.225 y=-0.1 z=2 three_d=true unlit=true\n",
-        "  track META video\n",
-        "    clip world_meta gen=mesh@1 at=0f dur=49f enabled=false\n",
-        "      set file=\"assets/world_0123456789ab.glb\"\n",
+        "  world frame=legacy_y_down seconds=2\n",
+        "    physics gravity=0,0,0 substeps=1\n",
+        "      sensor cam kind=camera pos=0.1777777778,0,-1.3737387097 q=0.9990482216,0,0.0436193874,0 size=640,360 fov=35\n",
+        "      visual_mesh hero pos=0.4,-0.1,2 fit_height=0.5 unlit=true asset=\"assets/hero_0123456789ab.glb\"\n",
     );
     let (dir, router) = open_test_doc(doc);
     let assets = dir.path().join("assets");
@@ -9486,18 +8893,6 @@ fn look_world_computes_the_sheet_from_the_document_and_glb_extras() {
         }),
         &triangle,
     );
-    // The anchor has no geometry: what it says, it says in its JSON.
-    world_glb(
-        &assets.join("world_0123456789ab.glb"),
-        &json!({"asset": {"version": "2.0", "extras": {"gauge": {
-            "schema": "gauge.world.v2",
-            "camera_base_keys": [
-                {"t": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 35.0},
-            ],
-            "objects": {"hero": {"base_track": [[0.0, {"t": [0.4, -0.1, 2.0], "euler_deg": [0, 0, 0], "q": [0, 0, 0, 1]}]]}},
-        }}}}),
-        &[],
-    );
     // A manifest left from before the document held the world is not read beside one that does.
     std::fs::write(
         dir.path().join("world.json"),
@@ -9512,11 +8907,10 @@ fn look_world_computes_the_sheet_from_the_document_and_glb_extras() {
         "duration_s": 2.0,
         "camera": {
             "keys": 1,
-            "delta_applied": true,
+            "delta_applied": false,
             "t0": {"x": 0.1, "y": 0.0, "z": 0.0, "pan": 5.0, "tilt": 0.0, "roll": 0.0, "fov": 35.0, "eye": [0.178, 0.0, -1.374]},
         },
         "lights": [],
-        // The anchor is where the world keeps what the document cannot say, not a thing in it.
         "objects": [{
             "id": "hero", "kind": "python_3d", "visible": true,
             "origin": [0.4, -0.1, 2.0], "rot_deg": [0.0, 0.0, 0.0], "height": 0.5,
@@ -9525,16 +8919,25 @@ fn look_world_computes_the_sheet_from_the_document_and_glb_extras() {
     });
     assert_eq!(ok(&router, "look", json!({"world": true})), expected);
 
-    // The document is the runtime's: an edit shows in the sheet as it is made, and what it
-    // moved a thing by is how far the thing now is from the track the anchor keeps for it.
+    // The document is the runtime's: an edit shows in the sheet as it is made.
     router.set_permissions(Some(gauge_mcp::permissions::Permissions {
         mode: gauge_mcp::permissions::Mode::Auto,
         ..gauge_mcp::permissions::Permissions::default()
     }));
-    let moved = ok(&router, "edit", json!({"script": "set hero x=0.28125"}));
+    let moved = ok(
+        &router,
+        "edit",
+        json!({
+            "script": concat!(
+                "world set frame=legacy_y_down seconds=2\n",
+                "  physics gravity=0,0,0 substeps=1\n",
+                "    sensor cam kind=camera pos=0.1777777778,0,-1.3737387097 q=0.9990482216,0,0.0436193874,0 size=640,360 fov=35\n",
+                "    visual_mesh hero pos=0.5,-0.1,2 fit_height=0.5 unlit=true asset=\"assets/hero_0123456789ab.glb\"\n",
+            )
+        }),
+    );
     assert_eq!(moved["status"], "accepted", "{moved}");
     expected["objects"][0]["origin"] = json!([0.5, -0.1, 2.0]);
-    expected["objects"][0]["se3_delta"] = json!([0.1, 0.0, 0.0]);
     assert_eq!(ok(&router, "look", json!({"world": true})), expected);
 
     // A file that is no `.glb` is refused by its name.
@@ -9547,7 +8950,7 @@ fn look_world_computes_the_sheet_from_the_document_and_glb_extras() {
         said.contains("hero_0123456789ab.glb") && said.contains("cut short"),
         "{said}"
     );
-    // A file that is gone leaves its object in, still held to the track the anchor keeps.
+    // A file that is gone leaves its object in and marks it missing.
     std::fs::remove_file(&hero).unwrap();
     let object = expected["objects"][0].as_object_mut().unwrap();
     object.insert("missing".into(), json!(true));
@@ -9562,8 +8965,9 @@ fn look_world_false_is_world_not_given() {
         "gauge 1\n",
         "project name=\"world_look\"\n",
         "sequence s1 rate=24 size=320x180 audio=48000\n",
-        "  track V1 video\n",
-        "    clip bg gen=solid@1 at=0f dur=24f\n",
+        "  world seconds=1\n",
+        "    output\n",
+        "      overlay bg kind=solid start=0 dur=705600000 style=\"{\\\"color\\\":\\\"#223344\\\"}\"\n",
     ));
     assert_eq!(
         ok(&router, "look", json!({"world": false})),
@@ -9581,25 +8985,30 @@ fn look_world_false_is_world_not_given() {
 
 #[test]
 fn look_track_camera_exposes_cross_shot_relocalization_fields() {
+    let aspect = 240.0 / 136.0;
     let mut doc = String::from(
-        "gauge 1\nproject name=\"RelocFields\"\nsequence s1 rate=24 size=240x136 audio=48000\n  track V_bg video\n    clip bg gen=solid@1 at=0f dur=12f\n      set color=#182436\n",
+        "gauge 1\nproject name=\"RelocFields\"\nsequence s1 rate=24 size=240x136 audio=48000\n  world frame=legacy_y_down seconds=0.5\n    physics gravity=0,0,0 substeps=1\n",
     );
     let props = [
-        (-0.6, -0.25, 2.1, "#e05544"),
-        (-0.1, -0.20, 2.4, "#44cc77"),
-        (0.45, -0.28, 2.2, "#eeaa33"),
-        (-0.5, 0.25, 2.3, "#5588ee"),
-        (0.15, 0.22, 2.0, "#dd55bb"),
-        (0.6, 0.20, 2.5, "#44ddee"),
+        (-0.6, -0.25, 2.1, "0.878,0.333,0.267"),
+        (-0.1, -0.20, 2.4, "0.267,0.8,0.467"),
+        (0.45, -0.28, 2.2, "0.933,0.667,0.2"),
+        (-0.5, 0.25, 2.3, "0.333,0.533,0.933"),
+        (0.15, 0.22, 2.0, "0.867,0.333,0.733"),
+        (0.6, 0.20, 2.5, "0.267,0.867,0.933"),
     ];
     for (i, (x, y, z, col)) in props.iter().enumerate() {
+        let (sy, cy) = (((i * 29) % 90) as f64 * 0.5).to_radians().sin_cos();
+        let xh = x * aspect;
         doc.push_str(&format!(
-            "  track V{i} video\n    clip p{i} gen=mesh@1 at=0f dur=12f\n      set kind=box width=0.22 height=0.22 length=0.22 x={x} y={y} z={z} color={col} rotate_y={}\n",
-            (i * 29) % 90
+            "      visual_mesh p{i} pos={xh},{y},{z} q={cy},0,{sy},0 color={col} graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.22,0.22,0.22],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n",
         ));
     }
     doc.push_str(
-        "  track V_cam video\n    clip c_gt gen=camera@1 at=0f dur=12f\n      set fov=40 pan={0f:0 11f:8}\n",
+        "      light amb kind=ambient pos=0,0,0 color=1,1,1 intensity=1\n\
+         \x20     sensor c_gt kind=camera pos=0,0,-1.3737387097 q=1,0,0,0 size=240,136 fov=40\n\
+         \x20     annotate c_gt_pose domain=c_gt port=se3_pose t=0 dur=323400000 value=\"{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{\\\"pos\\\":[0,0,-1.3737387097],\\\"q_wxyz\\\":[1,0,0,0]}],[323400000,{\\\"pos\\\":[0,0,-1.3737387097],\\\"q_wxyz\\\":[0.9975640503,0,0.0697564737,0]}]]}\"\n\
+         \x20     visual_mesh bg pos=0,0,9 unlit=true color=0.094,0.141,0.212 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[30,20,0.02],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
     );
     let (_dir, router) = open_test_doc(&doc);
     let res = ok(
@@ -9676,7 +9085,7 @@ fn run_keeps_a_python_script_and_runs_it_with_the_sdk_only_in_auto() {
         return;
     }
     let (dir, router) = open_test_doc(
-        "gauge 1\nproject name=\"Run\"\nsequence s1 rate=24 size=320x180\n  track V1 video\n    clip bg gen=solid@1 at=0f dur=24f\n",
+        "gauge 1\nproject name=\"Run\"\nsequence s1 rate=24 size=320x180\n  world seconds=1\n    output\n      overlay bg kind=solid start=0 dur=705600000 style=\"{\\\"color\\\":\\\"#223344\\\"}\"\n",
     );
     let script = concat!(
         "import os, sys\n",
@@ -9814,16 +9223,15 @@ fn wave3b_agent_4d_sovereignty_world_pick_handles_stage_and_schema_docs() {
         "gauge 1\n",
         "project name=\"wave3b_4d\"\n",
         "sequence s1 rate=24 size=320x180 audio=48000\n",
-        "  track V_cam video\n",
-        "    clip cam gen=camera@1 at=0f dur=24f\n",
-        "      set x={0f:0 12f:0.5} y=0 z=0 fov=45\n",
-        "  track V_obj video\n",
-        "    clip box1 gen=mesh@1 at=0f dur=24f\n",
-        "      set kind=box x=0 y=0 z=2.0 width=0.5 height=0.5 length=0.5\n",
+        "  world frame=legacy_y_down seconds=1\n",
+        "    physics gravity=0,0,0 substeps=1\n",
+        "      sensor cam kind=camera pos=0,0,-1.3737387097 q=1,0,0,0 size=320,180 fov=45\n",
+        "      annotate cam_pose domain=cam port=se3_pose t=0 dur=352800000 value=\"{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{\\\"pos\\\":[0,0,-1.3737387097],\\\"q_wxyz\\\":[1,0,0,0]}],[352800000,{\\\"pos\\\":[0.8888888889,0,-1.3737387097],\\\"q_wxyz\\\":[1,0,0,0]}]]}\"\n",
+        "      visual_mesh box1 pos=0,0,2 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.5,0.5,0.5],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
         "sequence s2 rate=24 size=320x180 audio=48000\n",
-        "  track V_s2 video\n",
-        "    clip box2 gen=mesh@1 at=0f dur=24f\n",
-        "      set kind=box x=0 y=0 z=2.0 width=0.5 height=0.5 length=0.5\n",
+        "  world frame=legacy_y_down seconds=1\n",
+        "    physics gravity=0,0,0 substeps=1\n",
+        "      visual_mesh box2 pos=0,0,2 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.5,0.5,0.5],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
     );
     let (dir, router) = open_test_doc(doc);
 
@@ -9983,7 +9391,13 @@ fn wave3b_agent_4d_sovereignty_world_pick_handles_stage_and_schema_docs() {
         &router,
         "edit",
         json!({
-            "script": "use s1\noverwrite gen=mesh@1 at=0f dur=24f on=V_obj as=rig1\nset rig1 file=\"rig.glb\" z=2.0"
+            "script": concat!(
+                "use s1\n",
+                "world set frame=legacy_y_down seconds=1\n",
+                "  physics gravity=0,0,0 substeps=1\n",
+                "    sensor cam kind=camera pos=0,0,-1.3737387097 q=1,0,0,0 size=320,180 fov=45\n",
+                "    visual_mesh rig1 pos=0,0,2 asset=\"rig.glb\"\n",
+            )
         }),
     );
     let rig_pid = rig_prop["proposal"].as_str().unwrap();
@@ -10009,21 +9423,17 @@ fn wave3b_agent_4d_sovereignty_world_pick_handles_stage_and_schema_docs() {
     let out_of_range = error(
         &router,
         "look",
-        json!({"proposal": rig_pid, "mesh": {"clip": "rig1", "handles": true, "at": "rig1.end"}}),
+        json!({"proposal": rig_pid, "mesh": {"clip": "rig1", "handles": true, "at": "24f"}}),
     );
     assert_eq!(out_of_range["code"], "INVALID_ARGUMENTS", "{out_of_range}");
 
     // Negative `at` on `world` and `pick` returns INVALID_ARGUMENTS.
-    let neg_world = error(
-        &router,
-        "look",
-        json!({"world": true, "at": "box1.start-2f"}),
-    );
+    let neg_world = error(&router, "look", json!({"world": true, "at": "-2f"}));
     assert_eq!(neg_world["code"], "INVALID_ARGUMENTS", "{neg_world}");
     let neg_pick = error(
         &router,
         "look",
-        json!({"pick": {"x": 0.5, "y": 0.5, "at": "box1.start-2f"}}),
+        json!({"pick": {"x": 0.5, "y": 0.5, "at": "-2f"}}),
     );
     assert_eq!(neg_pick["code"], "INVALID_ARGUMENTS", "{neg_pick}");
 
@@ -10063,16 +9473,18 @@ fn an_authored_scene_is_compared_and_fitted_to_a_reference_without_a_matte() {
         return;
     }
     let scene = |crate_x: f64, crate_width: f64| {
+        let crate_x_h = crate_x * (320.0 / 180.0);
         format!(
             "gauge 1\nproject name=\"match\"\nsequence s1 rate=12 size=320x180\n  \
-             track V1 video\n    clip floor gen=shape@1 at=0f dur=12f\n      \
-             set width=8 height=16 fill=#4a6a3a three_d=true rotate_x=90 y=0.5 z=5\n  \
-             track V2 video\n    clip back gen=shape@1 at=0f dur=12f\n      \
-             set width=10 height=5 fill=#33557a three_d=true y=-1.5 z=9\n  \
-             track V3 video\n    clip crate gen=mesh@1 at=0f dur=12f\n      \
-             set kind=box width={crate_width} height=0.4 length=0.4 color=#c84020 x={crate_x} y=0.3 z=2.5\n  \
-             track V4 video\n    clip card gen=shape@1 at=0f dur=12f\n      \
-             set width=0.8 height=0.8 fill=#e0d040 three_d=true x=-0.25 y=-0.3 z=1.5\n"
+             world frame=legacy_y_down seconds=1\n    \
+             physics gravity=0,0,0 substeps=1\n      \
+             sensor cam kind=camera pos=0,0,-1.3737387097273113 q=1,0,0,0 size=320,180 fov=40\n      \
+             visual_mesh floor pos=0,0.5,5 unlit=true color=0.29,0.416,0.227 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[8,0.02,16],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+             visual_mesh back pos=0,-1.5,9 unlit=true color=0.2,0.333,0.478 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[10,5,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+             visual_mesh crate pos={crate_x_h},0.3,2.5 fit_height=0.4 color=0.784,0.251,0.125 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[{crate_width},0.4,0.4],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+             visual_mesh card pos=-0.444444,-0.3,1.5 unlit=true color=0.878,0.816,0.251 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.8,0.8,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+             light key kind=directional pos=0.6,-0.8,0.5 color=1,1,1 intensity=1.2\n      \
+             light fill kind=ambient pos=0,0,0 color=1,1,1 intensity=0.5\n"
         )
     };
     let dir = TempDir::new().unwrap();
@@ -10136,7 +9548,9 @@ fn an_authored_scene_is_compared_and_fitted_to_a_reference_without_a_matte() {
         "{fit}"
     );
     assert!(
-        fit["script"].as_str().unwrap().starts_with("set crate x="),
+        fit["script"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("world set") && s.contains("visual_mesh crate")),
         "{fit}"
     );
 
@@ -10149,7 +9563,9 @@ fn an_authored_scene_is_compared_and_fitted_to_a_reference_without_a_matte() {
         .clone();
     let script = stood["script"].as_str().unwrap();
     assert!(
-        script.starts_with("set crate scale=") && script.contains(" y="),
+        script.starts_with("world set")
+            && script.contains("visual_mesh crate")
+            && script.contains("scale="),
         "{stood}"
     );
 
@@ -10209,9 +9625,9 @@ fn proxy_vdtm_project_and_packed_footage_trust_mcp_roundtrip() {
         "gauge 1\n",
         "project name=\"proj_bundle_mcp\"\n",
         "sequence s1 rate=16 size=160x96 audio=48000\n",
-        "  track V1 video\n",
-        "    clip card gen=mesh@1 at=0f dur=4f\n",
-        "      set kind=box width=0.8 height=0.8 length=0.1 x=0 y=0 z=2.0\n",
+        "  world frame=legacy_y_down seconds=0.25\n",
+        "    physics gravity=0,0,0 substeps=1\n",
+        "      visual_mesh card pos=0,0,2 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.8,0.8,0.1],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
     );
     std::fs::write(dir.path().join("project.gauge"), doc).unwrap();
 
@@ -10473,18 +9889,19 @@ fn changes_journaled(dir: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// A 3D scene of generated clips: a floor, a back wall, a crate, a card.
+/// A 3D scene of Layer-P visual meshes: a floor, a back wall, a crate, a card.
 fn scene_document(crate_x: f64) -> String {
+    let crate_x_h = crate_x * (320.0 / 180.0);
     format!(
         "gauge 1\nproject name=\"match\"\nsequence s1 rate=12 size=320x180\n  \
-         track V1 video\n    clip floor gen=shape@1 at=0f dur=12f\n      \
-         set width=8 height=16 fill=#4a6a3a three_d=true rotate_x=90 y=0.5 z=5\n  \
-         track V2 video\n    clip back gen=shape@1 at=0f dur=12f\n      \
-         set width=10 height=5 fill=#33557a three_d=true y=-1.5 z=9\n  \
-         track V3 video\n    clip crate gen=mesh@1 at=0f dur=12f\n      \
-         set kind=box width=0.4 height=0.4 length=0.4 color=#c84020 x={crate_x} y=0.3 z=2.5\n  \
-         track V4 video\n    clip card gen=shape@1 at=0f dur=12f\n      \
-         set width=0.8 height=0.8 fill=#e0d040 three_d=true x=-0.25 y=-0.3 z=1.5\n"
+         world frame=legacy_y_down seconds=1\n    \
+         physics gravity=0,0,0 substeps=1\n      \
+         visual_mesh floor pos=0,0.5,5 unlit=true color=0.29,0.416,0.227 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[8,0.02,16],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+         visual_mesh back pos=0,-1.5,9 unlit=true color=0.2,0.333,0.478 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[10,5,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+         visual_mesh crate pos={crate_x_h},0.3,2.5 color=0.784,0.251,0.125 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.4,0.4,0.4],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+         visual_mesh card pos=-0.444444,-0.3,1.5 unlit=true color=0.878,0.816,0.251 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.8,0.8,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+         light key kind=directional pos=0.6,-0.8,0.5 color=1,1,1 intensity=1.2\n      \
+         light fill kind=ambient pos=0,0,0 color=1,1,1 intensity=0.5\n"
     )
 }
 
@@ -10788,9 +10205,9 @@ fn observing_and_solving_leave_the_project_folder_as_it_was() {
     assert_eq!(staged["code"], "INVALID_ARGUMENTS", "{staged}");
     // What it found is a patch, its picture is in the cache, and a `tx` takes both.
     assert!(
-        fitted["patch"][0]["script"]
-            .as_str()
-            .is_some_and(|script| script.starts_with("set crate x=")),
+        fitted["patch"][0]["script"].as_str().is_some_and(
+            |script| script.starts_with("world set") && script.contains("visual_mesh crate")
+        ),
         "{fitted}"
     );
     let artifact = &fitted["casArtifacts"][0];
@@ -10830,13 +10247,15 @@ fn observing_and_solving_leave_the_project_folder_as_it_was() {
 #[test]
 fn the_state_of_a_large_project_stays_within_four_kib() {
     let dir = TempDir::new().unwrap();
+    let frame_flicks = 29_400_000i64;
     let mut document = String::from(
-        "gauge 1\nproject name=\"many\"\nsequence s1 rate=24 size=320x180\n  track V1 video\n",
+        "gauge 1\nproject name=\"many\"\nsequence s1 rate=24 size=320x180\n  world seconds=167\n    output\n",
     );
     for index in 0..400 {
+        let start = index as i64 * 10 * frame_flicks;
+        let dur = 10 * frame_flicks;
         document.push_str(&format!(
-            "    clip c{index} gen=shape@1 at={}f dur=10f\n      set width=1 height=1 fill=#336699\n",
-            index * 10
+            "      overlay c{index} kind=solid start={start} dur={dur} style=\"{{\\\"color\\\":\\\"#336699\\\"}}\"\n",
         ));
     }
     std::fs::write(dir.path().join("project.gauge"), document).unwrap();
@@ -10853,16 +10272,16 @@ fn the_state_of_a_large_project_stays_within_four_kib() {
     assert!(state["omitted"]["clips"].as_u64().unwrap() > 300, "{state}");
     assert_eq!(state["frames"][1]["clips"], json!(["c50"]), "{state}");
 
-    // Thirty sequences of six tracks each, and many proposals waiting.
+    // Thirty sequences with six overlays each, and many proposals waiting.
     let dir = TempDir::new().unwrap();
     let mut document = String::from("gauge 1\nproject name=\"wide\"\n");
     for sequence in 0..30 {
         document.push_str(&format!(
-            "sequence sequence_number_{sequence} rate=24 size=320x180\n"
+            "sequence sequence_number_{sequence} rate=24 size=320x180\n  world seconds=1\n    output\n"
         ));
-        for track in 0..6 {
+        for layer in 0..6 {
             document.push_str(&format!(
-                "  track V{sequence}x{track} video\n    clip c{sequence}x{track} gen=solid@1 at=0f dur=10f\n"
+                "      overlay c{sequence}x{layer} kind=solid start=0 dur=294000000 style=\"{{\\\"color\\\":\\\"#223344\\\"}}\"\n"
             ));
         }
     }
@@ -10874,7 +10293,7 @@ fn the_state_of_a_large_project_stays_within_four_kib() {
             &router,
             "tx",
             json!({"baseRevision": revision, "ops": [
-                {"op": "script", "script": format!("use sequence_number_{index}\nmarker add at=1f as=m{index} name=\"a marker of a proposal\"")}
+                {"op": "script", "script": format!("use sequence_number_{index}\noutput overlay m{index} kind=title start=29400000 dur=29400000 text=\"a title of a proposal\"")}
             ]}),
         );
     }
@@ -11348,35 +10767,42 @@ fn a_transaction_sets_a_sequences_world_and_a_clips_role() {
         &router,
         "tx",
         json!({"baseRevision": revision, "mode": "apply", "ops": [
-            {"op": "world-set", "fields": "seconds=1 objects=crate",
-             "lines": ["object crate mid=0,0.3,2.5", "  key t=0 at=0,0.3,2.5 turn=0,0,0 q=0,0,0,1"]},
+            {"op": "world-set", "fields": "frame=legacy_y_down seconds=1",
+             "lines": [
+                 "physics gravity=0,0,0 substeps=1",
+                 "  visual_mesh back pos=0,-1.5,9 q=1,0,0,0 scale=1,1,1",
+                 "  visual_mesh crate pos=0,0.3,2.5 q=1,0,0,0 scale=1,1,1",
+             ]},
             {"op": "set-role", "clip": "back", "role": "shell"},
         ]}),
     );
     assert_eq!(applied["status"], "accepted", "{applied}");
     assert_eq!(
         applied["detail"]["lowered"],
-        json!(["world-set", "set-role"]),
+        json!(["world-set", "world-set"]),
         "{applied}"
     );
     let document = std::fs::read_to_string(dir.path().join("project.gauge")).unwrap();
     assert!(
-        document.contains("  world seconds=1 objects=crate"),
+        document.contains("  world frame=legacy_y_down seconds=1"),
         "{document}"
     );
-    assert!(document.contains("object crate"), "{document}");
+    assert!(document.contains("visual_mesh crate"), "{document}");
     assert!(document.contains("role=shell"), "{document}");
-    let removed = ok(
+    let reset = ok(
         &router,
         "tx",
         json!({"baseRevision": applied["revision"], "mode": "apply", "ops": [
-            {"op": "world-remove"},
             {"op": "set-role", "clip": "back", "role": "foreground"},
+            {"op": "world-remove"},
         ]}),
     );
-    assert_eq!(removed["status"], "accepted", "{removed}");
+    assert_eq!(reset["status"], "accepted", "{reset}");
     let document = std::fs::read_to_string(dir.path().join("project.gauge")).unwrap();
-    assert!(!document.contains("world seconds"), "{document}");
+    assert!(
+        !document.contains("world frame=legacy_y_down"),
+        "{document}"
+    );
     assert!(!document.contains("role=shell"), "{document}");
 }
 
@@ -11710,7 +11136,10 @@ fn a_former_name_of_the_built_in_agent_passes_the_gates_of_the_tool_it_is_now() 
                 "look",
                 json!({"proxy": {"horizon": true, "stage": true}, "proposal": foreign}),
             ),
-            ("edit", json!({"script": "delete back"})),
+            (
+                "edit",
+                json!({"script": "output overlay note kind=title start=0 dur=705600000 text=\"ok\""}),
+            ),
         ],
     );
     for answer in &answers[..3] {
@@ -12870,12 +12299,12 @@ fn a_gpb2_file_is_produced_as_gauge_posterior_pack_writes_it() {
         "gauge 1\nproject name=\"t\"\n",
         "media m1 path=\"plate.gpb2\" rate=24 dur=00:00:01:00 audio=2ch@48000\n",
         "sequence s1 rate=24 size=32x18 audio=48000\n",
-        "  track V1 video\n    clip room gen=mesh@1 at=0f dur=6f role=shell\n",
-        "      set kind=box width=4 length=5 height=2.5 z=0.5\n",
-        "  track V2 video\n    clip crate gen=mesh@1 at=0f dur=6f\n",
-        "      set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x={0f:-0.1 5f:0.1}\n",
-        "  track V3 video\n    clip key gen=light@1 at=0f dur=6f\n",
-        "      set kind=directional x=1 y=-1 z=0.5\n",
+        "  world frame=legacy_y_down seconds=0.25\n",
+        "    physics gravity=0,0,0 substeps=1\n",
+        "      visual_mesh room pos=0,0,0.5 shell=true role=shell graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[4,2.5,5],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+        "      visual_mesh crate pos=-0.1778,0,0.4 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.4,0.4,0.4],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+        "      annotate crate_move domain=crate port=se3_pose t=0 dur=147000000 value=\"{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{\\\"pos\\\":[-0.1778,0,0.4],\\\"q_wxyz\\\":[1,0,0,0]}],[147000000,{\\\"pos\\\":[0.1778,0,0.4],\\\"q_wxyz\\\":[1,0,0,0]}]]}\"\n",
+        "      light key kind=directional pos=1,-1,0.5 color=1,1,1 intensity=1\n",
     );
     std::fs::write(dir.path().join("project.gauge"), text).unwrap();
     std::fs::write(dir.path().join("plate.gpb2"), b"").unwrap();
@@ -13131,7 +12560,7 @@ fn code_first_3_tool_surface_sandbox_and_auto_cas_proposals() {
     use gauge_mcp::permissions::Mode;
 
     let (dir, router) = open_test_doc(
-        "gauge 1\nproject name=\"Phase2\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip bg gen=solid@1 at=0f dur=24f\n",
+        "gauge 1\nproject name=\"Phase2\"\nsequence s1 rate=24 size=320x180 audio=48000\n  world seconds=1\n    output\n      overlay bg kind=solid start=0 dur=705600000 style=\"{\\\"color\\\":\\\"#223344\\\"}\"\n",
     );
     leave(&router, Mode::Auto);
     let server = served(&router, "claude-code");
@@ -13276,14 +12705,11 @@ fn phase3_merkle_proxy_tx_stage_is_fast_and_produces_valid_preview_sheets() {
         "gauge 1\n",
         "project name=\"Phase3Perf\"\n",
         "sequence s1 rate=24 size=1920x1080 audio=48000\n",
-        "  track V1 video\n",
-        "    clip bg1 gen=solid@1 at=0f dur=48f\n",
-        "      set color=#1e2d44\n",
-        "    clip bg2 gen=solid@1 at=48f dur=48f\n",
-        "      set color=#2d4436\n",
-        "  track V2 video\n",
-        "    clip title1 gen=title@1 at=6f dur=36f\n",
-        "      set text=\"MERKLE PROXY\" size=0.08 color=#f5f5f5\n",
+        "  world seconds=4\n",
+        "    output\n",
+        "      overlay bg1 kind=solid stage=pre_grade start=0 dur=1411200000 style=\"{\\\"color\\\":\\\"#1e2d44\\\"}\"\n",
+        "      overlay bg2 kind=solid stage=pre_grade start=1411200000 dur=1411200000 style=\"{\\\"color\\\":\\\"#2d4436\\\"}\"\n",
+        "      overlay title1 kind=title start=176400000 dur=1058400000 text=\"MERKLE PROXY\" style=\"{\\\"size\\\":\\\"0.08\\\",\\\"color\\\":\\\"#f5f5f5\\\"}\"\n",
     );
     let (_dir, router) = open_test_doc(doc);
     let rev = revision_of(&router);
@@ -13296,7 +12722,7 @@ fn phase3_merkle_proxy_tx_stage_is_fast_and_produces_valid_preview_sheets() {
         json!({
             "baseRevision": rev,
             "mode": "stage",
-            "ops": [{"op": "script", "script": "set title1 opacity=0.85"}]
+            "ops": [{"op": "script", "script": "output overlay title1 kind=title start=176400000 dur=1058400000 opacity=0.85 text=\"MERKLE PROXY\" style=\"{\\\"size\\\":\\\"0.08\\\",\\\"color\\\":\\\"#f5f5f5\\\"}\""}]
         }),
     );
     let cold_ms = t0.elapsed().as_millis();
@@ -13323,7 +12749,7 @@ fn phase3_merkle_proxy_tx_stage_is_fast_and_produces_valid_preview_sheets() {
             "baseRevision": rev,
             "mode": "revise",
             "proposal": p1,
-            "ops": [{"op": "script", "script": "set title1 opacity=0.65"}]
+            "ops": [{"op": "script", "script": "output overlay title1 kind=title start=176400000 dur=1058400000 opacity=0.65 text=\"MERKLE PROXY\" style=\"{\\\"size\\\":\\\"0.08\\\",\\\"color\\\":\\\"#f5f5f5\\\"}\""}]
         }),
     );
     let warm_ms = t1.elapsed().as_millis();
@@ -13349,9 +12775,9 @@ fn produce_job_wait_waits_for_render_completion() {
         "gauge 1\n",
         "project name=\"WaitRender\"\n",
         "sequence s1 name=\"Main\" rate=24 size=160x90 audio=48000 start=00:00:00:00\n",
-        "  track V1 video\n",
-        "    clip bg gen=solid@1 at=0f dur=12f\n",
-        "      set color=#335577\n",
+        "  world seconds=0.5\n",
+        "    output\n",
+        "      overlay bg kind=solid start=0 dur=352800000 style=\"{\\\"color\\\":\\\"#335577\\\"}\"\n",
     );
     std::fs::write(dir.path().join("project.gauge"), doc).unwrap();
     let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/gauged");

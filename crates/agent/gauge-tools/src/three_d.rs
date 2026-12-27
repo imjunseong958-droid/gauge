@@ -7,7 +7,7 @@ use gauge_compose::{Accel, ComposeOptions, Compositor, Pass};
 use gauge_engine::analysis::camera_track::{
     track_sequence_camera, CameraShotResult, CameraTrackResult, CameraTrackSpec,
 };
-use gauge_model::{Catalog, Content, Project, Time, TrackKind};
+use gauge_model::{Catalog, Project, Time};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
@@ -218,21 +218,7 @@ pub fn plan_track_camera_resolved(
     };
     let seq_id = seq.id.as_str();
 
-    let existing_cam_track = seq
-        .tracks
-        .iter()
-        .find(|t| {
-            t.clips.iter().any(
-                |c| matches!(&c.content, Content::Generator { fx, .. } if fx.as_str() == "camera"),
-            )
-        })
-        .map(|t| t.id.as_str().to_owned());
-
-    let track_id = params
-        .track
-        .clone()
-        .or(existing_cam_track)
-        .unwrap_or_else(|| "V_cam".to_owned());
+    let track_id = params.track.clone().unwrap_or_else(|| "V_cam".to_owned());
     let clip_id = params
         .clip
         .clone()
@@ -265,13 +251,7 @@ pub fn plan_track_camera_resolved(
 
     let (strip_camera, strip_meshes, background_only) = match params.strip_policy {
         CameraStripPolicy::AutoVideoMedia => {
-            let has_video_media = seq.tracks.iter().any(|track| {
-                track.kind == TrackKind::Video
-                    && track.clips.iter().any(|clip| {
-                        matches!(&clip.content, Content::Media { media, .. }
-                            if resolved.media(media.as_str()).is_some_and(|m| m.video.is_some()))
-                    })
-            }) || seq.world.as_ref().is_some_and(|w| {
+            let has_video_media = seq.world.as_ref().is_some_and(|w| {
                 w.physics.as_deref().is_some_and(|p| {
                     p.media_sources.iter().any(|ms| {
                         ms.enabled
@@ -294,38 +274,31 @@ pub fn plan_track_camera_resolved(
             .sequences
             .iter_mut()
             .find(|s| s.id.as_str() == seq_id)
+            && let Some(phys) = s.world.as_mut().and_then(|w| w.physics.as_deref_mut())
         {
-            for track in &mut s.tracks {
-                track.clips.retain(|c| {
-                    !matches!(&c.content, Content::Generator { fx, .. }
-                        if (strip_camera && fx == "camera") || (strip_meshes && fx == "mesh"))
+            if strip_meshes {
+                phys.domains.retain(|d| {
+                    !matches!(
+                        d,
+                        gauge_model::world::PhysicsDomainSpec::VisualMesh { .. }
+                            | gauge_model::world::PhysicsDomainSpec::VisualText { .. }
+                    )
                 });
             }
-            if let Some(phys) = s.world.as_mut().and_then(|w| w.physics.as_deref_mut()) {
-                if strip_meshes {
-                    phys.domains.retain(|d| {
-                        !matches!(
-                            d,
-                            gauge_model::world::PhysicsDomainSpec::VisualMesh { .. }
-                                | gauge_model::world::PhysicsDomainSpec::VisualText { .. }
-                        )
-                    });
-                }
-                if strip_camera {
-                    let cam_ids: std::collections::HashSet<String> = phys
-                        .sensors
-                        .iter()
-                        .filter(|sn| sn.kind == gauge_model::world::SensorKind::Camera)
-                        .map(|sn| sn.id.clone())
-                        .collect();
-                    for sn in &mut phys.sensors {
-                        if sn.kind == gauge_model::world::SensorKind::Camera {
-                            sn.pose = gauge_geom::lie::Se3::IDENTITY;
-                            sn.toric = None;
-                        }
+            if strip_camera {
+                let cam_ids: std::collections::HashSet<String> = phys
+                    .sensors
+                    .iter()
+                    .filter(|sn| sn.kind == gauge_model::world::SensorKind::Camera)
+                    .map(|sn| sn.id.clone())
+                    .collect();
+                for sn in &mut phys.sensors {
+                    if sn.kind == gauge_model::world::SensorKind::Camera {
+                        sn.pose = gauge_geom::lie::Se3::IDENTITY;
+                        sn.toric = None;
                     }
-                    phys.annotations.retain(|a| !cam_ids.contains(&a.domain));
                 }
+                phys.annotations.retain(|a| !cam_ids.contains(&a.domain));
             }
         }
         Cow::Owned(stripped)

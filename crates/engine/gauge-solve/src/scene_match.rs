@@ -38,7 +38,7 @@ use std::time::Instant;
 use gauge_compose::{ComposeOptions, Compositor, Frame, InDepth, Pass, SceneCamera};
 use gauge_geom::gauge::GaugeConnection;
 use gauge_media::error::{EngineError, Result};
-use gauge_model::{Catalog, Clip, Content, Param, Project, Sequence, Time, Value};
+use gauge_model::{Catalog, Project, Sequence, Time};
 
 use crate::interior_flow::NormalizedLuma;
 use crate::proxy::euclidean_dt;
@@ -58,36 +58,25 @@ const EDGE_STEEP: f64 = 60.0;
 /// A direction that moves what the picture shows by less than this, in compared pixels a frame
 /// for a step, is one the picture does not fix.
 const FLAT_PX: f64 = 0.1;
-/// Valid camera field-of-view range (degrees) matching `catalog.rs` `gen=camera@1`.
+/// Valid camera field-of-view range (degrees).
 const MIN_FOV_DEG: f64 = 1.0;
 const MAX_FOV_DEG: f64 = 170.0;
 
-/// The numbers of a clip a fit may move: where it is, how it turns (`rotate_x`, `rotate_y`,
-/// `rotation`), how big by its scale or by the sizes of what its generator makes (a box's
-/// `width`, `height` and `length`, a person's `height`, a shape's `width` and `height`), and a
-/// `gen=camera` clip's orientation and lens (`pan`, `tilt`, `roll`, `fov`).
+/// The numbers of an entity a fit may move: where it is, how it turns (`rotate_x`, `rotate_y`,
+/// `rotation`), how big by its scale or dimensions (`width`, `height`, `length`), and a
+/// camera's orientation and lens (`pan`, `tilt`, `roll`, `fov`).
 pub const FITTABLE: [&str; 14] = [
     "x", "y", "z", "scale", "rotate_x", "rotate_y", "rotation", "width", "height", "length", "pan",
     "tilt", "roll", "fov",
 ];
 
-/// The numbers [`unconstrained`] weighs for a clip named to it: where it is, how it turns, and its
-/// scale.
+/// The numbers [`unconstrained`] weighs for an entity named to it: where it is, how it turns, and
+/// its scale.
 pub const WEIGHED: [&str; 5] = ["x", "y", "z", "scale", "rotate_y"];
 
-/// Whether `param` is a size of what a clip's generator makes, which only a clip that says it has.
-fn is_size(param: &str) -> bool {
-    matches!(param, "width" | "height" | "length")
-}
-
-/// Whether `param` is an orientation or lens parameter owned by a `gen=camera` clip.
+/// Whether `param` is an orientation or lens parameter owned by a camera.
 fn is_camera_param(param: &str) -> bool {
     matches!(param, "pan" | "tilt" | "roll" | "fov")
-}
-
-/// Whether `clip` is a `gen=camera` generator clip.
-fn is_camera_clip(clip: &Clip) -> bool {
-    matches!(&clip.content, Content::Generator { fx, .. } if fx == "camera")
 }
 
 /// A step of `param`: about what moves a thing in front of the camera by a pixel at the size the
@@ -721,25 +710,6 @@ pub struct Weighing {
     pub skipped: Vec<ClipNumber>,
 }
 
-fn clip_mut<'a>(project: &'a mut Project, seq_id: &str, id: &str) -> Result<&'a mut Clip> {
-    project
-        .sequences
-        .iter_mut()
-        .filter(|s| s.id.as_str() == seq_id)
-        .flat_map(|s| s.tracks.iter_mut())
-        .flat_map(|t| t.clips.iter_mut())
-        .find(|c| c.id.as_str() == id)
-        .ok_or_else(|| EngineError::msg(format!("no clip `{id}` in sequence `{seq_id}`")))
-}
-
-/// The param that holds `key` of `clip`: its own, else its generator's.
-fn param_of<'a>(clip: &'a Clip, key: &str) -> Option<&'a Param> {
-    clip.props.get(key).or_else(|| match &clip.content {
-        Content::Generator { params, .. } => params.get(key),
-        _ => None,
-    })
-}
-
 /// Valid catalog numeric range `(lo, hi)` for `param`, if bounded.
 fn param_bounds(param: &str) -> Option<(f64, f64)> {
     match param {
@@ -751,183 +721,61 @@ fn param_bounds(param: &str) -> Option<(f64, f64)> {
     }
 }
 
-/// Allowed rigid shift interval `(lo, hi)` for `number` in `seq` so every static value or
-/// animated key stays inside [`param_bounds`] when shifted by the same delta.
-fn delta_bounds(seq: &Sequence, number: &ClipNumber) -> (f64, f64) {
+/// Allowed rigid shift interval `(lo, hi)` for `number` in `seq` so values stay inside
+/// [`param_bounds`] when shifted by the same delta.
+fn delta_bounds(_seq: &Sequence, number: &ClipNumber) -> (f64, f64) {
     let Some((p_lo, p_hi)) = param_bounds(&number.param) else {
         return (f64::NEG_INFINITY, f64::INFINITY);
     };
-    let param = clip_of(seq, &number.clip).and_then(|clip| {
-        if is_camera_param(&number.param) {
-            match &clip.content {
-                Content::Generator { params, .. } => params.get(&number.param),
-                _ => None,
-            }
-        } else {
-            param_of(clip, &number.param)
-        }
-    });
-    match param {
-        None => {
-            let base = unset(&number.param);
-            (p_lo - base, p_hi - base)
-        }
-        Some(Param::Static(Value::Number(v))) => (p_lo - *v, p_hi - *v),
-        Some(Param::Animated(keys)) => {
-            let mut min_v = f64::INFINITY;
-            let mut max_v = f64::NEG_INFINITY;
-            for k in keys {
-                if let Value::Number(v) = k.value {
-                    min_v = min_v.min(v);
-                    max_v = max_v.max(v);
-                }
-            }
-            if min_v.is_finite() && max_v.is_finite() {
-                let lo = p_lo - min_v;
-                let hi = p_hi - max_v;
-                if lo <= hi {
-                    (lo, hi)
-                } else {
-                    (0.0, 0.0)
-                }
-            } else {
-                (f64::NEG_INFINITY, f64::INFINITY)
-            }
-        }
-        Some(_) => (0.0, 0.0),
-    }
+    let base = unset(&number.param);
+    (p_lo - base, p_hi - base)
 }
 
-/// Whether `number` can be moved (assuming valid camera/clip kind checked by [`check_numbers`]):
-/// a number, keys of one, or a place the clip does not say (a size it does not say is not one it
-/// has).
+/// Whether `number` can be moved on its Layer-P entity in `seq`.
 fn movable(seq: &Sequence, number: &ClipNumber) -> bool {
-    let Some(clip) = clip_of(seq, &number.clip) else {
-        return crate::proxy::world_param_movable(seq, &number.clip, &number.param)
-            .unwrap_or(false);
-    };
-    let found = if is_camera_param(&number.param) {
-        match &clip.content {
-            Content::Generator { params, .. } => params.get(&number.param),
-            _ => None,
-        }
-    } else {
-        param_of(clip, &number.param)
-    };
-    match found {
-        None => !is_size(&number.param),
-        Some(Param::Static(Value::Number(_))) => true,
-        Some(Param::Animated(keys)) => keys.iter().all(|k| matches!(k.value, Value::Number(_))),
-        Some(_) => false,
-    }
+    crate::proxy::world_param_movable(seq, &number.clip, &number.param).unwrap_or(false)
 }
 
-/// Apply `delta` to `value`, clamping bounded parameters to their catalog range.
-#[inline]
-fn apply_param_delta(key: &str, value: &mut f64, delta: f64) {
-    *value += delta;
-    if let Some((lo, hi)) = param_bounds(key) {
-        *value = value.clamp(lo, hi);
-    }
-}
-
-/// Move `number` of the sequence `seq_id` of `project` by `delta`: every key of a keyed one, the
-/// value of a still one, the default of one the clip does not say.
+/// Move `number` of the sequence `seq_id` of `project` by `delta`.
 fn shift(project: &mut Project, seq_id: &str, number: &ClipNumber, delta: f64) -> Result<()> {
     let key = number.param.as_str();
-    if let Some(seq) = project.sequences.iter_mut().find(|s| s.id == seq_id)
-        && clip_of(seq, &number.clip).is_none()
-        && let Some(res) =
-            crate::proxy::shift_world_param(seq, &number.clip, key, delta, param_bounds(key))
-    {
-        return res;
-    }
-    let clip = clip_mut(project, seq_id, &number.clip)?;
-    let param = if is_camera_param(key) {
-        if let Content::Generator { fx, params, .. } = &mut clip.content
-            && fx == "camera"
-        {
-            if !params.contains_key(key) {
-                params.insert(key.to_owned(), Param::Static(Value::Number(unset(key))));
-            }
-            params.get_mut(key)
-        } else {
-            return Err(EngineError::msg(format!(
-                "`{key}` only applies to a `camera` clip, not `{}`",
+    let seq = project
+        .sequences
+        .iter_mut()
+        .find(|s| s.id == seq_id)
+        .ok_or_else(|| EngineError::msg(format!("no sequence `{seq_id}`")))?;
+    crate::proxy::shift_world_param(seq, &number.clip, key, delta, param_bounds(key))
+        .unwrap_or_else(|| {
+            Err(EngineError::msg(format!(
+                "no world entity `{}` in sequence `{seq_id}`",
                 number.clip
-            )));
-        }
-    } else if clip.props.contains_key(key) {
-        clip.props.get_mut(key)
-    } else if let Content::Generator { params, .. } = &mut clip.content
-        && params.contains_key(key)
-    {
-        params.get_mut(key)
-    } else {
-        clip.props
-            .insert(key.to_owned(), Param::Static(Value::Number(unset(key))));
-        clip.props.get_mut(key)
-    }
-    .expect("the number was found or put there");
-    match param {
-        Param::Static(Value::Number(value)) => apply_param_delta(key, value, delta),
-        Param::Animated(keys) => {
-            for keyframe in keys.iter_mut() {
-                if let Value::Number(value) = &mut keyframe.value {
-                    apply_param_delta(key, value, delta);
-                }
-            }
-        }
-        _ => {
-            return Err(EngineError::msg(format!(
-                "`{key}` of `{}` is not a number or keys of one, so it cannot be moved",
-                number.clip
-            )));
-        }
-    }
-    Ok(())
+            )))
+        })
 }
 
-/// A clip that stands: what holds its bottom where it is as its size moves.
+/// An entity that stands: what holds its bottom where it is as its size moves.
 #[derive(Clone, Debug)]
 struct Stance {
     clip: String,
     /// Its `height` and `scale` at rest.
     height: f64,
     scale: f64,
-    /// How far its pivot (`anchor_y`, clip heights from its middle) is above its bottom, in its
-    /// heights.
+    /// How far its pivot is above its bottom, in its heights.
     lift: f64,
 }
 
-/// How `clip` stands: its `height` (which it must have), `scale` and `anchor_y` at rest.
+/// How `clip` stands: its `height` (which it must have) and `scale` at rest.
 fn stance_of(seq: &Sequence, clip: &str) -> Result<Stance> {
-    let found = clip_of(seq, clip);
-    if found.is_none()
-        && let Some((height, scale)) = crate::proxy::world_stance_height_scale(seq, clip)
-    {
-        return Ok(Stance {
-            clip: clip.to_owned(),
-            height,
-            scale,
-            lift: 0.5,
-        });
-    }
-    let number = |key: &str| {
-        found
-            .and_then(|c| param_of(c, key))
-            .and_then(|p| p.value_at(Time::ZERO).as_number())
-    };
-    let height = number("height").ok_or_else(|| {
-        EngineError::msg(format!(
+    let Some((height, scale)) = crate::proxy::world_stance_height_scale(seq, clip) else {
+        return Err(EngineError::msg(format!(
             "`{clip}` is said to stand but has no `height` to keep its bottom by"
-        ))
-    })?;
+        )));
+    };
     Ok(Stance {
         clip: clip.to_owned(),
         height,
-        scale: number("scale").unwrap_or(1.0),
-        lift: 0.5 - number("anchor_y").unwrap_or(0.0),
+        scale,
+        lift: 0.5,
     })
 }
 
@@ -969,10 +817,6 @@ fn moved(
     Ok(project)
 }
 
-fn clip_of<'a>(seq: &'a Sequence, id: &str) -> Option<&'a Clip> {
-    seq.tracks.iter().find_map(|track| track.clip(id))
-}
-
 /// Why `numbers` cannot be weighed or fitted in `seq`, if they cannot.
 pub fn check_numbers(numbers: &[ClipNumber], seq: &Sequence) -> std::result::Result<(), String> {
     if numbers.is_empty() {
@@ -982,7 +826,7 @@ pub fn check_numbers(numbers: &[ClipNumber], seq: &Sequence) -> std::result::Res
     for number in numbers {
         if !seen.insert((number.clip.as_str(), number.param.as_str())) {
             return Err(format!(
-                "duplicate parameter `{}` for clip `{}`",
+                "duplicate parameter `{}` for entity `{}`",
                 number.param, number.clip
             ));
         }
@@ -993,25 +837,22 @@ pub fn check_numbers(numbers: &[ClipNumber], seq: &Sequence) -> std::result::Res
                 FITTABLE.join(", ")
             ));
         }
-        let is_cam = if let Some(clip) = clip_of(seq, &number.clip) {
-            is_camera_clip(clip)
-        } else if crate::proxy::world_entity_exists(seq, &number.clip) {
-            crate::proxy::is_world_camera(seq, &number.clip)
-        } else {
+        if !crate::proxy::world_entity_exists(seq, &number.clip) {
             return Err(format!(
-                "no clip `{}` in sequence `{}`",
+                "no world entity `{}` in sequence `{}`",
                 number.clip, seq.id
             ));
-        };
+        }
+        let is_cam = crate::proxy::is_world_camera(seq, &number.clip);
         if is_camera_param(&number.param) && !is_cam {
             return Err(format!(
-                "`{}` only applies to a `camera` clip, not `{}`",
+                "`{}` only applies to a camera sensor, not `{}`",
                 number.param, number.clip
             ));
         }
         if !movable(seq, number) {
             return Err(format!(
-                "`{}` of `{}` is worked out from time or is not a number, so it cannot be moved",
+                "`{}` of `{}` cannot be moved",
                 number.param, number.clip
             ));
         }
@@ -1267,13 +1108,11 @@ pub fn unconstrained(
                 FITTABLE.join(", ")
             )));
         }
-        let is_cam = if let Some(clip) = clip_of(seq, &number.clip) {
-            is_camera_clip(clip)
-        } else if crate::proxy::world_entity_exists(seq, &number.clip) {
+        let is_cam = if crate::proxy::world_entity_exists(seq, &number.clip) {
             crate::proxy::is_world_camera(seq, &number.clip)
         } else {
             return Err(EngineError::msg(format!(
-                "no clip `{}` in sequence `{}`",
+                "no world entity `{}` in sequence `{}`",
                 number.clip, seq.id
             )));
         };
@@ -1306,25 +1145,9 @@ const SCENE_NEAR: f64 = 1e-3;
 /// preferred over a valid observation.
 const MISSING_PHOTO_PENALTY: f64 = 6.0;
 
-/// Transitively close `direct` clip and Layer-P entity IDs downward over parent links in `seq`.
+/// Transitively close `direct` Layer-P entity IDs downward over parent links in `seq`.
 fn affected_clip_ids<'a>(seq: &'a Sequence, direct: &BTreeSet<&'a str>) -> BTreeSet<&'a str> {
     let mut affected = direct.clone();
-    loop {
-        let mut added = false;
-        for track in &seq.tracks {
-            for clip in &track.clips {
-                if let Some(parent) = clip.parent.as_ref()
-                    && affected.contains(parent.as_str())
-                    && affected.insert(clip.id.as_str())
-                {
-                    added = true;
-                }
-            }
-        }
-        if !added {
-            break;
-        }
-    }
     crate::proxy::collect_world_descendants(seq, &mut affected);
     affected
 }
@@ -1973,9 +1796,9 @@ pub fn fit_scene_with_options(
     let times: Vec<Time> = reference.frames.iter().map(|f| f.at).collect();
     let direct_clips: BTreeSet<&str> = numbers.iter().map(|n| n.clip.as_str()).collect();
     let target_clips = affected_clip_ids(seq, &direct_clips);
-    let moves_camera = target_clips.iter().any(|id| {
-        clip_of(seq, id).is_some_and(is_camera_clip) || crate::proxy::is_world_camera(seq, id)
-    });
+    let moves_camera = target_clips
+        .iter()
+        .any(|id| crate::proxy::is_world_camera(seq, id));
     let use_photo = photo_weight > 0.0 && times.len() >= 2;
     let evaluations = std::cell::Cell::new(0usize);
     let held = |deltas: &[f64]| -> f64 {
@@ -2224,70 +2047,24 @@ pub fn fit_scene_with_options(
     })
 }
 
-/// `param` with each number it holds to four places, as a script writes it.
-fn rounded(param: &Param) -> Param {
-    let round = |value: &Value| match value {
-        Value::Number(v) => Value::Number((v * 10_000.0).round() / 10_000.0 + 0.0),
-        other => other.clone(),
-    };
-    match param {
-        Param::Static(value) => Param::Static(round(value)),
-        Param::Animated(keys) => Param::Animated(
-            keys.iter()
-                .map(|key| {
-                    let mut key = key.clone();
-                    key.value = round(&key.value);
-                    key
-                })
-                .collect(),
-        ),
-        other => other.clone(),
-    }
-}
-
-/// `set` lines, one a clip, that give each clip of `numbers` its numbers as `project` has them.
+/// Canonical Layer-P/E `world set` line giving `seq_id`'s updated world state.
 fn edit_script(project: &Project, seq_id: &str, numbers: &[ClipNumber]) -> Result<String> {
     let seq = project
         .sequences
         .iter()
         .find(|s| s.id.as_str() == seq_id)
         .ok_or_else(|| EngineError::msg(format!("no sequence `{seq_id}`")))?;
-    let mut lines: Vec<String> = Vec::new();
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
-    let mut emitted_world = false;
-    for clip_id in numbers.iter().map(|n| n.clip.as_str()) {
-        if !seen.insert(clip_id) {
-            continue;
-        }
-        let Some(clip) = clip_of(seq, clip_id) else {
-            if !emitted_world && crate::proxy::world_entity_exists(seq, clip_id) {
-                emitted_world = true;
-                let op = gauge_model::Op::SetWorld {
-                    sequence: seq.id.clone(),
-                    world: seq.world.clone(),
-                };
-                lines.push(gauge_lang::print_op(project, Catalog::builtin(), &op));
-            }
-            continue;
-        };
-        let mut said: BTreeSet<&str> = BTreeSet::new();
-        let words: Vec<String> = numbers
-            .iter()
-            .filter(|n| n.clip == clip_id && said.insert(n.param.as_str()))
-            .filter_map(|n| {
-                let param = param_of(clip, &n.param)?;
-                Some(format!(
-                    "{}={}",
-                    n.param,
-                    gauge_lang::print_param(&rounded(param), seq.rate)
-                ))
-            })
-            .collect();
-        if !words.is_empty() {
-            lines.push(format!("set {clip_id} {}", words.join(" ")));
-        }
+    let any_world = numbers
+        .iter()
+        .any(|n| crate::proxy::world_entity_exists(seq, n.clip.as_str()));
+    if !any_world {
+        return Ok(String::new());
     }
-    Ok(lines.join("\n"))
+    let op = gauge_model::Op::SetWorld {
+        sequence: seq.id.clone(),
+        world: seq.world.clone(),
+    };
+    Ok(gauge_lang::print_op(project, Catalog::builtin(), &op))
 }
 
 #[cfg(test)]
@@ -2363,22 +2140,134 @@ mod tests {
         Reference::from_rgba_frames(w, h, &borrowed).expect("ref")
     }
 
+    fn layer_p_box_mesh(
+        id: &str,
+        w: f64,
+        h: f64,
+        z: f64,
+        rot_z_deg: f64,
+        scale: f64,
+        rgb: [f64; 3],
+    ) -> gauge_model::world::PhysicsDomainSpec {
+        let half = 0.5 * rot_z_deg.to_radians();
+        let q = gauge_geom::lie::Quat::from_xyzw([0.0, 0.0, half.sin(), half.cos()]).normalized();
+        gauge_model::world::PhysicsDomainSpec::VisualMesh {
+            id: id.to_owned(),
+            asset_path: None,
+            geo_graph: Some(gauge_geom::graph::GeoGraphSpec {
+                nodes: vec![gauge_geom::graph::GeoNode {
+                    id: "seed".to_owned(),
+                    op: gauge_geom::graph::GeoOp::SeedBox {
+                        size: [w, h, 0.02],
+                        divs: [1, 1, 1],
+                    },
+                }],
+                output: "seed".to_owned(),
+            }),
+            pose: gauge_geom::lie::Se3::new(q, [0.0, 0.0, z]),
+            scale: [scale; 3],
+            is_environment_shell: false,
+            material_override: None,
+            props: Some(Box::new(gauge_model::world::VisualMeshProps {
+                color_rgb: Some(rgb),
+                unlit: Some(true),
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn layer_p_scene_project(
+        name: &str,
+        domains: Vec<gauge_model::world::PhysicsDomainSpec>,
+        cam_fov: f64,
+        cam_pose_keys: Option<Vec<(i64, gauge_geom::lie::Se3)>>,
+    ) -> Project {
+        use gauge_model::world::{
+            AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ControlAnnotation,
+            ObserverCut, OutputGraph, PhysicsSystem, SensorDecl, SensorKind, SpatialFrame, World,
+        };
+        let rate = gauge_model::Rate::new(12, 1).unwrap();
+        let dur_fl = rate.time_of(6).flicks();
+        let mut phys = PhysicsSystem {
+            domains,
+            ..PhysicsSystem::default()
+        };
+        phys.sensors.push(SensorDecl {
+            id: "cam".to_owned(),
+            kind: SensorKind::Camera,
+            pose: cam_pose_keys
+                .as_ref()
+                .and_then(|k| k.first().map(|(_, p)| *p))
+                .unwrap_or(gauge_geom::lie::Se3::IDENTITY),
+            fov_y_deg: Some(cam_fov),
+            ..SensorDecl::default()
+        });
+        if let Some(keys) = cam_pose_keys {
+            phys.annotations.push(ControlAnnotation {
+                id: "cam_pose".to_owned(),
+                domain: "cam".to_owned(),
+                port: "se3_pose".to_owned(),
+                t_flicks: 0,
+                duration_flicks: Some(dur_fl),
+                value: AnnotationValue::Se3Spline(keys),
+                interpolation: AnnotationInterpolation::Linear,
+                origin: AnnotationOrigin::UserControl,
+                tags: std::collections::BTreeMap::new(),
+            });
+        }
+        let mut world = World {
+            frame: SpatialFrame::LegacyFrameHeightsYDown,
+            seconds: Some(0.5),
+            ..World::default()
+        };
+        world.physics = Some(Box::new(phys));
+        world.output = Some(Box::new(OutputGraph {
+            cuts: vec![ObserverCut {
+                id: "c0".to_owned(),
+                observer_id: "cam".to_owned(),
+                out_start_flicks: 0,
+                duration_flicks: dur_fl,
+                world_start_flicks: 0,
+                ..ObserverCut::default()
+            }],
+            ..OutputGraph::default()
+        }));
+        Project {
+            name: name.to_owned(),
+            media: Vec::new(),
+            sequences: vec![gauge_model::Sequence {
+                id: gauge_model::Id::new("s1").unwrap(),
+                name: "s1".to_owned(),
+                rate,
+                drop_frame: false,
+                width: 192,
+                height: 108,
+                sample_rate: 48_000,
+                color: gauge_model::ColorSpace::Rec709,
+                metres: None,
+                tracks: Vec::new(),
+                markers: Vec::new(),
+                world: Some(world),
+                warp: None,
+                start: Time::ZERO,
+            }],
+            retired: BTreeSet::new(),
+        }
+    }
+
     #[test]
     fn expanded_fittable_validates_camera_params_clamps_fov_and_fits_rotation() {
         let catalog = Catalog::builtin();
         let make = |cam_fov: f64, card_rot: f64| {
-            let src = format!(
-                "gauge 1\nproject name=\"cam\"\nsequence s1 rate=12 size=192x108\n  \
-                 track V1 video\n    clip bg gen=shape@1 at=0f dur=6f\n      \
-                 set width=20 height=20 fill=#223344 three_d=true z=8\n  \
-                 track V2 video\n    clip card gen=shape@1 at=0f dur=6f\n      \
-                 set width=0.9 height=0.35 fill=#e0c030 three_d=true rotation={card_rot} z=1.5\n  \
-                 track V3 video\n    clip cam gen=camera@1 at=0f dur=6f\n      \
-                 set fov={cam_fov}\n"
-            );
-            gauge_lang::parse_document(&src, catalog)
-                .expect("parse")
-                .project
+            layer_p_scene_project(
+                "cam",
+                vec![
+                    layer_p_box_mesh("bg", 20.0, 20.0, 8.0, 0.0, 1.0, [0.133, 0.2, 0.267]),
+                    layer_p_box_mesh("card", 0.9, 0.35, 1.5, card_rot, 1.0, [0.878, 0.753, 0.188]),
+                ],
+                cam_fov,
+                None,
+            )
         };
         let truth = make(40.0, 22.0);
         let seq = &truth.sequences[0];
@@ -2400,16 +2289,16 @@ mod tests {
         )
         .expect_err("duplicate (clip, param) must fail");
         assert!(dup_err.contains("duplicate"), "{dup_err}");
-        // Camera params must be rejected on non-camera clips by both check_numbers and unconstrained.
+        // Camera params must be rejected on non-camera entities by both check_numbers and unconstrained.
         for bad_param in ["pan", "tilt", "roll", "fov"] {
             let bad = [ClipNumber {
                 clip: "card".to_owned(),
                 param: bad_param.to_owned(),
             }];
-            let err = check_numbers(&bad, seq).expect_err("camera param on shape clip must fail");
+            let err = check_numbers(&bad, seq).expect_err("camera param on visual_mesh must fail");
             assert!(err.contains("camera"), "{err}");
             let u_err = unconstrained(&truth, catalog, Some("s1"), &bad, &[Time::ZERO])
-                .expect_err("unconstrained must reject camera param on shape clip");
+                .expect_err("unconstrained must reject camera param on visual_mesh");
             assert!(u_err.to_string().contains("camera"), "{u_err}");
         }
         // Shifting fov beyond [1, 170] clamps cleanly.
@@ -2424,11 +2313,13 @@ mod tests {
             -50.0,
         )
         .expect("shift");
-        let fov_low = param_of(clip_of(&clamped.sequences[0], "cam").unwrap(), "fov")
-            .unwrap()
-            .value_at(Time::ZERO)
-            .as_number()
-            .unwrap();
+        let fov_low = clamped.sequences[0]
+            .world
+            .as_ref()
+            .and_then(|w| w.physics.as_deref())
+            .and_then(|p| p.sensors.iter().find(|s| s.id == "cam"))
+            .and_then(|s| s.fov_y_deg)
+            .expect("cam fov");
         assert_eq!(fov_low, MIN_FOV_DEG);
 
         // Fit card `rotation` and camera `fov` from perturbed start.
@@ -2454,7 +2345,7 @@ mod tests {
             (rot_by - 18.0).abs() < 4.5,
             "expected rotation delta near +18 deg, got {rot_by}"
         );
-        assert!(fit_rot.script.contains("rotation="), "{}", fit_rot.script);
+        assert!(fit_rot.script.contains("world set"), "{}", fit_rot.script);
 
         let start_fov = make(56.0, 22.0);
         let fit_fov = fit_scene(
@@ -2482,14 +2373,26 @@ mod tests {
     #[test]
     fn coupled_z_scale_nullspace_is_projected_horizontally_in_fit_scene() {
         let catalog = Catalog::builtin();
-        let src = "gauge 1\nproject name=\"gauge\"\nsequence s1 rate=12 size=192x108\n  \
-             track V1 video\n    clip bg gen=shape@1 at=0f dur=6f\n      \
-             set width=20 height=20 fill=#223344 three_d=true z=9\n  \
-             track V2 video\n    clip card gen=shape@1 at=0f dur=6f\n      \
-             set width=0.8 height=0.8 fill=#e0d040 three_d=true x=0 y=0 z=1.5 scale=1.0\n";
-        let project = gauge_lang::parse_document(src, catalog)
-            .expect("parse")
-            .project;
+        let make = |card_scale: f64| {
+            layer_p_scene_project(
+                "gauge",
+                vec![
+                    layer_p_box_mesh("bg", 20.0, 20.0, 9.0, 0.0, 1.0, [0.133, 0.2, 0.267]),
+                    layer_p_box_mesh(
+                        "card",
+                        0.8,
+                        0.8,
+                        1.5,
+                        0.0,
+                        card_scale,
+                        [0.878, 0.816, 0.251],
+                    ),
+                ],
+                gauge_geom::place::Camera::RESTING_FOV,
+                None,
+            )
+        };
+        let project = make(1.0);
         let times = [Time::ZERO];
         let numbers = vec![
             ClipNumber {
@@ -2528,14 +2431,7 @@ mod tests {
             "expected zero drift along projective nullspace, got deltas={deltas:?}"
         );
 
-        // Fit the verified rank-1 state (`z=1.5, scale=1.0`) directly through the public
-        // `fit_scene_with_options` API against a larger reference card (`scale=1.25`): because `z`
-        // is coupled to deferred `scale` in the initial Fisher connection, the coarse pass defers
-        // both and the fine horizontal pass must move BOTH `z` (closer) and `scale` (larger) while
-        // staying strictly orthogonal (`vertical_step_norm_sq < 1e-20`) to the viewing-ray fiber.
-        let larger = gauge_lang::parse_document(&src.replace("scale=1.0", "scale=1.25"), catalog)
-            .expect("parse")
-            .project;
+        let larger = make(1.25);
         let larger_ref = render_ref(&larger, catalog, &times);
         let drawn = Drawn::new(&project, catalog, Some("s1")).expect("drawn");
         let (_, _, exact_conn) =
@@ -2571,21 +2467,34 @@ mod tests {
     #[test]
     fn multiframe_photo_weight_recovers_depth_of_fullframe_textured_plane() {
         let catalog = Catalog::builtin();
-        // A huge flat card fills the entire frame at all depths z in [0.5, 4.0], so silhouette
-        // edges and region code length are completely blind to z. A sideways-translating camera
-        // creates exact interior parallax on an aperiodic pattern that `photo_weight > 0`
-        // resolves uniquely back to true z=1.5.
+        let rate = gauge_model::Rate::new(12, 1).unwrap();
+        let t5 = rate.time_of(5).flicks();
+        let aspect = 192.0 / 108.0;
+        let cam_z = -gauge_geom::place::Camera::focal_norm_for_fov(45.0);
         let make = |plane_z: f64| {
-            let src = format!(
-                "gauge 1\nproject name=\"parallax\"\nsequence s1 rate=12 size=192x108\n  \
-                 track V1 video\n    clip wall gen=shape@1 at=0f dur=6f\n      \
-                 set width=14 height=10 fill=#808080 three_d=true x=0 y=0 z={plane_z}\n  \
-                 track V2 video\n    clip cam gen=camera@1 at=0f dur=6f\n      \
-                 set x={{0f:-0.35 5f:0.35}} fov=45\n"
-            );
-            gauge_lang::parse_document(&src, catalog)
-                .expect("parse")
-                .project
+            layer_p_scene_project(
+                "parallax",
+                vec![layer_p_box_mesh(
+                    "wall",
+                    14.0,
+                    10.0,
+                    plane_z + 0.01,
+                    0.0,
+                    1.0,
+                    [0.5, 0.5, 0.5],
+                )],
+                45.0,
+                Some(vec![
+                    (
+                        0,
+                        gauge_geom::lie::Se3::from_translation([-0.35 * aspect, 0.0, cam_z]),
+                    ),
+                    (
+                        t5,
+                        gauge_geom::lie::Se3::from_translation([0.35 * aspect, 0.0, cam_z]),
+                    ),
+                ]),
+            )
         };
         let truth = make(1.5);
         let times = [
@@ -2606,8 +2515,6 @@ mod tests {
             },
         )
         .expect("comp");
-        // Aperiodic multi-scale asymmetric Gaussian features on the world plane z = 1.5 (avoids
-        // periodic cycle-skipping across the 0.70-unit camera baseline).
         const BLOBS: [(f64, f64, f64, f64); 10] = [
             (-1.35, -0.55, 0.28, 0.45),
             (-0.72, 0.48, 0.22, -0.45),

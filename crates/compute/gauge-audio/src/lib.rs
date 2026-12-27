@@ -35,7 +35,7 @@ pub use gauge_sim::acoustics::{
     ModalMaterial, ModalMode, SpatialAudioSource, SpatialFoleyAudioOracle,
 };
 pub use mixer::Mixer;
-pub use program::{PhysicsFoleyProvider, PlanError, Program, WorldAudioProvider};
+pub use program::{PlanError, Program, WorldAudioProvider};
 pub use source::{
     decode_wav_pcm16_stereo, decode_wav_pcm16_stereo_48k, read_wav_pcm16_stereo_48k,
     resample_stereo_to_48k, Decoded, Library, Reader,

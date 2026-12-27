@@ -8,6 +8,7 @@
 //! in its settings, and the token in its file, as it does wherever the store cannot be reached.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// The service every key is kept under.
 const SERVICE: &str = "GAUGE";
@@ -54,14 +55,47 @@ impl SystemKeychain {
         Self { enabled }
     }
 
-    fn entry(&self, name: &str) -> Result<keyring::Entry, String> {
+    fn entry(&self, name: &str) -> Result<keyring_core::Entry, String> {
         if !self.enabled {
             return Err("the system keychain is off (GAUGE_SECRETS=off)".into());
         }
         if name.is_empty() {
             return Err("a secret needs a name".into());
         }
-        keyring::Entry::new(SERVICE, name).map_err(|error| error.to_string())
+        let store = platform_store()?;
+        keyring_core::Entry::new_in_store(&store, SERVICE, name).map_err(|error| error.to_string())
+    }
+}
+
+fn platform_store() -> Result<Arc<keyring_core::CredentialStore>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let store: Arc<keyring_core::CredentialStore> =
+            apple_native_keyring_store::keychain::Store::new()
+                .map_err(|error| error.to_string())?;
+        Ok(store)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let store: Arc<keyring_core::CredentialStore> =
+            windows_native_keyring_store::Store::new().map_err(|error| error.to_string())?;
+        Ok(store)
+    }
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+    {
+        let store: Arc<keyring_core::CredentialStore> =
+            zbus_secret_service_keyring_store::Store::new().map_err(|error| error.to_string())?;
+        Ok(store)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd"
+    )))]
+    {
+        Err("no system keychain on this platform".into())
     }
 }
 
@@ -75,7 +109,7 @@ impl Keychain for SystemKeychain {
     fn get(&self, name: &str) -> Result<Option<String>, String> {
         match self.entry(name)?.get_password() {
             Ok(value) => Ok(Some(value)),
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
             Err(error) => Err(error.to_string()),
         }
     }
@@ -88,7 +122,7 @@ impl Keychain for SystemKeychain {
 
     fn delete(&self, name: &str) -> Result<(), String> {
         match self.entry(name)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
             Err(error) => Err(error.to_string()),
         }
     }

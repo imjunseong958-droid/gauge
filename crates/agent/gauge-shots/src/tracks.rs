@@ -10,7 +10,7 @@
 
 use crate::ShotError;
 use gauge_engine::render::still::Frame;
-use gauge_model::{ClipAt, Project};
+use gauge_model::Project;
 use gauge_track::{Followed, FollowedObject, Hints};
 use std::cell::Cell;
 
@@ -117,21 +117,15 @@ enum WorldTargetKind {
 }
 
 #[derive(Clone, Debug)]
-enum Target {
-    Legacy(ClipAt),
-    World {
-        sequence: usize,
-        id: String,
-        kind: WorldTargetKind,
-    },
+struct Target {
+    sequence: usize,
+    id: String,
+    kind: WorldTargetKind,
 }
 
 impl Target {
     fn sequence_index(&self) -> usize {
-        match self {
-            Self::Legacy(at) => at.sequence,
-            Self::World { sequence, .. } => *sequence,
-        }
+        self.sequence
     }
 
     fn locate(project: &Project, id: &str) -> Option<Self> {
@@ -145,7 +139,7 @@ impl Target {
                         gauge_model::world::PhysicsDomainSpec::VisualMesh { id: did, .. }
                             if did == id =>
                         {
-                            return Some(Self::World {
+                            return Some(Self {
                                 sequence,
                                 id: did.clone(),
                                 kind: WorldTargetKind::VisualMesh,
@@ -154,7 +148,7 @@ impl Target {
                         gauge_model::world::PhysicsDomainSpec::VisualText { id: did, .. }
                             if did == id =>
                         {
-                            return Some(Self::World {
+                            return Some(Self {
                                 sequence,
                                 id: did.clone(),
                                 kind: WorldTargetKind::VisualText,
@@ -164,7 +158,7 @@ impl Target {
                     }
                 }
                 if phys.media_sources.iter().any(|m| m.id == id) {
-                    return Some(Self::World {
+                    return Some(Self {
                         sequence,
                         id: id.to_owned(),
                         kind: WorldTargetKind::MediaSource,
@@ -174,36 +168,25 @@ impl Target {
             if let Some(out) = &world.output
                 && out.overlays.iter().any(|o| o.id == id)
             {
-                return Some(Self::World {
+                return Some(Self {
                     sequence,
                     id: id.to_owned(),
                     kind: WorldTargetKind::Overlay,
                 });
             }
         }
-        project.locate(id).map(Self::Legacy)
+        None
     }
 }
 
 /// How many pixels wide the picture of `target` is: its media's, or its sequence's.
 fn picture_width(project: &Project, target: &Target) -> f64 {
-    let own = match target {
-        Target::Legacy(at) => match &project.clip_at(*at).content {
-            gauge_model::Content::Media { media, .. } => project
-                .media(media.as_str())
-                .and_then(|media| media.video.as_ref())
-                .map(|video| f64::from(video.width)),
-            _ => None,
-        },
-        Target::World {
-            sequence,
-            id,
-            kind: WorldTargetKind::MediaSource,
-        } => project.sequences[*sequence]
+    let own = match target.kind {
+        WorldTargetKind::MediaSource => project.sequences[target.sequence]
             .world
             .as_ref()
             .and_then(|w| w.physics.as_ref())
-            .and_then(|p| p.media_sources.iter().find(|m| m.id == *id))
+            .and_then(|p| p.media_sources.iter().find(|m| m.id == target.id))
             .and_then(|m| {
                 project
                     .media(&m.media_path)
@@ -211,7 +194,7 @@ fn picture_width(project: &Project, target: &Target) -> f64 {
             })
             .and_then(|media| media.video.as_ref())
             .map(|video| f64::from(video.width)),
-        Target::World { .. } => None,
+        _ => None,
     };
     own.unwrap_or(f64::from(project.sequences[target.sequence_index()].width))
 }
@@ -288,148 +271,117 @@ impl<'a, G> Seen<'a, G> {
         drawing: &'a dyn Fn() -> Option<G>,
     ) -> Result<Self, ShotError> {
         let target = Target::locate(project, clip)
-            .ok_or_else(|| ShotError::NoClip(project.no_clip(clip)))?;
+            .ok_or_else(|| ShotError::NoClip(format!("no world target `{clip}` in project")))?;
         let seq_idx = target.sequence_index();
         let mut seen = project.clone();
         let sequence = &project.sequences[seq_idx];
         let rate = sequence.rate;
         let frame = rate.frame_duration().flicks().max(1);
-        let (first, count) = match &target {
-            Target::Legacy(at) => {
-                let found = seen.clip_at_mut(*at);
-                match what {
-                    For::Moves => found.enabled = false,
-                    For::Matte => {
-                        found.masks.retain(|mask| mask.name.as_str() != MASK);
-                        let id = found.id.clone();
-                        for other in seen.sequences[at.sequence]
-                            .tracks
-                            .iter_mut()
-                            .flat_map(|track| &mut track.clips)
-                            .filter(|other| other.id != id)
-                        {
-                            other.enabled = false;
+        let (first, count) = {
+            let id = &target.id;
+            let seen_seq = &mut seen.sequences[seq_idx];
+            match what {
+                For::Moves => {
+                    if let Some(world) = &mut seen_seq.world {
+                        if let Some(phys) = &mut world.physics {
+                            for dom in &mut phys.domains {
+                                match dom {
+                                    gauge_model::world::PhysicsDomainSpec::VisualMesh {
+                                        id: did,
+                                        props,
+                                        ..
+                                    } if did == id => {
+                                        props.get_or_insert_with(Default::default).enabled =
+                                            Some(false);
+                                    }
+                                    gauge_model::world::PhysicsDomainSpec::VisualText {
+                                        id: did,
+                                        enabled,
+                                        ..
+                                    } if did == id => *enabled = false,
+                                    _ => {}
+                                }
+                            }
+                            for src in &mut phys.media_sources {
+                                if src.id == *id {
+                                    src.enabled = false;
+                                }
+                            }
+                        }
+                        if let Some(out) = &mut world.output {
+                            for ov in &mut out.overlays {
+                                if ov.id == *id {
+                                    ov.enabled = false;
+                                }
+                            }
                         }
                     }
                 }
-                let orig = project.clip_at(*at);
-                (
-                    orig.start.flicks().div_euclid(frame),
-                    orig.duration.flicks().div_euclid(frame).max(1),
-                )
+                For::Matte => {
+                    if let Some(world) = &mut seen_seq.world {
+                        if let Some(phys) = &mut world.physics {
+                            for dom in &mut phys.domains {
+                                match dom {
+                                    gauge_model::world::PhysicsDomainSpec::VisualMesh {
+                                        id: did,
+                                        props,
+                                        ..
+                                    } if did != id => {
+                                        props.get_or_insert_with(Default::default).enabled =
+                                            Some(false);
+                                    }
+                                    gauge_model::world::PhysicsDomainSpec::VisualText {
+                                        id: did,
+                                        enabled,
+                                        ..
+                                    } if did != id => *enabled = false,
+                                    _ => {}
+                                }
+                            }
+                            for src in &mut phys.media_sources {
+                                if src.id != *id {
+                                    src.enabled = false;
+                                }
+                            }
+                        }
+                        if let Some(out) = &mut world.output {
+                            for ov in &mut out.overlays {
+                                if ov.id == *id {
+                                    ov.masks.retain(|mask| mask.name.as_str() != MASK);
+                                } else {
+                                    ov.enabled = false;
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            Target::World { id, kind, .. } => {
-                let seen_seq = &mut seen.sequences[seq_idx];
-                match what {
-                    For::Moves => {
-                        if let Some(world) = &mut seen_seq.world {
-                            if let Some(phys) = &mut world.physics {
-                                for dom in &mut phys.domains {
-                                    match dom {
-                                        gauge_model::world::PhysicsDomainSpec::VisualMesh {
-                                            id: did,
-                                            props,
-                                            ..
-                                        } if did == id => {
-                                            props.get_or_insert_with(Default::default).enabled =
-                                                Some(false);
-                                        }
-                                        gauge_model::world::PhysicsDomainSpec::VisualText {
-                                            id: did,
-                                            enabled,
-                                            ..
-                                        } if did == id => *enabled = false,
-                                        _ => {}
-                                    }
-                                }
-                                for src in &mut phys.media_sources {
-                                    if src.id == *id {
-                                        src.enabled = false;
-                                    }
-                                }
-                            }
-                            if let Some(out) = &mut world.output {
-                                for ov in &mut out.overlays {
-                                    if ov.id == *id {
-                                        ov.enabled = false;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    For::Matte => {
-                        for other in seen_seq
-                            .tracks
-                            .iter_mut()
-                            .flat_map(|track| &mut track.clips)
-                        {
-                            other.enabled = false;
-                        }
-                        if let Some(world) = &mut seen_seq.world {
-                            if let Some(phys) = &mut world.physics {
-                                for dom in &mut phys.domains {
-                                    match dom {
-                                        gauge_model::world::PhysicsDomainSpec::VisualMesh {
-                                            id: did,
-                                            props,
-                                            ..
-                                        } if did != id => {
-                                            props.get_or_insert_with(Default::default).enabled =
-                                                Some(false);
-                                        }
-                                        gauge_model::world::PhysicsDomainSpec::VisualText {
-                                            id: did,
-                                            enabled,
-                                            ..
-                                        } if did != id => *enabled = false,
-                                        _ => {}
-                                    }
-                                }
-                                for src in &mut phys.media_sources {
-                                    if src.id != *id {
-                                        src.enabled = false;
-                                    }
-                                }
-                            }
-                            if let Some(out) = &mut world.output {
-                                for ov in &mut out.overlays {
-                                    if ov.id == *id {
-                                        ov.masks.retain(|mask| mask.name.as_str() != MASK);
-                                    } else {
-                                        ov.enabled = false;
-                                    }
-                                }
-                            }
-                        }
-                    }
+            match target.kind {
+                WorldTargetKind::Overlay => {
+                    let ov = sequence
+                        .world
+                        .as_ref()
+                        .and_then(|w| w.output.as_ref())
+                        .and_then(|o| o.overlays.iter().find(|ov| ov.id == *id));
+                    let start = ov.map_or(0, |o| o.start_flicks);
+                    let dur =
+                        ov.map_or_else(|| sequence.duration().flicks(), |o| o.duration_flicks);
+                    (start.div_euclid(frame), dur.div_euclid(frame).max(1))
                 }
-                match kind {
-                    WorldTargetKind::Overlay => {
-                        let ov = sequence
-                            .world
-                            .as_ref()
-                            .and_then(|w| w.output.as_ref())
-                            .and_then(|o| o.overlays.iter().find(|ov| ov.id == *id));
-                        let start = ov.map_or(0, |o| o.start_flicks);
-                        let dur =
-                            ov.map_or_else(|| sequence.duration().flicks(), |o| o.duration_flicks);
-                        (start.div_euclid(frame), dur.div_euclid(frame).max(1))
-                    }
-                    WorldTargetKind::MediaSource => {
-                        let src = sequence
-                            .world
-                            .as_ref()
-                            .and_then(|w| w.physics.as_ref())
-                            .and_then(|p| p.media_sources.iter().find(|m| m.id == *id));
-                        let start = src.map_or(0, |m| m.start_flicks);
-                        let dur = src
-                            .and_then(|m| m.duration_flicks)
-                            .unwrap_or_else(|| sequence.duration().flicks());
-                        (start.div_euclid(frame), dur.div_euclid(frame).max(1))
-                    }
-                    WorldTargetKind::VisualMesh | WorldTargetKind::VisualText => {
-                        (0, sequence.duration().flicks().div_euclid(frame).max(1))
-                    }
+                WorldTargetKind::MediaSource => {
+                    let src = sequence
+                        .world
+                        .as_ref()
+                        .and_then(|w| w.physics.as_ref())
+                        .and_then(|p| p.media_sources.iter().find(|m| m.id == *id));
+                    let start = src.map_or(0, |m| m.start_flicks);
+                    let dur = src
+                        .and_then(|m| m.duration_flicks)
+                        .unwrap_or_else(|| sequence.duration().flicks());
+                    (start.div_euclid(frame), dur.div_euclid(frame).max(1))
+                }
+                WorldTargetKind::VisualMesh | WorldTargetKind::VisualText => {
+                    (0, sequence.duration().flicks().div_euclid(frame).max(1))
                 }
             }
         };
@@ -692,24 +644,13 @@ pub fn matte_with_catalog<G>(
         picture_width(project, &seen.target),
     );
     // The mask it has from a cut before is set anew; any other mask stays.
-    let has_mask = match &seen.target {
-        Target::Legacy(at) => project
-            .clip_at(*at)
-            .masks
-            .iter()
-            .any(|mask| mask.name.as_str() == MASK),
-        Target::World {
-            sequence,
-            id,
-            kind: WorldTargetKind::Overlay,
-        } => project.sequences[*sequence]
+    let has_mask = matches!(seen.target.kind, WorldTargetKind::Overlay)
+        && project.sequences[seen.target.sequence]
             .world
             .as_ref()
             .and_then(|w| w.output.as_ref())
-            .and_then(|o| o.overlays.iter().find(|ov| ov.id == *id))
-            .is_some_and(|ov| ov.masks.iter().any(|mask| mask.name.as_str() == MASK)),
-        Target::World { .. } => false,
-    };
+            .and_then(|o| o.overlays.iter().find(|ov| ov.id == seen.target.id))
+            .is_some_and(|ov| ov.masks.iter().any(|mask| mask.name.as_str() == MASK));
     let verb = if has_mask { "set" } else { "add" };
     Ok(Some(Read {
         script: format!("mask {clip} {verb} {MASK} points={}", cut.points),

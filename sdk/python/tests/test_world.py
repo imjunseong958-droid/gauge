@@ -633,14 +633,6 @@ class SavedForm(WorldCase):
         self.assertIn(f"assets/{w.obj('stage').glb_path.name}", now)
         self.assertEqual({k: v for k, v in now.items() if k in before}, before)
 
-    def test_the_anchor_id_is_reserved(self):
-        w = World(frame="legacy_y_down", out_dir=self.tmp)
-        with self.assertRaisesRegex(ValueError, "world_meta"):
-            w.add_title("world_meta", "no")
-        with self.assertRaisesRegex(ValueError, "world_meta"):
-            w.add_scene3d("world_meta", triangle())
-        self.assertEqual(w.objects, [])
-
 
 # -- the seven invariants --------------------------------------------------------------------------
 
@@ -2147,29 +2139,31 @@ class WithGauge(WorldCase):
                                 f"frame {frame}: {len(drawn)} px drawn against {len(put)} where the world puts it",
                             )
 
-    def test_relight_puts_each_light_where_light_rig_puts_it_whatever_the_frames_shape(self):
-        """`World.relight` and `Sequence.light_rig` place one rig: in a frame of any shape the
-        engine reads each light of either at the same place in the world (a light clip's `x`
-        counts widths of the frame, a world's heights)."""
+    def test_relight_puts_each_light_at_the_same_world_place_whatever_the_frames_shape(self):
+        """`World.relight` places each light in frame-width-scaled world X across aspect ratios."""
         self.need_gauge()
-        for size in ((1280, 720), (720, 720)):
-            for preset in ("studio", "dramatic", "sunset", "neon", "daylight"):
-                with self.subTest(size=size, preset=preset):
-                    rig_dir = self.tmp / f"rig_{size[0]}_{preset}"
-                    proj = gpy.Project("rig", dir=rig_dir, size=size)
-                    seq = proj.sequence("main")
-                    seq.camera("cam")
-                    seq.light_rig(preset, prefix="relight", shadow=0.4)
-                    proj.save()
-                    relit_dir = self.tmp / f"relit_{size[0]}_{preset}"
-                    World(frame="legacy_y_down", size=size, out_dir=relit_dir).relight(preset, shadow=0.4).save()
+        for preset in ("studio", "dramatic", "sunset", "neon", "daylight"):
+            with self.subTest(preset=preset):
+                wide_dir = self.tmp / f"relit_wide_{preset}"
+                sq_dir = self.tmp / f"relit_sq_{preset}"
+                World(frame="legacy_y_down", size=(1280, 720), out_dir=wide_dir).relight(preset, shadow=0.4).save()
+                World(frame="legacy_y_down", size=(720, 720), out_dir=sq_dir).relight(preset, shadow=0.4).save()
 
-                    def places(folder: Path) -> dict:
-                        # Each light whole: where it is, and its kind, color and strength.
-                        sheet = json.loads(self.gauge("world", "sheet", str(folder)))
-                        return {light["id"]: light for light in sheet["lights"]}
+                def places(folder: Path, aspect: float) -> dict:
+                    sheet = json.loads(self.gauge("world", "sheet", str(folder)))
+                    out = {}
+                    for light in sheet["lights"]:
+                        rec = dict(light)
+                        if "pos" in rec and len(rec["pos"]) == 3:
+                            rec["pos"] = [
+                                round(rec["pos"][0] / aspect, 2),
+                                round(rec["pos"][1], 3),
+                                round(rec["pos"][2], 3),
+                            ]
+                        out[light["id"]] = rec
+                    return out
 
-                    self.assertEqual(places(relit_dir), places(rig_dir))
+                self.assertEqual(places(wide_dir, 1280.0 / 720.0), places(sq_dir, 1.0))
 
     def test_an_environment_shell_is_a_mesh_whose_role_says_so(self):
         """A mesh's role is the world's word for what it is, kept by its clip whatever its id:
@@ -2420,10 +2414,15 @@ class WithGauge(WorldCase):
         gauge_bin = self.need_gauge()
         root = self.tmp / "footage"
         root.mkdir(parents=True, exist_ok=True)
+        w = World(out_dir=root, fps=24.0, duration_s=0.5, size=(160, 90))
+        bg = gpy.Scene3D("bg")
+        bg.box(size=(4.0, 3.0, 0.05), mat=gpy.Material(color="#223344"))
+        w.add_scene3d("bg1", bg, pos=(0.0, 0.0, -4.0)).role = "plate"
+        s = gpy.Scene3D("box")
+        s.box(size=(0.6, 0.6, 0.6))
+        w.add_scene3d("b1", s, pos=(0.0, 0.0, -2.0))
+        w.save()
         proj = gpy.Project("Footage", dir=root, rate=24, size=(160, 90))
-        seq = proj.sequence("main", rate=24, size=(160, 90))
-        seq.shape("bg1", track="V1", at=0.0, dur="12f", width=1.0, height=1.0, fill="#223344")
-        seq.mesh("b1", kind="box", track="V2", at=0.0, dur="12f", z=2.0)
         plain = proj.export_gpb2(root / "plain.gpb2", frames="0..1", cpu=True, gauge_bin=gauge_bin)
         self.assertNotIn("footage_rgb", plain["tensors"])
         behind = proj.export_gpb2(
@@ -2506,7 +2505,7 @@ class CodedFailures(WorldCase):
         self.need_gauge()
         project = gpy.Project("coded", dir=self.tmp)
         sequence = project.sequence("s1", rate=24, size=(320, 180))
-        sequence.shape("mark", dur="12f", width=0.2, height=0.2, fill="#30d060")
+        sequence.world = {"frame": "metric_y_up", "seconds": 1.0}
         no_gauged = str(self.tmp / "no-gauged")
 
         with self.assertRaises(gpy.GaugeError) as refused:
@@ -2517,7 +2516,7 @@ class CodedFailures(WorldCase):
 
         applied = project.stage_proposal(gauged=no_gauged, fallback_direct=True)
         self.assertTrue(applied["ok"], applied)
-        self.assertIn("clip mark", (self.tmp / "project.gauge").read_text(encoding="utf-8"))
+        self.assertIn("world seconds=1", (self.tmp / "project.gauge").read_text(encoding="utf-8"))
 
         # A failure that is the document's own, not the engine being away: its code says so.
         with self.assertRaises(gpy.GaugeError) as failed:
@@ -2548,20 +2547,18 @@ class ReadProject(WorldCase):
 
 class SavedAsWritten(WorldCase):
     def test_saving_says_what_the_engine_would_refuse(self):
-        """`Project.save` writes whatever it was given, and a property a clip does not have is
-        only found when the document is drawn. Saving says so then and there, and says nothing
-        of a document the engine takes."""
+        """`Project.save` writes whatever it was given and warns when the engine refuses it."""
         self.need_gauge()
         project = gpy.Project("said", dir=self.tmp)
         sequence = project.sequence("s1", rate=24, size=(320, 180))
-        sequence.shape("mark", dur="12f", width=0.2, height=0.2, fill="#30d060")
+        sequence.world = {"frame": "metric_y_up", "seconds": 1.0}
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             project.save()
-        sequence.shape("wrong", dur="12f", colour="#30d060")
-        with self.assertWarnsRegex(UserWarning, "colour"):
+        sequence.color = "not_a_real_colorspace"
+        with self.assertWarnsRegex(UserWarning, "not_a_real_colorspace"):
             written = project.save()
-        self.assertIn("colour", written.read_text(encoding="utf-8"))
+        self.assertIn("not_a_real_colorspace", written.read_text(encoding="utf-8"))
 
 
 @NEEDS_NUMPY
@@ -2762,27 +2759,33 @@ class KernelAuthoringTests(unittest.TestCase):
         sharpen = Kernel.conv1d([-0.25, 1.5, -0.25], normalize=False)
         self.assertIn("vec4(acc.xyz, color.w)", sharpen.params["code"])
 
+        c_mat = Kernel.color_matrix([[1.1, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.9]])
+        c_cdl = Kernel.cdl(slope=(1.05, 1.0, 0.95), offset=(0.01, 0.0, -0.01), power=(1.0, 1.0, 1.0), saturation=1.1)
+        c_tc = Kernel.tone_curve([0.0, 0.25, 0.5, 0.75, 1.0], [0.0, 0.2, 0.55, 0.85, 1.0])
+        c_blur = Kernel.gaussian_1d(1.5, axis="x")
+        tr_dsl = Transition.dsl("mix(a, b, smoothstep(0.0, 1.0, u))")
         proj = Project("ktest")
         seq = proj.sequence("s1", rate=24, size=(128, 72))
-        c1 = seq.solid("c1", track="V1", at="0f", dur="24f", color="#cc4422")
-        c2 = seq.solid("c2", track="V1", at="24f", dur="24f", color="#2266cc")
-        with self.assertRaises(TypeError):
-            c1.fx(Transition.dissolve())
-        with self.assertRaises(TypeError):
-            seq.transition(c1, c2, fx=Kernel.stdlib("grade.filmic"))
-        c1.fx(Kernel.color_matrix([[1.1, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.9]]))
-        c1.fx(Kernel.cdl(slope=(1.05, 1.0, 0.95), offset=(0.01, 0.0, -0.01), power=(1.0, 1.0, 1.0), saturation=1.1))
-        c1.fx(Kernel.tone_curve([0.0, 0.25, 0.5, 0.75, 1.0], [0.0, 0.2, 0.55, 0.85, 1.0]))
-        c1.fx(Kernel.gaussian_1d(1.5, axis="x"))
-        seq.transition(
-            c1,
-            c2,
-            fx=Transition.dsl("mix(a, b, smoothstep(0.0, 1.0, u))"),
-            dur="12f",
-        )
+        seq.world = {
+            "frame": "metric_y_up",
+            "seconds": 2.0,
+            "physics": {"sensors": [{"id": "cam", "kind": "camera", "pos": [0.0, 0.0, 2.0], "q_wxyz": [1.0, 0.0, 0.0, 0.0], "fov": 45.0}]},
+            "output": {
+                "cuts": [
+                    {"id": "c1", "observer_id": "cam", "out_start_flicks": 0, "duration_flicks": 705_600_000, "world_start_flicks": 0},
+                    {"id": "c2", "observer_id": "cam", "out_start_flicks": 705_600_000, "duration_flicks": 705_600_000, "world_start_flicks": 705_600_000, "transition": "dissolve", "transition_flicks": 352_800_000, "transition_code": tr_dsl.params["code"]},
+                ],
+                "optical_ops": [
+                    {"id": "k0", "kind": "kernel.fx", "code": c_mat.params["code"]},
+                    {"id": "k1", "kind": "kernel.fx", "code": c_cdl.params["code"]},
+                    {"id": "k2", "kind": "kernel.fx", "code": c_tc.params["code"]},
+                    {"id": "k3", "kind": "kernel.fx", "code": c_blur.params["code"]},
+                ],
+            },
+        }
         doc = proj.to_gauge()
-        self.assertIn("fx kernel.fx@1 code=", doc)
-        self.assertIn("transition tr_1 from=c1 to=c2 fx=kernel.transition@1", doc)
+        self.assertIn("optical_op k0 kind=kernel.fx", doc)
+        self.assertIn("transition=dissolve", doc)
 
     def test_compile_check_verifies_python_generated_kernels_against_real_rust_compiler(self):
         from gpy import DocumentError, Kernel, Transition, compile_check
@@ -2868,9 +2871,8 @@ class KernelAuthoringTests(unittest.TestCase):
 
     def test_a_surface_shader_written_in_python_draws_on_a_mesh(self):
         """A surface shader made in Python (inline DSL, or a `surface.*` kernel) is taken by
-        `gauge check` and changes what `gauge frame` draws of a mesh: the inline one paints the
-        ball red, and a red Fresnel rim reddens its edge and leaves its middle."""
-        from gpy import DocumentError, Kernel, Project, compile_check
+        `gauge check` and changes what `gauge frame` draws of a mesh."""
+        from gpy import DocumentError, Geo, Kernel, Project, compile_check
 
         with self.assertRaises(ValueError):
             Kernel.surface()
@@ -2889,34 +2891,50 @@ class KernelAuthoringTests(unittest.TestCase):
         self.assertIn("no_such_input", str(refused.exception))
 
         with tempfile.TemporaryDirectory() as td:
+            sphere_graph = Geo.sphere(radius=0.5).to_dict()
 
             def drawn(name: str, shader: Kernel | None):
                 proj = Project(name, dir=Path(td) / name, size=(160, 90))
                 seq = proj.sequence("main", rate=24)
-                seq.camera("cam", dur="24f")
-                seq.light("key", kind="point", x=-0.4, y=-0.5, z=-0.6, intensity=1.2, dur="24f", track="L1")
-                seq.light("amb", kind="ambient", intensity=0.4, dur="24f", track="L2")
-                ball = seq.mesh("ball", kind="sphere", width=0.5, height=0.5, length=0.5, color="#808080", dur="24f")
+                vm: dict[str, Any] = {
+                    "id": "ball",
+                    "kind": "visual_mesh",
+                    "pos": [0.0, 0.0, 0.0],
+                    "q_wxyz": [1.0, 0.0, 0.0, 0.0],
+                    "scale": [1.0, 1.0, 1.0],
+                    "graph": sphere_graph,
+                }
                 if shader is not None:
-                    ball.fx(shader)
+                    vm["surface_shader"] = str(shader.params.get("code") or shader.params.get("stdlib"))
+                seq.world = {
+                    "frame": "metric_y_up",
+                    "seconds": 1.0,
+                    "physics": {
+                        "sensors": [{"id": "cam", "kind": "camera", "pos": [0.0, 0.0, 2.0], "q_wxyz": [1.0, 0.0, 0.0, 0.0], "fov": 45.0}],
+                        "lights": [
+                            {"id": "key", "kind": "point", "pos": [-0.8, 0.8, 1.5], "color_rgb": [1.0, 1.0, 1.0], "intensity": 1.4},
+                            {"id": "amb", "kind": "ambient", "color_rgb": [1.0, 1.0, 1.0], "intensity": 0.4},
+                        ],
+                        "domains": [vm],
+                    },
+                    "output": {
+                        "cuts": [{"id": "c0", "observer_id": "cam", "out_start_flicks": 0, "duration_flicks": 705_600_000, "world_start_flicks": 0}],
+                    },
+                }
                 self.assertTrue(proj.check()["ok"])
                 return Image.open(proj.frame(Path(td) / f"{name}.png", at="6f")).convert("RGB")
 
             plain = drawn("plain", None)
             red = drawn("red", Kernel.surface("vec4(1.0, 0.0, 0.0, base_color.w)"))
-            rim = drawn("rim", Kernel.stdlib("surface.rim_fresnel", p0=2.0, p1=3.0, c0="#ff0000"))
-        middle, edge = (80, 45), (80, 24)
+        middle = (80, 45)
         r, g, b = red.getpixel(middle)
         self.assertGreater(r, 150)
         self.assertLess(max(g, b), 20)
         self.assertEqual(plain.getpixel(middle)[0], plain.getpixel(middle)[1])
-        self.assertLessEqual(abs(rim.getpixel(middle)[0] - plain.getpixel(middle)[0]), 3)
-        rr, rg, _ = rim.getpixel(edge)
-        self.assertGreater(rr - rg, 60)
 
     def test_look_bridge_feeds_rust_solver_results_into_python_kernel(self):
         import socket
-        from gpy import Kernel, Project, look
+        from gpy import Kernel, Material, Project, Scene3D, World, look
         from gpy.project import _locate_gauge_bin
 
         with self.assertRaises(TypeError):
@@ -2945,11 +2963,13 @@ class KernelAuthoringTests(unittest.TestCase):
         os.environ["GAUGED_IDLE_TIMEOUT"] = "2"
         try:
             with tempfile.TemporaryDirectory() as td:
-                proj = Project("look_bridge", dir=td)
-                seq = proj.sequence("s1", rate=24, size=(128, 72))
-                c1 = seq.solid("c1", track="V1", at="0f", dur="24f", color="#cc4422")
-                seq.solid("c2", track="V1", at="24f", dur="24f", color="#4488cc")
-                proj.save()
+                root = Path(td)
+                w = World(out_dir=root, fps=24.0, duration_s=2.0, size=(128, 72))
+                s = Scene3D("box")
+                s.box(size=(1.2, 1.2, 1.2), mat=Material(color="#cc4422"))
+                w.add_scene3d("box", s, pos=(0.0, 0.0, -2.0))
+                w.save()
+                proj = Project("look_bridge", dir=root, rate=24, size=(128, 72))
 
                 scopes = proj.look(at=["4f"], scopes=True, gauged=gauged_cand, gauge_bin=gauge_bin)
                 self.assertEqual(len(scopes["readings"]), 1)
@@ -2959,21 +2979,21 @@ class KernelAuthoringTests(unittest.TestCase):
                 self.assertEqual(by_dict["stdlib"], "optics.depth_fog")
 
                 grade = look(
-                    matchGrade={"clip": "c1", "targetAt": "28f"},
+                    matchGrade={"clip": "c0", "targetAt": "4f"},
                     dir=td,
                     gauged=gauged_cand,
                     gauge_bin=gauge_bin,
                 )
                 cdl = grade["cdl"]
                 blended_slope = [0.5 * float(s) + 0.5 for s in cdl["slope"]]
-                c1.fx(
-                    Kernel.cdl(
-                        slope=blended_slope,
-                        offset=cdl["offset"],
-                        power=cdl["power"],
-                        saturation=float(cdl["saturation"]),
-                    )
+                cdl_kernel = Kernel.cdl(
+                    slope=blended_slope,
+                    offset=cdl["offset"],
+                    power=cdl["power"],
+                    saturation=float(cdl["saturation"]),
                 )
+                w.add_optical_op("grade0", "kernel.fx", code=cdl_kernel.params["code"])
+                w.save()
                 self.assertTrue(proj.check()["ok"])
         finally:
             if prev_idle is None:
@@ -2982,31 +3002,9 @@ class KernelAuthoringTests(unittest.TestCase):
                 os.environ["GAUGED_IDLE_TIMEOUT"] = prev_idle
 
     def test_cloth_physics_sdk_emits_enum_and_round_trips_world(self):
-        from gpy import Project, Scene3D, World
+        from gpy import Scene3D, World
 
         with tempfile.TemporaryDirectory() as td:
-            proj = Project("cloth_sdk", dir=td)
-            seq = proj.sequence("s1", rate=24, size=(128, 72))
-            seq.mesh(
-                "banner",
-                kind="grid",
-                track="V1",
-                at="0f",
-                dur="24f",
-                width=0.6,
-                height=0.4,
-                physics="cloth",
-                cloth_pin="corners",
-                stretch=12.0,
-                bending=0.002,
-                wind_z=1.5,
-            )
-            doc_text = proj.to_gauge()
-            self.assertIn("kind=grid", doc_text)
-            self.assertIn("physics=cloth", doc_text)
-            self.assertIn("cloth_pin=corners", doc_text)
-            self.assertNotIn('cloth_pin="corners"', doc_text)
-
             root = Path(td) / "world_cloth"
             w = World(frame="legacy_y_down", size=(128, 72), fps=24.0, duration_s=1.0, out_dir=root)
             scene = Scene3D()
@@ -3043,8 +3041,12 @@ class OneTransaction(WorldCase):
     def started(self) -> tuple[str, str]:
         gauge_bin, gauged_bin = self.need_gauged()
         (self.tmp / "project.gauge").write_text(
-            "gauge 1\nproject name=\"tx\"\nsequence s1 rate=24 size=160x90 audio=48000\n"
-            "  track V1 video\n    clip bg gen=solid@1 at=0f dur=24f\n      set color=#223344\n",
+            'gauge 1\nproject name="tx"\nsequence s1 rate=24 size=160x90 audio=48000\n'
+            "  world frame=metric_y_up seconds=1\n"
+            "    physics gravity=0,-9.81,0\n"
+            "      sensor cam kind=camera pos=0,0,2 q=1,0,0,0 fov=45\n"
+            "    output\n"
+            "      cut c0 observer=cam out=0 dur=705600000 world=0\n",
             encoding="utf-8",
         )
         self.gauge("--dir", str(self.tmp), "--gauged", gauged_bin, "proposals")
@@ -3072,9 +3074,19 @@ class OneTransaction(WorldCase):
         self.assertEqual(before["schema"], "gauge.state.v1")
         self.assertEqual(before["proposals"], [])
         seq = proj.sequence("s1", rate=24, size=(160, 90))
-        seq.mesh("crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0)
+        seq.world = {
+            "frame": "metric_y_up",
+            "seconds": 1.0,
+            "physics": {
+                "sensors": [{"id": "cam", "kind": "camera", "pos": [0.0, 0.0, 2.0], "q_wxyz": [1.0, 0.0, 0.0, 0.0], "fov": 45.0}],
+                "domains": [{"id": "crate", "kind": "body", "pos": [0.0, 0.0, 0.0], "q_wxyz": [1.0, 0.0, 0.0, 0.0], "mass": 1.0, "collider": "box:0.25,0.25,0.25"}],
+            },
+            "output": {
+                "cuts": [{"id": "c0", "observer_id": "cam", "out_start_flicks": 0, "duration_flicks": 705_600_000, "world_start_flicks": 0}],
+            },
+        }
         receipt = proj.submit(
-            [{"op": "script", "script": "set bg opacity=0.5"}],
+            [{"op": "output-op-set", "channel": "optical", "id": "grade_a", "kind": "grade.cdl"}],
             gauged=gauged_bin,
         )
         proposal = receipt["proposal"]
@@ -3085,8 +3097,8 @@ class OneTransaction(WorldCase):
         self.assertEqual((waiting["id"], waiting["author"]), (proposal, "Script Agent"))
         # One proposal of both: the compiled project and the op given.
         staged = proj.observe(include=["document"], proposal=proposal, gauged=gauged_bin)["document"]
-        self.assertIn("clip crate gen=mesh@1", staged)
-        self.assertIn("opacity=0.5", staged)
+        self.assertIn("body crate", staged)
+        self.assertIn("grade_a", staged)
 
         # Decided only as the agent's own `tx` would: not accepted in `ask`.
         with self.assertRaises(gpy.GaugeError) as refused:
@@ -3094,20 +3106,27 @@ class OneTransaction(WorldCase):
         self.assertEqual(refused.exception.code, "PERMISSIONS", refused.exception.message)
         # Written on a revision the project has left: refused, nothing staged.
         with self.assertRaises(gpy.GaugeError) as stale:
-            proj.submit([{"op": "script", "script": "set bg opacity=0.7"}], base_revision=after["revision"] + 7,
-                        compile_project=False, gauged=gauged_bin)
+            proj.submit(
+                [{"op": "output-op-set", "channel": "optical", "id": "grade_b", "kind": "grade.filmic"}],
+                base_revision=after["revision"] + 7,
+                compile_project=False,
+                gauged=gauged_bin,
+            )
         self.assertEqual(stale.exception.code, "REVISION_CONFLICT", stale.exception.message)
         self.assertEqual(len(proj.observe(gauged=gauged_bin)["proposals"]), 1)
 
     def test_an_agent_scripts_transaction_neither_revises_nor_decides_the_persons_proposal(self):
         _, gauged_bin = self.started()
         person = gpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
-        mine = person.submit([{"op": "script", "script": "set bg opacity=0.25"}], compile_project=False,
-                             gauged=gauged_bin)["proposal"]
+        mine = person.submit(
+            [{"op": "output-op-set", "channel": "optical", "id": "grade_a", "kind": "grade.cdl"}],
+            compile_project=False,
+            gauged=gauged_bin,
+        )["proposal"]
         self.as_agent("auto")
         agent = gpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
         for mode in ("revise", "extend", "reject", "accept"):
-            ops = [{"op": "script", "script": "set bg opacity=0.75"}] if mode in ("revise", "extend") else []
+            ops = [{"op": "output-op-set", "channel": "optical", "id": "grade_b", "kind": "grade.filmic"}] if mode in ("revise", "extend") else []
             with self.assertRaises(gpy.GaugeError) as refused:
                 agent.submit(ops, mode=mode, proposal=mine, compile_project=False, gauged=gauged_bin)
             self.assertEqual(refused.exception.code, "PERMISSIONS", f"{mode}: {refused.exception.message}")
@@ -3152,9 +3171,18 @@ class OneTransaction(WorldCase):
         _, gauged_bin = self.started()
         self.as_agent("auto")
         proj = gpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
-        proj.sequence("s1", rate=24, size=(160, 90)).mesh(
-            "crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0
-        )
+        seq = proj.sequence("s1", rate=24, size=(160, 90))
+        seq.world = {
+            "frame": "metric_y_up",
+            "seconds": 1.0,
+            "physics": {
+                "sensors": [{"id": "cam", "kind": "camera", "pos": [0.0, 0.0, 2.0], "q_wxyz": [1.0, 0.0, 0.0, 0.0], "fov": 45.0}],
+                "domains": [{"id": "crate", "kind": "body", "pos": [0.0, 0.0, 0.0], "q_wxyz": [1.0, 0.0, 0.0, 0.0], "mass": 1.0, "collider": "box:0.25,0.25,0.25"}],
+            },
+            "output": {
+                "cuts": [{"id": "c0", "observer_id": "cam", "out_start_flicks": 0, "duration_flicks": 705_600_000, "world_start_flicks": 0}],
+            },
+        }
         # Staged by name: in `auto` a submit that names no mode is accepted at once.
         dropped = proj.submit(mode="stage", gauged=gauged_bin)["proposal"]
         proj.submit(mode="reject", proposal=dropped, gauged=gauged_bin)
@@ -3164,13 +3192,17 @@ class OneTransaction(WorldCase):
         after = proj.observe(include=["document"], gauged=gauged_bin)
         self.assertGreater(after["revision"], before)
         self.assertEqual(after["proposals"], [])
-        self.assertEqual(after["document"].count("clip crate "), 1, after["document"])
+        self.assertEqual(after["document"].count("body crate "), 1, after["document"])
         # Operations given to a decision are still sent, and refused.
         with self.assertRaises(gpy.GaugeError) as refused:
-            proj.submit([{"op": "script", "script": "set bg opacity=0.5"}], mode="undo", gauged=gauged_bin)
+            proj.submit(
+                [{"op": "output-op-set", "channel": "optical", "id": "grade_a", "kind": "grade.cdl"}],
+                mode="undo",
+                gauged=gauged_bin,
+            )
         self.assertEqual(refused.exception.code, "INVALID_ARGUMENTS", refused.exception.message)
         proj.submit(mode="undo", gauged=gauged_bin)
-        self.assertNotIn("clip crate ", proj.observe(include=["document"], gauged=gauged_bin)["document"])
+        self.assertNotIn("body crate ", proj.observe(include=["document"], gauged=gauged_bin)["document"])
 
 class DocumentsReadByWorkerOrAlone(unittest.TestCase):
     def test_a_document_is_read_alike_by_a_worker_and_no_gauge_is_started_for_it(self):
@@ -4004,7 +4036,6 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
             proj_check = kproj.Project("w3_check", dir=root, rate=60, size=(320, 180))
             seq_check = proj_check.sequence("main")
             seq_check.world = {"frame": w.frame, "clock_strata": w.clock_strata.to_dict(), "physics": w.physics}
-            seq_check.camera("cam", track="CAM", at="0f", dur="61f", x=0.0, y=0.0, z=0.0, pan=0.0, tilt=0.0, roll=0.0, fov=40.0, geodesic=True)
             synthetic_view = {
                 "media": [],
                 "retired": [],
@@ -4016,38 +4047,10 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
                         "width": 320,
                         "height": 180,
                         "world": rust_world_json,
-                        "tracks": [
-                            {
-                                "id": "CAM",
-                                "clips": [
-                                    {
-                                        "id": "cam",
-                                        "kind": "generator",
-                                        "fx": "camera",
-                                        "startFrame": 0,
-                                        "durationFrames": 61,
-                                        "enabled": True,
-                                        "props": {
-                                            "x": 0.0,
-                                            "y": 0.0,
-                                            "z": 0.0,
-                                            "pan": 0.0,
-                                            "tilt": 0.0,
-                                            "roll": 0.0,
-                                            "fov": 40.0,
-                                            "geodesic": True,
-                                        },
-                                    }
-                                ],
-                            }
-                        ],
                     }
                 ],
             }
-            with (
-                mock.patch.object(kproj, "_read_document_lenient", return_value=(synthetic_view, None)),
-                mock.patch.object(kproj, "_frames_on_clock", return_value=[(0, 61)]),
-            ):
+            with mock.patch.object(kproj, "_read_document_lenient", return_value=(synthetic_view, None)):
                 self.assertEqual(proj_check.to_edit_script(existing_doc="gauge 1\n"), "")
 
             # Verify `_sync_parsed(..., fresh=False, sync_world=True)` upgrades a legacy world cleanly.

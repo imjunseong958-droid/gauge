@@ -6,10 +6,7 @@
 //! live in `gauge-sim` (`port_hamiltonian` + `acoustics`). This Layer-E module retains only
 //! perceptual ERB timbre fitting (`perform`) and timeline `audio.atomic` clip lowering.
 
-mod daw_clip;
 mod perform;
-
-pub(crate) use daw_clip::{parse_atomic_clip_spec, AtomicVoicePlan};
 pub use gauge_sim::acoustics::{
     atomic_cymbal_spec, atomic_snare_spec, build_2d_tf_cost_matrix, build_circular_membrane_modes,
     build_cymbal_mesh, build_rectangular_plate_mesh, build_twisted_sculpture_mesh,

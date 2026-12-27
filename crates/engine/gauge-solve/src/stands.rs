@@ -681,31 +681,15 @@ pub fn standing_with_catalog(
         .collect();
     let read: Vec<Read> = worlds.par_iter().map(read).collect();
 
-    // Each clip or Layer-P entity by its place in the sequence, with how it stands on each frame.
-    enum StandTarget<'a> {
-        Legacy(&'a gauge_model::Clip),
-        World {
-            id: &'a str,
-            pose_y: f64,
-            mpfh: f64,
-            is_metric_yup: bool,
-            has_parent: bool,
-        },
+    // Each Layer-P entity by its place in the sequence, with how it stands on each frame.
+    struct StandTarget<'a> {
+        id: &'a str,
+        pose_y: f64,
+        mpfh: f64,
+        is_metric_yup: bool,
+        has_parent: bool,
     }
-    impl<'a> StandTarget<'a> {
-        fn id(&self) -> &'a str {
-            match self {
-                Self::Legacy(c) => c.id.as_str(),
-                Self::World { id, .. } => id,
-            }
-        }
-    }
-    let mut order: Vec<StandTarget<'_>> = target
-        .tracks
-        .iter()
-        .flat_map(|track| &track.clips)
-        .map(StandTarget::Legacy)
-        .collect();
+    let mut order: Vec<StandTarget<'_>> = Vec::new();
     if let Some(world) = &target.world
         && let Some(phys) = world.physics.as_deref()
     {
@@ -715,8 +699,8 @@ pub fn standing_with_catalog(
             match dom {
                 gauge_model::world::PhysicsDomainSpec::VisualMesh {
                     id, pose, props, ..
-                } if !order.iter().any(|t| t.id() == id.as_str()) => {
-                    order.push(StandTarget::World {
+                } if !order.iter().any(|t| t.id == id.as_str()) => {
+                    order.push(StandTarget {
                         id: id.as_str(),
                         pose_y: pose.trans[1],
                         mpfh,
@@ -726,8 +710,8 @@ pub fn standing_with_catalog(
                 }
                 gauge_model::world::PhysicsDomainSpec::VisualText {
                     id, pose, parent, ..
-                } if !order.iter().any(|t| t.id() == id.as_str()) => {
-                    order.push(StandTarget::World {
+                } if !order.iter().any(|t| t.id == id.as_str()) => {
+                    order.push(StandTarget {
                         id: id.as_str(),
                         pose_y: pose.trans[1],
                         mpfh,
@@ -740,9 +724,9 @@ pub fn standing_with_catalog(
         }
         for src in &phys.media_sources {
             if src.kind == gauge_model::world::MediaSourceKind::VideoScreen
-                && !order.iter().any(|t| t.id() == src.id.as_str())
+                && !order.iter().any(|t| t.id == src.id.as_str())
             {
-                order.push(StandTarget::World {
+                order.push(StandTarget {
                     id: src.id.as_str(),
                     pose_y: src.pose.trans[1],
                     mpfh,
@@ -757,7 +741,7 @@ pub fn standing_with_catalog(
     for ((frame, world), read) in frames.iter().zip(&worlds).zip(&read) {
         for (clip, stand) in world.clips.iter().zip(&read.stands) {
             let (Some(stand), Some(place)) =
-                (stand, order.iter().position(|told| told.id() == clip.clip))
+                (stand, order.iter().position(|told| told.id == clip.clip))
             else {
                 continue;
             };
@@ -770,24 +754,21 @@ pub fn standing_with_catalog(
             }
         }
     }
-    let evenly = at.is_empty();
     let clips = order
         .iter()
         .zip(&by_clip)
         .filter(|(_, stands)| !stands.is_empty())
         .map(|(entry, stands)| {
-            let (script, cannot) = match entry {
-                StandTarget::Legacy(clip) => set_down(clip, rate, stands, evenly),
-                StandTarget::World {
-                    id,
-                    pose_y,
-                    mpfh,
-                    is_metric_yup,
-                    has_parent,
-                } => set_down_world(id, *pose_y, *mpfh, *is_metric_yup, *has_parent, stands),
-            };
+            let (script, cannot) = set_down_world(
+                entry.id,
+                entry.pose_y,
+                entry.mpfh,
+                entry.is_metric_yup,
+                entry.has_parent,
+                stands,
+            );
             Stood {
-                clip: entry.id().to_owned(),
+                clip: entry.id.to_owned(),
                 runs: runs(stands),
                 through: throughs(stands),
                 script,
@@ -921,102 +902,6 @@ fn throughs(stands: &[(i64, &Stand)]) -> Vec<Through> {
         going = still;
     }
     found
-}
-
-/// The line that sets `clip` down on the frames it floats or is sunk on, or why none does.
-/// `evenly` says the frames read are a frame, or as many each time, apart.
-///
-/// A clip that is in the air on some frame has left the ground on purpose, a ball thrown or
-/// a jump: it is brought up where it is sunk and left where it floats, on its way up or
-/// down. One that is never in the air is set down on every frame.
-fn set_down(
-    clip: &gauge_model::Clip,
-    rate: gauge_model::Rate,
-    stands: &[(i64, &Stand)],
-    evenly: bool,
-) -> (Option<String>, Option<String>) {
-    let leaves = stands.iter().any(|(_, stand)| stand.how == How::Air);
-    let wanted = |stand: &Stand| match stand.how {
-        How::Sunk { .. } => true,
-        How::Floats(_) => !leaves,
-        _ => false,
-    };
-    if !stands.iter().any(|(_, stand)| wanted(stand)) {
-        return (None, None);
-    }
-    if stands
-        .iter()
-        .any(|(_, stand)| wanted(stand) && stand.fall.is_none())
-    {
-        return (
-            None,
-            Some("a parent turns it, so its own `y` moves it across or back as well as down: set it down by its parent, or by its own `x`, `y`, and `z` together".to_owned()),
-        );
-    }
-    let own = clip.props.get("y");
-    let now = |frame: i64| {
-        own.and_then(|own| own.value_at(clip.time_at(rate.time_of(frame))).as_number())
-            .unwrap_or(0.0)
-    };
-    // Where its own `y` would be for it to rest, on each frame something is under it
-    // within its reach, and where it is on the others.
-    let mut most_fall = 1.0f64;
-    let rests: Vec<f64> = stands
-        .iter()
-        .map(|(frame, stand)| match (stand.drop, stand.fall, stand.how) {
-            (_, _, How::Air | How::Ground) | (None, ..) | (_, None, _) => now(*frame),
-            (_, _, How::Floats(_) | How::Rests) if leaves => now(*frame),
-            (Some(drop), Some(fall), _) => {
-                most_fall = most_fall.max(fall.abs());
-                now(*frame) + drop / fall
-            }
-        })
-        .collect();
-    // To as many places as leave it within a quarter of a touch, however a parent scales it.
-    let places = PLACES + most_fall.log10().ceil().max(0.0) as i32;
-    let near = TOUCH / 4.0 / most_fall;
-    if rests.iter().all(|rest| (rest - rests[0]).abs() <= near) {
-        // One number, the one that holds on the frame it is furthest off on.
-        let worst = stands
-            .iter()
-            .zip(&rests)
-            .max_by(|a, b| a.0 .1.how.off().total_cmp(&b.0 .1.how.off()))
-            .map_or(rests[0], |(_, rest)| *rest);
-        return (
-            Some(format!("set {} y={}", clip.id, plain(worst, places))),
-            None,
-        );
-    }
-    if !evenly {
-        return (
-            None,
-            Some("what sets it down is another `y` on each frame read: read the sequence with no `at`, for the keys that keep it down on every frame".to_owned()),
-        );
-    }
-    // The fewest keys whose lines come within that of every frame's.
-    let points: Vec<gauge_track::Point> = rests
-        .iter()
-        .map(|rest| gauge_track::Point {
-            x: *rest,
-            y: 0.0,
-            confidence: 1.0,
-        })
-        .collect();
-    let first = rate.frames_round(clip.start);
-    let keys: Vec<String> = gauge_track::simplified(&points, near)
-        .into_iter()
-        .map(|index| {
-            format!(
-                "{}f:{}",
-                stands[index].0 - first,
-                plain(rests[index], places)
-            )
-        })
-        .collect();
-    (
-        Some(format!("set {} y={{{}}}", clip.id, keys.join(" "))),
-        None,
-    )
 }
 
 /// Grounding feedback for a Layer-P visual entity (`VisualMesh`, `VisualText`, or `VideoScreen`).

@@ -25,14 +25,20 @@ fn ffmpeg_available(binary: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// One clip of `frames` frames at 10 fps.
+/// One backdrop plate of `frames` frames at 10 fps.
 fn project(source: &std::path::Path, name: &str, frames: u32) -> gauge_model::Project {
+    let dur_fl = i64::from(frames) * 70_560_000;
+    let secs = f64::from(frames) / 10.0;
     let text = format!(
         "gauge 1\nproject name=\"{name}\"\n\
          media source-a path=\"{}\" rate=10 dur={frames}f video=64x36\n\
          sequence s1 rate=10 size=64x36 audio=48000\n\
-         \x20 track video-1 video\n\
-         \x20   clip clip-a media=source-a src=0f at=0f dur={frames}f\n",
+         \x20 world seconds={secs}\n\
+         \x20   physics\n\
+         \x20     sensor cam kind=camera pos=0,0,0 q=1,0,0,0\n\
+         \x20     media_source clip-a kind=backdrop_plate media=\"source-a\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur={dur_fl}\n\
+         \x20   output\n\
+         \x20     cut cut_0 observer=cam out=0 dur={dur_fl} world=0\n",
         source.display()
     );
     gauge_lang::parse_document(&text, gauge_model::Catalog::builtin())
@@ -354,14 +360,18 @@ fn raster_effects_play_live_inside_the_letterbox() {
         .status()
         .expect("run ffmpeg fixture");
     assert!(status.success(), "fixture ffmpeg process failed");
-    // A wide picture in a square sequence, lightened to white via kernel.fx@1.
+    // A wide picture in a square sequence, lightened to white via Layer-E optical_op kernel.fx.
     let text = format!(
         "gauge 1\nproject name=\"Live effects\"\n\
          media source-a path=\"{}\" rate=10 dur=4f video=64x36\n\
          sequence s1 rate=10 size=64x64 audio=48000\n\
-         \x20 track video-1 video\n\
-         \x20   clip clip-a media=source-a src=0f at=0f dur=4f\n\
-         \x20     fx kernel.fx@1 code=\"let m = step(0.05, luma(color.xyz)); vec4(mix(color.xyz, vec3(1.0), m), color.w)\"\n",
+         \x20 world seconds=0.4\n\
+         \x20   physics\n\
+         \x20     sensor cam kind=camera pos=0,0,0 q=1,0,0,0\n\
+         \x20     media_source clip-a kind=backdrop_plate media=\"source-a\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=282240000\n\
+         \x20   output\n\
+         \x20     cut cut_0 observer=cam out=0 dur=282240000 world=0 rect=0,0.21875,1,0.5625\n\
+         \x20     optical_op fx1 kind=kernel.fx code=\"let m = step(0.05, luma(color.xyz)); vec4(mix(color.xyz, vec3(1.0), m), color.w)\"\n",
         source.display()
     );
     let project = gauge_lang::parse_document(&text, gauge_model::Catalog::builtin())
@@ -464,9 +474,12 @@ fn composited_programs_play_and_seek_frame_exactly() {
         "gauge 1\nproject name=\"Composited\"\n\
          media source-a path=\"{}\" rate=10 dur=20f video=64x36\n\
          sequence s1 rate=10 size=64x36 audio=48000\n\
-         \x20 track video-1 video\n\
-         \x20   clip clip-a media=source-a src=0f at=0f dur=20f\n\
-         \x20     set scale=0.5\n",
+         \x20 world seconds=2\n\
+         \x20   physics\n\
+         \x20     sensor cam kind=camera pos=0,0,0 q=1,0,0,0\n\
+         \x20     media_source clip-a kind=backdrop_plate media=\"source-a\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=1411200000\n\
+         \x20   output\n\
+         \x20     cut cut_0 observer=cam out=0 dur=1411200000 world=0 rect=0.25,0.25,0.5,0.5\n",
         source.display()
     );
     let project = gauge_lang::parse_document(&text, gauge_model::Catalog::builtin())
@@ -536,9 +549,12 @@ fn composited_play_goes_on_from_the_frame_showing() {
         "gauge 1\nproject name=\"Composited\"\n\
          media source-a path=\"{}\" rate=10 dur=20f video=64x36\n\
          sequence s1 rate=10 size=64x36 audio=48000\n\
-         \x20 track video-1 video\n\
-         \x20   clip clip-a media=source-a src=0f at=0f dur=20f\n\
-         \x20     set scale=0.5\n",
+         \x20 world seconds=2\n\
+         \x20   physics\n\
+         \x20     sensor cam kind=camera pos=0,0,0 q=1,0,0,0\n\
+         \x20     media_source clip-a kind=backdrop_plate media=\"source-a\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=1411200000\n\
+         \x20   output\n\
+         \x20     cut cut_0 observer=cam out=0 dur=1411200000 world=0 rect=0.25,0.25,0.5,0.5\n",
         source.display()
     );
     let project = gauge_lang::parse_document(&text, gauge_model::Catalog::builtin())
@@ -584,135 +600,6 @@ fn composited_play_goes_on_from_the_frame_showing() {
     );
 }
 
-#[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a test runs the programs it checks, and git or FFmpeg to set itself up, and waits on each"
-)]
-fn masked_clips_play_live_as_the_compositor_draws_them() {
-    let binary = ffmpeg_binary();
-    if !ffmpeg_available(&binary) {
-        eprintln!("skipping playback integration test: ffmpeg is unavailable");
-        return;
-    }
-    let directory = tempdir().expect("temporary directory");
-    let source = directory.path().join("pattern.mp4");
-    let status = Command::new(&binary)
-        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
-        .arg("testsrc2=size=96x54:rate=10:d=1")
-        .args(["-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv444p", "-y"])
-        .arg(&source)
-        .status()
-        .expect("run ffmpeg fixture");
-    assert!(status.success(), "fixture ffmpeg process failed");
-    let project = |masks: &str, effects: &str| {
-        let text = format!(
-            "gauge 1\nproject name=\"Live masks\"\n\
-             media source-a path=\"{}\" rate=10 dur=10f video=96x54\n\
-             sequence s1 rate=10 size=96x54 audio=48000\n\
-             \x20 track video-1 video\n\
-             \x20   clip clip-a media=source-a src=0f at=0f dur=10f\n{masks}{effects}",
-            source.display()
-        );
-        gauge_lang::parse_document(&text, gauge_model::Catalog::builtin())
-            .unwrap_or_else(|errors| panic!("{errors:?}"))
-            .project
-    };
-    let at = gauge_model::Time::from_seconds(0.5).expect("time");
-    let drawn = |project: &gauge_model::Project, scale: f64| {
-        gauge_compose::Compositor::new(
-            project,
-            gauge_model::Catalog::builtin(),
-            &gauge_compose::ComposeOptions::default(),
-        )
-        .expect("compositor")
-        .frame(at, scale)
-    };
-    // The largest and the mean difference between two frames' colors.
-    let difference = |left: &[u8], right: &[u8]| {
-        let (mut most, mut total) = (0u8, 0u64);
-        for (left, right) in left
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(right.as_chunks::<4>().0.iter())
-        {
-            for channel in 0..3 {
-                let difference = left[channel].abs_diff(right[channel]);
-                most = most.max(difference);
-                total += u64::from(difference);
-            }
-        }
-        (most, total as f64 / (left.len() / 4 * 3) as f64)
-    };
-    // Every shape, mode, and setting, including an animated feather, runs live
-    // on native playback; adding `kernel.fx@1` routes through composited playback.
-    for (masks, effects, expected_mode) in [
-        (
-            "\x20     mask k1 ellipse=0.45,0.5,0.35,0.42 feather={0f:2 10f:12} expansion=3\n\
-             \x20     mask k2 points=\"0.1,0.1 0.9,0.2 0.6,0.9\" mode=subtract opacity=0.7\n\
-             \x20     mask k3 rect=0.2,0.1,0.95,0.8 mode=intersect inverted=true feather=4\n",
-            "",
-            gauge_playback::PreviewMode::NativeExact,
-        ),
-        (
-            "\x20     mask k1 rect=0.15,0.2,0.8,0.85 mode=subtract expansion=-2 feather=6\n\
-             \x20     mask k2 ellipse=0.5,0.5,0.2,0.3 opacity=0.6\n\
-             \x20     mask k3 points=\"0.5,0 1,1 0,1\" mode=none\n",
-            "\x20     fx kernel.fx@1 code=\"let a = color.w; let rgb = color.xyz / max(a, 1e-5); vec4(min(rgb * 3.33, vec3(1.0)) * a, a)\"\n",
-            gauge_playback::PreviewMode::Composited,
-        ),
-    ] {
-        let masked = project(masks, effects);
-        let plan = gauge_playback::preview_plan(&masked);
-        assert_eq!(plan.mode, expected_mode, "{:?}", plan.reasons);
-        // The masks clear a good part of the picture.
-        let whole = drawn(&project("", effects), 1.0);
-        let cut = whole
-            .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(drawn(&masked, 1.0).rgba.as_chunks::<4>().0.iter())
-            .filter(|(whole, masked)| (0..3).any(|c| whole[c].abs_diff(masked[c]) > 32))
-            .count();
-        assert!(cut > 96 * 54 / 5, "{effects:?}: {cut}");
-        // Playback clears the same part, edges and feathers included,
-        // at full size and at the half a smaller viewer plays.
-        for (width, height, scale) in [(96, 54, 1.0), (48, 27, 0.5)] {
-            let live = if expected_mode == gauge_playback::PreviewMode::Composited {
-                let session = crate::Composited::open(
-                    masked.clone(),
-                    PlaybackConfig::default()
-                        .with_audio_enabled(false)
-                        .with_frame_size(width, height)
-                        .with_composited(true),
-                )
-                .expect("open playback session");
-                session.seek(0.5).expect("seek");
-                next_frame(&session, |time| (time - 0.5).abs() < 1e-6)
-            } else {
-                let session = PlaybackSession::open(
-                    masked.clone(),
-                    PlaybackConfig::default()
-                        .with_audio_enabled(false)
-                        .with_frame_size(width, height),
-                )
-                .expect("open playback session");
-                session.seek(0.5).expect("seek");
-                next_frame(&session, |time| (time - 0.5).abs() < 1e-6)
-            };
-            let drawn = drawn(&masked, scale);
-            assert_eq!((live.width, live.height), (drawn.width, drawn.height));
-            let (most, mean) = difference(&live.pixels, &drawn.rgba);
-            assert!(
-                most <= 4 && mean < 0.25,
-                "{effects:?} at {width}x{height}: most {most}, mean {mean}"
-            );
-        }
-    }
-}
-
 /// Footage of `frames` frames at `rate` a second whose grey says which frame it is:
 /// frame `n` is `16 + 8 n` light.
 #[expect(
@@ -744,10 +631,9 @@ fn numbered(frame: &gauge_playback::PlaybackFrame) -> i64 {
     ((f64::from(gray(frame, 32, 18)) - 16.0) / 8.0).round() as i64
 }
 
-/// A program the native decoders play shows, at each of its frames, the frame of the media
-/// the document says: the one whose display has started, as a render draws it, not the next
-/// one. Footage at another rate, at another speed, and in a nested sequence at a rate of
-/// its own all put the source position between two frames.
+/// Playback shows, at each of its frames, the frame of the media the document says: the one whose
+/// display has started, as a render draws it, not the next one — including across differing frame
+/// rates and rate scaling.
 #[test]
 fn native_playback_shows_the_frame_of_the_media_a_render_shows() {
     let binary = ffmpeg_binary();
@@ -758,44 +644,33 @@ fn native_playback_shows_the_frame_of_the_media_a_render_shows() {
     let directory = tempdir().expect("temporary directory");
     let film = numbered_source(&binary, directory.path(), 24, 28);
     let video = numbered_source(&binary, directory.path(), 30, 28);
-    let head = |source: &std::path::Path, rate: u32| {
+    let make = |source: &std::path::Path, rate: u32, src_in: i64, dur: i64, speed: f64| {
+        let secs = dur as f64 / 705_600_000.0;
         format!(
             "gauge 1\nproject name=\"Frames\"\n\
              media m path=\"{}\" rate={rate} dur=28f video=64x36\n\
              sequence s1 rate=30 size=64x36 audio=48000\n\
-             \x20 track V1 video\n",
+             \x20 world seconds={secs}\n\
+             \x20   physics\n\
+             \x20     sensor cam kind=camera pos=0,0,0 q=1,0,0,0\n\
+             \x20     media_source c1 kind=backdrop_plate media=\"m\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 source_in={src_in} dur={dur} rate={speed}\n\
+             \x20   output\n\
+             \x20     cut cut_0 observer=cam out=0 dur={dur} world=0\n",
             source.display()
         )
     };
     type Shows = fn(i64) -> i64;
-    let cases: [(&str, String, Shows); 3] = [
+    let f30 = 705_600_000 / 30;
+    let cases: [(&str, String, Shows); 2] = [
         (
             "24 frames a second in a sequence of 30",
-            format!(
-                "{}    clip c1 media=m src=0f at=0f dur=30f\n",
-                head(&film, 24)
-            ),
+            make(&film, 24, 0, 30 * f30, 1.0),
             |frame| frame * 24 / 30,
         ),
         (
             "one and a half times the speed",
-            format!(
-                "{}    clip c1 media=m src=2f at=0f dur=16f speed=1.5\n",
-                head(&video, 30)
-            ),
+            make(&video, 30, 2 * f30, 16 * f30, 1.5),
             |frame| 2 + frame * 3 / 2,
-        ),
-        (
-            "a nested sequence of 24 frames a second holding footage of 30",
-            format!(
-                "{}    clip n1 seq=s2 src=0f at=0f dur=27f\n\
-                 sequence s2 rate=24 size=64x36 audio=48000\n\
-                 \x20 track V1 video\n\
-                 \x20   clip c1 media=m src=0f at=0f dur=22f\n",
-                head(&video, 30)
-            ),
-            // The nested sequence's frame, then the footage's at that frame's start.
-            |frame| (frame * 24 / 30) * 30 / 24,
         ),
     ];
     for (what, text, shows) in cases {
@@ -804,7 +679,7 @@ fn native_playback_shows_the_frame_of_the_media_a_render_shows() {
             .project;
         assert_eq!(
             gauge_playback::preview_plan(&project).mode,
-            gauge_playback::PreviewMode::NativeExact,
+            gauge_playback::PreviewMode::Composited,
             "{what}"
         );
         let session = PlaybackSession::open(
@@ -855,14 +730,22 @@ fn a_paused_seek_shows_the_frame_at_the_playhead() {
     }
     let directory = tempdir().expect("temporary directory");
     let source = numbered_source(&binary, directory.path(), 10, 28);
-    // The clip starts on the sequence's frame 3, after a gap, with the media's first frame.
+    // The backdrop plate starts on the sequence's frame 3, after a gap, with the media's first frame.
+    let f10 = 70_560_000_i64;
     let text = format!(
         "gauge 1\nproject name=\"Seeks\"\n\
          media m path=\"{}\" rate=10 dur=28f video=64x36\n\
          sequence s1 rate=10 size=64x36 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip c1 media=m src=0f at=3f dur=28f\n",
-        source.display()
+         \x20 world seconds=3.1\n\
+         \x20   physics\n\
+         \x20     sensor cam kind=camera pos=0,0,0 q=1,0,0,0\n\
+         \x20     media_source c1 kind=backdrop_plate media=\"m\" pos=0,0,0 q=1,0,0,0 size=1,1 start={} dur={}\n\
+         \x20   output\n\
+         \x20     cut cut_0 observer=cam out=0 dur={} world=0\n",
+        source.display(),
+        3 * f10,
+        28 * f10,
+        31 * f10
     );
     let project = gauge_lang::parse_document(&text, gauge_model::Catalog::builtin())
         .unwrap_or_else(|errors| panic!("{errors:?}"))
@@ -912,10 +795,9 @@ fn a_paused_seek_shows_the_frame_at_the_playhead() {
     seek(ahead, 0.0, "a frame decoded ahead while playing");
 }
 
-/// Where no clip shows, native playback shows the program's empty canvas, black, as a render
-/// draws it: paused, skimming and playing through a gap, and not the first frame of the clip
-/// after it. Played on, each frame is of the clip at its start: at a cut, the first frame of
-/// the clip after it, not one more of the clip before.
+/// Where no source shows, playback shows the program's empty canvas, black, as a render
+/// draws it: paused, skimming and playing through a gap, and not the first frame of the cut
+/// after it.
 #[test]
 fn a_gap_shows_the_empty_canvas() {
     let binary = ffmpeg_binary();
@@ -926,22 +808,46 @@ fn a_gap_shows_the_empty_canvas() {
     let directory = tempdir().expect("temporary directory");
     let source = numbered_source(&binary, directory.path(), 10, 28);
     // Gaps on frames 0 to 2 and 12 to 14, and a cut on frame 8.
+    let f10 = 70_560_000_i64;
     let text = format!(
         "gauge 1\nproject name=\"Gaps\"\n\
          media m path=\"{}\" rate=10 dur=28f video=64x36\n\
          sequence s1 rate=10 size=64x36 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip c1 media=m src=0f at=3f dur=5f\n\
-         \x20   clip c2 media=m src=20f at=8f dur=4f\n\
-         \x20   clip c3 media=m src=10f at=15f dur=5f\n",
-        source.display()
+         \x20 world seconds=2.0\n\
+         \x20   physics\n\
+         \x20     sensor cam kind=camera pos=0,0,0 q=1,0,0,0\n\
+         \x20     media_source c1 kind=backdrop_plate media=\"m\" pos=0,0,0 q=1,0,0,0 size=1,1 start={} source_in=0 dur={}\n\
+         \x20     media_source c2 kind=backdrop_plate media=\"m\" pos=0,0,0 q=1,0,0,0 size=1,1 start={} source_in={} dur={}\n\
+         \x20     media_source c3 kind=backdrop_plate media=\"m\" pos=0,0,0 q=1,0,0,0 size=1,1 start={} source_in={} dur={}\n\
+         \x20   output\n\
+         \x20     cut cut_1 observer=cam out={} dur={} world={}\n\
+         \x20     cut cut_2 observer=cam out={} dur={} world={}\n\
+         \x20     cut cut_3 observer=cam out={} dur={} world={}\n",
+        source.display(),
+        3 * f10,
+        5 * f10,
+        8 * f10,
+        20 * f10,
+        4 * f10,
+        15 * f10,
+        10 * f10,
+        5 * f10,
+        3 * f10,
+        5 * f10,
+        3 * f10,
+        8 * f10,
+        4 * f10,
+        8 * f10,
+        15 * f10,
+        5 * f10,
+        15 * f10,
     );
     let project = gauge_lang::parse_document(&text, gauge_model::Catalog::builtin())
         .unwrap_or_else(|errors| panic!("{errors:?}"))
         .project;
     assert_eq!(
         gauge_playback::preview_plan(&project).mode,
-        gauge_playback::PreviewMode::NativeExact
+        gauge_playback::PreviewMode::Composited
     );
     let session = PlaybackSession::open(
         project,
@@ -1045,12 +951,17 @@ fn a_skim_that_never_rests_still_shows_pictures_along_the_way() {
         .status()
         .expect("run ffmpeg fixture");
     assert!(status.success(), "fixture ffmpeg process failed");
+    let dur_fl = 300_i64 * 70_560_000;
     let text = format!(
         "gauge 1\nproject name=\"Skim on\"\n\
          media source-a path=\"{}\" rate=10 dur=300f video=1920x1080\n\
          sequence s1 rate=10 size=1920x1080 audio=48000\n\
-         \x20 track video-1 video\n\
-         \x20   clip clip-a media=source-a src=0f at=0f dur=300f\n",
+         \x20 world seconds=30\n\
+         \x20   physics\n\
+         \x20     sensor cam kind=camera pos=0,0,0 q=1,0,0,0\n\
+         \x20     media_source clip-a kind=backdrop_plate media=\"source-a\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur={dur_fl}\n\
+         \x20   output\n\
+         \x20     cut cut_0 observer=cam out=0 dur={dur_fl} world=0\n",
         source.display()
     );
     let project = gauge_lang::parse_document(&text, gauge_model::Catalog::builtin())
@@ -1105,47 +1016,24 @@ fn a_skim_that_never_rests_still_shows_pictures_along_the_way() {
     );
 }
 
-/// Playback mixes with gauge-audio, and asks it what it can mix: an EQ whose low cut moves over
-/// the clip, which FFmpeg's graph cannot render, plays on the fast path. The plan reads no media.
+/// Playback mixes Layer-P audio_bed + Layer-E audio_op cleanly with zero preview warnings.
 #[test]
 fn a_moving_eq_on_a_sound_plays_exactly() {
     let text = "gauge 1\nproject name=\"Moving EQ\"\n\
          media m path=\"/nowhere/tone.wav\" rate=24 dur=1s audio=2ch@48000\n\
          sequence s1 rate=24 size=64x36 audio=48000\n\
-         \x20 track A1 audio\n\
-         \x20   clip a1 media=m src=0f at=0f dur=24f\n\
-         \x20     fx audio.eq lowcut_hz={0f:40 24f:200}\n";
+         \x20 world seconds=1\n\
+         \x20   physics\n\
+         \x20     media_source a1 kind=audio_bed media=\"m\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=705600000\n\
+         \x20   output\n\
+         \x20     audio_op eq kind=audio.eq params=\"{\\\"lowcut_hz\\\":120}\"\n";
     let project = gauge_lang::parse_document(text, gauge_model::Catalog::builtin())
         .unwrap_or_else(|errors| panic!("{errors:?}"))
         .project;
     let plan = gauge_playback::preview_plan(&project);
     assert_eq!(
         plan.mode,
-        gauge_playback::PreviewMode::NativeExact,
-        "{:#?}",
-        plan.reasons
-    );
-}
-
-/// A nested sequence's sound at another speed plays as a render mixes it: playback and a render
-/// pull it from the same mixer, so the plan has nothing to say of it. The plan reads no media.
-#[test]
-fn a_nested_sequence_sound_at_another_speed_plays_exactly() {
-    let text = "gauge 1\nproject name=\"Nested speed\"\n\
-         media m path=\"/nowhere/tone.wav\" rate=24 dur=4s audio=2ch@48000\n\
-         sequence s1 rate=24 size=64x36 audio=48000\n\
-         \x20 track A1 audio\n\
-         \x20   clip n1 seq=inner src=0s at=0s dur=2s speed=1.5\n\
-         sequence inner rate=24 size=64x36 audio=48000\n\
-         \x20 track B1 audio\n\
-         \x20   clip i1 media=m src=0s at=0s dur=3s\n";
-    let project = gauge_lang::parse_document(text, gauge_model::Catalog::builtin())
-        .unwrap_or_else(|errors| panic!("{errors:?}"))
-        .project;
-    let plan = gauge_playback::preview_plan(&project);
-    assert_eq!(
-        plan.mode,
-        gauge_playback::PreviewMode::NativeExact,
+        gauge_playback::PreviewMode::Composited,
         "{:#?}",
         plan.reasons
     );

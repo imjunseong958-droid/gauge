@@ -63,13 +63,9 @@ pub fn guide(project: &Project, id: &str) -> Result<Guide, ShotError> {
             clips,
         });
     }
-    let at = project
-        .locate(first)
-        .ok_or_else(|| ShotError::NoClip(project.no_clip(first)))?;
-    Ok(Guide {
-        sequence: project.sequences[at.sequence].id.to_string(),
-        clips,
-    })
+    Err(ShotError::NoClip(format!(
+        "no world target `{first}` in project"
+    )))
 }
 
 /// A number that was written as `null` because it was not finite, read back as NaN so

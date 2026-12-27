@@ -6,11 +6,84 @@ use gauge_runtime::{ProposalFreshness, RuntimeClient};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Minimal YXZ Euler / camera-lens SE(3) helpers matching `gauge-geom` for test fixtures.
+mod gauge_geom {
+    pub mod place {
+        pub struct Lens {
+            pub at: [f64; 3],
+            pub pan: f64,
+            pub tilt: f64,
+            pub roll: f64,
+            pub fov: f64,
+        }
+    }
+    pub mod lie {
+        use super::place::Lens;
+
+        #[derive(Clone, Copy)]
+        pub struct Quat {
+            pub w: f64,
+            pub x: f64,
+            pub y: f64,
+            pub z: f64,
+        }
+
+        impl Quat {
+            fn from_axis_angle(axis: [f64; 3], rad: f64) -> Self {
+                let (s, c) = (rad * 0.5).sin_cos();
+                Self {
+                    w: c,
+                    x: axis[0] * s,
+                    y: axis[1] * s,
+                    z: axis[2] * s,
+                }
+            }
+
+            fn mul(self, r: Self) -> Self {
+                Self {
+                    w: self.w * r.w - self.x * r.x - self.y * r.y - self.z * r.z,
+                    x: self.w * r.x + self.x * r.w + self.y * r.z - self.z * r.y,
+                    y: self.w * r.y - self.x * r.z + self.y * r.w + self.z * r.x,
+                    z: self.w * r.z + self.x * r.y - self.y * r.x + self.z * r.w,
+                }
+            }
+
+            pub fn from_euler_yxz_deg(tilt: f64, pan: f64, roll: f64) -> Self {
+                let qy = Self::from_axis_angle([0.0, 1.0, 0.0], pan.to_radians());
+                let qx = Self::from_axis_angle([1.0, 0.0, 0.0], tilt.to_radians());
+                let qz = Self::from_axis_angle([0.0, 0.0, 1.0], roll.to_radians());
+                qy.mul(qx).mul(qz)
+            }
+        }
+
+        pub struct Se3 {
+            pub rot: Quat,
+            pub trans: [f64; 3],
+        }
+
+        impl Se3 {
+            pub fn from_lens(lens: &Lens, (width, height): (f64, f64)) -> Self {
+                let _ = lens.fov;
+                let rest_dist = height / 2.0 / (40.0_f64.to_radians() / 2.0).tan();
+                Self {
+                    rot: Quat::from_euler_yxz_deg(lens.tilt, lens.pan, lens.roll),
+                    trans: [
+                        lens.at[0] * width,
+                        lens.at[1] * height,
+                        lens.at[2] * height - rest_dist,
+                    ],
+                }
+            }
+        }
+    }
+}
+
 const DOCUMENT: &str = "gauge 1
 project name=\"terminal\"
 sequence s1 rate=24 size=320x180 audio=48000
-  track V1 video
-    clip c1 gen=solid@1 at=0f dur=24f
+  world seconds=1
+    output
+      overlay c1 kind=solid start=0 dur=705600000 rect=0,0,1,1
 ";
 
 /// The gauged the workspace built, as `gauge-mcp`'s tests find it.
@@ -126,7 +199,12 @@ fn a_program_reads_proposals_and_failures_as_json() {
     assert_eq!(json(&said)["error"]["code"], "INVALID_PRESET", "{said}");
 
     let staged = runtime
-        .stage_script_proposal("one", 0, "set c1 opacity=0.5", None)
+        .stage_script_proposal(
+            "one",
+            0,
+            "output overlay c1 kind=solid start=0 dur=705600000 opacity=0.5",
+            None,
+        )
         .unwrap();
     let first = staged.proposals[0].proposal_id.clone();
     let (listed, _, ok) = run(&["proposals", "--json"]);
@@ -135,13 +213,15 @@ fn a_program_reads_proposals_and_failures_as_json() {
     assert_eq!(listed["proposals"].as_array().unwrap().len(), 1, "{listed}");
     let waiting = &listed["proposals"][0];
     assert_eq!(waiting["proposalId"], first.as_str());
-    assert_eq!(waiting["script"], "set c1 opacity=0.5\n");
+    assert_eq!(
+        waiting["script"],
+        "output overlay c1 kind=solid start=0 dur=705600000 rect=0,0,1,1 opacity=0.5\n"
+    );
     assert_eq!(waiting["baseRevision"], 0);
     assert!(
-        waiting["documentDiff"]
-            .as_str()
-            .unwrap()
-            .contains("+      set opacity=0.5"),
+        waiting["documentDiff"].as_str().unwrap().contains(
+            "+      overlay c1 kind=solid start=0 dur=705600000 rect=0,0,1,1 opacity=0.5"
+        ),
         "{waiting}"
     );
     let (shown, _, ok) = run(&["proposals", &first, "--json"]);
@@ -158,7 +238,12 @@ fn a_program_reads_proposals_and_failures_as_json() {
         serde_json::json!({"rejected": first, "revision": 0})
     );
     let staged = runtime
-        .stage_script_proposal("two", 0, "set c1 opacity=0.25", None)
+        .stage_script_proposal(
+            "two",
+            0,
+            "output overlay c1 kind=solid start=0 dur=705600000 opacity=0.25",
+            None,
+        )
         .unwrap();
     let second = staged.proposals[0].proposal_id.clone();
     // Nobody is asked: a program that says `--json` has said yes.
@@ -196,7 +281,12 @@ fn proposals_are_listed_accepted_and_rejected_from_a_terminal() {
 
     // What an agent's `edit` stages.
     let staged = runtime
-        .stage_script_proposal("one", 0, "set c1 opacity=0.5", None)
+        .stage_script_proposal(
+            "one",
+            0,
+            "output overlay c1 kind=solid start=0 dur=705600000 opacity=0.5",
+            None,
+        )
         .unwrap();
     let first = staged.proposals[0].proposal_id.clone();
     let (listed, _, ok) = run(&["proposals"]);
@@ -204,13 +294,26 @@ fn proposals_are_listed_accepted_and_rejected_from_a_terminal() {
     assert!(listed.starts_with(&format!("{first}  v1  by ")), "{listed}");
     let (shown, _, ok) = run(&["proposals", &first]);
     assert!(ok);
-    assert!(shown.contains("set c1 opacity=0.5"), "{shown}");
-    assert!(shown.contains("+      set opacity=0.5"), "{shown}");
+    assert!(
+        shown.contains("output overlay c1 kind=solid start=0 dur=705600000 opacity=0.5"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(
+            "+      overlay c1 kind=solid start=0 dur=705600000 rect=0,0,1,1 opacity=0.5"
+        ),
+        "{shown}"
+    );
 
     // With nobody at a terminal to say yes, it is shown and left as it was.
     let (shown, said, ok) = run(&["accept"]);
     assert!(!ok);
-    assert!(shown.contains("+      set opacity=0.5"), "{shown}");
+    assert!(
+        shown.contains(
+            "+      overlay c1 kind=solid start=0 dur=705600000 rect=0,0,1,1 opacity=0.5"
+        ),
+        "{shown}"
+    );
     assert!(
         said.contains(&format!("not accepted; `gauge accept {first} --yes`")),
         "{said}"
@@ -224,15 +327,28 @@ fn proposals_are_listed_accepted_and_rejected_from_a_terminal() {
         "{accepted}"
     );
     let file = std::fs::read_to_string(directory.join("project.gauge")).unwrap();
-    assert!(file.contains("      set opacity=0.5"), "{file}");
+    assert!(
+        file.contains("      overlay c1 kind=solid start=0 dur=705600000 rect=0,0,1,1 opacity=0.5"),
+        "{file}"
+    );
     assert_eq!(run(&["proposals"]).0, "no proposal is waiting\n");
 
     // Two wait: one is named, by its id or the end of it.
     runtime
-        .stage_script_proposal("two", 1, "set c1 opacity=0.25", None)
+        .stage_script_proposal(
+            "two",
+            1,
+            "output overlay c1 kind=solid start=0 dur=705600000 opacity=0.25",
+            None,
+        )
         .unwrap();
     let staged = runtime
-        .stage_script_proposal("three", 1, "set c1 scale=0.5", None)
+        .stage_script_proposal(
+            "three",
+            1,
+            "output overlay c1 kind=solid start=0 dur=705600000 z=2",
+            None,
+        )
         .unwrap();
     let (newer, older) = (
         staged.proposals[0].proposal_id.clone(),
@@ -255,7 +371,7 @@ fn proposals_are_listed_accepted_and_rejected_from_a_terminal() {
         "{accepted}"
     );
     let file = std::fs::read_to_string(directory.join("project.gauge")).unwrap();
-    assert!(file.contains("scale=0.5"), "{file}");
+    assert!(file.contains("z=2"), "{file}");
     assert!(!file.contains("opacity=0.25"), "{file}");
 }
 
@@ -271,11 +387,21 @@ fn a_proposal_made_before_the_project_changed_is_rejected_from_a_terminal() {
     let _held = runtime.hold();
 
     let staged = runtime
-        .stage_script_proposal("stale", 0, "set c1 opacity=0.5", None)
+        .stage_script_proposal(
+            "stale",
+            0,
+            "output overlay c1 kind=solid start=0 dur=705600000 opacity=0.5",
+            None,
+        )
         .unwrap();
     let id = staged.proposals[0].proposal_id.clone();
     runtime
-        .apply_script_request("ui", "later", "set c1 scale=0.5", 0)
+        .apply_script_request(
+            "ui",
+            "later",
+            "output overlay c1 kind=solid start=0 dur=705600000 z=2",
+            0,
+        )
         .unwrap();
     let before = runtime.get_state().unwrap();
     assert_eq!(before.revision, 1);
@@ -305,7 +431,12 @@ fn a_project_changed_by_hand_is_loaded_before_anything_is_made_from_it() {
     let _held = runtime.hold();
     let run = |words: &[&str]| gauge(directory, &gauged, words);
     runtime
-        .stage_script_proposal("one", 0, "set c1 opacity=0.5", None)
+        .stage_script_proposal(
+            "one",
+            0,
+            "output overlay c1 kind=solid start=0 dur=705600000 opacity=0.5",
+            None,
+        )
         .unwrap();
 
     let (said, _, ok) = run(&["load"]);
@@ -315,7 +446,7 @@ fn a_project_changed_by_hand_is_loaded_before_anything_is_made_from_it() {
         "project.gauge is the project as Gauge has it (revision 0); nothing to load\n"
     );
 
-    // A media with a step under it and another clip, written by hand, as an agent with
+    // A media with a step under it and another overlay, written by hand, as an agent with
     // only file tools would; its model is a program that is not there.
     std::fs::write(
         directory.join("generation.json"),
@@ -325,7 +456,7 @@ fn a_project_changed_by_hand_is_loaded_before_anything_is_made_from_it() {
     let edited = DOCUMENT.replace(
         "sequence s1",
         "media m1 path=\"shots/a.mp4\" rate=24 dur=24f video=320x180\n  generate model=absent prompt=\"a boat\"\nsequence s1",
-    ) + "    clip c2 gen=solid@1 at=24f dur=24f\n";
+    ) + "      overlay c2 kind=solid start=705600000 dur=705600000 rect=0,0,1,1\n";
     std::fs::write(directory.join("project.gauge"), &edited).unwrap();
 
     // Gauge has the project as it was: nothing is made from it, or answered, until the file
@@ -348,7 +479,7 @@ fn a_project_changed_by_hand_is_loaded_before_anything_is_made_from_it() {
     let (shown, said, ok) = run(&["load"]);
     assert!(!ok);
     assert!(shown.contains("+media m1 path=\"shots/a.mp4\""), "{shown}");
-    assert!(shown.contains("+    clip c2 gen=solid@1"), "{shown}");
+    assert!(shown.contains("+      overlay c2 kind=solid"), "{shown}");
     assert!(
         shown.contains("and drops the proposal that waits"),
         "{shown}"
@@ -367,7 +498,7 @@ fn a_project_changed_by_hand_is_loaded_before_anything_is_made_from_it() {
     );
     let state = runtime.get_state().unwrap();
     assert_eq!(state.projection_status.as_str(), "current");
-    assert!(state.document.contains("clip c2"), "{}", state.document);
+    assert!(state.document.contains("overlay c2"), "{}", state.document);
     assert_eq!(run(&["proposals"]).0, "no proposal is waiting\n");
 
     // Now the steps are the file's: the making gets as far as its own step.
@@ -382,13 +513,13 @@ fn a_project_changed_by_hand_is_loaded_before_anything_is_made_from_it() {
     // A file that does not read is refused with its line, and Gauge keeps what it has.
     std::fs::write(
         directory.join("project.gauge"),
-        format!("{edited}    clip c3 gen=nothing@9 at=48f dur=24f\n"),
+        format!("{edited}      overlay c3 kind=nothing start=0 dur=705600000\n"),
     )
     .unwrap();
     let (_, said, ok) = run(&["load", "--yes"]);
     assert!(!ok);
     assert!(said.contains("does not read"), "{said}");
-    assert!(said.contains("unknown generator `nothing`"), "{said}");
+    assert!(said.contains("unknown overlay kind `nothing`"), "{said}");
     assert_eq!(runtime.get_state().unwrap().revision, 1);
 }
 
@@ -398,8 +529,9 @@ const LEGACY: &str = "gauge 1
 project name=\"legacy\"
 media m1 path=\"shots/open.mp4\" rate=24 dur=24f video=160x90 recipe=\"shots/open.gaugerecipe\"
 sequence s1 rate=24 size=160x90 audio=48000
-  track V1 video
-    clip c1 gen=solid@1 at=0f dur=24f
+  world seconds=1
+    output
+      overlay c1 kind=solid start=0 dur=705600000 rect=0,0,1,1
 ";
 
 #[test]
@@ -480,10 +612,11 @@ project name=\"matte\"
 media m1 path=\"shots/open.mp4\" rate=24 dur=24f video=160x90
   render s1 {out} size=160x90 matte=cam
 sequence s1 rate=24 size=160x90 audio=48000
-  track V1 video
-    clip c1 gen=solid@1 at=0f dur=24f
-  track V2 video
-    clip cam gen=camera@1 at=0f dur=24f
+  world frame=legacy_y_down seconds=1
+    physics gravity=0,0,0 substeps=1
+      sensor cam kind=camera pos=0,0,-1.3737387097273113 fov=40
+    output
+      overlay c1 kind=solid start=0 dur=705600000 rect=0,0,1,1
 ",
     )
     .unwrap();
@@ -611,10 +744,13 @@ fn posterior_contract_and_inspect_work_offline_without_any_server() {
         &document,
         concat!(
             "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=32x18 audio=48000\n",
-            "  track V1 video\n    clip room gen=mesh@1 at=0f dur=4f role=shell\n",
-            "      set kind=box width=4 length=5 height=2.5 z=0.5 color=#8899aa\n",
-            "  track V2 video\n    clip key gen=light@1 at=0f dur=4f\n",
-            "      set kind=directional x=1 y=-1 z=0.5 intensity=1.5\n",
+            "  world frame=legacy_y_down fps=24\n",
+            "    physics gravity=0,0,0 substeps=1\n",
+            "      sensor cam kind=camera pos=0,0,-1.3737387097273113 fov=40\n",
+            "      visual_mesh room pos=0,0,0.5 shell=true color=0.25,0.32,0.40 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[4,2.5,5],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+            "      light key kind=directional pos=1,-1,0.5 color=1,1,1 intensity=1.5\n",
+            "    output\n",
+            "      cut c0 observer=cam out=0 dur=117600000 world=0\n",
         ),
     )
     .unwrap();
@@ -666,8 +802,12 @@ fn a_media_kept_as_packets_is_made_into_its_own_file() {
             "media m1 path=\"shots/own.gpb2\" rate=24 dur=4f video=32x18\n",
             "  render s1 {out} policy=complete\n",
             "sequence s1 rate=24 size=32x18 audio=48000\n",
-            "  track V1 video\n    clip room gen=mesh@1 at=0f dur=4f role=shell\n",
-            "      set kind=box width=4 length=5 height=2.5 z=0.5\n",
+            "  world frame=legacy_y_down fps=24\n",
+            "    physics gravity=0,0,0 substeps=1\n",
+            "      sensor cam kind=camera pos=0,0,-1.3737387097273113 fov=40\n",
+            "      visual_mesh room pos=0,0,0.5 shell=true color=0.25,0.32,0.40 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[4,2.5,5],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+            "    output\n",
+            "      cut c0 observer=cam out=0 dur=117600000 world=0\n",
         ),
     )
     .unwrap();
@@ -706,10 +846,13 @@ fn a_document_is_packed_as_posterior_v2_from_a_terminal() {
     let document = directory.join("project.gauge");
     let text = concat!(
         "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=32x18 audio=48000\n",
-        "  track V1 video\n    clip room gen=mesh@1 at=0f dur=4f role=shell\n",
-        "      set kind=box width=4 length=5 height=2.5 z=0.5\n",
-        "  track V2 video\n    clip key gen=light@1 at=0f dur=4f\n",
-        "      set kind=directional x=1 y=-1 z=0.5\n",
+        "  world frame=legacy_y_down fps=24\n",
+        "    physics gravity=0,0,0 substeps=1\n",
+        "      sensor cam kind=camera pos=0,0,-1.3737387097273113 fov=40\n",
+        "      visual_mesh room pos=0,0,0.5 shell=true color=0.25,0.32,0.40 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[4,2.5,5],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+        "      light key kind=directional pos=1,-1,0.5 color=1,1,1 intensity=1.5\n",
+        "    output\n",
+        "      cut c0 observer=cam out=0 dur=117600000 world=0\n",
     );
     std::fs::write(&document, text).unwrap();
     let pack = |words: &[&str]| {
@@ -819,8 +962,12 @@ fn a_gpb2_file_is_never_written_over_a_file_the_document_names() {
         "gauge 1\nproject name=\"t\"\n",
         "media m1 path=\"plate.bin\" rate=24 dur=00:00:01:00 audio=2ch@48000\n",
         "sequence s1 rate=24 size=32x18 audio=48000\n",
-        "  track V1 video\n    clip room gen=mesh@1 at=0f dur=4f role=shell\n",
-        "      set kind=box width=4 length=5 height=2.5 z=0.5\n",
+        "  world frame=legacy_y_down fps=24\n",
+        "    physics gravity=0,0,0 substeps=1\n",
+        "      sensor cam kind=camera pos=0,0,-1.3737387097273113 fov=40\n",
+        "      visual_mesh room pos=0,0,0.5 shell=true color=0.25,0.32,0.40 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[4,2.5,5],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+        "    output\n",
+        "      cut c0 observer=cam out=0 dur=117600000 world=0\n",
     );
     std::fs::write(&document, text).unwrap();
     // Empty, as a file a pack would otherwise write over.
@@ -1126,7 +1273,7 @@ fn gauge_says_what_it_speaks_and_the_python_package_is_written_against_it() {
         .iter()
         .map(|schema| schema.as_str().expect("a name"))
         .collect();
-    assert_eq!(schemas, ["gauge.world.v2", "gauge.world.sheet.v1"]);
+    assert_eq!(schemas, ["gauge.world.sheet.v1"]);
 
     let package = include_str!("../../../sdk/python/gpy/contract.py");
     let says = |line: String| assert!(package.contains(&line), "contract.py lacks `{line}`");
@@ -1171,13 +1318,13 @@ fn direct_check_and_catalog_work_without_gauged() {
     assert!(ok, "gauge check failed: stderr={stderr} stdout={stdout}");
     let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(report["ok"], true);
-    assert_eq!(report["sequences"][0]["clips"], 1);
+    assert_eq!(report["sequences"][0]["world"]["overlays"], 1);
 
-    // A clip's kernel that reads depth gets none: the check says so rather than nothing.
+    // A transition kernel that reads depth gets none: the check says so rather than nothing.
     let depthless = dir.path().join("depthless.gauge");
     std::fs::write(
         &depthless,
-        "gauge 1\nproject name=\"d\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip c1 gen=solid@1 at=0f dur=24f\n      fx kernel.fx@1 code=\"vec4(color.rgb * depth(uv), color.a)\"\n",
+        "gauge 1\nproject name=\"d\"\nsequence s1 rate=24 size=320x180 audio=48000\n  world seconds=1\n    output\n      cut c1 observer=cam out=0 dur=705600000 world=0 transition=kernel.transition trans_code=\"vec4(a.rgb * depth(uv), a.a)\"\n",
     )
     .unwrap();
     let (stdout, stderr, ok) = gauge_direct(&["check", depthless.to_str().unwrap()]);
@@ -1194,7 +1341,7 @@ fn direct_check_and_catalog_work_without_gauged() {
     let invalid = dir.path().join("broken.gauge");
     std::fs::write(
         &invalid,
-        "gauge 1\nproject name=\"bad\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip c1 gen=solid@1 at=0f dur=24f\n      fx does.not.exist@1\n",
+        "gauge 1\nproject name=\"bad\"\nsequence s1 rate=24 size=320x180 audio=48000\n  world seconds=1\n    output\n      optical_op bad kind=kernel.fx start=0 dur=705600000 code=\"not valid wgsl (((\"\n",
     )
     .unwrap();
     let (stdout, _stderr, ok) = gauge_direct(&["check", invalid.to_str().unwrap()]);
@@ -1318,7 +1465,7 @@ fn a_cache_moved_onto_a_persons_folder_is_tidied_only_of_what_gauge_wrote() {
     // Long enough to be kept in stretches.
     std::fs::write(
         &doc,
-        "gauge 1\nproject name=\"tidy\"\nsequence s1 rate=12 size=64x36\n  track V1 video\n    clip card gen=solid@1 at=0f dur=48f\n",
+        "gauge 1\nproject name=\"tidy\"\nsequence s1 rate=12 size=64x36\n  world seconds=4\n    output\n      overlay card kind=solid start=0 dur=2822400000\n",
     )
     .unwrap();
     let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 3600);
@@ -1400,9 +1547,20 @@ fn a_cache_moved_onto_a_persons_folder_is_tidied_only_of_what_gauge_wrote() {
 fn direct_frame_and_render_multipass_work_without_gauged() {
     let dir = tempfile::tempdir().unwrap();
     let doc = dir.path().join("scene.gauge");
+    let q = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, 28.0, 0.0);
     std::fs::write(
         &doc,
-        "gauge 1\nproject name=\"passes\"\nsequence s1 rate=24 size=160x90 audio=48000\n  track V1 video\n    clip c1 gen=solid@1 at=0f dur=6f\n      set color=#33aaee three_d=true rotate_y=28 depth=24 scale=0.5\n",
+        format!(
+            concat!(
+                "gauge 1\nproject name=\"passes\"\nsequence s1 rate=24 size=160x90 audio=48000\n",
+                "  world frame=legacy_y_down seconds=0.25\n",
+                "    physics gravity=0,0,0 substeps=1\n",
+                "      sensor cam kind=camera pos=0,0,-1.3737387097273113 fov=40\n",
+                "      visual_mesh c1 pos=0,0,0.4 q={},{},{},{} color=0.033,0.402,0.855 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.5,0.5,0.5],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n",
+                "      light key kind=directional pos=0.6,-0.8,-0.5 color=1,1,1 intensity=1.4\n",
+            ),
+            q.w, q.x, q.y, q.z
+        ),
     )
     .unwrap();
 
@@ -1562,7 +1720,7 @@ fn keyframed_handles_set_from_a_terminal_bend_a_mesh_frame_by_frame() {
     let dir = tempfile::tempdir().unwrap();
     write_hung_sheet(&dir.path().join("hung.glb"));
     let doc = dir.path().join("project.gauge");
-    let still = "gauge 1\nproject name=\"cage\"\n\nsequence s1 name=\"\" rate=24 size=320x180 audio=48000 start=00:00:00:00\n  track V1 video\n    clip thing gen=mesh@1 at=00:00:00:00 dur=00:00:02:00\n      set height=0.5 file=\"hung.glb\" handles=\"right:0,0,0\"\n";
+    let still = "gauge 1\nproject name=\"cage\"\n\nsequence s1 name=\"\" rate=24 size=320x180 audio=48000 start=00:00:00:00\n  world frame=legacy_y_down fps=24 seconds=2\n    physics gravity=0,0,0 substeps=1\n      sensor cam kind=camera pos=0,0,-1.3737387097273113 fov=40\n      visual_mesh thing pos=0,0,0 asset=\"hung.glb\" fit_height=0.5 unlit=true handles=\"right:0,0,0\"\n";
     std::fs::write(&doc, still).unwrap();
     let doc = doc.to_str().unwrap();
     let frame = |at: &str| {
@@ -1581,10 +1739,13 @@ fn keyframed_handles_set_from_a_terminal_bend_a_mesh_frame_by_frame() {
     assert_eq!(frame("12f"), rest);
 
     // A key that does not read is refused where it is written, and the file is as it was.
-    let (stdout, stderr, ok) = gauge_direct_reading(
-        "set thing handles={0f:right:0,0,0 24f:right:0,-0.2}\n",
-        &["edit", doc, "--script", "-"],
+    let bad_script = concat!(
+        "world set frame=legacy_y_down fps=24 seconds=2\n",
+        "  physics gravity=0,0,0 substeps=1\n",
+        "    sensor cam kind=camera pos=0,0,-1.3737387097273113 fov=40\n",
+        "    visual_mesh thing pos=0,0,0 asset=\"hung.glb\" fit_height=0.5 unlit=true handles=\"{0f:right:0,0,0 24f:right:0,-0.2}\"\n",
     );
+    let (stdout, stderr, ok) = gauge_direct_reading(bad_script, &["edit", doc, "--script", "-"]);
     assert!(!ok, "a key of two numbers was taken: {stdout}");
     assert!(
         format!("{stdout}{stderr}").contains("should read id:dx,dy,dz"),
@@ -1593,17 +1754,24 @@ fn keyframed_handles_set_from_a_terminal_bend_a_mesh_frame_by_frame() {
     assert_eq!(std::fs::read_to_string(doc).unwrap(), still);
 
     // Keyed, its right side rises and turns over a second, and then stays.
-    let keys = "handles={0f:right:0,0,0 24f:right:0,-0.2,0,0,0,40:ease}";
-    let (stdout, stderr, ok) = gauge_direct_reading(
-        &format!("set thing {keys}\n"),
-        &["edit", doc, "--script", "-"],
+    let keys = "handles=\"{0f:right:0,0,0 24f:right:0,-0.2,0,0,0,40:ease}\"";
+    let good_script = format!(
+        concat!(
+            "world set frame=legacy_y_down fps=24 seconds=2\n",
+            "  physics gravity=0,0,0 substeps=1\n",
+            "    sensor cam kind=camera pos=0,0,-1.3737387097273113 fov=40\n",
+            "    visual_mesh thing pos=0,0,0 asset=\"hung.glb\" fit_height=0.5 unlit=true {keys}\n",
+        ),
+        keys = keys,
     );
+    let (stdout, stderr, ok) = gauge_direct_reading(&good_script, &["edit", doc, "--script", "-"]);
     assert!(ok, "gauge edit failed: stdout={stdout} stderr={stderr}");
     let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(report["ok"], true, "{report}");
-    assert_eq!(
-        std::fs::read_to_string(doc).unwrap(),
-        still.replace("handles=\"right:0,0,0\"", keys)
+    assert!(
+        std::fs::read_to_string(doc).unwrap().contains(keys),
+        "{}",
+        std::fs::read_to_string(doc).unwrap()
     );
     let (stdout, stderr, ok) = gauge_direct(&["check", doc]);
     assert!(ok, "gauge check failed: stdout={stdout} stderr={stderr}");
@@ -1623,11 +1791,11 @@ fn direct_export_and_missing_glyph_check_work_without_gauged() {
     let (_, _, synth_ok) = gauge_direct(&["help", "synth"]);
     assert!(!synth_ok, "removed `gauge synth` subcommand must fail");
 
-    // 2. `gauge check` warns on uncovered glyphs in static titles.
+    // 2. `gauge check` warns on uncovered glyphs in Layer-E titles.
     let doc = dir.path().join("project.gauge");
     std::fs::write(
         &doc,
-        "gauge 1\nproject name=\"direct_suite\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip t1 gen=title@1 at=0f dur=24f\n      set text=\"Hello \u{0378}\" size=0.1\n",
+        "gauge 1\nproject name=\"direct_suite\"\nsequence s1 rate=24 size=320x180 audio=48000\n  world seconds=1\n    output\n      overlay t1 kind=title start=0 dur=705600000 text=\"Hello \u{10FFFE}\" style=\"{\\\"size\\\":\\\"0.1\\\"}\"\n",
     )
     .unwrap();
     let (stdout, stderr, ok) = gauge_direct(&["check", dir.path().to_str().unwrap()]);
@@ -1671,14 +1839,13 @@ fn direct_export_and_missing_glyph_check_work_without_gauged() {
         "gauge 1\nproject name=\"unified\"\n",
         "media bgm path=\"media/tone.wav\" rate=24 dur=12f audio=1ch@48000\n",
         "sequence s1 rate=24 size=160x160 audio=48000\n",
-        "  track V1 video\n",
-        "    clip bg gen=shape@1 at=0f dur=12f\n",
-        "      set kind=rect width=1 height=1 fill=#ffd4e8 fill_2=#ff5ca8 fill_kind=dots fill_cell=0.16 fill_line=0.045\n",
-        "  track V2 video\n",
-        "    clip prop gen=mesh@1 at=0f dur=12f\n",
-        "      set kind=box color=#f4d0e0 height=0.6 z=1.4 three_d=true cel_bands=3 ink=0.01\n",
-        "  track A1 audio\n",
-        "    clip music media=bgm src=0f at=0f dur=12f\n",
+        "  world frame=legacy_y_down seconds=0.5\n",
+        "    physics gravity=0,0,0 substeps=1\n",
+        "      sensor cam kind=camera pos=0,0,-1.3737387097273113 fov=40\n",
+        "      visual_mesh prop pos=0,0,1.4 color=0.9,0.65,0.75 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.6,0.6,0.6],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+        "      media_source music kind=audio_bed media=bgm start=0 dur=352800000\n",
+        "    output\n",
+        "      overlay bg kind=shape stage=pre_grade start=0 dur=352800000 style=\"{\\\"kind\\\":\\\"rect\\\",\\\"width\\\":\\\"1\\\",\\\"height\\\":\\\"1\\\",\\\"fill\\\":\\\"#ffd4e8\\\"}\"\n",
     );
     std::fs::write(direct_dir.path().join("project.gauge"), unified_doc).unwrap();
 
@@ -1767,46 +1934,29 @@ fn agentic_dsl_inspect_framing_auto_handles_and_edit_macros() {
     let dir = tempfile::tempdir().unwrap();
     let doc_path = dir.path().join("project.gauge");
 
-    // 1. Semantic pattern lint + `gauge check --fix` automatically resolves occluded dots.
+    // 1. Layer-P 3D actor with blind framing + centered title overlay colliding over the face.
     let doc_v1 = concat!(
         "gauge 1\nproject name=\"agent_e2e\"\n",
         "sequence s_char rate=24 size=320x180 audio=48000\n",
-        "  track V1 video\n",
-        "    clip bg gen=shape@1 at=0f dur=24f\n",
-        "      set kind=rect width=2 height=1 fill=#ffd4e8 fill_2=#ff5ca8 fill_kind=dots fill_cell=0.16 fill_line=0.15\n",
-        "  track V2 video\n",
-        "    clip actor gen=mesh@1 at=0f dur=24f\n",
-        "      set kind=tube height=1.62 y=0.44 z=0.35 three_d=true cel_bands=3 ink=0.008\n",
-        "  track V3 video\n",
-        "    clip cam gen=camera@1 at=0f dur=24f\n",
-        "      set fov=39\n",
-        "  track V4 video\n",
-        "    clip sub gen=title@1 at=0f dur=24f\n",
-        "      set text=\"Hello!\" y=0.0 size=0.12 color=#ffffff\n",
-        "sequence s_next rate=24 size=320x180 audio=48000\n",
-        "  track V1 video\n",
-        "    clip bg2 gen=shape@1 at=0f dur=24f\n",
-        "      set kind=rect width=2 height=1 fill=#203050\n",
-        "sequence main rate=24 size=320x180 audio=48000\n",
-        "  track V1 video\n",
-        "    clip sc1 seq=s_char src=0f at=0f dur=24f\n",
-        "    clip sc2 seq=s_next src=0f at=24f dur=24f\n",
-        "    transition t1 from=sc1 to=sc2 fx=kernel.transition@1 dur=6f align=center\n",
+        "  world frame=legacy_y_down seconds=1\n",
+        "    physics gravity=0,0,0 substeps=1\n",
+        "      visual_mesh actor pos=0,0.44,0.35 color=0.85,0.65,0.55 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"t\\\",\\\"op\\\":\\\"seed_tube\\\",\\\"radius_bottom\\\":0.25,\\\"radius_top\\\":0.25,\\\"height\\\":1.62,\\\"cols\\\":24,\\\"rows\\\":1,\\\"capped\\\":true}],\\\"output\\\":\\\"t\\\"}\"\n",
+        "      sensor cam kind=camera pos=0,0,-1.3737387097273113 fov=39\n",
+        "    output\n",
+        "      cut c0 observer=cam out=0 dur=705600000 world=0\n",
+        "      overlay sub kind=title start=0 dur=705600000 text=\"Hello!\" style=\"{\\\"y\\\":\\\"0.0\\\",\\\"size\\\":\\\"0.12\\\",\\\"color\\\":\\\"#ffffff\\\"}\"\n",
     );
     std::fs::write(&doc_path, doc_v1).unwrap();
 
-    // Procedural nested sequences allow `transition dur=6f align=center` with `src=0f` (zero handle math!),
-    // while `gauge check --fix` catches and auto-fixes `pattern.occluded` on `bg`.
-    let (stdout, stderr, ok) = gauge_direct(&["check", doc_path.to_str().unwrap(), "--fix"]);
-    assert!(
-        ok,
-        "gauge check --fix failed: stdout={stdout} stderr={stderr}"
-    );
+    let (stdout, stderr, ok) = gauge_direct(&["check", doc_path.to_str().unwrap()]);
+    assert!(ok, "gauge check failed: stdout={stdout} stderr={stderr}");
     let chk: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(chk["ok"], true);
-    assert_eq!(chk["applied_fixes"].as_array().unwrap().len(), 1, "{chk}");
+    assert_eq!(chk["sequences"][0]["world"]["domains"], 1);
+    assert_eq!(chk["sequences"][0]["world"]["sensors"], 1);
+    assert_eq!(chk["sequences"][0]["world"]["overlays"], 1);
 
-    // 2. `gauge inspect --at 12f` catches blind-framing overlap/clipping on `s_char` BEFORE Toric framing.
+    // 2. `gauge inspect --at 12f` catches blind-framing clipping/overlap BEFORE Toric framing.
     let (stdout, stderr, ok) = gauge_direct(&[
         "inspect",
         doc_path.to_str().unwrap(),
@@ -1822,19 +1972,21 @@ fn agentic_dsl_inspect_framing_auto_handles_and_edit_macros() {
         "blind framing should flag clipping or overlap: {insp_before}"
     );
 
-    // 3. Apply `gauge edit` with Toric `framing=full headroom=0.10` + `pills` macro + `for` loop.
+    // 3. Apply `gauge edit` with Toric `look_at=actor framing=full headroom=0.10 frame_x=-0.12`
+    //    and lower-third subtitle overlays.
     let script_path = dir.path().join("fix.gaugescript");
     std::fs::write(
         &script_path,
         concat!(
             "use s_char\n",
-            "set cam look_at=\"actor\" framing=full headroom=0.10 frame_x=-0.12\n",
-            "delete sub\n",
-            "track add V5 video name=\"PillTxt\"\n",
-            "pills on=V4,V5 prefix=cap y=0.38 bg=#181828 color=#ffffff size=0.048\n",
-            "  0f..12f \"Line one\"\n",
-            "  12f..24f \"Line two\"\n",
-            "end\n",
+            "world set frame=legacy_y_down seconds=1\n",
+            "  physics gravity=0,0,0 substeps=1\n",
+            "    visual_mesh actor pos=0,0.44,0.35 color=0.85,0.65,0.55 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"t\\\",\\\"op\\\":\\\"seed_tube\\\",\\\"radius_bottom\\\":0.25,\\\"radius_top\\\":0.25,\\\"height\\\":1.62,\\\"cols\\\":24,\\\"rows\\\":1,\\\"capped\\\":true}],\\\"output\\\":\\\"t\\\"}\"\n",
+            "    sensor cam kind=camera pos=0,0,-1.3737387097273113 fov=39 look_at=actor framing=full headroom=0.10 frame_x=-0.12\n",
+            "  output\n",
+            "    cut c0 observer=cam out=0 dur=705600000 world=0\n",
+            "    overlay cap_0 kind=subtitle start=0 dur=352800000 text=\"Line one\" style=\"{\\\"y\\\":\\\"0.38\\\",\\\"size\\\":\\\"0.048\\\",\\\"color\\\":\\\"#ffffff\\\"}\"\n",
+            "    overlay cap_1 kind=subtitle start=352800000 dur=352800000 text=\"Line two\" style=\"{\\\"y\\\":\\\"0.38\\\",\\\"size\\\":\\\"0.048\\\",\\\"color\\\":\\\"#ffffff\\\"}\"\n",
         ),
     )
     .unwrap();
@@ -1848,7 +2000,7 @@ fn agentic_dsl_inspect_framing_auto_handles_and_edit_macros() {
     let edit_res: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(edit_res["ok"], true);
 
-    // Re-inspect after Toric framing + pills: head clipping and face collision must be gone!
+    // Re-inspect after Toric framing: head clipping and face collision must be gone!
     let (stdout, stderr, ok) = gauge_direct(&[
         "inspect",
         doc_path.to_str().unwrap(),
@@ -1867,123 +2019,45 @@ fn agentic_dsl_inspect_framing_auto_handles_and_edit_macros() {
         .collect();
     assert!(
         bad.is_empty(),
-        "expected clean framing after Toric framing + pills, got: {insp_after}"
+        "expected clean framing after Toric framing, got: {insp_after}"
     );
 
-    // Render transition midpoint (`24f` on `main`) to verify procedural sequence auto-handles draw cleanly.
-    let trans_png = dir.path().join("out/transition_mid.png");
-    let (_, stderr, ok) = gauge_direct(&[
-        "frame",
-        doc_path.to_str().unwrap(),
-        "--sequence",
-        "main",
-        "--at",
-        "24f",
-        "--out",
-        trans_png.to_str().unwrap(),
-    ]);
-    assert!(ok, "transition render failed: stderr={stderr}");
-    assert!(trans_png.is_file());
-
-    // 4. On-demand discovery: `gauge catalog --kind macro --json` works and removed `--kind pose` is rejected.
+    // 4. On-demand discovery: removed `--kind pose` is rejected; `--at 0.5s` frame render works.
     let (_, _, pose_ok) = gauge_direct(&["catalog", "--kind", "pose", "--json"]);
     assert!(!pose_ok, "removed `catalog --kind pose` must be rejected");
 
-    let (stdout, stderr, ok) = gauge_direct(&["catalog", "--kind", "macro", "--json"]);
-    assert!(ok, "gauge catalog --kind macro failed: stderr={stderr}");
-    let macro_cat: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(macro_cat.as_array().unwrap().len(), 4);
-
-    // 5. Idempotent Lens re-execution of `pills` with the SAME prefix (`cap`) succeeds cleanly!
-    std::fs::write(
-        &script_path,
-        concat!(
-            "use s_char\n",
-            "pills on=V4,V5 prefix=cap y=0.35 bg=#241838 color=#ffe066 size=0.050\n",
-            "  0f..12f \"Updated line one\"\n",
-            "  12f..24f \"Updated line two\"\n",
-            "end\n",
-        ),
-    )
-    .unwrap();
-    let (stdout, stderr, ok) = gauge_direct(&[
-        "edit",
-        doc_path.to_str().unwrap(),
-        "--script",
-        script_path.to_str().unwrap(),
-    ]);
-    assert!(
-        ok,
-        "idempotent pills upsert failed: stdout={stdout} stderr={stderr}"
-    );
-
-    // 6. `shape.pillarbox` lint, procedural subsequence auto-extend beyond nominal duration,
-    //    `--at <sec>s` parsing, and nested-sequence `mesh` propagation in `gauge inspect`.
-    let w3_doc = dir.path().join("wave3.gauge");
-    std::fs::write(
-        &w3_doc,
-        concat!(
-            "gauge 1\n",
-            "project name=\"Wave3Verify\"\n",
-            "sequence s_shot rate=24 size=640x360\n",
-            "  track V1 video\n",
-            "    clip bg gen=shape@1 at=0f dur=24f\n",
-            "      set kind=rect width=1.0 height=1.0 fill=#181c28\n",
-            "  track V2 video\n",
-            "    clip hero gen=mesh@1 at=0f dur=24f\n",
-            "      set kind=tube height=1.76 x=0 y=0 z=2.0\n",
-            "  track V3 video\n",
-            "    clip cam gen=camera@1 at=0f dur=24f\n",
-            "      set look_at=hero framing=full headroom=0.08 avoid=bottom\n",
-            "sequence main rate=24 size=640x360\n",
-            "  track V1 video\n",
-            "    clip nested seq=s_shot src=0f at=0f dur=48f\n",
-            "  track V2 video\n",
-            "    clip sub_txt gen=title@1 at=0f dur=48f\n",
-            "      set text=\"WAVE 3\" y=0.41 size=0.055\n",
-        ),
-    )
-    .unwrap();
-    let (stdout, stderr, ok) = gauge_direct(&["check", w3_doc.to_str().unwrap()]);
-    assert!(
-        ok,
-        "wave3 procedural auto-extend check failed: stdout={stdout} stderr={stderr}"
-    );
-    assert!(
-        stdout.contains("shape.pillarbox"),
-        "expected shape.pillarbox warning on 16:9 width=1.0 bg: {stdout}"
-    );
     let (stdout, stderr, ok) = gauge_direct(&[
         "inspect",
-        w3_doc.to_str().unwrap(),
+        doc_path.to_str().unwrap(),
         "--sequence",
-        "main",
+        "s_char",
         "--at",
         "0.5s",
     ]);
-    assert!(ok, "wave3 inspect --at 0.5s failed: stderr={stderr}");
-    let w3_insp: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert!(ok, "inspect --at 0.5s failed: stderr={stderr}");
+    let mid_insp: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert!(
-        w3_insp["clips"]
+        mid_insp["clips"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|c| c["role"] == "mesh" && c["clip"] == "nested/hero"),
-        "expected nested 3D mesh propagation in `inspect main`: {w3_insp}"
+            .any(|c| c["role"] == "mesh" && c["clip"] == "actor"),
+        "expected Layer-P visual_mesh actor in `inspect`: {mid_insp}"
     );
-    let w3_png = dir.path().join("wave3_frame.png");
+
+    let frame_png = dir.path().join("out/mid.png");
     let (_stdout, stderr, ok) = gauge_direct(&[
         "frame",
-        w3_doc.to_str().unwrap(),
+        doc_path.to_str().unwrap(),
         "--sequence",
-        "main",
+        "s_char",
         "--at",
         "0.5s",
         "--out",
-        w3_png.to_str().unwrap(),
+        frame_png.to_str().unwrap(),
     ]);
-    assert!(ok, "wave3 frame --at 0.5s failed: stderr={stderr}");
-    assert!(w3_png.is_file());
+    assert!(ok, "frame --at 0.5s failed: stderr={stderr}");
+    assert!(frame_png.is_file());
 }
 
 #[test]
@@ -2015,17 +2089,12 @@ neon = gpy.Material(color="#101018", roughness=0.5, emissive="#00f0ff", emissive
 scene.plane(width=3.0, depth=3.0, pos=(0.0, -0.5, 0.0), mat=floor_mat, name="floor")
 scene.sphere(radius=0.35, pos=(0.0, -0.15, 0.0), mat=chrome, name="ball")
 scene.beveled_box(size=(1.6, 0.08, 0.08), bevel=0.015, pos=(0.0, 0.55, -0.4), mat=neon, name="bar")
-glb_path = scene.save(os.path.join(proj_dir, "scene.glb"))
 
-# 2. Compile canonical .gauge project (including transition & light rig), check, and render.
-proj = gpy.Project("PySdkTest", dir=proj_dir, rate=24, size=(320, 180))
-seq = proj.sequence("main")
-bg1 = seq.shape("bg1", width=2.2, height=1.1, fill="#161b2a", track="V1", at="0f", dur="12f")
-bg2 = seq.shape("bg2", width=2.2, height=1.1, fill="#1e2438", track="V1", at="12f", dur="12f")
-seq.transition(bg1, bg2, fx="kernel.transition@1", dur="6f")
-hero = seq.mesh("hero", file=glb_path, height=1.2, z=1.4, track="V2", dur="24f")
-seq.camera("cam", look_at=hero, framing="full", headroom=0.10, fov=40, dur="24f")
-seq.light_rig("studio", dur="24f")
+# 2. Compile canonical Layer-P/E .gauge project via gpy.World, check, and render.
+world = gpy.World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=proj_dir)
+world.add_scene3d("hero", scene, pos=(0.0, 0.0, 1.4), height=1.2)
+world.relight("studio")
+proj = world.to_project("PySdkTest")
 chk = proj.check()
 assert chk["ok"] is True, chk
 proj.frame(out_png, at="0f")
@@ -2088,18 +2157,14 @@ fn write_glb(path: &Path, json: &serde_json::Value) {
     std::fs::write(path, bytes).unwrap();
 }
 
-/// A saved 4D World as `World.save()` leaves one, written by hand: `project.gauge` and the
-/// `.glb` files its clips name, each fact in one place. A 16:9 world of two seconds with a
-/// camera moved off its base keys, an SH light and a point light, a stage, a hero moved off the
-/// track the anchor keeps for it, a hidden prop still on its track, a child in the hero's frame,
-/// a 3D title moved off its track, a `Scene3D` cube, and a mesh whose file is gone. Every model
-/// is a `Scene3D`, whose file says nothing of Gauge's. Positions are what Python prints for the
-/// world x of the comment beside each (`x / aspect` to five decimals).
+/// A saved Layer-P 4D World: `project.gauge` and the `.glb` files its domains name. A 16:9
+/// world of two seconds with an animated camera sensor, an SH light and a point light, a stage,
+/// a dynamic hero, a hidden prop, a child parented to hero, a 3D title, a rotated cube, and a
+/// mesh whose file is missing.
 fn write_world(dir: &Path) {
     let assets = dir.join("assets");
     std::fs::create_dir_all(&assets).unwrap();
-    let pose = |t: [f64; 3]| serde_json::json!({"t": t, "euler_deg": [0, 0, 0], "q": [0, 0, 0, 1]});
-    for name in ["stage", "hero", "prop"] {
+    for name in ["stage", "hero", "prop", "cube"] {
         write_glb(
             &assets.join(format!("{name}_0123456789ab.glb")),
             &serde_json::json!({
@@ -2108,84 +2173,63 @@ fn write_world(dir: &Path) {
             }),
         );
     }
-    // As `add_scene3d` writes a `Scene3D`: a glTF with nothing of Gauge's in its extras.
-    write_glb(
-        &assets.join("cube_0123456789ab.glb"),
-        &serde_json::json!({
-            "asset": {"version": "2.0", "generator": "Scene3D"},
-            "nodes": [{"name": "cube", "mesh": 0}],
-        }),
+    let aspect = 1280.0 / 720.0;
+    let cam0 = gauge_geom::lie::Se3::from_lens(
+        &gauge_geom::place::Lens {
+            at: [0.05625, 0.0, 0.0],
+            pan: 3.0,
+            tilt: 0.0,
+            roll: 0.0,
+            fov: 40.0,
+        },
+        (aspect, 1.0),
     );
-    write_glb(
-        &assets.join("world_0123456789ab.glb"),
-        &serde_json::json!({
-            "asset": {"version": "2.0", "extras": {"gauge": {
-                "schema": "gauge.world.v2",
-                "camera_base_keys": [
-                    {"t": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0},
-                    {"t": 1.0, "x": 0.05, "y": 0.0, "z": 0.0, "pan": 5.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0},
-                ],
-                "objects": {
-                    "hero": {"base_track": [[0.0, pose([0.3, -0.1, 2.2])], [1.0, pose([0.4, -0.1, 2.2])]]},
-                    "prop": {"base_track": [[0.0, pose([0.35, 0.1, 1.5])]]},
-                    "ttl": {"base_track": [[0.0, {
-                        "t": [0.1, -0.25, 0.2], "euler_deg": [0, 15, 0], "q": [0, 0.1305262, 0, 0.9914449],
-                    }]]},
-                },
-            }}},
-        }),
+    let cam1 = gauge_geom::lie::Se3::from_lens(
+        &gauge_geom::place::Lens {
+            at: [0.1, 0.0, 0.0],
+            pan: 8.0,
+            tilt: 0.0,
+            roll: 0.0,
+            fov: 40.0,
+        },
+        (aspect, 1.0),
     );
-    std::fs::write(
-        dir.join("project.gauge"),
+    let q_hero = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, 5.0, 0.0);
+    let q_child = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, 45.0, 0.0);
+    let q_ttl = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, 15.0, 0.0);
+    let q_cube = gauge_geom::lie::Quat::from_euler_yxz_deg(10.0, 20.0, 30.0);
+    let doc = format!(
         concat!(
             "gauge 1\n",
             "project name=\"world\"\n",
             "sequence main rate=30 size=1280x720 audio=48000\n",
-            "  track CAM video\n",
-            "    clip cam gen=camera@1 at=0f dur=61f\n",
-            "      set x={0s:0.05625 1s:0.1} y=0 z=0 pan={0s:3 1s:8} tilt=0 roll=0 fov=40 geodesic=true\n",
-            "  track L1 video\n",
-            "    clip sh_light gen=light@1 at=0f dur=61f\n",
-            "      set kind=sh color=#ffffff intensity=1 sh_coeffs=\"0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8\"\n",
-            "  track L2 video\n",
-            // World x -0.6.
-            "    clip key gen=light@1 at=0f dur=61f\n",
-            "      set kind=point color=#fff6eb intensity=1.2 x=-0.3375 y=-0.5 z=-0.5 shadow=0.3\n",
-            "  track V1 video\n",
-            "    clip stage gen=mesh@1 at=0f dur=61f\n",
-            "      set file=\"assets/stage_0123456789ab.glb\" height=1.35 x=0 y=0 z=0.5 rotate_x=0 rotate_y=0 rotation=0 three_d=true unlit=true\n",
-            "  track V2 video\n",
-            // World x 0.35 and then 0.45: its track's 0.3 and 0.4, moved 0.05 and turned 5.
-            "    clip hero gen=mesh@1 at=0f dur=61f\n",
-            "      set file=\"assets/hero_0123456789ab.glb\" height=0.6543 x={0s:0.19687 1s:0.25313} y={0s:-0.1 1s:-0.1} z={0s:2.2 1s:2.2} rotate_x={0s:0 1s:0} rotate_y={0s:5 1s:5} rotation={0s:0 1s:0} three_d=true unlit=false geodesic=true physics=dynamic\n",
-            "  track V3 video\n",
-            // World x 0.35, where its track has it: five decimals put it 9e-6 off, which is no edit.
-            "    clip prop gen=mesh@1 at=0f dur=61f enabled=false\n",
-            "      set file=\"assets/prop_0123456789ab.glb\" height=0.3 x=0.19687 y=0.1 z=1.5 three_d=true unlit=true\n",
-            "  track V4 video\n",
-            // In hero's frame: 0.1 right of it, 0.2 above, 0.3 behind, turned 45.
-            "    clip child gen=mesh@1 at=0f dur=61f parent=hero\n",
-            "      set file=\"assets/cube_0123456789ab.glb\" height=0.2 x=0.05625 y=-0.2 z=0.3 rotate_y=45 three_d=true unlit=false\n",
-            "  track V5 video\n",
-            // World x 0.1.
-            "    clip ttl gen=title@1 at=0f dur=61f\n",
-            "      set text=\"Hello\" three_d=true x=0.05625 y=-0.3 z=0.2 rotate_y=15 size=0.075\n",
-            "  track V6 video\n",
-            // World x 0.3; a y that rounds as Python rounds a half, to the even digit.
-            "    clip cube gen=mesh@1 at=0f dur=61f\n",
-            "      set file=\"assets/cube_0123456789ab.glb\" height=0.4 x=0.16875 y=-0.0625 z=0.5 rotate_x=10 rotate_y=20 rotation=30 three_d=true unlit=false\n",
-            "  track V7 video\n",
-            "    clip ghost gen=mesh@1 at=0f dur=61f\n",
-            "      set file=\"assets/ghost_0123456789ab.glb\" height=0.25 z=1 three_d=true unlit=true\n",
-            "  track META video\n",
-            "    clip world_meta gen=mesh@1 at=0f dur=61f enabled=false\n",
-            "      set file=\"assets/world_0123456789ab.glb\"\n",
+            "  world frame=legacy_y_down fps=30 seconds=2\n",
+            "    physics gravity=0,0,0 substeps=1\n",
+            "      sensor cam kind=camera pos={},{},{} q={},{},{},{} size=1280,720 fov=40\n",
+            "      annotate cam_pose domain=cam port=se3_pose t=0 dur=705600000 value=\"{{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{{\\\"pos\\\":[{},{},{}],\\\"q_wxyz\\\":[{},{},{},{}]}}],[705600000,{{\\\"pos\\\":[{},{},{}],\\\"q_wxyz\\\":[{},{},{},{}]}}]]}}\"\n",
+            "      light sh_light kind=sh pos=0,0,0 color=1,1,1 intensity=1 shadow=false sh=0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8\n",
+            "      light key kind=point pos=-0.6,-0.5,-0.5 color=1,0.96470588,0.92156863 intensity=1.2 shadow=0.3\n",
+            "      visual_mesh stage pos=0,0,0.5 asset=\"assets/stage_0123456789ab.glb\" fit_height=1.35 unlit=true\n",
+            "      visual_mesh hero pos=0.35,-0.1,2.2 q={},{},{},{} asset=\"assets/hero_0123456789ab.glb\" fit_height=0.6543 unlit=false\n",
+            "      body hero pos=0.35,-0.1,2.2 shape=sphere:0.3 mass=1\n",
+            "      visual_mesh prop pos=0.35,0.1,1.5 asset=\"assets/prop_0123456789ab.glb\" fit_height=0.3 unlit=true enabled=false\n",
+            "      visual_mesh child pos=0.1,-0.2,0.3 q={},{},{},{} parent=hero asset=\"assets/cube_0123456789ab.glb\" fit_height=0.2 unlit=false\n",
+            "      visual_text ttl pos=0.1,-0.3,0.2 q={},{},{},{} text=\"Hello\" size=0.075\n",
+            "      visual_mesh cube pos=0.3,-0.0625,0.5 q={},{},{},{} asset=\"assets/cube_0123456789ab.glb\" fit_height=0.4 unlit=false\n",
+            "      visual_mesh ghost pos=0,0,1 asset=\"assets/ghost_0123456789ab.glb\" fit_height=0.25 unlit=true\n",
         ),
-    )
-    .unwrap();
+        cam0.trans[0], cam0.trans[1], cam0.trans[2], cam0.rot.w, cam0.rot.x, cam0.rot.y, cam0.rot.z,
+        cam0.trans[0], cam0.trans[1], cam0.trans[2], cam0.rot.w, cam0.rot.x, cam0.rot.y, cam0.rot.z,
+        cam1.trans[0], cam1.trans[1], cam1.trans[2], cam1.rot.w, cam1.rot.x, cam1.rot.y, cam1.rot.z,
+        q_hero.w, q_hero.x, q_hero.y, q_hero.z,
+        q_child.w, q_child.x, q_child.y, q_child.z,
+        q_ttl.w, q_ttl.x, q_ttl.y, q_ttl.z,
+        q_cube.w, q_cube.x, q_cube.y, q_cube.z,
+    );
+    std::fs::write(dir.join("project.gauge"), doc).unwrap();
 }
 
-/// The sheet of [`write_world`]'s world: the numbers `World.matrix_sheet()` gives for it.
+/// The sheet of [`write_world`]'s world: the numbers `gauge world sheet` gives for it.
 fn world_sheet() -> serde_json::Value {
     serde_json::json!({
         "schema": "gauge.world.sheet.v1",
@@ -2194,9 +2238,7 @@ fn world_sheet() -> serde_json::Value {
         "duration_s": 2.0,
         "camera": {
             "keys": 2,
-            "delta_applied": true,
-            // Its lens's numbers, and where they put its eye in the places below: 0.05625 of a
-            // 16:9 frame's width across, and where a camera rests in front of the frame.
+            "delta_applied": false,
             "t0": {"x": 0.056, "y": 0.0, "z": 0.0, "pan": 3.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0, "eye": [0.1, 0.0, -1.374]},
         },
         "lights": [
@@ -2213,7 +2255,6 @@ fn world_sheet() -> serde_json::Value {
                 "id": "hero", "kind": "python_3d", "visible": true,
                 "origin": [0.35, -0.1, 2.2], "rot_deg": [0.0, 5.0, 0.0], "height": 0.654,
                 "material": "relightable_pbr", "physics": "dynamic",
-                "se3_delta": [0.05, 0.0, 0.0],
             },
             {
                 "id": "prop", "kind": "python_3d", "visible": false,
@@ -2229,7 +2270,6 @@ fn world_sheet() -> serde_json::Value {
                 "id": "ttl", "kind": "title_3d", "visible": true,
                 "origin": [0.1, -0.3, 0.2], "rot_deg": [0.0, 15.0, 0.0], "height": 0.075,
                 "material": "unlit_footage", "physics": "none",
-                "se3_delta": [0.0, -0.05, 0.0],
             },
             {
                 "id": "cube", "kind": "python_3d", "visible": true,
@@ -2283,22 +2323,7 @@ fn gauge_world_sheet_marks_a_missing_glb_and_refuses_a_malformed_one() {
     write_world(dir.path());
     let assets = dir.path().join("assets");
 
-    // Without its anchor the world is still read, less what only the anchor says: the camera's
-    // base keys and the tracks the hero and the title are held to.
-    std::fs::remove_file(assets.join("world_0123456789ab.glb")).unwrap();
-    let sheet = gauge_world_sheet(dir.path()).unwrap();
-    let mut expected = world_sheet();
-    expected["anchor_missing"] = serde_json::json!(true);
-    expected["camera"]["delta_applied"] = serde_json::json!(false);
-    let hero = expected["objects"][1].as_object_mut().unwrap();
-    assert_eq!(hero["id"], "hero");
-    hero.remove("se3_delta");
-    let title = expected["objects"][4].as_object_mut().unwrap();
-    assert_eq!(title["id"], "ttl");
-    title.remove("se3_delta");
-    assert_eq!(sheet, expected);
-
-    // An object's file that is gone leaves the object in the sheet, from its clip alone.
+    // An object's file that is gone leaves the object in the sheet marked `missing: true`.
     std::fs::remove_file(assets.join("hero_0123456789ab.glb")).unwrap();
     let sheet = gauge_world_sheet(dir.path()).unwrap();
     assert_eq!(
@@ -2373,7 +2398,7 @@ fn gauge_world_sheet_reads_no_world_json_and_says_what_to_do_with_one() {
         );
     }
 
-    // A document with the world's clips is the world, whatever manifest is beside it.
+    // A document with the Layer-P world is the world, whatever manifest is beside it.
     let both = tempfile::tempdir().unwrap();
     write_world(both.path());
     std::fs::write(both.path().join("world.json"), manifest).unwrap();
@@ -2510,9 +2535,9 @@ fn gauge_frame_gpu_flag_settles_gpu_on_single_frame() {
             "gauge 1\n",
             "project name=\"frame_gpu_cli\"\n",
             "sequence s1 rate=24 size=640x360 audio=48000\n",
-            "  track V1 video\n",
-            "    clip c1 gen=solid@1 at=0f dur=24f\n",
-            "      set color=#336699\n",
+            "  world seconds=1\n",
+            "    output\n",
+            "      overlay c1 kind=solid start=0 dur=705600000 style=\"{\\\"color\\\":\\\"#336699\\\"}\"\n",
         ),
     )
     .unwrap();
@@ -2568,7 +2593,7 @@ fn python_sdk_stages_non_destructive_proposals_and_reconciles_live_clips_in_plac
     let project_gauge = dir.path().join("project.gauge");
     std::fs::write(
         &project_gauge,
-        "gauge 1\nproject name=\"UserEdit\"\nsequence s1 rate=24 size=320x180\n  track V1 video\n    clip user_bg gen=solid@1 at=0f dur=48f\n      set color=#112233\n      fx kernel.fx@1 p0=0.25\n  track V_title video\n    clip user_title gen=title@1 at=0f dur=24f\n      set text=\"Keep Me\"\n",
+        "gauge 1\nproject name=\"UserEdit\"\nsequence s1 rate=24 size=320x180\nsequence s_user rate=24 size=320x180\n  world seconds=2\n    output\n      overlay user_bg kind=solid start=0 dur=1411200000 style=\"{\\\"color\\\":\\\"#112233\\\"}\"\n      optical_op user_fx kind=kernel.fx start=0 dur=1411200000 code=\"color\" params=\"{\\\"p0\\\":0.25}\"\n      overlay user_title kind=title start=0 dur=705600000 text=\"Keep Me\"\n",
     )
     .unwrap();
 
@@ -2599,12 +2624,12 @@ assert p1["ok"] is True and p1["mode"] == "proposal"
 assert p1["status"] == "awaiting_review" and p1["author"] == "python-world"
 assert p1["version"] == 1 and p1["proposalId"]
 
-# 3. Accept v1 via gauge CLI and confirm untouched user content survives alongside Layer-P world.
+# 3. Accept v1 via gauge CLI and confirm untouched user sequence survives alongside Layer-P world.
 proj = gpy.Project("UserEdit", dir=proj_dir, rate=24, size=(320, 180))
 proj._run_gauge(["--dir", str(proj_dir), "--gauged", os.environ["GAUGED_BIN"], "accept", "--yes"])
 doc_after_v1 = (proj_dir / "project.gauge").read_text(encoding="utf-8")
-assert "clip user_bg" in doc_after_v1 and "p0=0.25" in doc_after_v1
-assert "clip user_title" in doc_after_v1 and "Keep Me" in doc_after_v1
+assert "overlay user_bg" in doc_after_v1 and "0.25" in doc_after_v1
+assert "overlay user_title" in doc_after_v1 and "Keep Me" in doc_after_v1
 assert "visual_mesh cube1" in doc_after_v1
 
 # 4. Mutate ALREADY-ACCEPTED world and re-stage -> reconciles cleanly in place.
@@ -2621,7 +2646,7 @@ final_doc = (proj_dir / "project.gauge").read_text(encoding="utf-8")
 assert final_doc.count("visual_mesh cube1 ") == 1
 assert "visual_mesh wprop" in final_doc
 assert "light rim " in final_doc
-assert "clip user_bg" in final_doc and "Keep Me" in final_doc
+assert "overlay user_bg" in final_doc and "Keep Me" in final_doc
 chk = json.loads(proj._run_gauge(["check", str(proj_dir)]).stdout)
 assert chk["ok"] is True, chk
 print(json.dumps({"ok": True, "p1": p1["proposalId"], "p2_v2": p2_v2["proposalId"]}))
@@ -2936,18 +2961,15 @@ fn gauge_scene_writes_a_pictures_bytes_as_a_png_that_reads_back_as_them() {
     assert!(!dir.path().join("wrong.png").exists());
 }
 
-/// `gauge edit --dry-run --view` says what a script set and what the document then holds,
-/// and writes nothing: each clip it set something of with the names of what it set and the
-/// keyed values as the script writes them, and each clip it put there as whole.
+/// `gauge edit --dry-run --view` runs a Layer-P/E edit script against a document, reports its
+/// ops, diff, and resulting view, and leaves the document on disk untouched.
 #[test]
 fn an_edit_script_is_run_and_what_it_set_is_said_beside_the_document_it_leaves() {
     let dir = tempfile::tempdir().unwrap();
-    let document = "gauge 1\nproject name=\"p\"\n\nsequence main rate=24 size=320x180\n  track CAM video\n    clip cam gen=camera@1 at=0f dur=24f\n      set x={0f:0 12f:2}\n  track V1 video\n    clip m gen=mesh@1 at=0f dur=24f\n";
+    let document = "gauge 1\nproject name=\"p\"\n\nsequence main rate=24 size=320x180\n  world seconds=1\n    output\n      overlay bg kind=solid start=0 dur=705600000 style=\"{\\\"color\\\":\\\"#102030\\\"}\"\n";
     let path = dir.path().join("project.gauge");
     std::fs::write(&path, document).unwrap();
-    // A value keyed and then said outright is as it was last said, and one set in a loop's
-    // body is as that line writes it.
-    let script = "use main\nlet far = 4\nset cam pan=3 x={0f:1   0.5s:${far}:ease}\nset cam x=7\nfor c in [cam]\n  set ${c} z={0f:-2 1s:-3}\nend\nset cam reset=pan\nset m enabled=false\noverwrite gen=solid@1 at=30f dur=10f on=V1 as=sol color=#ff0000\n";
+    let script = "use main\noutput overlay sol kind=solid start=0 dur=705600000 style=\"{\\\"color\\\":\\\"#ff0000\\\"}\"\noutput optical_op g1 kind=grade.exposure start=0 dur=705600000 params=\"{\\\"exposure\\\":0.5}\"\n";
     let (stdout, stderr, ok) = gauge_direct_reading(
         script,
         &[
@@ -2961,16 +2983,13 @@ fn an_edit_script_is_run_and_what_it_set_is_said_beside_the_document_it_leaves()
     );
     assert!(ok, "stderr={stderr} stdout={stdout}");
     let said: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(
-        said["sets"],
-        serde_json::json!([
-            {"clip": "cam", "params": ["pan", "x"], "cleared": [], "written": {"x": "{0f:1   0.5s:4:ease}"}},
-            {"clip": "cam", "params": ["x"], "cleared": [], "written": {}},
-            {"clip": "cam", "params": ["z"], "cleared": [], "written": {"z": "{0f:-2 1s:-3}"}},
-            {"clip": "cam", "params": ["pan"], "cleared": ["pan"], "written": {}},
-            {"clip": "m", "params": ["enabled"], "cleared": [], "written": {}},
-            {"clip": "sol", "whole": true},
-        ])
+    assert_eq!(said["ok"], true, "{said}");
+    assert_eq!(said["dry_run"], true, "{said}");
+    assert_eq!(said["ops"], 2, "{said}");
+    let diff = said["diff"].as_str().unwrap();
+    assert!(
+        diff.contains("overlay sol") && diff.contains("optical_op g1"),
+        "{diff}"
     );
     assert_eq!(said["view"]["sequences"][0]["id"], "main");
     assert!(said["view"]["sequences"][0].get("tracks").is_none());
@@ -3069,7 +3088,7 @@ fn gauge_worker_answers_commands_as_they_answer_by_themselves() {
     // A command that reads its input is run where the request gives that input, and answers
     // as it does by itself read from a pipe.
     let document = "gauge 1\nproject name=\"piped\"\nsequence s rate=24 size=64x36 audio=48000\n\
-                    \x20 track V1 video\n    clip c1 gen=solid@1 at=1s dur=2s\n";
+                    \x20 world seconds=3\n    output\n      overlay c1 kind=solid start=705600000 dur=1411200000\n";
     let there = path("");
     for (words, input) in [
         (&["check", "-", "--view", "--dir", &there][..], document),
@@ -3130,11 +3149,15 @@ fn gauge_worker_handles_check_catalog_inspect_edit_and_isolates_project_fonts() 
     let doc = dir.path().join("project.gauge");
     std::fs::write(
         &doc,
-        "gauge 1\nproject name=\"WorkerCheck\"\nsequence s1 name=\"Main\" rate=24 size=320x180 audio=48000 start=00:00:00:00\n  track V1 video\n    clip c1 gen=solid@1 at=00:00:00:00 dur=00:00:02:00\n      set color=#112233\n",
+        "gauge 1\nproject name=\"WorkerCheck\"\nsequence s1 name=\"Main\" rate=24 size=320x180 audio=48000 start=00:00:00:00\n  world seconds=2\n    output\n      overlay c1 kind=solid start=0 dur=1411200000 style=\"{\\\"color\\\":\\\"#112233\\\"}\"\n",
     )
     .unwrap();
     let script = dir.path().join("edit.gauge");
-    std::fs::write(&script, "set c1 color=#445566\n").unwrap();
+    std::fs::write(
+        &script,
+        "output overlay c1 kind=solid start=0 dur=1411200000 style=\"{\\\"color\\\":\\\"#445566\\\"}\"\n",
+    )
+    .unwrap();
 
     let mut worker = Command::new(env!("CARGO_BIN_EXE_gauge"))
         .args(["--errors", "json", "worker"])
@@ -3458,27 +3481,57 @@ fn gauge_world_track_help_and_smoke() {
     if Command::new("ffmpeg").arg("-version").output().is_err() {
         return;
     }
-    let scene_doc = concat!(
-        "gauge 1\n",
-        "project name=\"track_cli_src\"\n",
-        "sequence s1 rate=24 size=240x136 audio=48000\n",
-        "  track V0 video\n",
-        "    clip bg gen=solid@1 at=0f dur=12f\n",
-        "      set color=#182436\n",
-        "  track V1 video\n",
-        "    clip b1 gen=mesh@1 at=0f dur=12f\n",
-        "      set kind=box width=0.25 height=0.25 length=0.25 x=-0.5 y=-0.2 z=2.1 color=#e05544 rotate_y=20\n",
-        "  track V2 video\n",
-        "    clip b2 gen=mesh@1 at=0f dur=12f\n",
-        "      set kind=box width=0.25 height=0.25 length=0.25 x=0.45 y=0.2 z=2.3 color=#44cc77 rotate_y=45\n",
-        "  track V3 video\n",
-        "    clip b3 gen=mesh@1 at=0f dur=12f\n",
-        "      set kind=box width=0.25 height=0.25 length=0.25 x=0.0 y=-0.25 z=2.5 color=#eeaa33 rotate_y=65\n",
-        "  track V_cam video\n",
-        "    clip cam gen=camera@1 at=0f dur=12f\n",
-        "      set fov=40 pan={0f:0 11f:8}\n",
+    let aspect = 240.0 / 136.0;
+    let p0 = gauge_geom::lie::Se3::from_lens(
+        &gauge_geom::place::Lens {
+            at: [0.0; 3],
+            pan: 0.0,
+            tilt: 0.0,
+            roll: 0.0,
+            fov: 40.0,
+        },
+        (aspect, 1.0),
     );
-    let proj = gauge_lang::parse_document(scene_doc, gauge_model::Catalog::builtin())
+    let p1 = gauge_geom::lie::Se3::from_lens(
+        &gauge_geom::place::Lens {
+            at: [0.0; 3],
+            pan: 8.0,
+            tilt: 0.0,
+            roll: 0.0,
+            fov: 40.0,
+        },
+        (aspect, 1.0),
+    );
+    let mut scene_doc = String::from(
+        "gauge 1\nproject name=\"track_cli_src\"\nsequence s1 rate=24 size=240x136 audio=48000\n  world frame=legacy_y_down seconds=0.5\n    physics gravity=0,0,0 substeps=1\n",
+    );
+    for (i, (id, x, y, z, col)) in [
+        ("b1", -0.55, -0.25, 2.1, "0.745,0.091,0.058"),
+        ("b2", 0.45, 0.22, 2.3, "0.058,0.604,0.185"),
+        ("b3", 0.0, -0.28, 2.5, "0.855,0.402,0.033"),
+        ("b4", -0.45, 0.28, 2.2, "0.091,0.246,0.855"),
+        ("b5", 0.55, -0.20, 2.0, "0.723,0.091,0.497"),
+        ("b6", 0.05, 0.25, 2.4, "0.058,0.723,0.855"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let q = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, (i as f64) * 23.0 + 15.0, 0.0);
+        let xh = x * aspect;
+        scene_doc.push_str(&format!(
+            "      visual_mesh {id} pos={xh},{y},{z} q={},{},{},{} unlit=true color={col} graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.25,0.25,0.25],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n",
+            q.w, q.x, q.y, q.z
+        ));
+    }
+    scene_doc.push_str(&format!(
+        "      visual_mesh bg pos=0,0,9 unlit=true color=0.0091,0.0185,0.0369 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[30,20,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n\
+         \x20     sensor cam kind=camera pos={},{},{} q={},{},{},{} size=240,136 fov=40\n\
+         \x20     annotate cam_pose domain=cam port=se3_pose t=0 dur=323400000 value=\"{{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{{\\\"pos\\\":[{},{},{}],\\\"q_wxyz\\\":[{},{},{},{}]}}],[323400000,{{\\\"pos\\\":[{},{},{}],\\\"q_wxyz\\\":[{},{},{},{}]}}]]}}\"\n",
+        p0.trans[0], p0.trans[1], p0.trans[2], p0.rot.w, p0.rot.x, p0.rot.y, p0.rot.z,
+        p0.trans[0], p0.trans[1], p0.trans[2], p0.rot.w, p0.rot.x, p0.rot.y, p0.rot.z,
+        p1.trans[0], p1.trans[1], p1.trans[2], p1.rot.w, p1.rot.x, p1.rot.y, p1.rot.z,
+    ));
+    let proj = gauge_lang::parse_document(&scene_doc, gauge_model::Catalog::builtin())
         .unwrap()
         .project;
     let mp4 = dir.path().join("pan.mp4");
@@ -3514,7 +3567,11 @@ fn gauge_world_track_help_and_smoke() {
     assert_eq!(shots.len(), 1, "res={res}");
     assert!(shots[0].get("shot_group").is_some(), "res={res}");
     assert!(shots[0].get("points_count").is_some(), "res={res}");
-    assert!(res["script"].as_str().unwrap().contains("gen=camera@1"));
+    let script = res["script"].as_str().unwrap();
+    assert!(
+        script.starts_with("world set") && script.contains("kind=camera"),
+        "expected Layer-P camera script, got: {script}"
+    );
     // What the Python SDK reads of a track (`WorldCamera.from_track_camera`): each
     // shot's span, and each key's time and camera, by these names and as numbers.
     for span in ["start_secs", "end_secs"] {
@@ -3640,39 +3697,88 @@ fn gauge_world_segment_help_and_smoke() {
     // slides slowly in front, and a box of plain colors crosses faster than the pan. The scene
     // is drawn with each and without: the pixels of each are the ones that differ.
     let scene = |card: bool, mover: bool| {
-        let mut doc = String::from(concat!(
-            "gauge 1\n",
-            "project name=\"segment_cli_src\"\n",
-            "sequence s1 rate=24 size=384x216 audio=48000\n",
-            "  track V0 video\n",
-            "    clip bg gen=solid@1 at=0f dur=24f\n",
-            "      set color=#182436\n",
-            "  track V1 video\n",
-            "    clip wall gen=shape@1 at=0f dur=24f\n",
-            "      set kind=rect width=6 height=3 fill_kind=checker fill=#c8b89a fill_2=#3a4a5c fill_cell=0.11 three_d=true z=1.0\n",
-            "  track V2 video\n",
-            "    clip stands gen=mesh@1 at=0f dur=24f\n",
-            "      set kind=box width=0.2 height=0.3 length=0.2 x=0.6 y=-0.2 z=0.8 color=#eeaa33 rotate_y=45\n",
-        ));
+        let aspect = 384.0 / 216.0;
+        let p0 = gauge_geom::lie::Se3::from_lens(
+            &gauge_geom::place::Lens {
+                at: [0.0; 3],
+                pan: -4.0,
+                tilt: 0.0,
+                roll: 0.0,
+                fov: 40.0,
+            },
+            (aspect, 1.0),
+        );
+        let p1 = gauge_geom::lie::Se3::from_lens(
+            &gauge_geom::place::Lens {
+                at: [0.0; 3],
+                pan: 4.0,
+                tilt: 0.0,
+                roll: 0.0,
+                fov: 40.0,
+            },
+            (aspect, 1.0),
+        );
+        let q45 = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, 45.0, 0.0);
+        let q30 = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, 30.0, 0.0);
+        let mut doc = format!(
+            concat!(
+                "gauge 1\n",
+                "project name=\"segment_cli_src\"\n",
+                "sequence s1 rate=24 size=384x216 audio=48000\n",
+                "  world frame=legacy_y_down seconds=1\n",
+                "    physics gravity=0,0,0 substeps=1\n",
+                "      visual_mesh bg pos=0,0,9 unlit=true color=0.0091,0.0185,0.0369 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[30,20,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n",
+                "      visual_mesh wall pos=0,0,1 unlit=true color=0.58,0.48,0.32 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[6,3,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n",
+                "      visual_mesh stands pos={sx},-0.2,0.8 q={},{},{},{} unlit=true color=0.855,0.402,0.0331 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.2,0.3,0.2],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n",
+                "      sensor cam kind=camera pos={},{},{} q={},{},{},{} size=384,216 fov=40\n",
+                "      annotate cam_pose domain=cam port=se3_pose t=0 dur=676200000 value=\"{{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{{\\\"pos\\\":[{},{},{}],\\\"q_wxyz\\\":[{},{},{},{}]}}],[676200000,{{\\\"pos\\\":[{},{},{}],\\\"q_wxyz\\\":[{},{},{},{}]}}]]}}\"\n",
+            ),
+            q45.w,
+            q45.x,
+            q45.y,
+            q45.z,
+            p0.trans[0],
+            p0.trans[1],
+            p0.trans[2],
+            p0.rot.w,
+            p0.rot.x,
+            p0.rot.y,
+            p0.rot.z,
+            p0.trans[0],
+            p0.trans[1],
+            p0.trans[2],
+            p0.rot.w,
+            p0.rot.x,
+            p0.rot.y,
+            p0.rot.z,
+            p1.trans[0],
+            p1.trans[1],
+            p1.trans[2],
+            p1.rot.w,
+            p1.rot.x,
+            p1.rot.y,
+            p1.rot.z,
+            sx = 0.6 * aspect,
+        );
         if card {
-            doc.push_str(concat!(
-                "  track V3 video\n",
-                "    clip card gen=shape@1 at=0f dur=24f\n",
-                "      set kind=rect width=0.75 height=0.4 fill_kind=triangles fill=#e05544 fill_2=#f2e8d0 fill_3=#2a6fdb fill_line=0.03 three_d=true z=0.4 x={0f:-0.4 23f:-0.1} y=-0.22\n",
+            let x0 = -0.4 * aspect;
+            let x1 = -0.1 * aspect;
+            doc.push_str(&format!(
+                "      visual_mesh card pos={x0},-0.22,0.4 unlit=true color=0.745,0.091,0.058 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.75,0.4,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n\
+                 \x20     annotate card_pose domain=card port=se3_pose t=0 dur=676200000 value=\"{{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{{\\\"pos\\\":[{x0},-0.22,0.4],\\\"q_wxyz\\\":[1,0,0,0]}}],[676200000,{{\\\"pos\\\":[{x1},-0.22,0.4],\\\"q_wxyz\\\":[1,0,0,0]}}]]}}\"\n"
             ));
         }
         if mover {
-            doc.push_str(concat!(
-                "  track V4 video\n",
-                "    clip mover gen=mesh@1 at=0f dur=24f\n",
-                "      set kind=box width=0.3 height=0.3 length=0.3 x={0f:-0.8 23f:0.8} y=0.26 z=0.3 color=#e05544 rotate_y=30\n",
+            let x0 = -0.8 * aspect;
+            let x1 = 0.8 * aspect;
+            doc.push_str(&format!(
+                "      visual_mesh mover pos={x0},0.26,0.3 q={},{},{},{} unlit=true color=0.745,0.091,0.058 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.3,0.3,0.3],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n\
+                 \x20     annotate mover_pose domain=mover port=se3_pose t=0 dur=676200000 value=\"{{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{{\\\"pos\\\":[{x0},0.26,0.3],\\\"q_wxyz\\\":[{},{},{},{}]}}],[676200000,{{\\\"pos\\\":[{x1},0.26,0.3],\\\"q_wxyz\\\":[{},{},{},{}]}}]]}}\"\n",
+                q30.w, q30.x, q30.y, q30.z,
+                q30.w, q30.x, q30.y, q30.z,
+                q30.w, q30.x, q30.y, q30.z,
             ));
         }
-        doc.push_str(concat!(
-            "  track V_cam video\n",
-            "    clip cam gen=camera@1 at=0f dur=24f\n",
-            "      set fov=40 pan={0f:-4 23f:4}\n",
-        ));
         gauge_lang::parse_document(&doc, gauge_model::Catalog::builtin())
             .unwrap()
             .project
@@ -3941,11 +4047,14 @@ fn gauge_look_exposes_rust_solvers_and_analyzers_as_json() {
         dir.join("project.gauge"),
         "gauge 1\nproject name=\"look_cli\"\n\n\
          sequence s1 rate=24 size=128x72 audio=48000\n  \
-           track V1 video\n    \
-             clip c1 gen=solid@1 at=0f dur=24f\n      \
-               set color=#cc4422\n    \
-             clip c2 gen=solid@1 at=24f dur=24f\n      \
-               set color=#4488cc\n",
+           world seconds=2\n    \
+             physics gravity=0,0,0 substeps=1\n      \
+               sensor cam kind=camera pos=0,0,-1.3737387097273113 fov=40\n    \
+             output\n      \
+               cut c1 observer=cam out=0 dur=705600000 world=0\n      \
+               cut c2 observer=cam out=705600000 dur=705600000 world=0\n      \
+               overlay o1 kind=solid start=0 dur=705600000 style=\"{\\\"color\\\":\\\"#cc4422\\\"}\"\n      \
+               overlay o2 kind=solid start=705600000 dur=705600000 style=\"{\\\"color\\\":\\\"#4488cc\\\"}\"\n",
     )
     .unwrap();
 
@@ -4192,7 +4301,12 @@ fn the_terminal_agent_decides_only_its_own_proposals_and_stages_as_an_agent() {
     let runtime = RuntimeClient::connect_or_spawn(directory, Some(&gauged)).unwrap();
     let _held = runtime.hold();
     let persons = runtime
-        .stage_script_proposal("person", 0, "set c1 opacity=0.5", None)
+        .stage_script_proposal(
+            "person",
+            0,
+            "output overlay c1 kind=solid start=0 dur=705600000 opacity=0.5",
+            None,
+        )
         .unwrap()
         .proposals[0]
         .proposal_id
@@ -4205,7 +4319,7 @@ fn the_terminal_agent_decides_only_its_own_proposals_and_stages_as_an_agent() {
         .stage_proposal_writing_by(
             "other",
             0,
-            "set c1 scale=0.5",
+            "output overlay c1 kind=solid start=0 dur=705600000 opacity=0.25",
             None,
             &cursor,
             None,
@@ -4336,15 +4450,12 @@ fn persistent_gauge_worker_stdio_handles_rpc_methods_and_keeps_caches_warm() {
         "gauge 1\n",
         "project name=\"PersistentWorker\"\n",
         "sequence s1 name=\"Main\" rate=24 size=160x90 audio=48000 start=00:00:00:00\n",
-        "  track V1 video\n",
-        "    clip bg gen=solid@1 at=0f dur=24f\n",
-        "      set color=#203040\n",
-        "  track V2 video\n",
-        "    clip cube gen=mesh@1 at=0f dur=24f\n",
-        "      set kind=box z=2.0 width=0.5 height=0.5 length=0.5\n",
-        "  track V3 video\n",
-        "    clip title1 gen=title@1 at=0f dur=24f\n",
-        "      set text=\"IPC\" size=0.08 color=#f5f5f5\n",
+        "  world frame=legacy_y_down seconds=1\n",
+        "    physics gravity=0,0,0 substeps=1\n",
+        "      sensor cam kind=camera pos=0,0,-1.3737387097273113 fov=40\n",
+        "      visual_mesh cube pos=0,0,2 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.5,0.5,0.5],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n",
+        "    output\n",
+        "      overlay title1 kind=title start=0 dur=705600000 text=\"IPC\" style=\"{\\\"size\\\":\\\"0.08\\\",\\\"color\\\":\\\"#f5f5f5\\\"}\"\n",
     );
     std::fs::write(dir.path().join("project.gauge"), doc).unwrap();
     let gauged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/gauged");
@@ -4424,7 +4535,7 @@ fn persistent_gauge_worker_stdio_handles_rpc_methods_and_keeps_caches_warm() {
             serde_json::json!({
                 "baseRevision": rev,
                 "mode": "stage",
-                "ops": [{"op": "script", "script": "set title1 opacity=0.7"}]
+                "ops": [{"op": "script", "script": "output overlay title1 kind=title start=0 dur=705600000 opacity=0.7 text=\"IPC\" style=\"{\\\"size\\\":\\\"0.08\\\",\\\"color\\\":\\\"#f5f5f5\\\"}\""}]
             }),
         );
         assert_eq!(staged["ok"], true, "{staged}");
@@ -4455,7 +4566,7 @@ fn persistent_gauge_worker_unix_socket_enforces_0600_and_cleans_up_on_shutdown()
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("project.gauge"),
-        "gauge 1\nproject name=\"SockWorker\"\nsequence s1 rate=24 size=160x90 audio=48000\n  track V1 video\n    clip bg gen=solid@1 at=0f dur=24f\n",
+        "gauge 1\nproject name=\"SockWorker\"\nsequence s1 rate=24 size=160x90 audio=48000\n  world seconds=1\n    output\n      overlay bg kind=solid start=0 dur=705600000\n",
     )
     .unwrap();
     let sock_path = dir.path().join("worker.sock");

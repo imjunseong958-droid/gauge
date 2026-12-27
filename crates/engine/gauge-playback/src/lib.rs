@@ -1,22 +1,12 @@
 //! Native playback boundary for the Gauge editor.
 //!
 //! The playback crate owns no project state. It receives a validated typed
-//! project, maps timeline time to source time, and emits bounded frame/clock
-//! events from a worker thread. Video and audio decode run in-process through
-//! libav; export stays on the ffmpeg CLI in `gauge-engine`. Native clients own
-//! the adapter that presents delivered RGBA frames.
-//!
-//! A program cut-only playback cannot show plays composited: the compositor
-//! (`gauge-compose`) draws its picture while sound plays natively (see
-//! [`preview_plan`] and [`PlaybackConfig::with_composited`]).
-//!
-//! While it plays, a session meters the program it mixes
-//! ([`PlaybackSession::levels`]), can monitor a few audio tracks alone
-//! ([`PlaybackHandle::set_solo`]), and counts the frames it could not show
-//! in time ([`PlaybackClock::dropped`]).
+//! project, compiles its 4D `World` / `OutputGraph` via `gauge-compose`, mixes
+//! audio in-process through `gauge-audio` + libav, and emits bounded
+//! frame/clock events from a worker thread. Native clients own the adapter
+//! that presents delivered RGBA frames.
 
 mod audio;
-mod decoder;
 mod drawn;
 mod libav;
 mod loudness;
@@ -33,12 +23,11 @@ pub use preview::{
 
 pub use timeline::{
     preview_plan, preview_plan_for, preview_plan_for_with_catalog,
-    preview_plan_for_with_catalog_in_dir, preview_plan_of, CaptionCue, ClipKind, PlaybackClip,
-    PlaybackSource, PlaybackTimeline,
+    preview_plan_for_with_catalog_in_dir, preview_plan_of, CaptionCue, PlaybackSource,
+    PlaybackTimeline,
 };
 
 use audio::{AudioRuntime, LevelTap};
-use decoder::{DecodedVideoFrame, VideoDecoder};
 use drawn::Drawn;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -55,8 +44,6 @@ pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 64;
 const COMMAND_QUEUE_CAPACITY: usize = 32;
 const CLOCK_EVENT_INTERVAL: Duration = Duration::from_millis(50);
 const WORKER_TICK: Duration = Duration::from_millis(2);
-/// Forward seeks inside this window keep the live decoder and drop frames.
-const SMALL_FORWARD_SEEK_SECONDS: f64 = 1.0;
 
 /// Playback failures are kept independent from the runtime protocol. The app
 /// maps them to its UI/runtime error type at the adapter boundary.
@@ -102,10 +89,10 @@ pub struct PlaybackClock {
     pub position: f64,
     pub duration: f64,
     pub source: ClockSource,
-    /// Frames the presenter skipped because they were late: decoded or
-    /// drawn after a later frame was already due, or never delivered
-    /// because the client was not taking frames. Counted while playing,
-    /// and reset when a project opens and on every seek.
+    /// Frames the presenter skipped because they were late: drawn after a
+    /// later frame was already due, or never delivered because the client was
+    /// not taking frames. Counted while playing, and reset when a project
+    /// opens and on every seek.
     pub dropped: u64,
 }
 
@@ -132,7 +119,7 @@ pub struct Levels {
     pub at: f64,
 }
 
-/// One decoded RGBA video frame.
+/// One composited RGBA video frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaybackFrame {
     pub sequence: u64,
@@ -193,7 +180,6 @@ enum WorkerCommand {
     Seek(SeekRequest),
     SeekWake,
     SetVolume(f32),
-    SetSolo(Vec<gauge_model::Id>),
     Shutdown,
 }
 
@@ -201,14 +187,14 @@ enum WorkerCommand {
 struct SeekRequest {
     position: f64,
     request_id: u64,
-    /// The decode epoch the seek is served under: its own request, or for a
+    /// The draw epoch the seek is served under: its own request, or for a
     /// scrub that follows a scrub, the one the run of scrubs began under, so
-    /// the picture being decoded for the pointer's last position is finished
+    /// the picture being drawn for the pointer's last position is finished
     /// and shown, not cancelled by the next position.
     serve_epoch: u64,
     /// False while the pointer is still moving. The worker then shows the
-    /// nearest picture it can decode immediately and leaves the exact frame
-    /// for the seek that follows once the pointer settles.
+    /// quick moving-scale picture and leaves the full-resolution frame for
+    /// the seek that follows once the pointer settles.
     exact: bool,
 }
 
@@ -221,9 +207,7 @@ struct ControlState {
     /// it is of the program it opens, and waits for it.
     pending_open: Option<u64>,
     /// Bumped on every open and exact seek, and on the first scrub of a run,
-    /// so an in-flight GOP decode can stop. The scrubs that follow in a run
-    /// leave it be: each rough picture takes longer to decode than the
-    /// pointer takes to move, and cancelling it for the next would show none.
+    /// so an in-flight draw can stop.
     epoch: Arc<AtomicU64>,
     /// The last seek asked for was a scrub.
     scrubbing: bool,
@@ -317,8 +301,8 @@ impl PlaybackHandle {
         self.enqueue_seek(position, true)
     }
 
-    /// Show the nearest decodable picture for `position` without walking a
-    /// long GOP. A later [`Self::seek`] fills in the exact frame.
+    /// Show a quick preview picture for `position` while scrubbing. A later
+    /// [`Self::seek`] fills in the exact full-resolution frame.
     pub fn scrub(&self, position: f64) -> Result<(), PlaybackError> {
         self.enqueue_seek(position, false)
     }
@@ -369,18 +353,8 @@ impl PlaybackHandle {
         self.send(WorkerCommand::SetVolume(volume))
     }
 
-    /// Hear only these audio tracks of the program sequence, as a mix of
-    /// them alone would sound; an empty list, or one naming no audio track
-    /// of the program sequence, hears the whole mix. This is monitoring
-    /// only: the project is never changed, and the solo carries over when
-    /// the session opens another project.
-    pub fn set_solo(&self, tracks: Vec<gauge_model::Id>) -> Result<(), PlaybackError> {
-        self.send(WorkerCommand::SetSolo(tracks))
-    }
-
-    /// Stop the worker. A new epoch cancels the decode or draw under way,
-    /// and the command only wakes the worker, so a full queue cannot keep
-    /// it running.
+    /// Stop the worker. A new epoch cancels the draw under way, and the
+    /// command only wakes the worker, so a full queue cannot keep it running.
     pub fn shutdown(&self) -> Result<(), PlaybackError> {
         let mut control = self.lock_control();
         control.shutdown = true;
@@ -443,7 +417,7 @@ impl PlaybackSession {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .epoch,
         );
-        let drawn = if config.composited || config.pass != gauge_model::Pass::Picture {
+        let drawn = if timeline.plan().is_some() {
             Some(Drawn::open_for(
                 &timeline,
                 config.sequence.as_deref(),
@@ -465,9 +439,6 @@ impl PlaybackSession {
             audio,
             state: PlaybackState::Ready,
             position: 0.0,
-            decoder: None,
-            decode_queue: VecDeque::new(),
-            decode_cursor: 0.0,
             sequence: 0,
             preview_requested: true,
             last_clock_event: Instant::now(),
@@ -478,8 +449,6 @@ impl PlaybackSession {
             event_epoch: 0,
             deferred_command: None,
             preview_rough: false,
-            needs_retarget: false,
-            retarget_early: false,
             serve_epoch: 0,
             epoch,
             drawn,
@@ -487,8 +456,6 @@ impl PlaybackSession {
             drawn_shown: None,
             rough_shown: None,
             dropped: 0,
-            gap_shown: None,
-            blank: Arc::from([]),
         };
         thread::Builder::new()
             .name("gauge-playback".into())
@@ -576,12 +543,12 @@ impl Drop for PlaybackSession {
 }
 
 /// The first frame to draw while frame `now` is due. The one showing is not drawn again: it would take a
-/// drawer from those ahead, and send a decoder back for it.
+/// drawer from those ahead.
 fn first_to_draw(now: i64, shown: Option<i64>) -> i64 {
     shown.map_or(now, |shown| now.max(shown + 1))
 }
 
-/// Configuration for the in-process libav decoder and bounded worker queues.
+/// Configuration for the playback worker and compositor drawers.
 #[derive(Clone, Debug)]
 pub struct PlaybackConfig {
     pub decode_queue_capacity: usize,
@@ -589,10 +556,10 @@ pub struct PlaybackConfig {
     pub frame_width: Option<u32>,
     pub frame_height: Option<u32>,
     pub audio_enabled: bool,
-    /// The compositor draws the picture instead of the native decoders.
+    /// Retained for caller compatibility; playback always draws through `gauge-compose`.
     pub composited: bool,
     /// Which compositor pass to draw live (`Picture` by default; `Clay`, `Relative`/`Depth`,
-    /// `Normals`, `Ids`, `Motion` automatically render via the compositor).
+    /// `Normals`, `Ids`, `Motion`).
     pub pass: gauge_model::Pass,
     /// Active sequence id to play (first sequence when `None`).
     pub sequence: Option<String>,
@@ -601,7 +568,7 @@ pub struct PlaybackConfig {
     pub drawers: Drawers,
     /// Project-scoped catalog (with project-local looks) used to expand and draw this session.
     pub catalog: Option<Arc<gauge_model::Catalog>>,
-    /// Optional project directory used to resolve relative audio/MIDI/patch/foley sidecars.
+    /// Optional project directory used to resolve relative sidecars.
     pub base_dir: Option<PathBuf>,
 }
 
@@ -613,7 +580,7 @@ impl Default for PlaybackConfig {
             frame_width: None,
             frame_height: None,
             audio_enabled: true,
-            composited: false,
+            composited: true,
             pass: gauge_model::Pass::Picture,
             sequence: None,
             drawers: Drawers::default(),
@@ -629,10 +596,8 @@ impl PlaybackConfig {
             .clone()
             .unwrap_or_else(gauge_model::Catalog::bundled_arc)
     }
-}
 
-impl PlaybackConfig {
-    /// Bound the number of decoded video frames kept ahead of the UI.
+    /// Bound the number of drawn video frames kept ahead of the UI.
     pub fn with_decode_queue_capacity(mut self, capacity: usize) -> Self {
         self.decode_queue_capacity = capacity.max(1);
         self
@@ -649,19 +614,15 @@ impl PlaybackConfig {
         self
     }
 
-    /// Draw the picture with the compositor, for a program [`preview_plan`]
-    /// says plays composited.
+    /// Draw the picture with the compositor (always active).
     pub fn with_composited(mut self, composited: bool) -> Self {
         self.composited = composited;
         self
     }
 
-    /// Select which compositor pass to draw live (any non-`Picture` pass enables composited drawing).
+    /// Select which compositor pass to draw live.
     pub fn with_pass(mut self, pass: gauge_model::Pass) -> Self {
         self.pass = pass;
-        if pass != gauge_model::Pass::Picture {
-            self.composited = true;
-        }
         self
     }
 
@@ -684,7 +645,7 @@ impl PlaybackConfig {
         self
     }
 
-    /// Resolve relative audio/MIDI/patch/foley sidecars against `base_dir`.
+    /// Resolve relative sidecars against `base_dir`.
     pub fn with_base_dir(mut self, base_dir: impl Into<PathBuf>) -> Self {
         self.base_dir = Some(base_dir.into());
         self
@@ -703,9 +664,6 @@ struct Worker {
     audio: AudioRuntime,
     state: PlaybackState,
     position: f64,
-    decoder: Option<VideoDecoder>,
-    decode_queue: VecDeque<PlaybackFrame>,
-    decode_cursor: f64,
     sequence: u64,
     preview_requested: bool,
     last_clock_event: Instant,
@@ -716,13 +674,10 @@ struct Worker {
     event_epoch: u64,
     deferred_command: Option<WorkerCommand>,
     preview_rough: bool,
-    needs_retarget: bool,
-    retarget_early: bool,
     serve_epoch: u64,
     epoch: Arc<AtomicU64>,
-    /// The compositor's pictures, when it draws them, and those drawn for
-    /// the current seek by frame, with the share of the canvas each was
-    /// drawn at.
+    /// The compositor's pictures, and those drawn for the current seek by
+    /// frame, with the share of the canvas each was drawn at.
     drawn: Option<Drawn>,
     drawn_ready: BTreeMap<i64, (PlaybackFrame, f64)>,
     drawn_shown: Option<i64>,
@@ -731,11 +686,6 @@ struct Worker {
     rough_shown: Option<i64>,
     /// Frames skipped as late since the last open or seek.
     dropped: u64,
-    /// The program's frame whose empty canvas, where no clip shows, was the last picture
-    /// shown, until a decoded frame or a seek follows it.
-    gap_shown: Option<i64>,
-    /// The empty canvas's pixels, kept for the frames of a gap after the first.
-    blank: Arc<[u8]>,
 }
 
 impl Worker {
@@ -773,7 +723,6 @@ impl Worker {
             }
             self.flush_pending_events();
         }
-        self.stop_decoder();
         self.audio.shutdown();
     }
 
@@ -881,9 +830,8 @@ impl Worker {
                 ) {
                     Ok(timeline) => {
                         self.accept_open(request_id);
-                        self.stop_decoder();
-                        if self.drawn.is_some() {
-                            self.drawn = None;
+                        self.drawn = None;
+                        if timeline.plan().is_some() {
                             let size = self.config.frame_size();
                             let drawers = &self.config.drawers;
                             let pass = self.config.pass;
@@ -899,15 +847,12 @@ impl Worker {
                                 Ok(drawn) => self.drawn = Some(drawn),
                                 Err(error) => self.emit(PlaybackEvent::Error(error)),
                             }
-                            self.reset_drawn();
                         }
+                        self.reset_drawn();
                         self.timeline = timeline.clone();
                         self.audio.open(timeline);
                         self.dropped = 0;
-                        self.gap_shown = None;
                         self.position = 0.0;
-                        self.decode_cursor = 0.0;
-                        self.decode_queue.clear();
                         self.preview_requested = true;
                         self.set_state(PlaybackState::Ready);
                         self.emit(PlaybackEvent::Opened {
@@ -935,7 +880,6 @@ impl Worker {
                 self.volume = volume;
                 self.audio.set_volume(volume);
             }
-            WorkerCommand::SetSolo(tracks) => self.audio.set_solo(tracks),
             WorkerCommand::Shutdown => return false,
         }
         true
@@ -947,28 +891,6 @@ impl Worker {
         }
         if self.position >= self.timeline.duration {
             self.position = 0.0;
-        }
-        self.decode_cursor = self.position;
-        self.decode_queue.clear();
-        self.needs_retarget = false;
-        self.retarget_early = false;
-        if self.drawn.is_none() {
-            // Prime the native decoder (retargeting an open decoder on the same source when
-            // possible) and pre-fill the decode queue before starting the playback clock so
-            // container/codec startup does not consume playback time and drop opening frames.
-            match self.install_decoder(false) {
-                Ok(()) => self.fill_decode_queue(),
-                Err(error) => {
-                    self.emit(PlaybackEvent::Error(error));
-                    if let Some((clip_index, _)) =
-                        self.timeline.video_at_indices(self.decode_cursor)
-                    {
-                        self.decode_cursor = self.timeline.clips()[clip_index].timeline_end();
-                    }
-                }
-            }
-        } else {
-            self.stop_decoder();
         }
         self.audio.play(self.position);
         // The composited picture showing, a paused seek's or the last played before a pause,
@@ -1017,32 +939,13 @@ impl Worker {
         self.audio.seek(next);
         self.position = next;
         self.dropped = 0;
-        // What was shown before the seek may never reach the client, its epoch passed.
-        self.gap_shown = None;
         self.reset_drawn();
-        let picture = self.picture_time();
         let scrub = !exact && !was_playing;
         self.preview_rough = scrub;
         if !scrub {
             self.rough_shown = None;
         }
-        if scrub {
-            self.decode_queue.clear();
-            self.decode_cursor = picture;
-            self.needs_retarget = true;
-            self.retarget_early = true;
-            self.preview_requested = true;
-        } else if self.keep_decoder_for_seek(next) {
-            self.needs_retarget = false;
-            self.retarget_early = false;
-            self.preview_requested = !was_playing;
-        } else {
-            self.decode_queue.clear();
-            self.decode_cursor = picture;
-            self.needs_retarget = true;
-            self.retarget_early = false;
-            self.preview_requested = !was_playing;
-        }
+        self.preview_requested = !was_playing;
         if was_playing {
             self.audio.play(next);
             self.preview_requested = false;
@@ -1055,17 +958,6 @@ impl Worker {
         self.emit(PlaybackEvent::StateChanged(self.state));
     }
 
-    /// Where the picture for the playhead comes from: the playhead itself,
-    /// or at the sequence's end, where no frame starts, the last frame.
-    fn picture_time(&self) -> f64 {
-        let duration = self.timeline.duration;
-        if duration > 0.0 && self.position >= duration {
-            (duration - frame_interval(self.timeline.fps)).max(0.0)
-        } else {
-            self.position
-        }
-    }
-
     fn seek_waiting(&self) -> bool {
         self.control
             .lock()
@@ -1074,401 +966,9 @@ impl Worker {
             .is_some()
     }
 
-    /// Keep the open decoder for a seek to `target` when it can give the frame of the program
-    /// there: from the queue, or by passing by the few frames before it. It reads only
-    /// forward, so a frame already decoded, such as the one a paused seek has just shown, can
-    /// come only from the queue. Frames are compared as [`PlaybackTimeline::frame_at`] counts
-    /// them, not by their times, which are off the frame's start when decoding began part way
-    /// through one.
-    fn keep_decoder_for_seek(&mut self, target: f64) -> bool {
-        if self
-            .decoder
-            .as_ref()
-            .is_some_and(|decoder| decoder.is_preview_graph() || decoder.is_cancelled())
-        {
-            return false;
-        }
-        let Some((clip_id, clip_end)) = self
-            .timeline
-            .video_at_ref(target)
-            .map(|(clip, _)| (clip.id.clone(), clip.timeline_end()))
-        else {
-            return false;
-        };
-        if !self
-            .decoder
-            .as_ref()
-            .is_some_and(|decoder| decoder.clip_id() == clip_id.as_str())
-        {
-            return false;
-        }
-        // A decoder kept under an older seek's epoch would cancel itself on
-        // its next frame, and this seek would show nothing.
-        let serve = self.serve_epoch;
-        if let Some(decoder) = self.decoder.as_mut() {
-            decoder.serve(serve);
-        }
-        let wanted = self.timeline.frame_at(target);
-        while self
-            .decode_queue
-            .front()
-            .is_some_and(|frame| self.timeline.frame_at(frame.timeline_time) < wanted)
-        {
-            self.decode_queue.pop_front();
-        }
-        if let Some(frame) = self.decode_queue.front() {
-            return self.timeline.frame_at(frame.timeline_time) == wanted;
-        }
-        // Nothing queued: the decoder gives the frame at `decode_cursor` next.
-        if !can_reuse_ffmpeg_decoder(
-            self.timeline.frame_at(self.decode_cursor),
-            wanted,
-            target,
-            clip_end,
-            self.timeline.fps,
-        ) {
-            return false;
-        }
-        while self.timeline.frame_at(self.decode_cursor) < wanted {
-            if self
-                .decoder
-                .as_ref()
-                .is_some_and(|decoder| decoder.is_cancelled())
-            {
-                return false;
-            }
-            match self
-                .decoder
-                .as_mut()
-                .and_then(|decoder| decoder.skip_frame().ok())
-            {
-                Some(true) => {
-                    self.decode_cursor = self.timeline.next_frame_start(self.decode_cursor);
-                }
-                None => return false,
-                Some(false) => return false,
-            }
-        }
-        true
-    }
-
-    fn tick_playing(&mut self) {
-        if self.drawn.is_some() {
-            self.tick_playing_drawn();
-            return;
-        }
-        if self.needs_retarget {
-            let early = self.retarget_early;
-            self.needs_retarget = false;
-            if let Err(error) = self.install_decoder(early) {
-                self.emit(PlaybackEvent::Error(error));
-            }
-        }
-        let position = self.clock().position.min(self.timeline.duration.max(0.0));
-        self.position = position;
-        if position >= self.timeline.duration && self.timeline.duration > 0.0 {
-            self.audio.pause();
-            self.set_state(PlaybackState::Ended);
-            self.stop_decoder();
-            self.decode_queue.clear();
-            self.emit(PlaybackEvent::Ended);
-            self.emit_clock(true);
-            return;
-        }
-
-        // What is decoded and due shows before more is decoded, so a slow decode delays the
-        // frames after it, not the one whose time has come.
-        self.present(position);
-        self.fill_decode_queue();
-        self.present(position);
-    }
-
-    fn present(&mut self, position: f64) {
-        if self.timeline.video_at_ref(position).is_some() {
-            self.present_due(position);
-        } else {
-            self.present_gap(position);
-        }
-    }
-
-    /// Playing through a gap: show its empty canvas on each of its frames. The decoded
-    /// frames before it that have not been shown came too late and are skipped as dropped;
-    /// those of the clip after it wait until they are due.
-    fn present_gap(&mut self, position: f64) {
-        let now = self.timeline.frame_at(position);
-        while self
-            .decode_queue
-            .front()
-            .is_some_and(|frame| self.timeline.frame_at(frame.timeline_time) < now)
-        {
-            self.decode_queue.pop_front();
-            self.dropped += 1;
-        }
-        if self.gap_shown != Some(now) {
-            self.show_gap(position);
-        }
-    }
-
-    /// Show the program's empty canvas at `timeline_time`, where no clip shows: black, as a
-    /// render draws it, at the size decoded frames come at.
-    fn show_gap(&mut self, timeline_time: f64) {
-        let (width, height) = decoder::frame_size(
-            &self.timeline,
-            self.config.frame_width,
-            self.config.frame_height,
-        );
-        if self.blank.len() != width as usize * height as usize * 4 {
-            self.blank = decoder::black(width, height).into();
-        }
-        let frame = PlaybackFrame {
-            sequence: self.sequence,
-            timeline_time,
-            source_time: timeline_time,
-            clip_id: String::new(),
-            width,
-            height,
-            pixels: Arc::clone(&self.blank),
-            captions: self.timeline.captions_at(timeline_time),
-        };
-        self.sequence += 1;
-        self.emit(PlaybackEvent::Frame(frame));
-        self.gap_shown = Some(self.timeline.frame_at(timeline_time));
-    }
-
-    /// Show the newest decoded frame due at `position`. The frames due
-    /// before it came too late to be seen and are skipped as dropped.
-    fn present_due(&mut self, position: f64) {
-        let due = position + frame_interval(self.timeline.fps) * 0.5;
-        let mut newest = None;
-        while self
-            .decode_queue
-            .front()
-            .is_some_and(|frame| frame.timeline_time <= due)
-        {
-            let frame = self.decode_queue.pop_front();
-            if std::mem::replace(&mut newest, frame).is_some() {
-                self.dropped += 1;
-            }
-        }
-        if let Some(frame) = newest {
-            self.gap_shown = None;
-            self.emit(PlaybackEvent::Frame(frame));
-        }
-    }
-
-    fn tick_preview(&mut self) {
-        // A rough picture is drawn through even with the pointer's next
-        // position waiting: dropped for it, a moving pointer would show none.
-        // Not once an exact seek or an open has cancelled it, though.
-        let cancelled = self.epoch.load(Ordering::Acquire) != self.serve_epoch;
-        if self.seek_waiting() && (!self.preview_rough || cancelled) {
-            self.preview_requested = false;
-            self.preview_rough = false;
-            return;
-        }
-        if self.drawn.is_some() {
-            self.tick_preview_drawn();
-            return;
-        }
-        if self.needs_retarget {
-            let early = self.retarget_early;
-            self.needs_retarget = false;
-            if let Err(error) = self.install_decoder(early) {
-                self.emit(PlaybackEvent::Error(error));
-                self.preview_requested = false;
-                self.preview_rough = false;
-                return;
-            }
-        }
-        // Where no clip shows, the program shows its empty canvas, as a render does, not the
-        // first frame of the clip after the gap, which reading on to fill the queue would give.
-        let picture = self.picture_time();
-        if self.timeline.video_at_ref(picture).is_none() {
-            self.stop_decoder();
-            self.show_gap(picture);
-            self.preview_requested = false;
-            self.preview_rough = false;
-            return;
-        }
-        if self.preview_rough {
-            self.preview_rough = false;
-            self.emit_rough_frame();
-            self.preview_requested = false;
-            return;
-        }
-        if self.decode_queue.is_empty() {
-            self.fill_decode_queue_limited(1);
-        }
-        if let Some(frame) = self.decode_queue.pop_front() {
-            self.emit(PlaybackEvent::Frame(frame));
-            self.preview_requested = false;
-        } else if self
-            .decoder
-            .as_ref()
-            .is_none_or(|decoder| decoder.is_cancelled())
-        {
-            // No picture will come: there is no decoder, or it was cancelled.
-            self.preview_requested = false;
-        }
-    }
-
-    fn emit_rough_frame(&mut self) {
-        let decoded = match self.decoder.as_mut() {
-            Some(decoder) => decoder.next_frame(),
-            None => return,
-        };
-        match decoded {
-            Ok(Some(decoded)) => {
-                let picture = self.picture_time();
-                let Some((clip_index, _)) = self.timeline.video_at_indices(picture) else {
-                    return;
-                };
-                let timeline_time = decoded
-                    .source_time
-                    .map(|source_time| {
-                        self.timeline.clips()[clip_index].timeline_time_for_source(source_time)
-                    })
-                    .unwrap_or(picture);
-                let frame = self.make_frame(clip_index, decoded, timeline_time);
-                self.emit(PlaybackEvent::Frame(frame));
-            }
-            Ok(None) => {}
-            Err(error) => self.emit(PlaybackEvent::Error(error)),
-        }
-    }
-
-    fn install_decoder(&mut self, release_early: bool) -> Result<(), PlaybackError> {
-        let timeline_time = self.picture_time();
-        let Some((clip_index, source_index)) = self.timeline.video_at_indices(timeline_time) else {
-            self.stop_decoder();
-            return Ok(());
-        };
-        let clip = self.timeline.clips()[clip_index].clone();
-        let source = self.timeline.sources()[source_index].clone();
-        let serve = self.serve_epoch;
-        let epoch = Arc::clone(&self.epoch);
-        if let Some(mut decoder) = self.decoder.take()
-            && decoder.same_source(&source.path)
-            && decoder
-                .retarget(
-                    &self.timeline,
-                    &clip,
-                    &source,
-                    timeline_time,
-                    release_early,
-                    serve,
-                )
-                .is_ok()
-        {
-            self.decoder = Some(decoder);
-            return Ok(());
-        }
-        self.decoder = Some(VideoDecoder::open(
-            &self.timeline,
-            &clip,
-            &source,
-            timeline_time,
-            self.config.frame_width,
-            self.config.frame_height,
-            release_early,
-            epoch,
-            serve,
-        )?);
-        Ok(())
-    }
-
-    fn fill_decode_queue(&mut self) {
-        self.fill_decode_queue_limited(self.config.decode_queue_capacity.max(1));
-    }
-
-    fn fill_decode_queue_limited(&mut self, capacity: usize) {
-        let capacity = capacity.max(1);
-        while self.decode_queue.len() < capacity {
-            let Some((clip_index, source_index)) =
-                self.timeline.video_at_indices(self.decode_cursor)
-            else {
-                let Some(next_start) = self.timeline.next_video_start_after(self.decode_cursor)
-                else {
-                    self.stop_decoder();
-                    break;
-                };
-                self.decode_cursor = next_start;
-                continue;
-            };
-            let clip_end = self.timeline.clips()[clip_index].timeline_end();
-            if self.decode_cursor >= clip_end {
-                self.decode_cursor = clip_end;
-                self.stop_decoder();
-                continue;
-            }
-            let decoder_matches = self.decoder.as_ref().is_some_and(|decoder| {
-                decoder.clip_id() == self.timeline.clips()[clip_index].id
-                    && !decoder.is_preview_graph()
-            });
-            if !decoder_matches {
-                self.stop_decoder();
-                let decoder = {
-                    let clip = &self.timeline.clips()[clip_index];
-                    let source = &self.timeline.sources()[source_index];
-                    VideoDecoder::open(
-                        &self.timeline,
-                        clip,
-                        source,
-                        self.decode_cursor,
-                        self.config.frame_width,
-                        self.config.frame_height,
-                        false,
-                        Arc::clone(&self.epoch),
-                        self.serve_epoch,
-                    )
-                };
-                match decoder {
-                    Ok(decoder) => self.decoder = Some(decoder),
-                    Err(error) => {
-                        self.emit(PlaybackEvent::Error(error));
-                        self.decode_cursor = clip_end;
-                        break;
-                    }
-                }
-            }
-            let Some(decoder) = self.decoder.as_mut() else {
-                break;
-            };
-            match decoder.next_frame() {
-                Ok(Some(decoded)) => {
-                    let timeline_time = self.decode_cursor;
-                    if timeline_time >= clip_end {
-                        self.stop_decoder();
-                        continue;
-                    }
-                    let frame = self.make_frame(clip_index, decoded, timeline_time);
-                    self.decode_queue.push_back(frame);
-                    self.decode_cursor = self.timeline.next_frame_start(self.decode_cursor);
-                }
-                Ok(None) => {
-                    if self
-                        .decoder
-                        .as_ref()
-                        .is_some_and(|decoder| decoder.is_cancelled())
-                    {
-                        break;
-                    }
-                    self.stop_decoder();
-                    self.decode_cursor = clip_end;
-                }
-                Err(error) => {
-                    self.emit(PlaybackEvent::Error(error));
-                    self.decode_cursor = clip_end;
-                    self.stop_decoder();
-                    break;
-                }
-            }
-        }
-    }
-
     /// Playing composited: draw the frames just ahead of the clock and show
     /// the newest one due.
-    fn tick_playing_drawn(&mut self) {
+    fn tick_playing(&mut self) {
         let position = self.clock().position.min(self.timeline.duration.max(0.0));
         self.position = position;
         if position >= self.timeline.duration && self.timeline.duration > 0.0 {
@@ -1519,7 +1019,16 @@ impl Worker {
 
     /// Paused composited: draw the frame at the position, quickly first when
     /// scrubbing.
-    fn tick_preview_drawn(&mut self) {
+    fn tick_preview(&mut self) {
+        // A rough picture is drawn through even with the pointer's next
+        // position waiting: dropped for it, a moving pointer would show none.
+        // Not once an exact seek or an open has cancelled it, though.
+        let cancelled = self.epoch.load(Ordering::Acquire) != self.serve_epoch;
+        if self.seek_waiting() && (!self.preview_rough || cancelled) {
+            self.preview_requested = false;
+            self.preview_rough = false;
+            return;
+        }
         self.collect_drawn(false);
         let Some(drawn) = self.drawn.as_mut() else {
             self.preview_requested = false;
@@ -1606,33 +1115,6 @@ impl Worker {
     fn reset_drawn(&mut self) {
         self.drawn_ready.clear();
         self.drawn_shown = None;
-    }
-
-    fn make_frame(
-        &mut self,
-        clip_index: usize,
-        decoded: DecodedVideoFrame,
-        timeline_time: f64,
-    ) -> PlaybackFrame {
-        let clip = &self.timeline.clips()[clip_index];
-        let frame = PlaybackFrame {
-            sequence: self.sequence,
-            timeline_time,
-            source_time: clip.source_time_at(timeline_time),
-            clip_id: clip.id.clone(),
-            width: decoded.width,
-            height: decoded.height,
-            pixels: decoded.pixels,
-            captions: self.timeline.captions_at(timeline_time),
-        };
-        self.sequence += 1;
-        frame
-    }
-
-    fn stop_decoder(&mut self) {
-        if let Some(mut decoder) = self.decoder.take() {
-            decoder.stop();
-        }
     }
 
     fn set_state(&mut self, state: PlaybackState) {
@@ -1727,39 +1209,31 @@ impl Worker {
     }
 }
 
-fn frame_interval(fps: f64) -> f64 {
-    if fps.is_finite() && fps > 0.0 {
-        1.0 / fps
-    } else {
-        1.0 / 30.0
-    }
-}
-
-/// Whether a decoder of the clip ending at `clip_end` whose next picture is of the program's
-/// frame `next` can give frame `wanted`, at `target`, by passing the frames between by. It
-/// reads only forward, and a long way on, seeking the file is quicker.
-fn can_reuse_ffmpeg_decoder(next: i64, wanted: i64, target: f64, clip_end: f64, fps: f64) -> bool {
-    if !target.is_finite() || target < 0.0 || target >= clip_end {
-        return false;
-    }
-    next <= wanted && (wanted - next) as f64 * frame_interval(fps) <= SMALL_FORWARD_SEEK_SECONDS
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn project_with_media() -> gauge_model::Project {
-        gauge_lang::parse_document(
-            "gauge 1\nproject name=\"Playback\"\n\
-             media source-a path=\"/tmp/a.mp4\" rate=30 dur=8s video=320x180\n\
-             sequence s1 rate=30 size=320x180 audio=48000\n\
-             \x20 track V1 video\n\
-             \x20   clip clip-a media=source-a src=2s at=1s dur=2s speed=2\n",
-            gauge_model::Catalog::builtin(),
-        )
-        .expect("valid project")
-        .project
+    fn project_with_world() -> gauge_model::Project {
+        let mut world = gauge_model::World::metric_y_up();
+        world.seconds = Some(3.0);
+        let mut project = gauge_model::Project::new("Playback");
+        project.sequences.push(gauge_model::Sequence {
+            id: gauge_model::Id::new("s1").expect("id"),
+            name: "Main".into(),
+            rate: gauge_model::Rate::FPS_30,
+            drop_frame: false,
+            width: 320,
+            height: 180,
+            sample_rate: 48_000,
+            color: gauge_model::ColorSpace::Rec709,
+            start: gauge_model::Time::ZERO,
+            metres: None,
+            tracks: Vec::new(),
+            markers: Vec::new(),
+            world: Some(world),
+            warp: None,
+        });
+        project
     }
 
     #[test]
@@ -1768,7 +1242,7 @@ mod tests {
             sequence: 0,
             timeline_time: 0.0,
             source_time: 0.0,
-            clip_id: "clip".into(),
+            clip_id: String::new(),
             width: 2,
             height: 2,
             pixels: Arc::from(vec![0_u8; 3].into_boxed_slice()),
@@ -1781,7 +1255,7 @@ mod tests {
         command_receiver: Receiver<WorkerCommand>,
         control: Arc<Mutex<ControlState>>,
     ) -> (Worker, Receiver<QueuedEvent>) {
-        let timeline = PlaybackTimeline::from_project(&project_with_media()).expect("timeline");
+        let timeline = PlaybackTimeline::from_project(&project_with_world()).expect("timeline");
         let (events, event_receiver) = mpsc::sync_channel(16);
         let epoch = Arc::clone(&control.lock().expect("control").epoch);
         let audio = AudioRuntime::spawn(timeline.clone(), false).expect("audio worker");
@@ -1793,9 +1267,6 @@ mod tests {
             audio,
             state: PlaybackState::Ready,
             position: 0.0,
-            decoder: None,
-            decode_queue: VecDeque::new(),
-            decode_cursor: 0.0,
             sequence: 0,
             preview_requested: false,
             last_clock_event: Instant::now(),
@@ -1806,8 +1277,6 @@ mod tests {
             event_epoch: 0,
             deferred_command: None,
             preview_rough: false,
-            needs_retarget: false,
-            retarget_early: false,
             serve_epoch: 0,
             epoch,
             drawn: None,
@@ -1815,8 +1284,6 @@ mod tests {
             drawn_shown: None,
             rough_shown: None,
             dropped: 0,
-            gap_shown: None,
-            blank: Arc::from([]),
         };
         (worker, event_receiver)
     }
@@ -1984,7 +1451,7 @@ mod tests {
                     sequence: 0,
                     timeline_time: 0.0,
                     source_time: 0.0,
-                    clip_id: "clip".into(),
+                    clip_id: String::new(),
                     width: 2,
                     height: 2,
                     pixels: Arc::from(vec![0_u8; 16].into_boxed_slice()),

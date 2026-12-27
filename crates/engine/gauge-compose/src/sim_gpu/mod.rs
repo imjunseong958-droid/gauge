@@ -854,7 +854,6 @@ pub fn wgpu_sim_backend() -> Arc<dyn SimGpuBackend> {
 }
 
 mod aov;
-pub(crate) use aov::LightOnGpu;
 #[cfg(test)]
 use aov::{env_norm3, pack_env_scene_tris};
 pub use aov::{wgpu_aov_render_backend, WgpuAovRenderBackend};

@@ -52,18 +52,6 @@ pub(super) fn clear(w: usize, h: usize) -> Image {
     }
 }
 
-/// A picture of `w` by `h` of one premultiplied `color`, as [`Image::filled`] makes one.
-pub(super) fn filled(w: usize, h: usize, color: [f32; 4]) -> Image {
-    match taken(w, h) {
-        Some(mut picture) => {
-            picture.encoding = gauge_draw::ColorEncoding::Linear;
-            picture.fill(color);
-            picture
-        }
-        None => Image::filled(w, h, color),
-    }
-}
-
 /// `picture` is done with: kept for the next that wants one of its size, the oldest kept making
 /// room for it.
 pub(super) fn keep(picture: Image) {
@@ -76,13 +64,5 @@ pub(super) fn keep(picture: Image) {
     kept.push(picture);
     while kept.iter().map(bytes).sum::<usize>() > MOST_BYTES {
         kept.remove(0);
-    }
-}
-
-/// [`keep`], of a picture nothing else holds: one that is also in a store of frames, or shared
-/// with another pass, is theirs.
-pub(super) fn keep_if_alone(picture: Arc<Image>) {
-    if let Ok(picture) = Arc::try_unwrap(picture) {
-        keep(picture);
     }
 }

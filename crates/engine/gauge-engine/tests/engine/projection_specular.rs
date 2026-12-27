@@ -14,7 +14,6 @@ use gauge_engine::analysis::projection::{
     WorldCameraKey,
 };
 use gauge_engine::analysis::scene_glb::textures::png_of;
-use gauge_lang::parse_document;
 use gauge_model::{Catalog, Rate};
 
 type Vector = [f64; 3];
@@ -232,32 +231,80 @@ fn drawn(
     key: WorldCameraKey,
     (width, height): (u32, u32),
 ) -> Frame {
-    let text = format!(
-        concat!(
-            "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size={}x{} audio=48000\n",
-            "  track V1 video\n    clip cam gen=camera@1 at=0f dur=24f\n",
-            "      set x={} y={} z={} pan={} tilt={} roll={} fov={}\n",
-            "  track V2 video\n    clip thing gen=mesh@1 at=0f dur=24f\n",
-            "      set file=\"{}\" height={} x={} y={} z={} unlit=true\n",
+    use gauge_model::world::physics::{Quat, Se3};
+    use gauge_model::world::{
+        ObserverCut, OutputGraph, PhysicsDomainSpec, PhysicsSystem, SensorDecl, SensorKind,
+        SpatialFrame, VisualMeshProps, World,
+    };
+    use gauge_model::{ColorSpace, Id, Project, Sequence, Time};
+
+    let cam = key.to_gauge_camera(ASPECT);
+    let mut phys = PhysicsSystem {
+        ground_y: None,
+        ..PhysicsSystem::default()
+    };
+    phys.sensors.push(SensorDecl {
+        id: "cam".into(),
+        kind: SensorKind::Camera,
+        pose: Se3::new(
+            Quat::from_euler_yxz_deg(key.tilt, key.pan, key.roll),
+            cam.eye,
         ),
+        mount_domain: None,
+        width: None,
+        height: None,
+        fov_y_deg: Some(key.fov),
+        toric: None,
+    });
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "thing".into(),
+        asset_path: Some(name.to_owned()),
+        geo_graph: None,
+        pose: Se3::from_translation(middle),
+        scale: [1.0; 3],
+        is_environment_shell: false,
+        material_override: None,
+        props: Some(Box::new(VisualMeshProps {
+            fit_height: Some(tall),
+            unlit: Some(true),
+            ..VisualMeshProps::default()
+        })),
+    });
+    let output = OutputGraph {
+        cuts: vec![ObserverCut {
+            id: "c1".into(),
+            observer_id: "cam".into(),
+            out_start_flicks: 0,
+            duration_flicks: Rate::FPS_24.time_of(24).flicks(),
+            world_start_flicks: 0,
+            ..ObserverCut::default()
+        }],
+        ..OutputGraph::default()
+    };
+    let mut project = Project::new("t");
+    project.sequences.push(Sequence {
+        id: Id::new("s1").unwrap(),
+        name: "s1".into(),
+        rate: Rate::FPS_24,
+        drop_frame: false,
         width,
         height,
-        key.x,
-        key.y,
-        key.z,
-        key.pan,
-        key.tilt,
-        key.roll,
-        key.fov,
-        name,
-        tall,
-        middle[0] / ASPECT,
-        middle[1],
-        middle[2],
-    );
-    let mut project = parse_document(&text, Catalog::builtin())
-        .unwrap_or_else(|errors| panic!("{errors:?}"))
-        .project;
+        sample_rate: 48_000,
+        color: ColorSpace::Rec709,
+        start: Time::ZERO,
+        metres: None,
+        tracks: Vec::new(),
+        markers: Vec::new(),
+        world: Some(World {
+            frame: SpatialFrame::LegacyFrameHeightsYDown,
+            fps: Some(24.0),
+            seconds: Some(1.0),
+            physics: Some(Box::new(phys)),
+            output: Some(Box::new(output)),
+            ..World::default()
+        }),
+        warp: None,
+    });
     project.resolve_paths(Catalog::builtin(), folder);
     Compositor::new(
         &project,

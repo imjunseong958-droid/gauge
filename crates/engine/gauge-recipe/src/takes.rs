@@ -32,7 +32,7 @@
 
 use super::{moves::Moves, signal::Signal, stored, within, Recipe};
 use gauge_media::error::{EngineError, Result};
-use gauge_model::{Content, Media, Project};
+use gauge_model::{Media, Project};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -430,17 +430,6 @@ fn sequence_hash(project: &Project, directory: &Path, id: &str, only_filmed: boo
             true => sequence.only_filmed(),
             false => sequence.clone(),
         };
-        for clip in sequence.tracks.iter().flat_map(|track| &track.clips) {
-            match &clip.content {
-                Content::Media { media: played, .. } => {
-                    media.insert(played.to_string());
-                }
-                Content::Sequence {
-                    sequence: nested, ..
-                } => waiting.push(nested.to_string()),
-                _ => {}
-            }
-        }
         if let Some(phys) = sequence.world.as_ref().and_then(|w| w.physics.as_ref()) {
             for src in &phys.media_sources {
                 if let Some(found) = project
@@ -480,9 +469,9 @@ fn sequence_hash(project: &Project, directory: &Path, id: &str, only_filmed: boo
     hex_of(hasher)
 }
 
-/// The files the mesh clips of sequence `id` of `project` take their meshes from
-/// (`file=`), and those of the sequences it nests, as the document names them. Drawing
-/// the sequence reads them, and nothing of the document says when one changes.
+/// The files the Layer-P world of sequence `id` of `project` reads (`asset_path`, `environment_path`,
+/// `media_path`), as the document names them. Drawing the sequence reads them, and nothing of the
+/// document says when one changes.
 pub(crate) fn mesh_files(project: &Project, id: &str, only_filmed: bool) -> BTreeSet<String> {
     let mut files = BTreeSet::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -500,22 +489,6 @@ pub(crate) fn mesh_files(project: &Project, id: &str, only_filmed: bool) -> BTre
             true => std::borrow::Cow::Owned(sequence.only_filmed()),
             false => std::borrow::Cow::Borrowed(sequence),
         };
-        for clip in sequence.tracks.iter().flat_map(|track| &track.clips) {
-            match &clip.content {
-                Content::Sequence {
-                    sequence: nested, ..
-                } => waiting.push(nested.to_string()),
-                Content::Generator { fx, params, .. } if fx.as_str() == "mesh" => {
-                    if let Some(gauge_model::Param::Static(gauge_model::Value::Text(file))) =
-                        params.get("file")
-                        && !file.is_empty()
-                    {
-                        files.insert(file.clone());
-                    }
-                }
-                _ => {}
-            }
-        }
         if let Some(world) = &sequence.world {
             if let Some(phys) = &world.physics {
                 for domain in &phys.domains {

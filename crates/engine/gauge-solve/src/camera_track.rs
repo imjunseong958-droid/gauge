@@ -17,9 +17,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gauge_compose::{ComposeOptions, Compositor, Pass};
-use gauge_model::{
-    Catalog, Clip, ColorSpace, Content, Id, Media, Project, Rate, Sequence, Time, Track, TrackKind,
-};
+use gauge_model::{Catalog, ColorSpace, Id, Media, Project, Rate, Sequence, Time};
 use gauge_track::camera::{
     self,
     cuts::{compare_frames, segment_frames, ShotSegment},
@@ -436,17 +434,40 @@ fn keyframe_from_solved(at_secs: f64, c: &SolvedCamera) -> CameraKeyframe {
     }
 }
 
-fn format_camera_clip_lines(
+fn add_camera_shot_to_world(
+    world: &mut gauge_model::World,
     keyframes: &[CameraKeyframe],
     fps: f64,
-    at_f: i64,
-    dur_f: i64,
-    start_secs: f64,
-    track_id: &str,
+    (at_f, dur_f, start_secs): (i64, i64, f64),
+    (aspect, mpfh, size): (f64, f64, Option<(u32, u32)>),
     clip_id: &str,
-) -> [String; 2] {
-    let r4 = |v: f64| (v * 10_000.0).round() / 10_000.0 + 0.0;
-    let r2 = |v: f64| (v * 100.0).round() / 100.0 + 0.0;
+) {
+    use gauge_geom::{lie::Se3, place::Lens, space::legacy_world_to_metric_se3};
+    use gauge_model::world::{
+        AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ControlAnnotation, ObserverCut,
+        OutputGraph, PhysicsSystem, SensorDecl, SensorKind, SpatialFrame,
+    };
+
+    let is_metric = world.frame == SpatialFrame::MetricYUp;
+    let to_world_pose = |kf: &CameraKeyframe| -> Se3 {
+        let lens = Lens {
+            at: [kf.x, kf.y, kf.z],
+            tilt: kf.tilt,
+            pan: kf.pan,
+            roll: kf.roll,
+            fov: kf.fov,
+        };
+        let gauge_se3 = Se3::from_lens(&lens, (aspect, 1.0));
+        if is_metric {
+            legacy_world_to_metric_se3(gauge_se3, mpfh)
+        } else {
+            gauge_se3
+        }
+    };
+
+    let frame_flicks = (gauge_model::time::FLICKS_PER_SECOND as f64 / fps.max(1.0)).round() as i64;
+    let out_start_flicks = at_f.saturating_mul(frame_flicks);
+    let duration_flicks = dur_f.max(1).saturating_mul(frame_flicks);
     let max_rel = (dur_f - 1).max(0);
 
     let mut kept: Vec<(i64, &CameraKeyframe)> = Vec::with_capacity(keyframes.len());
@@ -457,9 +478,9 @@ fn format_camera_clip_lines(
         if let Some((last_f, last_kf)) = kept.last_mut()
             && rf <= *last_f
         {
-            if *last_f < max_rel {
-                let next_f = *last_f + 1;
-                kept.push((next_f, kf));
+            let prev_f = *last_f;
+            if prev_f < max_rel {
+                kept.push((prev_f + 1, kf));
             } else {
                 *last_kf = kf;
             }
@@ -468,68 +489,152 @@ fn format_camera_clip_lines(
         kept.push((rf, kf));
     }
 
-    let fmt_curve = |vals: Vec<f64>| -> String {
-        if vals.len() <= 1 || vals.iter().all(|&v| (v - vals[0]).abs() < 1e-6) {
-            return format!("{}", vals.first().copied().unwrap_or(0.0));
-        }
-        let parts: Vec<String> = kept
+    let first_kf = kept.first().map(|(_, k)| **k).unwrap_or(CameraKeyframe {
+        at_secs: start_secs,
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        pan: 0.0,
+        tilt: 0.0,
+        roll: 0.0,
+        fov: GAUGE_RESTING_FOV_DEG,
+    });
+    let phys = world
+        .physics
+        .get_or_insert_with(|| Box::new(PhysicsSystem::default()));
+    phys.sensors.retain(|s| s.id != clip_id);
+    phys.annotations.retain(|a| a.domain != clip_id);
+    phys.sensors.push(SensorDecl {
+        id: clip_id.to_owned(),
+        kind: SensorKind::Camera,
+        pose: to_world_pose(&first_kf),
+        mount_domain: None,
+        width: size.map(|(w, _)| w),
+        height: size.map(|(_, h)| h),
+        fov_y_deg: Some(first_kf.fov.clamp(1.0, 170.0)),
+        toric: None,
+    });
+
+    if kept.len() > 1 {
+        let time_of = |rf: i64| out_start_flicks.saturating_add(rf.saturating_mul(frame_flicks));
+        let mut push_ann = |suffix: &str, port: &str, value: AnnotationValue| {
+            phys.annotations.push(ControlAnnotation {
+                id: format!("{clip_id}_{suffix}"),
+                domain: clip_id.to_owned(),
+                port: port.to_owned(),
+                t_flicks: out_start_flicks,
+                duration_flicks: Some(duration_flicks),
+                value,
+                interpolation: AnnotationInterpolation::Linear,
+                origin: AnnotationOrigin::UserControl,
+                tags: std::collections::BTreeMap::new(),
+            });
+        };
+        push_ann(
+            "pose",
+            "se3_pose",
+            AnnotationValue::Se3Spline(
+                kept.iter()
+                    .map(|&(rf, kf)| (time_of(rf), to_world_pose(kf)))
+                    .collect(),
+            ),
+        );
+        if kept
             .iter()
-            .zip(vals)
-            .map(|(&(f, _), v)| format!("{f}f:{v}"))
-            .collect();
-        format!("{{{}}}", parts.join(" "))
-    };
+            .any(|(_, k)| (k.fov - first_kf.fov).abs() > 1e-4)
+        {
+            push_ann(
+                "fov",
+                "fov",
+                AnnotationValue::Curve(
+                    kept.iter()
+                        .map(|&(rf, kf)| (time_of(rf), vec![kf.fov.clamp(1.0, 170.0)]))
+                        .collect(),
+                ),
+            );
+        }
+    }
 
-    let cx = fmt_curve(kept.iter().map(|(_, k)| r4(k.x)).collect());
-    let cy = fmt_curve(kept.iter().map(|(_, k)| r4(k.y)).collect());
-    let cz = fmt_curve(kept.iter().map(|(_, k)| r4(k.z)).collect());
-    let cpan = fmt_curve(kept.iter().map(|(_, k)| r2(k.pan)).collect());
-    let ctilt = fmt_curve(kept.iter().map(|(_, k)| r2(k.tilt)).collect());
-    let croll = fmt_curve(kept.iter().map(|(_, k)| r2(k.roll)).collect());
-    let fov = fmt_curve(kept.iter().map(|(_, k)| r2(k.fov)).collect());
-
-    [
-        format!("overwrite gen=camera@1 at={at_f}f dur={dur_f}f on={track_id} as={clip_id}"),
-        format!(
-            "set {clip_id} geodesic=true fov={fov} x={cx} y={cy} z={cz} pan={cpan} tilt={ctilt} roll={croll}"
-        ),
-    ]
+    let out = world
+        .output
+        .get_or_insert_with(|| Box::new(OutputGraph::default()));
+    out.cuts.push(ObserverCut {
+        id: format!("cut_{clip_id}"),
+        observer_id: clip_id.to_owned(),
+        out_start_flicks,
+        duration_flicks,
+        world_start_flicks: out_start_flicks,
+        ..ObserverCut::default()
+    });
 }
 
-/// Format solved `gen=camera@1` keyframes into a ready-to-apply `.gauge` edit script with
-/// `geodesic=true` $SE(3)$ interpolation.
+fn format_world_set_script(world: gauge_model::World) -> String {
+    let stub = Project::new("camera_track");
+    let seq_id = Id::new("s1").expect("valid id");
+    gauge_lang::print_op(
+        &stub,
+        Catalog::builtin(),
+        &gauge_model::Op::SetWorld {
+            sequence: seq_id,
+            world: Some(world),
+        },
+    )
+}
+
+/// Format solved camera keyframes into a ready-to-apply Layer-P/E `world set` `.gauge` edit
+/// script with $SE(3)$ spline camera annotations and an observer cut.
 pub fn build_camera_script(
     keyframes: &[CameraKeyframe],
     fps: f64,
     start_secs: f64,
     dur_secs: f64,
-    track_id: &str,
+    _track_id: &str,
     clip_id: &str,
-    add_track: bool,
+    _add_track: bool,
 ) -> String {
     let at_f = (start_secs * fps).round().max(0.0) as i64;
     let dur_f = (dur_secs * fps).round().max(1.0) as i64;
-    let mut lines = Vec::new();
-    if add_track {
-        lines.push(format!("track add {track_id} video"));
-    }
-    lines.extend(format_camera_clip_lines(
-        keyframes, fps, at_f, dur_f, start_secs, track_id, clip_id,
-    ));
-    lines.join("\n")
+    let mut world = gauge_model::World::metric_y_up();
+    world.fps = Some(fps);
+    world.seconds = Some((start_secs + dur_secs).max(dur_secs));
+    add_camera_shot_to_world(
+        &mut world,
+        keyframes,
+        fps,
+        (at_f, dur_f, start_secs),
+        (16.0 / 9.0, 1.0, None),
+        clip_id,
+    );
+    format_world_set_script(world)
 }
 
-/// Format one or more independently solved camera shots into a single atomic `.gauge` edit script
-/// with strictly non-overlapping `gen=camera@1` clips on `track_id`.
+/// Format one or more independently solved camera shots into a single atomic Layer-P/E `world set`
+/// `.gauge` edit script with strictly non-overlapping observer cuts.
 pub fn build_multishot_camera_script(
     shots: &[CameraShotResult],
     fps: f64,
-    track_id: &str,
-    add_track: bool,
+    _track_id: &str,
+    _add_track: bool,
 ) -> String {
-    let mut lines = Vec::new();
-    if add_track {
-        lines.push(format!("track add {track_id} video"));
+    build_multishot_camera_script_in(shots, fps, None)
+}
+
+fn build_multishot_camera_script_in(
+    shots: &[CameraShotResult],
+    fps: f64,
+    seq: Option<&Sequence>,
+) -> String {
+    let mut world = seq
+        .and_then(|s| s.world.clone())
+        .unwrap_or_else(gauge_model::World::metric_y_up);
+    let aspect = seq.map_or(16.0 / 9.0, |s| {
+        f64::from(s.width.max(1)) / f64::from(s.height.max(1))
+    });
+    let mpfh = seq.map_or(1.0, |s| s.metres_per_frame_height());
+    let size = seq.map(|s| (s.width, s.height));
+    world.fps = Some(fps);
+    if let Some(out) = world.output.as_deref_mut() {
+        out.cuts.clear();
     }
     let starts_f: Vec<i64> = shots
         .iter()
@@ -550,17 +655,16 @@ pub fn build_multishot_camera_script(
         let dur_f = (end_f - at_f).max(1);
         cursor_f = at_f + dur_f;
         let clip_start_secs = at_f as f64 / fps.max(1.0);
-        lines.extend(format_camera_clip_lines(
+        add_camera_shot_to_world(
+            &mut world,
             &shot.keyframes,
             fps,
-            at_f,
-            dur_f,
-            clip_start_secs,
-            track_id,
+            (at_f, dur_f, clip_start_secs),
+            (aspect, mpfh, size),
             &shot.clip_id,
-        ));
+        );
     }
-    lines.join("\n")
+    format_world_set_script(world)
 }
 
 /// Allocate `count` unique, non-colliding clip ids starting from `base_id` while skipping `reserved`.
@@ -880,10 +984,12 @@ fn assemble_result(
     cuts_detected: usize,
     fps: f64,
     spec: &CameraTrackSpec,
-    add_track: bool,
+    seq: Option<&Sequence>,
     started: Instant,
 ) -> CameraTrackResult {
-    let script = if shots.len() == 1 {
+    let script = if seq.is_some() || shots.len() > 1 {
+        build_multishot_camera_script_in(&shots, fps, seq)
+    } else {
         let s = &shots[0];
         build_camera_script(
             &s.keyframes,
@@ -892,10 +998,8 @@ fn assemble_result(
             (s.end_secs - s.start_secs).max(1.0 / fps.max(1.0)),
             &spec.track_id,
             &s.clip_id,
-            add_track,
+            false,
         )
-    } else {
-        build_multishot_camera_script(&shots, fps, &spec.track_id, add_track)
     };
 
     // Primary shot summary: for single-shot this is identical to `shots[0]`; for multi-shot,
@@ -967,7 +1071,7 @@ pub fn track_camera_frames(
     timestamps_secs: &[f64],
     fps: f64,
     spec: &CameraTrackSpec,
-    add_track: bool,
+    _add_track: bool,
 ) -> Result<CameraTrackResult> {
     let started = Instant::now();
     let n = frames.len();
@@ -1123,46 +1227,12 @@ pub fn track_camera_frames(
         cuts_detected,
         fps,
         spec,
-        add_track,
+        None,
         started,
     ))
 }
 
-fn is_control_or_overlay_clip(clip: &Clip) -> bool {
-    match &clip.content {
-        Content::Caption { .. } => true,
-        Content::Generator { fx, .. } => matches!(
-            fx.as_str(),
-            "camera" | "light" | "null" | "title" | gauge_model::SIGNAL
-        ),
-        Content::Media { .. } | Content::Sequence { .. } => false,
-    }
-}
-
-fn pick_base_visual_track(seq: &Sequence) -> Option<&Track> {
-    let video_tracks: Vec<&Track> = seq
-        .tracks
-        .iter()
-        .filter(|t| t.kind == TrackKind::Video && t.enabled)
-        .collect();
-    // Prefer the lowest track holding actual footage / nested sequences.
-    if let Some(track) = video_tracks.iter().find(|t| {
-        t.clips.iter().any(|c| {
-            c.enabled && matches!(c.content, Content::Media { .. } | Content::Sequence { .. })
-        })
-    }) {
-        return Some(*track);
-    }
-    // Otherwise fall back to the lowest video track with any non-control visual clips.
-    video_tracks.into_iter().find(|t| {
-        t.clips
-            .iter()
-            .any(|c| c.enabled && !is_control_or_overlay_clip(c))
-    })
-}
-
-/// Collect exact editorial clip cuts + cached [`MediaIndex::cuts`] strictly inside `(from_f, to_f)`,
-/// plus unverified candidate boundaries from higher video tracks (e.g. opaque B-roll overlays).
+/// Collect exact Layer-E observer cuts and cached [`MediaIndex::cuts`] strictly inside `(from_f, to_f)`.
 fn collect_editorial_and_cached_cuts(
     project: &Project,
     seq: &Sequence,
@@ -1170,14 +1240,11 @@ fn collect_editorial_and_cached_cuts(
     to_f: i64,
     fps: f64,
     project_dir: Option<&Path>,
-) -> (BTreeSet<i64>, BTreeSet<i64>) {
+) -> BTreeSet<i64> {
     let mut confirmed = BTreeSet::new();
-    let mut overlay_candidates = BTreeSet::new();
     let cache = project_dir.map(DerivativeCache::new);
 
     let time_to_frame = |t: Time| -> i64 { (t.seconds() * fps).round() as i64 };
-    let base_track = pick_base_visual_track(seq);
-    let base_id = base_track.map(|t| t.id.as_str());
 
     let resolve_media_path = |raw: &str| -> PathBuf {
         let p = Path::new(raw);
@@ -1189,71 +1256,6 @@ fn collect_editorial_and_cached_cuts(
             p.to_path_buf()
         }
     };
-
-    let push_clip_cuts = |clip: &Clip, dest: &mut BTreeSet<i64>| {
-        if let Some(ref cache) = cache
-            && let Content::Media { media, .. } = &clip.content
-            && let Some(m) = project.media(media.as_str())
-            && let Some(index) = cached_media_index(&resolve_media_path(&m.path), cache)
-        {
-            for cut_src_s in index.cuts {
-                if let Some(src_t) = Time::from_seconds(cut_src_s)
-                    && let Some(seq_t) = clip.played_at(src_t)
-                    && seq_t > clip.start
-                    && seq_t < clip.end()
-                {
-                    let cf = time_to_frame(seq_t);
-                    if cf > from_f && cf < to_f {
-                        dest.insert(cf);
-                    }
-                }
-            }
-        }
-    };
-
-    if let Some(track) = base_track {
-        let mut clips: Vec<&Clip> = track.clips.iter().filter(|c| c.enabled).collect();
-        clips.sort_by_key(|c| c.start);
-        for (i, clip) in clips.iter().enumerate() {
-            let (start_f, end_f) = (time_to_frame(clip.start), time_to_frame(clip.end()));
-            if start_f > from_f
-                && start_f < to_f
-                && !i
-                    .checked_sub(1)
-                    .is_some_and(|pi| clips[pi].plays_on_into(clip))
-            {
-                confirmed.insert(start_f);
-            }
-            if end_f > from_f
-                && end_f < to_f
-                && !clips
-                    .get(i + 1)
-                    .is_some_and(|next| clip.plays_on_into(next))
-            {
-                confirmed.insert(end_f);
-            }
-            push_clip_cuts(clip, &mut confirmed);
-        }
-    }
-
-    // Higher enabled video tracks carrying media/sequences may introduce opaque B-roll cuts.
-    for track in seq
-        .tracks
-        .iter()
-        .filter(|t| t.kind == TrackKind::Video && t.enabled && Some(t.id.as_str()) != base_id)
-    {
-        for clip in track.clips.iter().filter(|c| {
-            c.enabled && matches!(c.content, Content::Media { .. } | Content::Sequence { .. })
-        }) {
-            for f in [time_to_frame(clip.start), time_to_frame(clip.end())] {
-                if f > from_f && f < to_f {
-                    overlay_candidates.insert(f);
-                }
-            }
-            push_clip_cuts(clip, &mut overlay_candidates);
-        }
-    }
-    overlay_candidates.retain(|f| !confirmed.contains(f));
 
     if let Some(world) = &seq.world {
         let mut push_f = |flicks: i64| {
@@ -1310,7 +1312,7 @@ fn collect_editorial_and_cached_cuts(
         }
     }
 
-    (confirmed, overlay_candidates)
+    confirmed
 }
 
 fn draw_frame_at(
@@ -1579,7 +1581,7 @@ pub fn track_sequence_camera(
     //    scan with binary-search localization on long intervals.
     let mut cut_frames = BTreeSet::new();
     if spec.split_cuts {
-        let (editorial_cuts, overlay_candidates) = collect_editorial_and_cached_cuts(
+        let editorial_cuts = collect_editorial_and_cached_cuts(
             project,
             seq,
             from_f,
@@ -1588,19 +1590,6 @@ pub fn track_sequence_camera(
             spec.project_dir.as_deref(),
         );
         cut_frames.extend(editorial_cuts);
-
-        // Verify higher-track media clip boundaries visually (2 tiny frames each) so opaque B-roll
-        // splits cleanly while transparent titles / PiP overlays never cause false cuts.
-        for cand_f in overlay_candidates {
-            if cand_f <= from_f || cand_f >= to_f {
-                continue;
-            }
-            let before = draw_frame_at(&comp, cand_f - 1, fps, max_at, scan_scale);
-            let after = draw_frame_at(&comp, cand_f, fps, max_at, scan_scale);
-            if compare_frames(&before, &after).is_cut {
-                cut_frames.insert(cand_f);
-            }
-        }
 
         // For any editorial interval longer than `per_shot_max`, discover internal visual cuts
         // before working-resolution sampling so short internal shots get dedicated frame budgets.
@@ -1818,14 +1807,13 @@ pub fn track_sequence_camera(
 
     let cut_times_secs: Vec<f64> = cut_frames.iter().map(|&cf| cf as f64 / fps).collect();
     let cuts_detected = cut_times_secs.len();
-    let add_track = !seq.tracks.iter().any(|t| t.id.as_str() == spec.track_id);
     let mut res = assemble_result(
         shots,
         cut_times_secs,
         cuts_detected,
         fps,
         spec,
-        add_track,
+        Some(seq),
         started,
     );
     if project
@@ -2343,7 +2331,7 @@ mod tests {
             res.shots[0].points_count,
             res.keyframes.len()
         );
-        assert!(res.script.contains("gen=camera@1"));
+        assert!(res.script.contains("world set"));
         assert!(
             track_video_file_cameras(&dir.path().join("missing.mp4"), true, None, None).is_err(),
             "missing video file must return an error"

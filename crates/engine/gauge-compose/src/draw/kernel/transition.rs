@@ -46,14 +46,6 @@ pub(in crate::draw) fn transition_program(
     Ok((compile_transition_cached(src)?, def))
 }
 
-/// The track a transition reads as its third picture: the one its `aux` names, where its
-/// program samples `aux` at all.
-pub(in crate::draw) fn transition_track(params: &Params) -> Option<&str> {
-    let id = aux_track(params)?;
-    let (program, _) = transition_program(params).ok()?;
-    program.inputs().contains(InputMask::THIRD).then_some(id)
-}
-
 /// What a transition's program is run with at progress `u` (`0..1`).
 fn transition_uniforms(
     params: &Params,

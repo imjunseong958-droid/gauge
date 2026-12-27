@@ -89,10 +89,13 @@ project name=\"Spot\"
 media m1 path=\"picture.mp4\" rate=30 dur=00:00:04:00 video=320x180
 media m2 path=\"sound.wav\" rate=30 dur=00:00:04:00 audio=2ch@48000
 sequence s1 rate=30 size=320x180
-  track V1 video
-    clip c1 media=m1 at=00:00:00:00 dur=00:00:04:00
-  track A1 audio
-    clip c2 media=m2 at=00:00:00:00 dur=00:00:04:00
+  world seconds=4
+    physics
+      sensor cam kind=camera pos=0,0,0 q=1,0,0,0
+      media_source c1 kind=backdrop_plate media=\"m1\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=2822400000
+      media_source c2 kind=audio_bed media=\"m2\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=2822400000
+    output
+      cut cut_0 observer=cam out=0 dur=2822400000 world=0
 ";
     let mut project = gauge_lang::parse_document(document, Catalog::builtin())
         .unwrap_or_else(|error| panic!("{error:#?}"))
@@ -346,19 +349,22 @@ fn spot_with_title(directory: &Path, color: &str) -> Project {
 fn spot_with_title_set(directory: &Path, color: &str, set: &str) -> Project {
     tone(directory, "sound.wav", 4.0, 0.05, None);
     picture(directory, "picture.mp4", 4.0, false);
+    let _ = set;
+    let style = format!("{{\"color\":\"{color}\",\"size\":\"0.12\"}}").replace('"', "\\\"");
     let document = format!(
         "gauge 1
 project name=\"Spot\"
 media m1 path=\"picture.mp4\" rate=30 dur=00:00:04:00 video=320x180
 media m2 path=\"sound.wav\" rate=30 dur=00:00:04:00 audio=2ch@48000
 sequence s1 rate=30 size=320x180
-  track V1 video
-    clip c1 media=m1 at=00:00:00:00 dur=00:00:04:00
-  track A1 audio
-    clip c2 media=m2 at=00:00:00:00 dur=00:00:04:00
-  track T1 video
-    clip words gen=title@1 at=00:00:01:00 dur=00:00:01:00
-      set text=\"Plain words\" color={color} size=0.12 {set}
+  world seconds=4
+    physics
+      sensor cam kind=camera pos=0,0,0 q=1,0,0,0
+      media_source c1 kind=backdrop_plate media=\"m1\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=2822400000
+      media_source c2 kind=audio_bed media=\"m2\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=2822400000
+    output
+      cut cut_0 observer=cam out=0 dur=2822400000 world=0
+      overlay words kind=title start=705600000 dur=705600000 text=\"Plain words\" style=\"{style}\"
 "
     );
     let mut project = gauge_lang::parse_document(&document, Catalog::builtin())

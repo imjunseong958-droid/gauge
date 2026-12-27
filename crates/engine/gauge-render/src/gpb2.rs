@@ -77,7 +77,7 @@ use gauge_geom::epistemic::{
     footprint_weight, fuse_multiview_huber, metric_from_jacobian, ray_plane_differential, Shown,
 };
 use gauge_geom::lie::{Quat, Sim3};
-use gauge_model::{Catalog, Clip, Content, Project, Sequence, Time};
+use gauge_model::{Catalog, Project, Sequence, Time};
 use serde_json::{json, Map, Value};
 use sha2::Digest;
 
@@ -715,13 +715,6 @@ impl Packets {
             policy: self.options.policy.clone(),
             extra,
         }
-    }
-}
-
-fn generator(clip: &Clip) -> Option<&str> {
-    match &clip.content {
-        Content::Generator { fx, .. } => Some(fx.as_str()),
-        _ => None,
     }
 }
 

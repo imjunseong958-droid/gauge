@@ -5,7 +5,7 @@ use crate::{GaugeMcpRouter, McpCode, McpError};
 use gauge_engine::media::derivatives::DerivativeCache;
 use gauge_lang::preset::{self, Preset};
 use gauge_lang::Clock;
-use gauge_model::{Content, Id, Project, Time};
+use gauge_model::{Id, Project, Time};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -417,19 +417,6 @@ fn slot_clips(pattern: &Project, slot: &Id) -> Vec<SlotClip> {
     let mut clips = Vec::new();
     for sequence in &pattern.sequences {
         let clock = Clock::of_sequence(sequence);
-        for track in &sequence.tracks {
-            for clip in &track.clips {
-                if matches!(&clip.content, Content::Media { media, .. } if media == slot) {
-                    clips.push(SlotClip {
-                        id: clip.id.as_str().to_owned(),
-                        name: clip.name.clone(),
-                        sequence: sequence.id.as_str().to_owned(),
-                        track: track.id.as_str().to_owned(),
-                        at: clock.print_position(clip.start),
-                    });
-                }
-            }
-        }
         if let Some(world) = sequence.world.as_ref() {
             if let Some(phys) = world.physics.as_deref() {
                 for ms in &phys.media_sources {

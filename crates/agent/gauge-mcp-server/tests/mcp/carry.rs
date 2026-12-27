@@ -21,8 +21,9 @@ media walk path=\"footage/walk.mp4\" rate=16 dur=16f video=160x90
 media gone path=\"shots/gone.takes/001.mp4\" rate=16 dur=16f video=160x90 recipe=\"shots/gone.gaugerecipe\"
 media open path=\"shots/open.mp4\" rate=16 dur=16f video=160x90 recipe=\"shots/open.gaugerecipe\"
 sequence s1 rate=16 size=160x90
-  track V1 video
-    clip back media=walk src=0f at=0f dur=16f
+  world seconds=1
+    physics gravity=0,0,0 substeps=1
+      media_source back kind=backdrop_plate media=walk start=0 source_in=0 dur=705600000
 ";
 
 const GONE: &str = "gauge-recipe 1
@@ -271,7 +272,7 @@ fn a_recipe_is_carried_and_its_steps_changed_in_one_edit() {
     std::fs::create_dir(dir.join("shots")).unwrap();
     std::fs::write(
         dir.join("project.gauge"),
-        "gauge 1\nproject name=\"Shots\"\nmedia m1 path=\"shots/open.mp4\" rate=24 dur=24f video=320x180 recipe=\"shots/open.gaugerecipe\"\nsequence s1 rate=24 size=320x180\n  track V1 video\n    clip slate gen=solid@1 at=0f dur=24f\n",
+        "gauge 1\nproject name=\"Shots\"\nmedia m1 path=\"shots/open.mp4\" rate=24 dur=24f video=320x180 recipe=\"shots/open.gaugerecipe\"\nsequence s1 rate=24 size=320x180\n  world seconds=1\n    output\n      overlay slate kind=solid start=0 dur=705600000 rect=0,0,1,1 style=\"{\\\"color\\\":\\\"#406080\\\"}\"\n",
     )
     .unwrap();
     std::fs::write(

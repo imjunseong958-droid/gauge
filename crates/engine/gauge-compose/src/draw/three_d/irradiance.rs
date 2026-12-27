@@ -140,31 +140,3 @@ impl Irradiance {
         Self::sample_table(&self.radiance, way)
     }
 }
-
-impl Scene {
-    /// The light of what is all around, from the way `way`, a unit long, with nothing in it.
-    pub(super) fn afar(&self, way: Vector) -> [f32; 3] {
-        self.around(way, Irradiance::radiance_toward)
-    }
-
-    /// What of it a surface that faces `normal` gathers, with nothing in its way.
-    pub(super) fn all_around(&self, normal: Vector) -> [f32; 3] {
-        self.around(normal, Irradiance::toward)
-    }
-
-    fn around(&self, way: Vector, read: fn(&Irradiance, Vector) -> [f32; 3]) -> [f32; 3] {
-        let mut sum = [0.0; 3];
-        for light in &self.lights {
-            let (color, light) = match light {
-                Light::Ambient(color) => (color, [1.0; 3]),
-                Light::Environment(color, _, Some(table)) => (color, read(table, way)),
-                Light::Sh { tint, coeffs } => (tint, eval_sh_order2(coeffs, way)),
-                _ => continue,
-            };
-            for c in 0..3 {
-                sum[c] += color[c] * light[c];
-            }
-        }
-        sum
-    }
-}

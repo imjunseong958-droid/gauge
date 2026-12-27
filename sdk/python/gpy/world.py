@@ -122,7 +122,6 @@ from .project import (
     _normalize_output_dict,
     _normalize_physics_dict,
     _read_document_lenient,
-    _role_unsaid,
     _scan_gauge_ids,
     _spoken_for,
     _world_num,
@@ -195,25 +194,11 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
-# Clip id of a world of before's anchor: one disabled mesh clip whose `.glb` held what a
-# document now says in its sequence's `world` block. The engine still reads one, so no world
-# object may take the id.
-WORLD_META_ID = "world_meta"
-
-
 @functools.lru_cache(maxsize=4)
 def _doc_rate(doc_text: str, sequence: str) -> float:
     """The frame rate a document's sequence says (kept for the last few texts: a save that
     changes nothing asks about the same one again)."""
     return float(_parse_gauge_doc(doc_text, target_sequence=sequence)["rate"])
-
-
-def _is_anchor_id(clip_id: str) -> bool:
-    """Whether a clip id is the world anchor's: `world_meta`, or `world_meta_<n>` where a
-    document has deleted that id and so never gives it out again."""
-    head, _, count = clip_id.partition(WORLD_META_ID + "_")
-    return clip_id == WORLD_META_ID or (head == "" and count.isascii() and count.isdigit())
-
 
 
 def _world_x(doc_x: float, aspect: float) -> float:
@@ -1234,11 +1219,10 @@ class WorldObject:
 
     def __post_init__(self) -> None:
         _validate_object_id(self.id)
-        self.role = (
-            _role_unsaid(self.id, "gen=mesh@1" if self.kind == "python_3d" else "")
-            if self.role is None
-            else _coerce_role(self.role)
-        )
+        if self.role is None:
+            self.role = "shell" if (self.kind == "python_3d" and self.id.startswith("bg_shell")) else "foreground"
+        else:
+            self.role = _coerce_role(self.role)
         if not self.base_track:
             self.base_track = [(0.0, SE3.from_translation(*self.mid_world))]
         if not self.delta_track:
@@ -2535,9 +2519,6 @@ class World:
         self._object_order: list[str] = []
         self._lights: dict[str, WorldLight] = {}
         self._light_order: list[str] = []
-        # Clip ids this world wrote to or read from its `project.gauge`, by what they are
-        # ("camera" | "light" | "object" | "meta"): what `save()` may replace or retire.
-        self._owned_clips: dict[str, str] = {}
         # The last document `_anchor_meta` loaded on trial, and what it loaded as.
         self._trial_memo: tuple[Any, World] | None = None
         # What `_emit` worked out, and the state of the world it worked it out for.
@@ -3906,8 +3887,6 @@ class World:
         return self._lights[id]
 
     def _register_obj(self, obj: WorldObject) -> WorldObject:
-        if _is_anchor_id(obj.id):
-            raise ValueError(f"`{obj.id}` is reserved for the anchor clip of a world of before; give the object another id")
         if obj.id not in self._objects:
             self._object_order.append(obj.id)
         self._objects[obj.id] = obj
@@ -4209,12 +4188,6 @@ class World:
             cur = self._objects.get(cur.parent_id) if cur.parent_id else None
         return parent
 
-    def _legacy_carry_scale(self, obj: WorldObject | None) -> float:
-        """Legacy NLE clip parent-scale inheritance factor (read-only import path until Wave 4)."""
-        if obj is None or obj.kind == "title_3d":
-            return 1.0
-        return obj.scale
-
     def _carry_scale(self, obj: WorldObject | None) -> float:
         """In Layer-P, a parent's scale is purely its own visual size and never scales children."""
         return 1.0
@@ -4235,16 +4208,6 @@ class World:
     def _said_pose(self, nums: Sequence[float]) -> SE3:
         """The pose six numbers a clip says (`x y z rotate_x rotate_y rotation`) put it at."""
         return SE3.from_gauge_euler_deg(nums[3], nums[4], nums[5], place_in_world(nums[:3], self.aspect))
-
-    def _legacy_carry_roll(self, obj: WorldObject | None, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> float:
-        """Legacy NLE clip cumulative parent roll for 3D titles (read-only import path until Wave 4)."""
-        roll = 0.0
-        seen: set[str] = set()
-        while obj is not None and obj.id not in seen:
-            seen.add(obj.id)
-            roll += self._drawn_local(obj, frame, cache).to_gauge_euler_deg()[2]
-            obj = self._composed_parent(obj)
-        return roll
 
     def _carry_roll(self, obj: WorldObject | None, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> float:
         """In Layer-P, `VisualText` composes pure rigid SE(3) without legacy roll double-counting."""
@@ -4270,31 +4233,6 @@ class World:
         if parent is None:
             return parent_w, eye
         return self._drawn_world(parent, frame, cache), eye
-
-    def _legacy_carry_frame(
-        self, obj: WorldObject, parent: WorldObject | None, parent_w: SE3 | None, frame: float, cache: dict[str, dict[str, Any]] | None = None
-    ) -> tuple[SE3 | None, list[list[float]]]:
-        """Legacy NLE clip parent frame with `S = diag(s, s, 1)` scale distortion (read-only import)."""
-        eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-        if parent is None:
-            return parent_w, eye
-        if obj.kind == "title_3d":
-            by = self._legacy_carry_scale(parent)
-            return self._drawn_world(parent, frame, cache), [[by, 0.0, 0.0], [0.0, by, 0.0], [0.0, 0.0, 1.0]]
-        chain: list[WorldObject] = []
-        cur: WorldObject | None = parent
-        while cur is not None and all(cur.id != c.id for c in chain):
-            chain.append(cur)
-            cur = self._composed_parent(cur)
-        Q, A, b = eye, eye, (0.0, 0.0, 0.0)
-        for anc in reversed(chain):
-            drawn = self._drawn_local(anc, frame, cache)
-            s = self._legacy_carry_scale(anc) / self._legacy_carry_scale(self._composed_parent(anc))
-            moved = _mat3_vec(A, drawn.t)
-            b = (b[0] + moved[0], b[1] + moved[1], b[2] + moved[2])
-            Q = _mat3_mul(Q, drawn.R)
-            A = _mat3_mul(_mat3_mul(A, drawn.R), [[s, 0.0, 0.0], [0.0, s, 0.0], [0.0, 0.0, 1.0]])
-        return SE3(R=tuple(tuple(row) for row in Q), t=b), _mat3_mul(_mat3_t(Q), A)
 
     def _snapped_base(self, obj: WorldObject) -> list[tuple[float, SE3]]:
         """`obj`'s base keys on the world timeline as `(frame, pose)`: source times mapped through
@@ -4609,22 +4547,18 @@ class World:
         self,
         name: str,
         sequence: str,
-        track_prefix: str,
+        track_prefix: str = "V",
         *,
         write_assets: bool,
-        live: dict[str, Any] | None = None,
         size_override: tuple[int, int] | None = None,
     ) -> tuple[Project, dict[str, Any]]:
-        """Build the trackless Layer-P/Layer-E `Project` of this world and report `{"new_assets", "clips", "legacy"}`.
+        """Build the trackless Layer-P/Layer-E `Project` of this world and report `{"new_assets"}`.
 
         Every camera (`SensorKind::Camera`), light (`LightDecl`), 3D mesh (`VisualMesh`), 3D title
         (`VisualText`), paired physics domain (`body`/`cloth`), animated trajectory (`ControlAnnotation`
         `Se3Spline`/`Curve`), and observer cut (`OutputGraph::cuts`) is emitted natively inside
         `sequence.world` with zero legacy NLE tracks or clips.
         """
-        for oid in self._objects:
-            if _is_anchor_id(oid):
-                raise ValueError(f"`{oid}` is reserved for the anchor clip of a world of before; give the object another id")
         assets_dir = self.out_dir / "assets"
         if write_assets:
             assets_dir.mkdir(parents=True, exist_ok=True)
@@ -4632,9 +4566,7 @@ class World:
         proj = Project(name, dir=self.out_dir, rate=self.fps, size=out_size)
         seq = proj.sequence(sequence, rate=self.fps, size=out_size)
         n_frames = self._dur_frames()
-        live_clips: dict[str, Any] = (live or {}).get("clips", {})
         new_assets: list[str] = []
-        owned: dict[str, str] = {}
 
         base_phys = self.physics
         if base_phys is not None:
@@ -4936,10 +4868,7 @@ class World:
             compiled_output=compiled_output,
         )
         seq.world = _world_of_meta(meta)
-        # Clean up any legacy anchor or legacy world clips if migrating an older document in place.
-        legacy = [cid for cid in live_clips if _is_anchor_id(cid)]
-
-        return proj, {"new_assets": new_assets, "clips": owned, "legacy": legacy}
+        return proj, {"new_assets": new_assets}
 
     def to_project(
         self,
@@ -5420,26 +5349,18 @@ class World:
     # -- saving --------------------------------------------------------------------------------
 
     def _doc_is_only_this_world(self, doc_text: str, folder: Path | None = None) -> bool:
-        """True when `project.gauge` holds nothing but clips this world wrote: rewriting it whole
-        then loses nothing. Media, effects, transitions, retired ids, other sequences, clips of
-        other ids, and parameters the world does not manage all make the answer False."""
-        known = set(self._owned_clips) | {o.id for o in self.objects} | set(self._light_order) | {"cam"}
+        """True when `project.gauge` holds nothing but this world: rewriting it whole loses nothing."""
         if not doc_text.strip():
             return True
         try:
             view, _refused = _read_document_lenient(doc_text, str(folder) if folder is not None else None)
         except DocumentError:
-            # Not written as a document: nothing of it is this world's to write over.
             return False
         sequences = 0
-        gen: str | None = None
-        # The engine's own reading of each line, as `[key, said]` words.
         for words in view.get("lines") or []:
             head = words[0][1] if words and words[0][0] is None else None
             keys = [key for key, _said in words[1:] if key is not None]
-            bare = [said for key, said in words[1:] if key is None]
             if head in ("gauge", *_WORLD_BLOCK_HEADS):
-                # The world block is the world's own.
                 continue
             if head == "project":
                 if any(key != "name" for key in keys):
@@ -5448,90 +5369,22 @@ class World:
                 sequences += 1
                 if sequences > 1 or any(key not in ("name", "rate", "size", "audio", "start") for key in keys):
                     return False
-            elif head == "track":
-                if bare[1:2] != ["video"] or any(key != "name" for key in keys):
-                    return False
-            elif head == "clip":
-                if not bare or (bare[0] not in known and not _is_anchor_id(bare[0])):
-                    return False
-                gen = None
-                for key, said in words[1:]:
-                    if key == "gen":
-                        gen = (said or "").split("@", 1)[0]
-                    elif key not in (None, "at", "dur", "enabled", "parent", "role"):
-                        return False
-                if gen not in ("camera", "light", "mesh", "title"):
-                    return False
-            elif head == "set":
-                allowed = _WORLD_PROPS_BY_GEN.get(gen or "", frozenset())
-                if bare or any(key not in allowed for key in keys):
-                    return False
             else:
                 return False
         return True
 
     @staticmethod
     def _doc_summary(doc_text: str) -> Any:
-        """A document reduced to what it says, so two spellings of one document compare equal
-        (the SDK's and the engine's canonical print differ in order, timecodes and quoting)."""
+        """A document reduced to what it says, so two spellings of one document compare equal."""
         parsed = _parse_gauge_doc(doc_text)
         rate = float(parsed["rate"])
         scan = _scan_gauge_ids(doc_text)
-        tracks = {cid: info["track"] for seq_clips in scan["clips"].values() for cid, info in seq_clips.items()}
-
-        def norm(value: Any) -> Any:
-            if isinstance(value, bool):
-                return value
-            if isinstance(value, (int, float)):
-                return _fmt_num(float(value))
-            if isinstance(value, dict):
-                return {_frame_of(float(t), rate): norm(v) for t, v in value.items()}
-            return str(value)
-
-        clips = []
-        for cid in parsed["clip_order"]:
-            entry = parsed["clips"][cid]
-            props = {k: norm(v) for k, v in entry["props"].items()}
-            props.setdefault("enabled", True)
-            clips.append(
-                (
-                    cid,
-                    entry.get("gen"),
-                    tracks.get(cid),
-                    _frame_of(entry.get("at_s", 0.0), rate),
-                    _frame_of(entry.get("dur_s", 0.0), rate),
-                    entry.get("role", "foreground"),
-                    sorted(props.items(), key=lambda kv: kv[0]),
-                )
-            )
         world = world_lines(parsed.get("world"), 1)
-        return (_fmt_num(rate), parsed["size"], sorted(scan["sequences"]), world, clips)
-
-    def _stale_clips(self, info: dict[str, Any]) -> tuple[list[str], list[str]]:
-        """`(clips to delete, clips to switch off)`: clips this world put in the document for
-        things it no longer has, and the anchor clip a world of before was kept in. A light is
-        switched off, not deleted: a deleted id is retired for good and lights get the same
-        ids again (`relight`, the lights `to_project` adds)."""
-        owned_now: dict[str, str] = info["clips"]
-        delete = [cid for cid, kind in self._owned_clips.items() if kind == "object" and cid not in owned_now]
-        delete += [cid for cid in info.get("legacy", ()) if cid not in delete]
-        disable = [cid for cid, kind in self._owned_clips.items() if kind == "light" and cid not in owned_now]
-        return delete, disable
+        return (_fmt_num(rate), parsed["size"], sorted(scan["sequences"]), world)
 
     def save(self, directory: str | Path | None = None) -> Path:
         """Persist this world as `project.gauge` plus immutable content-addressed `.glb` files, and
         return the path of `project.gauge`.
-
-        `project.gauge` holds everything that renders (camera, lights, each object's clip, with
-        `enabled=false` for a hidden object), and its sequence's `world` block what no clip
-        can say. `assets/<id>_<hash12>.glb` holds an object's canonical content in glTF 2.0
-        with `extras`, named by the SHA-256 of its bytes. Nothing else is written. A world
-        saved before its document said it itself, in a `world_meta` clip and its `.glb`, is
-        written as the document says it now, and that clip is deleted. A file whose content did not change is not touched; changed content
-        gets a new name, so earlier revisions stay valid for `gauged` proposal reject and undo.
-
-        A `project.gauge` that holds more than this world (other clips, media, effects, ...) is
-        edited in place through `gauge edit` instead of rewritten, which needs the `gauge` binary.
         """
         root = Path(directory).resolve() if directory is not None else self.out_dir
         root.mkdir(parents=True, exist_ok=True)
@@ -5547,25 +5400,14 @@ class World:
                     f"`{target}` holds more than this world, so it is edited in place rather than "
                     f"rewritten, and that needs the `gauge` binary: {err}"
                 ) from None
-            scan = _scan_gauge_ids(old, root)
             seq_id = _world_sequence(old, root)
-            live = {
-                "clips": scan["clips"].get(seq_id, {}),
-                "tracks": scan["tracks"].get(seq_id, set()),
-                "retired": scan["retired"],
-            }
-            proj, info = self._compile("Sovereign4DWorld", seq_id, "W", write_assets=True, live=live)
-            delete, disable = self._stale_clips(info)
-            script = proj.to_edit_script(
-                existing_doc=old, exact=_WORLD_CLIP_PROPS, delete_clips=delete, disable_clips=disable, folder=root
-            )
+            proj, _info = self._compile("Sovereign4DWorld", seq_id, "W", write_assets=True)
+            script = proj.to_edit_script(existing_doc=old, folder=root)
             if script.strip():
                 edit = ["edit", str(target), "--script", "-"]
-                # A script that changes nothing (every clip already says this) leaves the file alone.
                 probe = proj._run_gauge([*edit, "--dry-run"], input_text=script, gauge_bin=gauge_bin)
                 if json.loads(probe.stdout).get("diff"):
                     proj._run_gauge(edit, input_text=script, gauge_bin=gauge_bin)
-            self._owned_clips = dict(info["clips"])
             return target
 
         name = "Sovereign4DWorld"
@@ -5573,11 +5415,10 @@ class World:
             m = re.search(r'^project\s+name="((?:[^"\\]|\\.)*)"', old, re.M)
             if m:
                 name = _unquote_gauge(f'"{m.group(1)}"')
-        proj, info = self._compile(name, "main", "V", write_assets=True)
+        proj, _info = self._compile(name, "main", "V", write_assets=True)
         text = proj.to_gauge()
         if old is None or (old != text and self._doc_summary(old) != self._doc_summary(text)):
             _atomic_write_bytes(target, text.encode("utf-8"))
-        self._owned_clips = dict(info["clips"])
         return target
 
     def to_edit_script(
@@ -5587,43 +5428,18 @@ class World:
         sequence: str = "main",
         name: str = "sovereign_world",
         track_prefix: str = "W",
-        replace_clips: bool = True,
     ) -> str:
-        """Compile this 4D World into a non-destructive `.gauge` edit script.
-
-        Writes the content-addressed `.glb` files the script names into `<out_dir>/assets`; it
-        does not write `project.gauge`.
-        """
+        """Compile this 4D World into a non-destructive `.gauge` edit script."""
         doc_text = self._doc_text(existing_doc)
-        # The folder of a document's file has the looks its project adds to the catalog.
         folder = existing_doc.parent if isinstance(existing_doc, Path) else None
-        proj, info = self._compile(
-            name, sequence, track_prefix, write_assets=True, live=self._live_layout(doc_text, sequence, folder)
-        )
-        delete, disable = self._stale_clips(info)
-        return proj.to_edit_script(
-            existing_doc=doc_text,
-            replace_clips=replace_clips,
-            exact=_WORLD_CLIP_PROPS,
-            delete_clips=delete,
-            disable_clips=disable,
-            folder=folder,
-        )
+        proj, _info = self._compile(name, sequence, track_prefix, write_assets=True)
+        return proj.to_edit_script(existing_doc=doc_text, folder=folder)
 
     @staticmethod
     def _doc_text(existing_doc: str | Path | None) -> str:
         if isinstance(existing_doc, Path):
             return existing_doc.read_text(encoding="utf-8") if existing_doc.is_file() else ""
         return existing_doc if isinstance(existing_doc, str) else ""
-
-    @staticmethod
-    def _live_layout(doc_text: str, sequence: str, folder: Path | None = None) -> dict[str, Any]:
-        scan = _scan_gauge_ids(doc_text, folder)
-        return {
-            "clips": scan["clips"].get(sequence, {}),
-            "tracks": scan["tracks"].get(sequence, set()),
-            "retired": scan["retired"],
-        }
 
     def stage_proposal(
         self,
@@ -5635,48 +5451,27 @@ class World:
         author: str = "python-world",
         revise: str | None = None,
         dry_run: bool = False,
-        replace_clips: bool = True,
         fallback_direct: bool = False,
         gauged: str | Path | None = None,
     ) -> dict[str, Any]:
-        """Stage this world's changes as a reviewable `gauged` proposal against `project.gauge`.
-
-        Writes only the new content-addressed `.glb` files the proposal names (`project.gauge` is
-        `gauged`'s to change, when the proposal is accepted) and lists them as `new_assets` in the
-        result. If the proposal is rejected, `discard_proposal()` removes exactly those files
-        again; files of an accepted proposal are never removed, so undo and redo keep working.
-
-        `dry_run=True` writes no file at all: the `.glb` files are only named, and the edit
-        script is checked with `gauge edit --dry-run` without `gauged`. The result then lists the
-        files a real run would create.
-        """
+        """Stage this world's changes as a reviewable `gauged` proposal against `project.gauge`."""
         root = Path(directory).resolve() if directory is not None else self.out_dir
         target = root / "project.gauge"
         doc_text = target.read_text(encoding="utf-8") if target.is_file() else ""
         prev_out = self.out_dir
         self.out_dir = root
         try:
-            proj, info = self._compile(
-                name, sequence, track_prefix, write_assets=not dry_run, live=self._live_layout(doc_text, sequence, root)
-            )
+            proj, info = self._compile(name, sequence, track_prefix, write_assets=not dry_run)
         finally:
             if dry_run:
                 self.out_dir = prev_out
-        delete, disable = self._stale_clips(info)
-        edit_kwargs: dict[str, Any] = {
-            "replace_clips": replace_clips,
-            "exact": _WORLD_CLIP_PROPS,
-            "delete_clips": delete,
-            "disable_clips": disable,
-        }
         if dry_run:
-            script = proj.to_edit_script(existing_doc=doc_text, folder=root, **edit_kwargs)
+            script = proj.to_edit_script(existing_doc=doc_text, folder=root)
             if not script.strip():
                 return {"ok": True, "mode": "noop", "ops": 0, "diff": "", "dry_run": True, "new_assets": []}
             if target.is_file():
                 res = proj._run_gauge(["edit", str(target), "--script", "-", "--dry-run"], input_text=script)
             else:
-                # No document yet: check against an empty one kept outside the world directory.
                 with tempfile.TemporaryDirectory(prefix="gauge_dry_run_") as tmp:
                     stub = Path(tmp) / "project.gauge"
                     stub.write_text(f'gauge 1\nproject name="{name}"\n', encoding="utf-8")
@@ -5692,15 +5487,11 @@ class World:
             dry_run=False,
             fallback_direct=fallback_direct,
             gauged=gauged,
-            **edit_kwargs,
         )
         out["new_assets"] = list(info["new_assets"])
         proposal_id = out.get("proposalId")
         if isinstance(proposal_id, str):
             self._staged_assets[proposal_id] = list(info["new_assets"])
-        elif out.get("mode") != "noop":
-            # Applied directly (`fallback_direct`): the document now holds these clips.
-            self._owned_clips = dict(info["clips"])
         return out
 
     def submit(
@@ -5716,16 +5507,10 @@ class World:
         ops: Iterable[dict[str, Any]] = (),
         attachments: Iterable[dict[str, Any]] = (),
         scopes: Iterable[str] = (),
-        replace_clips: bool = True,
         gauged: str | Path | None = None,
         gauge_bin: str | Path | None = None,
     ) -> dict[str, Any]:
-        """Submit this 4D world as ONE atomic `gauge tx` transaction with CAS `.glb` attachments.
-
-        Unlike `stage_proposal()`, no `.glb` files are written into `assets/` until the proposal
-        is accepted: every new `.glb` asset is attached in the `TransactionEnvelope` (`attachments`)
-        so rejecting or undoing the transaction leaves `assets/` untouched.
-        """
+        """Submit this 4D world as ONE atomic `gauge tx` transaction with CAS `.glb` attachments."""
         import base64
 
         root = Path(directory).resolve() if directory is not None else self.out_dir
@@ -5759,13 +5544,7 @@ class World:
         prev_out = self.out_dir
         self.out_dir = root
         try:
-            proj, info = self._compile(
-                name,
-                sequence,
-                track_prefix,
-                write_assets=False,
-                live=self._live_layout(doc_text, sequence, root),
-            )
+            proj, info = self._compile(name, sequence, track_prefix, write_assets=False)
         finally:
             self.out_dir = prev_out
 
@@ -5783,20 +5562,12 @@ class World:
                     all_attachments.append({"path": rel, "base64": b64})
                     seen_rel.add(rel)
 
-        delete, disable = self._stale_clips(info)
-        script = proj.to_edit_script(
-            existing_doc=doc_text,
-            folder=root,
-            replace_clips=replace_clips,
-            exact=_WORLD_CLIP_PROPS,
-            delete_clips=delete,
-            disable_clips=disable,
-        )
+        script = proj.to_edit_script(existing_doc=doc_text, folder=root)
         all_ops: list[dict[str, Any]] = []
         if script.strip():
             all_ops.append({"op": "script", "script": script})
         all_ops.extend(dict(op) for op in ops)
-        res = proj.submit(
+        return proj.submit(
             all_ops,
             mode=mode,
             base_revision=base_revision,
@@ -5807,9 +5578,6 @@ class World:
             gauged=gauged,
             gauge_bin=gauge_bin,
         )
-        if res.get("status") == "accepted":
-            self._owned_clips = dict(info["clips"])
-        return res
 
     def discard_proposal(
         self,
@@ -5900,28 +5668,17 @@ class World:
         sequence: str | None = None,
         meta: dict[str, Any] | None = None,
     ) -> World:
-        """Build a world from `.gauge` text: what the clips cannot say from its sequence's
-        `world` (`meta`, as the engine reads it when not given: from the block, or from the
-        `.glb` of a world of before's `world_meta` clip), and every edit derived as
-        `effective (-) base`."""
+        """Build a world from Layer-P/E `.gauge` text."""
         parsed = _parse_gauge_doc(text, default_fps=30.0, target_sequence=sequence, folder=base_dir)
-        clips: dict[str, dict[str, Any]] = parsed["clips"]
-        _refuse_footage_objects(clips, base_dir)
         if meta is None:
-            _warn_of_anchor(parsed.get("legacy_anchor"), base_dir)
             meta = _meta_of_world(parsed.get("world"))
         phys = meta.get("physics")
         if isinstance(phys, dict):
             _refuse_footage_visual_meshes(phys.get("domains") or (), base_dir)
         doc_rate = float(parsed["rate"] or 30.0)
         fps = float(meta["fps"]) if "fps" in meta else doc_rate
-        # Every world clip / default observer cut is one frame longer than the world, so its last moment renders.
-        ends = [
-            _frame_of(c.get("at_s", 0.0) + c.get("dur_s", 0.0), doc_rate)
-            for c in clips.values()
-            if _is_world_clip(c)
-        ]
-        if not ends and isinstance(meta.get("output"), dict):
+        ends: list[int] = []
+        if isinstance(meta.get("output"), dict):
             cuts = meta["output"].get("cuts") or ()
             if cuts:
                 max_fl = max(int(c.get("out_start_flicks", 0)) + int(c.get("duration_flicks", 0)) for c in cuts)
@@ -5932,8 +5689,7 @@ class World:
             duration = max(1, max(ends) - 1) / fps
         if "duration_s" in meta:
             duration = float(meta["duration_s"])
-        default_frame = "metric_y_up" if parsed.get("world") is not None else "legacy_y_down"
-        frame = meta.get("frame") or default_frame
+        frame = meta.get("frame") or "metric_y_up"
         user_phys = _strip_scene_from_physics(phys) if isinstance(phys, dict) else None
         world = cls(
             size=parsed["size"] or (1280, 720),
@@ -5970,18 +5726,13 @@ class World:
         if not p.is_file():
             raise FileNotFoundError(f"project file not found: {p}")
         text = p.read_text(encoding="utf-8")
-        full_doc = _is_document(text)
-        if full_doc:
+        if _is_document(text):
             parsed = _parse_gauge_doc(
                 text, default_fps=self.fps, target_sequence=sequence, folder=p.parent, frames_fps=self.fps
             )
-            sync_world = True
         else:
             parsed = self._sets_of_script(text, sequence)
-            sync_world = any(
-                ln.lstrip().startswith(("world set", "world remove", "output ")) for ln in text.splitlines()
-            )
-        self._sync_parsed(parsed, base_dir=p.parent, fresh=False, sync_world=sync_world)
+        self._sync_parsed(parsed, base_dir=p.parent, fresh=False, sync_world=True)
         return self
 
     def _sets_of_script(self, script_text: str, sequence: str | None) -> dict[str, Any]:
@@ -6014,7 +5765,7 @@ class World:
         meta: dict[str, Any] | None = None,
         sync_world: bool = False,
     ) -> None:
-        """Apply a parsed `.gauge` document or edit script to this world."""
+        """Apply a parsed Layer-P/E `.gauge` document or edit script to this world."""
         meta = meta or {}
         world_meta: dict[str, Any] = meta
         if not fresh and sync_world and parsed.get("world") is not None:
@@ -6026,23 +5777,10 @@ class World:
             raw_out = world_meta.get("output")
             self._apply_output_dict(None if _is_implicit_default_cut(raw_out) else raw_out)
         meta_objs: dict[str, Any] = (meta.get("objects") or {}) if fresh else {}
-        fps = self.fps
         doc_size = parsed["size"]
         doc_aspect = (doc_size[0] / max(1, doc_size[1])) if doc_size is not None else self.aspect
-        clips: dict[str, dict[str, Any]] = parsed["clips"]
-        clip_order: list[str] = parsed["clip_order"]
-        has_legacy_world_clips = any(
-            not _is_anchor_id(cid)
-            and (
-                _is_world_clip(c)
-                or cid == "cam"
-                or cid in self._objects
-                or cid in self._lights
-            )
-            for cid, c in clips.items()
-        )
         raw_phys_scene = world_meta.get("physics") if (fresh or sync_world) else None
-        if isinstance(raw_phys_scene, dict) and not has_legacy_world_clips and _physics_has_scene_entities(raw_phys_scene):
+        if isinstance(raw_phys_scene, dict):
             self._sync_layer_p_scene(
                 raw_phys_scene,
                 meta=world_meta,
@@ -6051,564 +5789,6 @@ class World:
                 fresh=fresh,
                 doc_aspect=doc_aspect,
             )
-            return
-
-        def enabled_in_doc(cid: str, current: bool) -> bool:
-            centry = clips.get(cid)
-            if centry is None:
-                return current
-            if centry.get("track_enabled") is False:
-                return False  # a clip shows only on a track that does
-            raw = centry["props"].get("enabled")
-            if raw is None:
-                return True if centry.get("is_full_clip") else current
-            return raw if isinstance(raw, bool) else str(raw).lower() != "false"
-
-        def resets_of(centry: dict[str, Any]) -> set[str]:
-            raw = centry["props"].get("reset")
-            return {s.strip() for s in str(raw).split(",") if s.strip()} if raw else set()
-
-        # 1. Sync camera clip (`cam` preferred, else first `gen=camera`).
-        cam_cid: str | None = None
-        if "cam" in clips and clips["cam"].get("gen") in ("camera", None):
-            cam_cid = "cam"
-        else:
-            for cid in clip_order:
-                if clips[cid].get("gen") == "camera":
-                    cam_cid = cid
-                    break
-        if cam_cid is not None:
-            centry = clips[cam_cid]
-            cprops = centry["props"]
-            cleared = resets_of(centry)
-            whole = bool(centry.get("is_full_clip"))
-            if "geodesic" in cprops:
-                gv = cprops["geodesic"]
-                self.camera.geodesic = gv if isinstance(gv, bool) else str(gv).lower() == "true"
-            elif "geodesic" in cleared or (whole and any(isinstance(cprops.get(k), dict) for k in _CAMERA_KEYS)):
-                # A camera clip that moves and does not say it is on one path moves each
-                # number on its own curve. One that stays says nothing either way.
-                self.camera.geodesic = False
-            if "look_at" in cprops:
-                lv = str(cprops["look_at"]).strip()
-                self.camera.toric_target = lv or None
-            elif whole or "look_at" in cleared:
-                self.camera.toric_target = None
-            if "framing" in cprops:
-                fv = str(cprops["framing"]).strip()
-                self.camera.toric_framing = None if (not fv or fv == "none") else fv
-            elif whole or "framing" in cleared:
-                self.camera.toric_framing = None
-            if "headroom" in cprops:
-                self.camera.toric_headroom = _eval_kf_float(cprops["headroom"], 0.0, 0.10)
-            elif whole or "headroom" in cleared:
-                self.camera.toric_headroom = None
-            if "frame_x" in cprops:
-                self.camera.toric_screen_x = _eval_kf_float(cprops["frame_x"], 0.0, 0.0)
-            elif whole or "frame_x" in cleared:
-                self.camera.toric_screen_x = None
-            if "avoid" in cprops:
-                av = str(cprops["avoid"]).strip()
-                self.camera.toric_avoid = av or None
-            elif whole or "avoid" in cleared:
-                self.camera.toric_avoid = None
-
-            cam_pose_keys = _CAMERA_KEYS
-            if any(k in cprops for k in cam_pose_keys):
-                cam_frames = sorted({max(0, _frame_of(t, fps)) for t in _collect_kf_times(cprops, cam_pose_keys)})
-                new_cam_keys: list[CameraKey] = []
-                eased_before = {
-                    max(0, _frame_of(k.t, fps)): k.easing or {} for k in self.camera._effective_keys
-                }
-                # What the document does not say keeps the easing it had, while the keys stay
-                # on the frames they were on: a key on a new frame cuts the curves of the
-                # numbers it does not say, and those are then straight, as a world draws them.
-                keeps = not whole and sorted(eased_before) == cam_frames
-                for frame in cam_frames:
-                    t_val = frame / fps
-                    ref = self.camera.at(t_val)
-                    easing = {k: e for k, e in eased_before.get(frame, {}).items() if k not in cprops and keeps}
-                    for key in cam_pose_keys:
-                        said_easing = _easing_at_frame(cprops.get(key), frame, fps)
-                        if said_easing is not None:
-                            easing[key] = said_easing
-                    new_cam_keys.append(
-                        CameraKey(
-                            t=t_val,
-                            easing=easing or None,
-                            **{
-                                key: (
-                                    _kf_at_frame(cprops[key], frame, fps, getattr(ref, key))
-                                    if key in cprops
-                                    else getattr(ref, key)
-                                )
-                                for key in cam_pose_keys
-                            },
-                        )
-                    )
-                self.camera._effective_keys = new_cam_keys
-                if fresh:
-                    # With base keys in the anchor the camera has a delta; without, the keys
-                    # the document shows are the base.
-                    if meta.get("camera_base_keys"):
-                        self.camera._delta_applied = True
-                    else:
-                        self.camera._base_keys = [CameraKey(**k.__dict__) for k in new_cam_keys]
-                        self.camera._delta_applied = False
-                else:
-                    base_k = self.camera._base_keys
-                    same_as_base = len(base_k) == len(new_cam_keys) and all(
-                        abs(a.t - b.t) < 1e-4
-                        and abs(a.x - b.x) < 1e-5
-                        and abs(a.y - b.y) < 1e-5
-                        and abs(a.z - b.z) < 1e-5
-                        and abs(a.pan - b.pan) < 1e-4
-                        and abs(a.tilt - b.tilt) < 1e-4
-                        and abs(a.roll - b.roll) < 1e-4
-                        and abs(a.fov - b.fov) < 1e-4
-                        for a, b in zip(base_k, new_cam_keys)
-                    )
-                    self.camera._delta_applied = not same_as_base
-                    if same_as_base:
-                        # The same keys, eased as the document now says.
-                        for base_key, key in zip(base_k, new_cam_keys):
-                            base_key.easing = dict(key.easing) if key.easing else None
-            self._owned_clips[cam_cid] = "camera"
-
-        # 2. Sync lights (including native Order-2 `kind=sh` lights with `sh_coeffs`).
-        for cid in clip_order:
-            centry = clips[cid]
-            if _is_anchor_id(cid) or (centry.get("gen") != "light" and cid not in self._lights):
-                continue
-            if centry.get("gen") == "light":
-                self._owned_clips[cid] = "light"
-            if not enabled_in_doc(cid, True):
-                # A light switched off in the document is not one of the world's lights.
-                if cid in self._lights:
-                    del self._lights[cid]
-                    self._light_order.remove(cid)
-                continue
-            lprops = centry["props"]
-            prev_lt = self._lights.get(cid)
-            lkind = str(lprops.get("kind", prev_lt.kind if prev_lt else "point"))
-            prev_pos = prev_lt.pos if prev_lt else (0.0, 0.0, 0.0)
-            lx = (
-                _world_x(_eval_kf_float(lprops["x"], 0.0, _document_x(prev_pos[0], doc_aspect)), doc_aspect)
-                if "x" in lprops
-                else prev_pos[0]
-            )
-            ly = _eval_kf_float(lprops["y"], 0.0, prev_pos[1]) if "y" in lprops else prev_pos[1]
-            lz = _eval_kf_float(lprops["z"], 0.0, prev_pos[2]) if "z" in lprops else prev_pos[2]
-            lcolor = str(lprops.get("color", prev_lt.color if prev_lt else "#ffffff"))
-            lint = _eval_kf_float(lprops["intensity"], 0.0, prev_lt.intensity if prev_lt else 1.0) if "intensity" in lprops else (prev_lt.intensity if prev_lt else 1.0)
-            lshadow = _eval_kf_float(lprops["shadow"], 0.0, prev_lt.shadow if prev_lt else 0.0) if "shadow" in lprops else (prev_lt.shadow if prev_lt else 0.0)
-            lsize = _eval_kf_float(lprops["size"], 0.0) if "size" in lprops else (prev_lt.size if prev_lt else None)
-            limg = (str(lprops["image"]) or None) if "image" in lprops else (prev_lt.image if prev_lt else None)
-            if "sh_coeffs" in lprops:
-                lsh = _normalize_sh_coeffs(lprops["sh_coeffs"])
-            elif lkind == "sh" and prev_lt is not None:
-                lsh = prev_lt.sh_coeffs
-            else:
-                lsh = None
-            lt = WorldLight(
-                id=cid,
-                kind=lkind,
-                pos=(lx, ly, lz),
-                color=lcolor,
-                intensity=lint,
-                shadow=lshadow,
-                size=lsize,
-                image=limg,
-                sh_coeffs=lsh,
-            )
-            if cid not in self._lights:
-                self._light_order.append(cid)
-            self._lights[cid] = lt
-
-        # 3. Sync objects (`gen=mesh`, a `gen=title` in depth, and `set <existing_id>` edits).
-        obj_cids: list[str] = []
-        for cid in clip_order:
-            centry = clips[cid]
-            gen = centry.get("gen")
-            if _is_anchor_id(cid):
-                if gen == "mesh":
-                    self._owned_clips[cid] = "meta"
-                continue
-            if cid == cam_cid or (gen is None and cid in self._lights):
-                continue
-            if cid in self._objects or gen == "mesh" or (gen == "title" and _is_true(centry["props"].get("three_d"))):
-                obj_cids.append(cid)
-
-        # Ensure new objects exist, and settle parents and visibility, before pose resolution.
-        new_obj_ids: set[str] = set()
-        for cid in obj_cids:
-            centry = clips[cid]
-            oprops = centry["props"]
-            gen = centry.get("gen")
-            if cid not in self._objects:
-                if not _SAFE_OBJ_ID_RE.match(cid) or ".." in cid:
-                    continue
-                if gen == "title":
-                    size = _eval_kf_float(oprops.get("size", 0.075), 0.0, 0.075)
-                    obj = WorldObject(
-                        id=cid,
-                        kind="title_3d",
-                        tall_world=size,
-                        title_text=str(oprops.get("text", cid)),
-                        title_color=str(oprops.get("color", "#ffffff")),
-                        title_size=size,
-                    )
-                else:
-                    raw_file = oprops.get("file")
-                    tall = max(1e-4, _eval_kf_float(oprops.get("height", 0.25), 0.0, 0.25))
-                    half = 0.5 * tall
-                    obj = WorldObject(
-                        id=cid,
-                        kind="python_3d",
-                        tall_world=tall,
-                        bbox_min=(-half, -half, -half),
-                        bbox_max=(half, half, half),
-                        glb_path=_resolve_doc_file(raw_file, base_dir),
-                        material_mode="unlit_footage" if _is_true(oprops.get("unlit")) else "relightable_pbr",
-                        roughness=None,
-                        metallic=None,
-                    )
-                new_obj_ids.add(cid)
-                retime = (meta_objs.get(cid) or {}).get("retime")
-                if retime:
-                    # The poses below are read against the base at the object's own time.
-                    obj.time_scale, obj.time_offset = float(retime[0]), float(retime[1])
-                self._register_obj(obj)
-            obj = self._objects[cid]
-            self._owned_clips[cid] = "object"
-            if gen == "mesh" and "role" in centry:
-                obj.role = centry["role"]
-            parent_val = centry.get("parent")
-            if "parent" in oprops:
-                parent_val = str(oprops["parent"]).strip()
-            if parent_val is not None:
-                obj.parent_id = None if (not parent_val or parent_val == "none") else str(parent_val)
-            elif centry.get("is_full_clip"):
-                # A whole clip without `parent=` has none composed. The link itself is dropped
-                # only if it would have been written: a hidden parent's children carry none.
-                par = self._objects.get(obj.parent_id) if obj.parent_id else None
-                if par is not None and enabled_in_doc(par.id, par.visible):
-                    obj.parent_id = None
-            obj.visible = enabled_in_doc(cid, obj.visible)
-
-        composed: dict[str, str | None] = {}
-        for cid in obj_cids:
-            if cid in self._objects:
-                par = self._composed_parent(self._objects[cid])
-                composed[cid] = par.id if par is not None else None
-
-        # Topologically sort objects (parents before children) so parent-local poses un-nest cleanly.
-        ordered_cids: list[str] = []
-        visited: set[str] = set()
-        visiting: set[str] = set()
-        cid_set = set(obj_cids)
-
-        def _visit(cid: str) -> None:
-            if cid in visited or cid in visiting or cid not in self._objects:
-                return
-            visiting.add(cid)
-            pid = composed.get(cid)
-            if pid and pid in cid_set and pid not in visited:
-                _visit(pid)
-            visiting.remove(cid)
-            visited.add(cid)
-            ordered_cids.append(cid)
-
-        for cid in obj_cids:
-            _visit(cid)
-
-        poses_by_cid: dict[str, list[tuple[int, SE3]]] = {}
-        # The poses each clip says, in its parent's frame as the engine reads them there.
-        local_by_cid: dict[str, list[tuple[int, SE3]]] = {}
-        # What an object new to this world that the anchor holds no base of was settled with.
-        placed_by_cid: dict[str, tuple[set[int], set[int]]] = {}
-        said_by_cid: dict[str, dict[int, tuple[float, ...]]] = {}
-        for cid in ordered_cids:
-            obj = self._objects[cid]
-            centry = clips[cid]
-            oprops = centry["props"]
-            is_full_clip = bool(centry.get("is_full_clip"))
-            cleared = resets_of(centry)
-
-            if "unlit" in oprops:
-                uv = oprops["unlit"]
-                if uv is True or str(uv).lower() == "true":
-                    obj.material_mode = "unlit_footage"
-                elif uv is False or str(uv).lower() == "false":
-                    obj.material_mode = "relightable_pbr"
-            if "roughness" in oprops:
-                obj.roughness = _keep_exact(obj.roughness, max(0.045, min(1.0, _eval_kf_float(oprops["roughness"], 0.0, 0.72))))
-            if "metallic" in oprops:
-                obj.metallic = _keep_exact(obj.metallic, max(0.0, min(1.0, _eval_kf_float(oprops["metallic"], 0.0, 0.0))))
-            if "emissive" in oprops:
-                obj.emissive = _keep_exact(obj.emissive, max(0.0, _eval_kf_float(oprops["emissive"], 0.0, 0.0)))
-            # What carries it draws it as large again: a size the clip says is over that.
-            pid = composed.get(cid)
-            by = self._legacy_carry_scale(self._objects.get(pid) if pid else None)
-            if obj.kind != "title_3d" and ("scale" in oprops or (is_full_clip and centry.get("gen") == "mesh")):
-                # A whole clip that says no `scale` is at its parents' size.
-                said_scale = max(1e-4, _eval_kf_float(oprops.get("scale", 1.0), 0.0, obj.scale / by))
-                obj.scale = _keep_scaled(obj.scale, said_scale, by)
-            if "opacity" in oprops:
-                obj.opacity = _keep_exact(obj.opacity, _eval_kf_float(oprops["opacity"], 0.0, obj.opacity))
-            if "height" in oprops:
-                obj.tall_world = _keep_exact(obj.tall_world, max(1e-4, _eval_kf_float(oprops["height"], 0.0, obj.tall_world)))
-            if "physics" in oprops:
-                pm = str(oprops["physics"]).strip().lower()
-                if pm in ("none", "static", "dynamic", "cloth"):
-                    obj.physics = pm
-            elif "physics" in cleared or (is_full_clip and centry.get("gen") == "mesh"):
-                obj.physics = "none"
-            if "mass" in oprops:
-                obj.mass = _keep_exact(obj.mass, max(0.01, _eval_kf_float(oprops["mass"], 0.0, obj.mass)))
-            if "restitution" in oprops:
-                obj.restitution = _keep_exact(
-                    obj.restitution, max(0.0, min(1.0, _eval_kf_float(oprops["restitution"], 0.0, obj.restitution)))
-                )
-            if "friction" in oprops:
-                obj.friction = _keep_exact(
-                    obj.friction, max(0.0, min(2.0, _eval_kf_float(oprops["friction"], 0.0, obj.friction)))
-                )
-            if "stretch" in oprops:
-                obj.stretch = _keep_exact(obj.stretch, max(0.0, _eval_kf_float(oprops["stretch"], 0.0, obj.stretch)))
-            if "bending" in oprops:
-                obj.bending = _keep_exact(obj.bending, max(0.0, _eval_kf_float(oprops["bending"], 0.0, obj.bending)))
-            if "cloth_pin" in oprops:
-                cp = str(oprops["cloth_pin"]).strip().lower()
-                if cp in ("top", "corners", "left", "right", "none"):
-                    obj.cloth_pin = cp
-            if "wind_x" in oprops:
-                obj.wind_x = _keep_exact(obj.wind_x, _eval_kf_float(oprops["wind_x"], 0.0, obj.wind_x))
-            if "wind_z" in oprops:
-                obj.wind_z = _keep_exact(obj.wind_z, _eval_kf_float(oprops["wind_z"], 0.0, obj.wind_z))
-            if "file" in oprops and isinstance(oprops["file"], str) and oprops["file"].strip():
-                resolved_fp = _resolve_doc_file(oprops["file"], base_dir)
-                if resolved_fp is not None and (resolved_fp.is_file() or obj.glb_path is None):
-                    obj.glb_path = resolved_fp
-            if obj.kind == "title_3d":
-                if "text" in oprops:
-                    obj.title_text = str(oprops["text"])
-                if "color" in oprops:
-                    obj.title_color = str(oprops["color"])
-                if "size" in oprops or "scale" in oprops:
-                    # Its `size` as large again as its `scale` and what carries it (`by`) say;
-                    # what it leaves unsaid is as the world wrote it.
-                    if "scale" in oprops:
-                        said_scale = _eval_kf_float(oprops["scale"], 0.0, 1.0)
-                    else:
-                        said_scale = 1.0 if is_full_clip else 1.0 / by
-                    net = max(1e-9, said_scale * by)
-                    said_size = _eval_kf_float(oprops["size"], 0.0, obj.title_size) if "size" in oprops else obj.title_size
-                    obj.title_size = _keep_scaled(obj.title_size, said_size, net)
-
-            if "handles" in oprops:
-                # Kept as the document says them, plain or keyed: the SDK does not read inside.
-                said_h = oprops["handles"]
-                obj._handles = said_h if isinstance(said_h, _KeyedText) else str(said_h)
-            elif is_full_clip or "handles" in cleared:
-                # A whole clip without `handles=` (or one that resets it) has none.
-                obj._handles = None
-
-            # What the world wrote of it, as it was before this clip is read.
-            had_easing = dict(obj._pose_easing)
-            before = self._emit(obj) if any(k in oprops for k in _POSE_KEYS) else None
-            if is_full_clip:
-                # A whole clip says all of its easing again.
-                obj._pose_easing = {}
-            if any(k in oprops for k in _POSE_KEYS):
-                pid = composed.get(cid)
-                parent_obj = self._objects.get(pid) if pid else None
-                assert before is not None
-                cur_track = before["world"]
-                frames = sorted({max(0, _frame_of(t, fps)) for t in _collect_kf_times(oprops, _POSE_KEYS)})
-                world_poses: list[tuple[int, SE3]] = []
-                # What the document does not say keeps the easing it had, while the keys stay
-                # on the frames they were on (see the camera's).
-                same_keys = frames == [int(f) for f, _ in cur_track]
-                if not same_keys:
-                    obj._pose_easing = {}
-                # How the clip was written to ease: where the document still says that, the world
-                # keeps its own (a stretch keyed on every frame is written straight).
-                wrote = before["easing"] if same_keys else {}
-                # A mesh is saved on one path, where one easing takes all of its pose on: a
-                # whole clip that eases each number on its own has none to give it.
-                on_one_path = obj.kind == "title_3d" or not is_full_clip or oprops.get("geodesic") is True
-                # Its parents are read already: what they write is worked out once for all its keys.
-                carried: dict[str, dict[str, Any]] = {}
-                for frame in frames:
-                    doc_eased = {
-                        k: e
-                        for k in (_POSE_KEYS if on_one_path else ())
-                        if (e := _easing_at_frame(oprops.get(k), frame, fps)) is not None
-                    }
-                    as_written = {k: e for k, e in wrote.get(frame, {}).items() if k in oprops}
-                    if obj.kind != "title_3d" and wrote.get(frame):
-                        # A mesh writes the easing its pose takes on all six of its numbers.
-                        one = next((wrote[frame][n] for n in _OBJECT_PATH_KEYS if n in wrote[frame]), None)
-                        as_written = {k: one for k in _POSE_KEYS if k in oprops and one not in (None, "linear")}
-                    if same_keys and on_one_path and doc_eased == as_written:
-                        if frame in had_easing:
-                            obj._pose_easing[frame] = had_easing[frame]
-                    else:
-                        eased = {k: e for k, e in obj._pose_easing.get(frame, {}).items() if k not in oprops}
-                        eased.update(doc_eased)
-                        if eased:
-                            obj._pose_easing[frame] = eased
-                        else:
-                            obj._pose_easing.pop(frame, None)
-                    cur_w = WorldObject._eval_track(cur_track, float(frame))
-                    # What the clip says, and so what it does not say keeps (`_said_of_local`).
-                    roll = self._legacy_carry_roll(parent_obj, float(frame), carried) if obj.kind == "title_3d" else 0.0
-                    took_w, across = self._legacy_carry_frame(obj, parent_obj, None, float(frame), carried)
-                    cur_local = _said_of_local(took_w.inverse() @ cur_w, across, roll) if took_w is not None else cur_w
-                    cur_rx, cur_ry, cur_rz = cur_local.to_gauge_euler_deg()
-
-                    def said(key: str, current: float) -> float:
-                        return _kf_at_frame(oprops[key], frame, fps, current) if key in oprops else current
-
-                    lx = _world_x(said("x", 0.0), doc_aspect) if "x" in oprops else cur_local.t[0]
-                    local_pose = SE3.from_gauge_euler_deg(
-                        said("rotate_x", cur_rx),
-                        said("rotate_y", cur_ry),
-                        said("rotation", cur_rz),
-                        (lx, said("y", cur_local.t[1]), said("z", cur_local.t[2])),
-                    )
-                    world_poses.append(
-                        (frame, (took_w @ _local_of_said(local_pose, across, roll)) if took_w is not None else local_pose)
-                    )
-                    local_by_cid.setdefault(cid, []).append((frame, local_pose))
-                poses_by_cid[cid] = world_poses
-                # The six numbers the document says on each key: where a clip says only some
-                # of them on the keys the world wrote, the rest are still the ones it wrote.
-                unsaid = dict(zip(before["frames"], before["local"])) if same_keys else {}
-                said_by_cid[cid] = {
-                    frame: tuple(
-                        _kf_at_frame(oprops[k], frame, fps, 0.0) if k in oprops else unsaid[frame][i]
-                        for i, k in enumerate(_POSE_KEYS)
-                    )
-                    for frame in frames
-                } if all(k in oprops for k in _POSE_KEYS) or same_keys else {}
-
-                if cid in new_obj_ids:
-                    # Nothing holds a base for this object: where the document puts it is its base.
-                    self._place_where_said(obj, world_poses, fps)
-                    p0 = world_poses[0][1].t
-                    obj.mid_world = p0
-                    if obj.kind == "title_3d":
-                        obj.tall_world = obj.title_size
-                        obj.bbox_min = (p0[0] - 0.25, p0[1] - obj.title_size * 0.6, p0[2] - 0.01)
-                        obj.bbox_max = (p0[0] + 0.25, p0[1] + obj.title_size * 0.6, p0[2] + 0.01)
-                    else:
-                        half = 0.5 * obj.tall_world
-                        obj.bbox_min = (p0[0] - half, p0[1] - half, p0[2] - half)
-                        obj.bbox_max = (p0[0] + half, p0[1] + half, p0[2] + half)
-                anchored = cid in new_obj_ids and isinstance(meta_objs.get(cid), dict) and "base_track" in meta_objs[cid]
-                if (cid not in new_obj_ids or all(k in oprops for k in _POSE_KEYS)) and not anchored:
-                    # (One the anchor holds the base of is settled once that base is in.) What a
-                    # world new to the object would write is no word of its document's.
-                    wrote_it = same_keys and cid not in new_obj_ids
-                    between = set(before.get("between", [])) if wrote_it else set()
-                    straight = set(before.get("straight", [])) if wrote_it else set()
-                    self._settle_carried(obj, world_poses, between, straight, said_by_cid[cid], oprops)
-                    placed_by_cid[cid] = (between, straight)
-
-        if not fresh:
-            return
-
-        # A load: finish with what only the anchor knows, on top of what the clips gave.
-        for cid, rec in meta_objs.items():
-            obj = self._objects.get(cid)
-            if obj is None or not isinstance(rec, dict):
-                continue
-            # An anchor written before it kept `doc` is taken at its word, as it was then.
-            trusted = "doc" not in rec
-            doc = rec.get("doc")
-            doc = doc if isinstance(doc, dict) else {}
-            # What the clips say now, before the anchor adds anything: each of the anchor's
-            # values is taken only where the document still reads as it did when it was written.
-            says = {key: getattr(obj, key) for key in {*_META_FIELDS, *_ANCHOR_SAID_BY["material"], *_ANCHOR_SAID_BY["physics"]}}
-
-            def unchanged(was: Any) -> bool:
-                return trusted or (
-                    isinstance(was, dict) and all(_same_said(says.get(key), value) for key, value in was.items())
-                )
-
-            stash = rec.get("material")
-            if isinstance(stash, dict) and unchanged(doc.get("material")):
-                obj.roughness = None if stash.get("roughness") is None else float(stash["roughness"])
-                obj.metallic = None if stash.get("metallic") is None else float(stash["metallic"])
-                obj.emissive = float(stash.get("emissive", 0.0))
-            stash = rec.get("physics")
-            if isinstance(stash, dict) and unchanged(doc.get("physics")):
-                obj.mass = float(stash.get("mass", obj.mass))
-                obj.restitution = float(stash.get("restitution", obj.restitution))
-                obj.friction = float(stash.get("friction", obj.friction))
-            if "parent_id" in rec and (trusted or ("parent_id" in doc and obj.parent_id == doc["parent_id"])):
-                obj.parent_id = rec["parent_id"]
-            for key in ("mid_world", "bbox_min", "bbox_max"):
-                if key in rec:
-                    setattr(obj, key, tuple(float(v) for v in rec[key]))
-            was_fields = doc.get("fields")
-            for key, value in (rec.get("fields") or {}).items():
-                if key in _META_FIELDS and (
-                    trusted
-                    or (isinstance(was_fields, dict) and key in was_fields and _same_said(says[key], was_fields[key]))
-                ):
-                    setattr(obj, key, value)
-        # Then the base only the anchor holds, read against the rest as the anchor has it.
-        for cid in ordered_cids:
-            rec = meta_objs.get(cid)
-            obj = self._objects[cid]
-            said_easing = rec.get("easing") if isinstance(rec, dict) and cid in new_obj_ids else None
-            if isinstance(said_easing, dict):
-                was = rec.get("doc", {}).get("easing") if isinstance(rec.get("doc"), dict) else None
-                now = {str(f): dict(e) for f, e in sorted(obj._pose_easing.items())}
-                if "doc" not in rec or was == now:
-                    obj._pose_easing = {int(f): dict(e) for f, e in said_easing.items() if isinstance(e, dict)}
-            if cid not in new_obj_ids or cid not in poses_by_cid:
-                continue
-            # What its clip says is said in its parents' frame: it is placed in the world by its
-            # parents as they are now, each settled before it from its anchor, as a save carries
-            # it. (Above, a parent the anchor holds the base of was where its clip alone put it,
-            # which the five decimals of its text leave a little off.)
-            pid = composed.get(cid)
-            parent_obj = self._objects.get(pid) if pid else None
-            poses = self._said_in_world(obj, parent_obj, local_by_cid[cid]) if parent_obj is not None else poses_by_cid[cid]
-            if isinstance(rec, dict) and "base_track" in rec:
-                obj.base_track = _track_from_canon(rec["base_track"])
-                between = {int(f) for f in rec.get("between") or []}
-                said = said_by_cid.get(cid, {})
-                straight = {int(f) for f in rec.get("straight") or []}
-                self._settle_carried(obj, poses, between, straight, said, clips[cid]["props"])
-            elif cid in placed_by_cid and poses != poses_by_cid[cid]:
-                # Settled above against its parents as they were then: again, where they have
-                # moved since.
-                self._place_where_said(obj, poses, fps)
-                self._settle_carried(obj, poses, *placed_by_cid[cid], said_by_cid[cid], clips[cid]["props"])
-        in_doc = [cid for cid in clip_order if cid in self._objects]
-        self._object_order = in_doc + [oid for oid in self._object_order if oid not in in_doc]
-        if fresh:
-            # The world's own order, where the document could not take it (clips that were
-            # already there keep their place). Ids the anchor does not list follow, as they are.
-            for key, ids in (("light_order", self._light_order), ("object_order", self._object_order)):
-                rank = {str(cid): i for i, cid in enumerate(meta.get(key) or [])}
-                ids.sort(key=lambda cid: rank.get(cid, len(rank)))
-        auto_ids = [str(v) for v in (meta.get("auto_lights") or [])]
-        if auto_ids and auto_ids == self._light_order:
-            # Lights `to_project` added on its own are not the world's: they are left out again,
-            # unless the document has changed them since.
-            # By place, not by id: an automatic light takes another id where its own is not free.
-            expect = self._auto_lights()
-            if len(expect) == len(auto_ids) and all(
-                _lights_close(self._lights[cid], a) for cid, a in zip(auto_ids, expect)
-            ):
-                self._lights.clear()
-                self._light_order.clear()
 
     def _sync_layer_p_scene(
         self,
@@ -7124,53 +6304,6 @@ class World:
         obj.base_track = [((frame / fps) * obj.time_scale + obj.time_offset, w_pose) for frame, w_pose in world_poses]
         obj.delta_track = [(0.0, SE3.identity())]
 
-    def _said_in_world(
-        self, obj: WorldObject, parent: WorldObject | None, said: Sequence[tuple[int, SE3]]
-    ) -> list[tuple[int, SE3]]:
-        """Legacy clip parent-frame helper (read-only import path until Wave 4)."""
-        carried: dict[str, dict[str, Any]] = {}
-        out: list[tuple[int, SE3]] = []
-        for frame, local_pose in said:
-            roll = self._legacy_carry_roll(parent, float(frame), carried) if obj.kind == "title_3d" else 0.0
-            took_w, across = self._legacy_carry_frame(obj, parent, None, float(frame), carried)
-            out.append((frame, (took_w @ _local_of_said(local_pose, across, roll)) if took_w is not None else local_pose))
-        return out
-
-    def _settle_carried(
-        self,
-        obj: WorldObject,
-        world_poses: Sequence[tuple[int, SE3]],
-        between: set[int],
-        straight: set[int],
-        said: dict[int, tuple[float, ...]],
-        oprops: dict[str, Any],
-    ) -> None:
-        """Settle `obj`'s edit from the poses its document gives (`(frame, pose)`), where the
-        frames in `between` were keyed only because a parent carries it ([`_emit`]): those
-        are not its own keys, and their numbers (`said`) are kept to be written again, as are
-        its own keys written straight there (`straight`), unless the document has them
-        elsewhere than the world would write them, which is an edit like any other."""
-        obj._said_between = {f: said[f] for f in between if f in said}
-        obj._said_straight = set(straight)
-        own = [(f, w) for f, w in world_poses if f not in between] or list(world_poses)
-        obj.delta_track = self._settle_delta(obj, self._deltas_to(obj, own), oprops)
-        if not between:
-            return
-        # A frame the document has elsewhere is its own key; taking one changes the path the
-        # others are worked out on, so until none moves.
-        for _ in range(len(between)):
-            written = {int(f): w for f, w in self._emit(obj)["world"]}
-            moved = [
-                (f, w)
-                for f, w in world_poses
-                if f in obj._said_between and not (f in written and _poses_close(written[f], w, 1e-4))
-            ]
-            if not moved:
-                break
-            obj._said_between = {f: n for f, n in obj._said_between.items() if f not in {m for m, _ in moved}}
-            own = sorted(own + moved)
-            obj.delta_track = self._settle_delta(obj, self._deltas_to(obj, own), oprops)
-
     def _deltas_to(self, obj: WorldObject, world_poses: Sequence[tuple[int, SE3]]) -> list[tuple[float, SE3]]:
         """The edit that takes `obj`'s base to each of `world_poses` (`(frame, pose)`), per key."""
         base = self._snapped_base(obj)
@@ -7178,62 +6311,6 @@ class World:
             (frame / self.fps, _delta_between(w_pose, WorldObject._eval_track(base, float(frame))))
             for frame, w_pose in world_poses
         ]
-
-    def _settle_delta(
-        self,
-        obj: WorldObject,
-        per_key: list[tuple[float, SE3]],
-        oprops: dict[str, Any],
-    ) -> list[tuple[float, SE3]]:
-        """Pick `obj`'s edit track from the per-key deltas a document gives.
-
-        No edit, or one constant edit, is preferred, but only when writing the object out again
-        gives the document's own numbers; otherwise the per-key deltas, which always do, are
-        kept. Either way the next save prints what was read.
-        """
-        if not per_key:
-            return [(0.0, SE3.identity())]
-        first = per_key[0][1]
-        if not all(k in oprops for k in _POSE_KEYS):
-            # A partial edit cannot be checked against the document: keep the simple reading.
-            if len(per_key) > 1 and all((first.inverse() @ d).is_identity(tol=1e-5) for _, d in per_key[1:]):
-                return [(0.0, first)]
-            return per_key
-        # No edit is tried first: a parented clip keyed on every frame of a stretch reads as
-        # an edit on each of them, and is none if writing it out again gives the document.
-        candidates: list[SE3] = [SE3.identity()]
-        if all(_poses_close(d, first, 1e-4) for _, d in per_key):
-            # Five decimals of text blur a constant edit by a few 1e-6 per key: try its round
-            # numbers before the first key's own.
-            mean_t = [sum(d.t[i] for _, d in per_key) / len(per_key) for i in range(3)]
-            e = _canon_euler(first)
-            for t_digits, e_digits in ((5, 4), (4, 3)):
-                candidates.append(
-                    SE3.from_gauge_euler_deg(
-                        round(e[0], e_digits) + 0.0,
-                        round(e[1], e_digits) + 0.0,
-                        round(e[2], e_digits) + 0.0,
-                        tuple(round(v, t_digits) + 0.0 for v in mean_t),  # type: ignore[arg-type]
-                    )
-                )
-            candidates.append(first)
-        for cand in candidates:
-            obj.delta_track = [(0.0, cand)]
-            if self._reemits(obj, oprops):
-                return [(0.0, cand)]
-        return per_key
-
-    def _reemits(self, obj: WorldObject, oprops: dict[str, Any]) -> bool:
-        """Whether `obj`'s clip would be written with exactly the six pose parameters `oprops` has."""
-        rec = self._emit(obj)
-        doc_frames = sorted({max(0, _frame_of(t, self.fps)) for t in _collect_kf_times(oprops, _POSE_KEYS)})
-        if rec["frames"] != doc_frames:
-            return False
-        for frame, nums in zip(rec["frames"], rec["local"]):
-            for key, num in zip(_POSE_KEYS, nums):
-                if _fmt_num(num) != _fmt_num(_kf_at_frame(oprops[key], frame, self.fps, 0.0)):
-                    return False
-        return True
 
     @classmethod
     def from_project(
@@ -7270,26 +6347,6 @@ def _of_before(path: Path) -> str:
     )
 
 
-# Parameters the world writes on its clips. Only these are reset when a clip stops setting them,
-# and a document whose world clips set anything else is edited in place, never rewritten.
-_WORLD_PROPS_BY_GEN: dict[str, frozenset[str]] = {
-    "camera": frozenset(
-        {"x", "y", "z", "pan", "tilt", "roll", "fov", "geodesic", "cubic", "look_at", "framing", "headroom", "frame_x", "avoid"}
-    ),
-    "light": frozenset({"kind", "color", "intensity", "x", "y", "z", "shadow", "size", "image", "sh_coeffs"}),
-    "mesh": frozenset(
-        {
-            "file", "height", "x", "y", "z", "rotate_x", "rotate_y", "rotation", "scale", "opacity", "three_d",
-            "unlit", "geodesic", "cubic", "roughness", "metallic", "emissive", "handles",
-            "physics", "mass", "restitution", "friction",
-            "stretch", "bending", "cloth_pin", "wind_x", "wind_z",
-        }
-    ),
-    "title": frozenset(
-        {"text", "three_d", "x", "y", "z", "rotate_x", "rotate_y", "rotation", "size", "scale", "color", "opacity"}
-    ),
-}
-_WORLD_CLIP_PROPS: frozenset[str] = frozenset().union(*_WORLD_PROPS_BY_GEN.values())
 _POSE_KEYS = ("x", "y", "z", "rotate_x", "rotate_y", "rotation")
 # Object fields the anchor's per-object `fields` record may carry (those no clip parameter shows).
 _META_FIELDS = (
@@ -7367,13 +6424,6 @@ def _text_num(value: float) -> float:
 _CAMERA_KEYS = ("x", "y", "z", "pan", "tilt", "roll", "fov")
 _CAMERA_PATH_KEYS = ("pan", "tilt", "roll", "x", "y", "z")
 _OBJECT_PATH_KEYS = ("rotate_x", "rotate_y", "rotation", "x", "y", "z")
-
-
-class _Eased(dict):
-    """A pose number's keys as `{seconds: value}`, with how each eases on to the next as the
-    engine says it (`easing`, by the same seconds)."""
-
-    easing: dict[float, str]
 
 
 def _easing_at_frame(val: Any, frame: int, fps: float) -> str | None:
@@ -7575,12 +6625,6 @@ def _is_true(value: Any) -> bool:
     return value is True or str(value).lower() == "true"
 
 
-def _is_world_clip(entry: dict[str, Any]) -> bool:
-    """A camera, a light, a mesh, or a title in depth: what a world is made of."""
-    gen = entry.get("gen")
-    return gen in ("camera", "light", "mesh") or (gen == "title" and _is_true(entry["props"].get("three_d")))
-
-
 def _keep_scaled(current: float, said: float, by: float) -> float:
     """`current`, a size the document says `by` times smaller, when it says `current` at its
     precision; else what it says, `by` times larger ([`_keep_exact`])."""
@@ -7628,41 +6672,6 @@ def _glb_schema(file: Path) -> str | None:
     gauge = ((gltf.get("asset") or {}).get("extras") or {}).get("gauge") if isinstance(gltf, dict) else None
     schema = gauge.get("schema") if isinstance(gauge, dict) else None
     return schema if isinstance(schema, str) else None
-
-
-def _refuse_footage_objects(clips: dict[str, dict[str, Any]], base_dir: Path) -> None:
-    """Refuse a world holding an object an earlier Gauge made from footage."""
-    for cid, clip in clips.items():
-        if _is_anchor_id(cid):
-            continue
-        file = _resolve_doc_file(clip.get("props", {}).get("file"), base_dir)
-        if file is not None and file.suffix.lower() == ".glb" and file.is_file() and _glb_schema(file) == _FOOTAGE_OBJECT_SCHEMA:
-            raise ValueError(
-                f"`{cid}` is an object an earlier Gauge made from footage (`{file.name}`, "
-                f"`{_FOOTAGE_OBJECT_SCHEMA}`). Gauge now authors worlds and no longer reads those: "
-                "author it again with `add_scene3d`, or open this world with the Gauge that saved it"
-            )
-
-
-def _warn_of_anchor(anchor: dict[str, Any] | None, base_dir: Path) -> None:
-    """Warn where the anchor of a world of before, which the engine reads in its view
-    (`legacyAnchor`), could not be read: what only it held loads as defaults."""
-    if not anchor or anchor.get("read") == "lifted":
-        return
-    file = _resolve_doc_file(anchor.get("file"), base_dir)
-    if anchor.get("read") == "missing":
-        warnings.warn(
-            f"the world anchor `{file}` named by the `{anchor.get('clip')}` clip is missing; what only it "
-            "held (camera base keys, retimes, ...) loads as defaults",
-            RuntimeWarning,
-            stacklevel=4,
-        )
-    else:
-        warnings.warn(
-            f"the world anchor `{file}` cannot be read ({anchor.get('why')}); loading without it",
-            RuntimeWarning,
-            stacklevel=4,
-        )
 
 
 # The heads of a sequence's world block's lines.
@@ -8288,37 +7297,18 @@ def _parse_gauge_doc(
     folder: str | Path | None = None,
     frames_fps: float | None = None,
 ) -> dict[str, Any]:
-    """What a `project.gauge` document says of a sequence's clips: `rate`, `size`, `clips`
-    (each with `gen`, `parent`, `role`, `props`, `at_s`, `dur_s`, `track_enabled`),
-    `clip_order`, and its `world` and `legacy_anchor` ([`_clips_of_view`]).
-    `frames_fps` is the rate of the world that reads it, where it has one already: the pose
-    keys of a sequence at another rate are then told on that world's frames.
-
-    It is read by the engine ([`_read_document_lenient`]): its own parser is the one that
-    knows the grammar, and with no `gauge` that answers there is no reading one.
-    """
+    """What a `project.gauge` document says of a sequence: `rate`, `size`, `duration_s`, and `world`."""
     view, refused = _read_document_lenient(doc_text, str(folder) if folder is not None else None, frames_fps)
     if refused is not None:
-        # Read all the same, so a world can still be loaded from, or saved over, a document
-        # that needs mending. What the engine says of it is passed on: it will not render
-        # until that is put right.
         warnings.warn(f"{refused}; read as it stands", stacklevel=2)
     return _clips_of_view(view, doc_text, default_fps=default_fps, target_sequence=target_sequence)
 
 
 def _world_sequence(doc_text: str, folder: Path | None = None) -> str:
-    """The sequence of a document a world is in: the one with its camera or its world (or a
-    world of before's anchor clip), else the first, and `main` in a document with none."""
+    """The sequence of a document a world is in: the first with a `world` block, else the first, else `main`."""
     scan = _scan_gauge_ids(doc_text, folder)
-    clips = scan["clips"]
-    return next(
-        (
-            sid
-            for sid, seq_clips in clips.items()
-            if "cam" in seq_clips or scan["worlds"].get(sid) or any(_is_anchor_id(cid) for cid in seq_clips)
-        ),
-        next(iter(clips), "main"),
-    )
+    worlds = scan["worlds"]
+    return next((sid for sid, w in worlds.items() if w), next(iter(worlds), "main"))
 
 
 def _sets_of_script(
@@ -8328,16 +7318,7 @@ def _sets_of_script(
     default_fps: float,
     target_sequence: str | None,
 ) -> dict[str, Any]:
-    """What an edit script (`set <id> ...`, `overwrite ... as=<id>`, with its macros) sets of
-    a sequence's clips, in the form [`_parse_gauge_doc`] gives: a clip the script puts there is
-    whole, and of one it only sets, only what it set is there.
-
-    The engine runs the script on `base_doc` without writing it (`gauge edit --dry-run
-    --view`) and says what the script set and what the document then holds: a script is
-    words for the engine, and what they come to (a time, an expression, a macro's lines) is
-    not worked out a second time here. Raises `GaugeError` for a script the engine does not
-    take, with its words for it.
-    """
+    """Evaluate an edit script on `base_doc` via `gauge edit --dry-run --view` and return the resulting sequence view."""
     proc = _gauge_ran(
         _find_gauge_bin(),
         ["edit", str(base_doc), "--script", "-", "--dry-run", "--view", "--view-fps", repr(float(default_fps))],
@@ -8345,58 +7326,11 @@ def _sets_of_script(
     )
     said = json.loads(proc.stdout)
     base_text = base_doc.read_text(encoding="utf-8")
-    after = _clips_of_view(said["view"], base_text, default_fps=default_fps, target_sequence=target_sequence)
-    enabled = {
-        clip["id"]: bool(clip.get("enabled", True))
-        for sequence in said["view"].get("sequences") or []
-        for track in sequence.get("tracks", [])
-        for clip in track.get("clips", [])
-    }
-    clips: dict[str, dict[str, Any]] = {}
-    clip_order: list[str] = []
-    for entry in said.get("sets") or []:
-        cid = entry["clip"]
-        full = after["clips"].get(cid)
-        if full is None:
-            continue  # of another sequence, or taken off again further down the script
-        if cid not in clips:
-            clip_order.append(cid)
-            clips[cid] = {"id": cid, "gen": None, "parent": None, "props": {}, "is_full_clip": False}
-        clip = clips[cid]
-        if entry.get("whole"):
-            clip.update({**full, "props": {**clip["props"], **full["props"]}})
-            continue
-        written = entry.get("written") or {}
-        cleared = set(entry.get("cleared") or [])
-        # What the script put back to unsaid, as `reset=` names it to [`World._sync_parsed`].
-        unsaid = {name.strip() for name in str(clip["props"].pop("reset", "")).split(",") if name.strip()}
-        for name in entry.get("params") or []:
-            unsaid.discard(name)
-            if name == "parent":
-                # No parent is said as an empty one: none at all is a parent left as it was.
-                clip["parent"] = clip["props"]["parent"] = full["parent"] if full["parent"] is not None else ""
-            elif name in cleared:
-                clip["props"].pop(name, None)
-                unsaid.add(name)
-            elif name == "enabled":
-                clip["props"]["enabled"] = enabled.get(cid, True)
-            elif name == "role":
-                clip["role"] = full.get("role", "foreground")
-            elif name == "handles" and name in written:
-                # Keyed handles are kept as the script writes them, as a document's are.
-                clip["props"][name] = _KeyedText(written[name])
-            elif name in full["props"]:
-                clip["props"][name] = full["props"][name]
-        if unsaid:
-            clip["props"]["reset"] = ",".join(sorted(unsaid))
-    return {**after, "clips": clips, "clip_order": clip_order}
+    return _clips_of_view(said["view"], base_text, default_fps=default_fps, target_sequence=target_sequence)
 
 
 def _written_rate(sequence: dict[str, Any], view: dict[str, Any]) -> float:
-    """A sequence's rate as its document writes it, which is the rate a world is made at and
-    writes back: `29.97` stays 29.97 and `23.98` 23.98, though the engine counts the frames
-    of both at an NTSC fraction and says so in its view. A rate written as a fraction, or
-    not found on the sequence's line, is the engine's."""
+    """A sequence's rate as its document writes it."""
     for words in view.get("lines") or []:
         if [said for key, said in words[:2] if key is None] == ["sequence", sequence["id"]]:
             try:
@@ -8416,59 +7350,14 @@ def _clips_of_view(
     default_fps: float,
     target_sequence: str | None,
 ) -> dict[str, Any]:
-    """The engine's view of a document as [`_parse_gauge_doc`] hands it on: the clips of
-    `target_sequence`, or of the first sequence, each with its role, the sequence's `world`
-    and, where a world of before is kept in an anchor clip, that clip (`legacy_anchor`)."""
+    """Extract `rate`, `size`, `duration_s`, and Layer-P/E `world` for `target_sequence`."""
     sequences = view.get("sequences") or []
     chosen = next((seq for seq in sequences if seq["id"] == target_sequence), None)
     if chosen is None and target_sequence is None and sequences:
         chosen = sequences[0]
     if chosen is None:
-        return {"rate": float(default_fps), "size": None, "duration_s": 0.0, "clips": {}, "clip_order": []}
+        return {"rate": float(default_fps), "size": None, "duration_s": 0.0, "world": None}
     rate = _written_rate(chosen, view)
-    pose_rate = float(chosen.get("poseFps") or rate)
-    clips: dict[str, dict[str, Any]] = {}
-    clip_order: list[str] = []
-    for track in chosen.get("tracks", []):
-        for clip in track.get("clips", []):
-            props: dict[str, Any] = {}
-            pose = clip.get("poseKeys") or {}
-            for name, value in (clip.get("props") or {}).items():
-                if not isinstance(value, list):
-                    props[name] = value
-                elif name == "handles":
-                    # Handles keyed over time are text the world writes back as it was
-                    # written (`24f`, not the `1s` the engine would print), so that text is
-                    # taken as the document has it.
-                    written = (clip.get("written") or {}).get("handles")
-                    if written is not None:
-                        props[name] = _KeyedText(written)
-                elif name in pose:
-                    # A pose number, keyed by the engine on every frame its clip's pose has a
-                    # key: the world's own frames where it said so, else the sequence's.
-                    keys = _Eased({frame / pose_rate: said for frame, said, _easing in pose[name]})
-                    keys.easing = {frame / pose_rate: easing for frame, _said, easing in pose[name]}
-                    props[name] = keys
-                else:
-                    # Whole frames of the sequence, which is what the world keys on.
-                    props[name] = {key["frame"] / rate: key["value"] for key in value}
-            parent = clip.get("parent")
-            if parent is not None:
-                props["parent"] = parent
-            if not clip.get("enabled", True):
-                props["enabled"] = False
-            clips[clip["id"]] = {
-                "id": clip["id"],
-                "gen": clip.get("fx") if clip.get("kind") == "generator" else None,
-                "parent": parent,
-                "role": str(clip.get("role") or "foreground"),
-                "props": props,
-                "is_full_clip": True,
-                "at_s": clip["startFrame"] / rate,
-                "dur_s": clip["durationFrames"] / rate,
-                "track_enabled": bool(track.get("enabled", True)),
-            }
-            clip_order.append(clip["id"])
     world_dict = dict(chosen.get("world") or {})
     extras = _extract_world_extras_from_lines(view, str(chosen["id"]))
     for key, val in extras.items():
@@ -8477,10 +7366,7 @@ def _clips_of_view(
         "rate": rate,
         "size": (int(chosen["width"]), int(chosen["height"])),
         "duration_s": float(chosen.get("duration") or 0.0),
-        "clips": clips,
-        "clip_order": clip_order,
         "world": world_dict or None,
-        "legacy_anchor": chosen.get("legacyAnchor"),
     }
 
 

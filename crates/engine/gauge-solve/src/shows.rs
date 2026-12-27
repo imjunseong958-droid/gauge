@@ -30,7 +30,7 @@
 
 use gauge_compose::{ComposeOptions, Compositor, Frame, Pass};
 use gauge_media::error::Result;
-use gauge_model::{Catalog, Param, Project, Time, Value};
+use gauge_model::{Catalog, Project, Time};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The height of the frames read, in pixels, where the sequence is as tall.
@@ -121,15 +121,6 @@ fn with_clear(project: &Project, id: &str, which: impl Fn(&str) -> bool) -> Proj
         .iter_mut()
         .find(|sequence| sequence.id == id)
         .expect("`showing` takes `id` from a sequence of this project");
-    for clip in own
-        .tracks
-        .iter_mut()
-        .flat_map(|track| &mut track.clips)
-        .filter(|clip| which(clip.id.as_str()))
-    {
-        clip.props
-            .insert("opacity".to_owned(), Param::Static(Value::Number(0.0)));
-    }
     if let Some(world) = own.world.as_mut() {
         if let Some(phys) = world.physics.as_deref_mut() {
             for dom in &mut phys.domains {
@@ -354,35 +345,14 @@ pub fn showing_with_catalog(
     let colors = whole.ids();
     let scale = (HEIGHT / f64::from(target.height.max(1))).min(1.0);
 
-    // The clips and Layer-P/E entities of the sequence that draw now, from the lowest track up,
-    // each with its place among the colors and optional non-opaque opacity.
+    // The Layer-P/E entities of the sequence that draw now, each with its place among the colors
+    // and optional non-opaque opacity.
     struct DrawItem {
         id: String,
         place: usize,
         opacity: Option<f64>,
     }
-    let mut drawing: Vec<DrawItem> = target
-        .tracks
-        .iter()
-        .filter(|track| track.enabled)
-        .flat_map(|track| &track.clips)
-        .filter(|clip| clip.enabled && clip.start <= at && at < clip.end())
-        .filter_map(|clip| {
-            let place = colors
-                .iter()
-                .position(|(told, _)| *told == clip.id.as_str())?;
-            let opacity = clip
-                .props
-                .get("opacity")
-                .and_then(|opacity| opacity.value_at(clip.time_at(at)).as_number())
-                .filter(|opacity| *opacity < 0.999);
-            Some(DrawItem {
-                id: clip.id.to_string(),
-                place,
-                opacity,
-            })
-        })
-        .collect();
+    let mut drawing: Vec<DrawItem> = Vec::new();
     for name in whole.showing(at) {
         if drawing.iter().any(|item| item.id == name) {
             continue;
@@ -701,23 +671,8 @@ fn rect_area(r: [f64; 4]) -> f64 {
     ((r[2] - r[0]).max(0.0)) * ((r[3] - r[1]).max(0.0))
 }
 
-fn clip_role(clip: &gauge_model::Clip) -> &'static str {
-    match &clip.content {
-        gauge_model::Content::Generator { fx, .. } => match fx.as_str() {
-            "mesh" => "mesh",
-            "title" => "title",
-            "shape" => "shape",
-            "particles" => "particles",
-            _ => "generator",
-        },
-        gauge_model::Content::Caption { .. } => "caption",
-        gauge_model::Content::Media { .. } => "media",
-        gauge_model::Content::Sequence { .. } => "sequence",
-    }
-}
-
 /// Inspect a frame's screen-space layout, off-frame clipping, headroom, and text/subtitle-vs-face
-/// collisions in JSON-ready structured form, including 3D subjects inside active nested sequences.
+/// collisions in JSON-ready structured form.
 pub fn inspect_frame(
     project: &Project,
     sequence: Option<&str>,
@@ -743,97 +698,7 @@ pub fn inspect_frame_with_catalog(
             .ok_or_else(|| gauge_media::error::EngineError::msg("project has no sequences"))?,
     };
     let shown = showing_with_catalog(project, catalog, Some(seq.id.as_str()), at)?;
-    let mut inspection = analyze_showing(seq, &shown, at);
-
-    // Propagate 3D `mesh` subjects from active nested `Content::Sequence` clips (depth 1) so
-    // `gauge inspect main --at ...` sees face/subject bboxes beneath top-level `pills`/titles.
-    let mut nested_meshes = Vec::new();
-    for track in &seq.tracks {
-        if !track.enabled || track.kind != gauge_model::TrackKind::Video {
-            continue;
-        }
-        for clip in &track.clips {
-            if !clip.enabled || at < clip.start || at >= clip.end() {
-                continue;
-            }
-            let gauge_model::Content::Sequence {
-                sequence: child_id,
-                source_in,
-                ..
-            } = &clip.content
-            else {
-                continue;
-            };
-            let Some(child_seq) = project.sequence(child_id.as_str()) else {
-                continue;
-            };
-            let has_mesh = child_seq.tracks.iter().any(|t| {
-                t.enabled
-                    && t.clips.iter().any(|c| {
-                        c.enabled
-                            && matches!(&c.content, gauge_model::Content::Generator { fx, .. } if fx == "mesh")
-                    })
-            });
-            if !has_mesh {
-                continue;
-            }
-            let local_t = Time::from_flicks((at.flicks() - clip.start.flicks()).max(0));
-            let child_dur = child_seq.duration();
-            let raw_child_t = Time::from_flicks(source_in.flicks() + local_t.flicks());
-            let child_t = if child_dur.flicks() > 0 && raw_child_t >= child_dur {
-                let fd = child_seq.rate.frame_duration().flicks().max(1);
-                Time::from_flicks((child_dur.flicks() - fd).max(0))
-            } else {
-                raw_child_t.max(Time::ZERO)
-            };
-            let Ok(child_shown) =
-                showing_with_catalog(project, catalog, Some(child_id.as_str()), child_t)
-            else {
-                continue;
-            };
-            let child_insp = analyze_showing(child_seq, &child_shown, child_t);
-            let px = clip
-                .props
-                .get("x")
-                .and_then(|p| p.value_at(local_t).as_number())
-                .unwrap_or(0.0);
-            let py = clip
-                .props
-                .get("y")
-                .and_then(|p| p.value_at(local_t).as_number())
-                .unwrap_or(0.0);
-            let ps = clip
-                .props
-                .get("scale")
-                .and_then(|p| p.value_at(local_t).as_number())
-                .unwrap_or(1.0);
-            let map_rect = |[l, t, r, b]: [f64; 4]| -> [f64; 4] {
-                let tx = |u: f64| rounded((0.5 + (u - 0.5) * ps + px).clamp(0.0, 1.0));
-                let ty = |v: f64| rounded((0.5 + (v - 0.5) * ps + py).clamp(0.0, 1.0));
-                [tx(l), ty(t), tx(r), ty(b)]
-            };
-            for mut cm in child_insp.clips.into_iter().filter(|c| c.role == "mesh") {
-                cm.clip = format!("{}/{}", clip.id, cm.clip);
-                cm.bbox = cm.bbox.map(map_rect);
-                cm.head_bbox = cm.head_bbox.map(map_rect);
-                if let Some([_, t, _, b]) = cm.bbox {
-                    cm.headroom = Some(rounded(t));
-                    cm.frame_fill_h = Some(rounded((b - t).max(0.0)));
-                }
-                nested_meshes.push(cm);
-            }
-        }
-    }
-    if !nested_meshes.is_empty() {
-        let start_idx = inspection.clips.len();
-        inspection.clips.extend(nested_meshes);
-        append_text_subject_issues(
-            &inspection.clips,
-            &inspection.clips[start_idx..],
-            &mut inspection.issues,
-        );
-    }
-    Ok(inspection)
+    Ok(analyze_showing(seq, &shown, at))
 }
 
 /// Analyze an already-computed [`Showing`] pass for semantic framing telemetry and issues
@@ -846,14 +711,7 @@ pub fn analyze_showing(seq: &gauge_model::Sequence, shown: &Showing, at: Time) -
     let mut issues = Vec::new();
 
     for entry in &shown.clips {
-        let role = seq
-            .tracks
-            .iter()
-            .flat_map(|t| &t.clips)
-            .find(|c| c.id.as_str() == entry.clip)
-            .map(clip_role)
-            .or_else(|| world_entity_role(seq, &entry.clip))
-            .unwrap_or("clip");
+        let role = world_entity_role(seq, &entry.clip).unwrap_or("clip");
         let off_frame = entry.at.is_none() || entry.area <= 0.0;
         let (head_bbox, headroom, frame_fill_h) = if role == "mesh" {
             if let Some([l, t, r, b]) = entry.at {
@@ -882,11 +740,11 @@ pub fn analyze_showing(seq: &gauge_model::Sequence, shown: &Showing, at: Time) -
                 message: format!("clip `{}` ({role}) is completely outside the frame", entry.clip),
                 suggestion: if role == "mesh" {
                     format!(
-                        "aim camera with `look_at={} framing=medium headroom=0.10` or check clip `x`/`y`/`z`",
+                        "aim camera with `look_at={} framing=medium headroom=0.10` or check entity pose",
                         entry.clip
                     )
                 } else {
-                    format!("check `x`/`y`/`scale` on `{}` so it sits within the frame", entry.clip)
+                    format!("check placement on `{}` so it sits within the frame", entry.clip)
                 },
             });
         } else if role == "mesh" && entry.edges.contains(&"top") {
@@ -901,7 +759,7 @@ pub fn analyze_showing(seq: &gauge_model::Sequence, shown: &Showing, at: Time) -
                     headroom.unwrap_or(0.0)
                 ),
                 suggestion: format!(
-                    "set `look_at={} framing=closeup headroom=0.10` (or `medium`/`full`) on the camera clip",
+                    "aim camera with `look_at={} framing=closeup headroom=0.10` (or `medium`/`full`)",
                     entry.clip
                 ),
             });
@@ -910,7 +768,7 @@ pub fn analyze_showing(seq: &gauge_model::Sequence, shown: &Showing, at: Time) -
                 .by
                 .first()
                 .map(|(id, _)| id.as_str())
-                .unwrap_or("another clip");
+                .unwrap_or("another entity");
             issues.push(FramingIssue {
                 kind: "heavily_occluded",
                 severity: "warning",
@@ -921,10 +779,7 @@ pub fn analyze_showing(seq: &gauge_model::Sequence, shown: &Showing, at: Time) -
                     entry.clip,
                     entry.hidden * 100.0
                 ),
-                suggestion: format!(
-                    "adjust track order, `z` depth, or position of `{}` / `{blocker}`",
-                    entry.clip
-                ),
+                suggestion: format!("adjust depth or position of `{}` / `{blocker}`", entry.clip),
             });
         }
 
@@ -975,32 +830,6 @@ pub fn analyze_showing(seq: &gauge_model::Sequence, shown: &Showing, at: Time) -
                 frame_fill_h: None,
                 area,
                 shows: area,
-                hidden: 0.0,
-                clipped_edges: Vec::new(),
-                off_frame: false,
-                occluded_by: Vec::new(),
-            });
-        }
-    }
-
-    // Active subtitle-track captions (drawn in standard lower-third band `[0.10, 0.78, 0.90, 0.94]`).
-    for track in &seq.tracks {
-        if track.kind != gauge_model::TrackKind::Subtitle || !track.enabled {
-            continue;
-        }
-        for clip in &track.clips {
-            if !clip.enabled || at < clip.start || at >= clip.end() {
-                continue;
-            }
-            inspected.push(InspectedClip {
-                clip: clip.id.to_string(),
-                role: "caption",
-                bbox: Some([0.10, 0.78, 0.90, 0.94]),
-                head_bbox: None,
-                headroom: None,
-                frame_fill_h: None,
-                area: 0.128,
-                shows: 0.128,
                 hidden: 0.0,
                 clipped_edges: Vec::new(),
                 off_frame: false,

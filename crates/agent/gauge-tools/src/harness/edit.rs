@@ -22,14 +22,10 @@ impl GaugeMcpRouter {
         self.run_edit(input, alone).map_err(|mut error| {
             // What is not in the project may be in a proposal not built on.
             if !building_on && error.code == McpCode::ScriptRefused {
-                let hint = [
-                    MissingKind::Clip,
-                    MissingKind::Media,
-                    MissingKind::ClipOrMarker,
-                ]
-                .iter()
-                .find_map(|kind| error.missing.iter().find(|missing| missing.kind == *kind))
-                .map(|missing| self.in_pending(&missing.id, "extend"));
+                let hint = [MissingKind::Media]
+                    .iter()
+                    .find_map(|kind| error.missing.iter().find(|missing| missing.kind == *kind))
+                    .map(|missing| self.in_pending(&missing.id, "extend"));
                 if let Some(hint) = hint {
                     error.message.push_str(&hint);
                 }

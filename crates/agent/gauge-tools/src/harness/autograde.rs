@@ -16,7 +16,7 @@ use gauge_model::world::{
     MediaSourceDecl, MediaSourceKind, ObserverCut, OutputEdit, OutputGraph, OutputKernelOp,
     SensorDecl, SensorKind, World,
 };
-use gauge_model::{Clip, Id, Op, Project, Sequence, Time};
+use gauge_model::{Id, Op, Project, Sequence, Time};
 use serde_json::{json, Value};
 
 /// Analysis width for fast frame sampling during 3D color cloud extraction.
@@ -28,20 +28,14 @@ fn round4(v: f32) -> f64 {
     ((f64::from(v) * 10_000.0).round() / 10_000.0) + 0.0
 }
 
-fn find_clip<'a>(seq: &'a Sequence, clip_id: &str) -> Option<&'a Clip> {
-    seq.tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .find(|c| c.id.as_str() == clip_id)
-}
-
-fn find_world_target_mid(seq: &Sequence, target_id: &str) -> Option<Time> {
+fn find_world_target_mid(seq: &Sequence, target_id: &str) -> Option<(Time, Option<(i64, i64)>)> {
     let world = seq.world.as_ref()?;
     if let Some(out) = world.output.as_deref()
         && let Some(cut) = out.cuts.iter().find(|c| c.id == target_id)
     {
-        return Some(Time::from_flicks(
-            cut.out_start_flicks + cut.duration_flicks / 2,
+        return Some((
+            Time::from_flicks(cut.out_start_flicks + cut.duration_flicks / 2),
+            Some((cut.out_start_flicks, cut.duration_flicks)),
         ));
     }
     if let Some(ms) = world
@@ -52,10 +46,13 @@ fn find_world_target_mid(seq: &Sequence, target_id: &str) -> Option<Time> {
         let dur = ms
             .duration_flicks
             .unwrap_or_else(|| seq.duration().flicks().max(1));
-        return Some(Time::from_flicks(ms.start_flicks + dur / 2));
+        return Some((
+            Time::from_flicks(ms.start_flicks + dur / 2),
+            ms.duration_flicks.map(|d| (ms.start_flicks, d)),
+        ));
     }
     if target_id == "world" || target_id == seq.id.as_str() {
-        return Some(Time::from_flicks(seq.duration().flicks() / 2));
+        return Some((Time::from_flicks(seq.duration().flicks() / 2), None));
     }
     None
 }
@@ -89,16 +86,26 @@ fn backdrop_ref_sequence(
         ..ObserverCut::default()
     });
     world.output = Some(Box::new(out));
-    let mut ref_seq = base.clone();
-    ref_seq.id = target_seq_id;
-    ref_seq.tracks.clear();
-    ref_seq.markers.clear();
-    ref_seq.world = Some(world);
-    ref_seq
+    Sequence {
+        id: target_seq_id,
+        name: base.name.clone(),
+        rate: base.rate,
+        drop_frame: base.drop_frame,
+        width: base.width,
+        height: base.height,
+        sample_rate: base.sample_rate,
+        color: base.color,
+        metres: base.metres,
+        tracks: Vec::new(),
+        markers: Vec::new(),
+        world: Some(world),
+        warp: None,
+        start: Time::ZERO,
+    }
 }
 
 impl GaugeMcpRouter {
-    /// Handle `look` with `matchGrade`: solve an ASC CDL grade matching `clip` to a target frame.
+    /// Handle `look` with `matchGrade`: solve an ASC CDL grade matching a world target to a target frame.
     pub(crate) fn match_grade_clip(
         &self,
         project: &Project,
@@ -107,16 +114,11 @@ impl GaugeMcpRouter {
         req: &MatchGradeInput,
     ) -> Result<Value, McpError> {
         let seq = program(project, sequence_id)?;
-        let legacy_clip = find_clip(seq, &req.clip);
-        let default_mid = if let Some(clip) = legacy_clip {
-            Time::from_flicks(clip.start.flicks() + clip.duration.flicks() / 2)
-        } else if let Some(mid) = find_world_target_mid(seq, &req.clip) {
-            mid
-        } else {
+        let Some((default_mid, target_window)) = find_world_target_mid(seq, &req.clip) else {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
                 format!(
-                    "clip or world target `{}` not found in sequence `{}`",
+                    "world target `{}` not found in sequence `{}`",
                     req.clip, seq.id
                 ),
             ));
@@ -238,95 +240,69 @@ impl GaugeMcpRouter {
             .max((g.power[1] - g.power[2]).abs())
             .max((g.power[0] - g.power[2]).abs());
         const CDL_POWER_SAT_DSL: &str = "let a = color.w; let rgb = color.xyz / max(a, 1e-5); let mag = abs(rgb); let p = sign(rgb) * pow(max(mag, vec3(1e-7)), max(vec3(p0, p1, p2), vec3(0.05))) * step(vec3(1e-7), mag); vec4(mix(vec3(luma(p)), p, max(p3, 0.0)) * a, a)";
-        let script = if legacy_clip.is_some() {
-            if power_spread <= 0.002 {
-                let power = (g.power[0] + g.power[1] + g.power[2]) / 3.0;
-                format!(
-                    "fx {} add kernel.fx@1 stdlib=\"grade.cdl\" p0={} p1={} p2={} p3={} p4={} p5={} p6={} p7={}",
-                    req.clip,
-                    round4(g.slope[0]),
-                    round4(g.slope[1]),
-                    round4(g.slope[2]),
-                    round4(g.offset[0]),
-                    round4(g.offset[1]),
-                    round4(g.offset[2]),
-                    round4(power),
-                    round4(g.saturation),
-                )
-            } else {
-                format!(
-                    "fx {} add kernel.fx@1 stdlib=\"grade.cdl\" p0={} p1={} p2={} p3={} p4={} p5={} p6=1 p7=1\n\
-                     fx {} add kernel.fx@1 code=\"{CDL_POWER_SAT_DSL}\" p0={} p1={} p2={} p3={}",
-                    req.clip,
-                    round4(g.slope[0]),
-                    round4(g.slope[1]),
-                    round4(g.slope[2]),
-                    round4(g.offset[0]),
-                    round4(g.offset[1]),
-                    round4(g.offset[2]),
-                    req.clip,
-                    round4(g.power[0]),
-                    round4(g.power[1]),
-                    round4(g.power[2]),
-                    round4(g.saturation),
-                )
-            }
+        let (start_flicks, duration_flicks) = match target_window {
+            Some((s, d)) => (Some(s), Some(d)),
+            None => (None, None),
+        };
+        let mut ops = Vec::new();
+        let mut cdl = OutputKernelOp {
+            id: format!("{}_cdl", req.clip),
+            kind: "grade.cdl".to_owned(),
+            start_flicks,
+            duration_flicks,
+            ..OutputKernelOp::default()
+        };
+        for (k, v) in [
+            ("p0", g.slope[0]),
+            ("p1", g.slope[1]),
+            ("p2", g.slope[2]),
+            ("p3", g.offset[0]),
+            ("p4", g.offset[1]),
+            ("p5", g.offset[2]),
+        ] {
+            cdl.params.insert(k.to_owned(), round4(v));
+        }
+        if power_spread <= 0.002 {
+            let power = (g.power[0] + g.power[1] + g.power[2]) / 3.0;
+            cdl.params.insert("p6".to_owned(), round4(power));
+            cdl.params.insert("p7".to_owned(), round4(g.saturation));
+            ops.push(cdl);
         } else {
-            let mut ops = Vec::new();
-            let mut cdl = OutputKernelOp {
-                id: format!("{}_cdl", req.clip),
-                kind: "grade.cdl".to_owned(),
+            cdl.params.insert("p6".to_owned(), 1.0);
+            cdl.params.insert("p7".to_owned(), 1.0);
+            ops.push(cdl);
+            let mut pwr = OutputKernelOp {
+                id: format!("{}_cdl_power", req.clip),
+                kind: "kernel.fx".to_owned(),
+                code: Some(CDL_POWER_SAT_DSL.to_owned()),
+                start_flicks,
+                duration_flicks,
                 ..OutputKernelOp::default()
             };
             for (k, v) in [
-                ("p0", g.slope[0]),
-                ("p1", g.slope[1]),
-                ("p2", g.slope[2]),
-                ("p3", g.offset[0]),
-                ("p4", g.offset[1]),
-                ("p5", g.offset[2]),
+                ("p0", g.power[0]),
+                ("p1", g.power[1]),
+                ("p2", g.power[2]),
+                ("p3", g.saturation),
             ] {
-                cdl.params.insert(k.to_owned(), round4(v));
+                pwr.params.insert(k.to_owned(), round4(v));
             }
-            if power_spread <= 0.002 {
-                let power = (g.power[0] + g.power[1] + g.power[2]) / 3.0;
-                cdl.params.insert("p6".to_owned(), round4(power));
-                cdl.params.insert("p7".to_owned(), round4(g.saturation));
-                ops.push(cdl);
-            } else {
-                cdl.params.insert("p6".to_owned(), 1.0);
-                cdl.params.insert("p7".to_owned(), 1.0);
-                ops.push(cdl);
-                let mut pwr = OutputKernelOp {
-                    id: format!("{}_cdl_power", req.clip),
-                    kind: "kernel.fx".to_owned(),
-                    code: Some(CDL_POWER_SAT_DSL.to_owned()),
-                    ..OutputKernelOp::default()
-                };
-                for (k, v) in [
-                    ("p0", g.power[0]),
-                    ("p1", g.power[1]),
-                    ("p2", g.power[2]),
-                    ("p3", g.saturation),
-                ] {
-                    pwr.params.insert(k.to_owned(), round4(v));
-                }
-                ops.push(pwr);
-            }
-            ops.into_iter()
-                .map(|op| {
-                    gauge_lang::print_op(
-                        project,
-                        &catalog,
-                        &Op::Output {
-                            sequence: seq.id.clone(),
-                            edit: OutputEdit::UpsertOpticalOp(op),
-                        },
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+            ops.push(pwr);
+        }
+        let script = ops
+            .into_iter()
+            .map(|op| {
+                gauge_lang::print_op(
+                    project,
+                    &catalog,
+                    &Op::Output {
+                        sequence: seq.id.clone(),
+                        edit: OutputEdit::UpsertOpticalOp(op),
+                    },
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
 
         Ok(json!({
             "sequence": seq.id.to_string(),

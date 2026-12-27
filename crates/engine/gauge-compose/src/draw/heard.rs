@@ -41,18 +41,6 @@ const RANGE_DB: f64 = 60.0;
 /// most of a reverb's tail and a compressor's release to be heard in it.
 const HEARD_BEFORE: i64 = gauge_audio::RATE as i64 / 2;
 
-/// The box a sound draws in, on a picture of `size` with the frame's middle at its middle.
-pub(super) fn sound_extent(show: &SoundShow, (w, h): (usize, usize)) -> Rect {
-    let tall = h as f64;
-    let (wide, high) = (show.width * tall, show.height * tall);
-    Rect::new(
-        w as f64 / 2.0 - wide / 2.0 - 1.0,
-        tall / 2.0 - high / 2.0 - 1.0,
-        wide + 2.0,
-        high + 2.0,
-    )
-}
-
 impl Drawing {
     /// `frames` stereo frames, interleaved, at [`gauge_audio::RATE`], of sound track `track` of
     /// `sequence` from `start` seconds of it: the track as the mixer makes it (with all its clips
@@ -80,23 +68,6 @@ impl Drawing {
         let silent = ((-from).max(0) as usize).min(frames);
         mixer.pull(&mut mixed[silent * gauge_audio::CHANNELS..]);
         Some(mixed)
-    }
-
-    /// A `gen=sound` clip drawn on the picture `run` says, its sound read about the moment of the
-    /// sequence its clip time is.
-    pub(super) fn sound_on(
-        &self,
-        sequence: &SequencePlan,
-        plan: &ClipPlan,
-        show: &SoundShow,
-        run: &SourceRun,
-    ) -> Image {
-        self.sound_on_at(
-            sequence,
-            show,
-            plan.clip.sequence_time(run.at).seconds(),
-            run,
-        )
     }
 
     /// Render a spectrum or waveform sound visualizer centered at `center_sec` on `run`.
@@ -164,82 +135,6 @@ impl Drawing {
             }
         }
         image
-    }
-
-    /// Build compact KB-scale [`gauge_gpu::motion::GpuSoundData`] for GPU-native `gen=sound`
-    /// rasterization (`motion_sound.wgsl`), uploading only per-bar levels or waveform samples
-    /// instead of a 133 MB 4K CPU image.
-    pub(super) fn sound_gpu_data(
-        &self,
-        sequence: &SequencePlan,
-        plan: &ClipPlan,
-        show: &SoundShow,
-        run: &SourceRun,
-        roi: Option<(u32, u32, u32, u32)>,
-    ) -> Option<gauge_gpu::motion::GpuSoundData> {
-        let (full_w, full_h) = run.picture();
-        let (ox, oy, out_w, out_h) = roi.unwrap_or((0, 0, full_w as u32, full_h as u32));
-        let rate = crate::sound::RATE;
-        let frames = ((show.window * f64::from(rate)) as usize).clamp(16, 1 << 16);
-        let at = plan.clip.sequence_time(run.at).seconds() - show.window / 2.0;
-        let stereo = self.heard(sequence, &show.track, at, frames)?;
-        let wave: Vec<f64> = stereo
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|[left, right]| f64::from(left + right) / 2.0)
-            .collect();
-        let tall = run.size.1 as f64;
-        let (wide, high) = (show.width * tall, show.height * tall);
-        let [middle_x, middle_y] = run.middle();
-        let color = premultiplied(show.color);
-        let bars = show.bars.max(2);
-        let left_x = (middle_x - wide / 2.0) as f32;
-        match show.heard {
-            Heard::Spectrum => {
-                let values: Vec<f32> = loudness(&wave, f64::from(rate), bars)
-                    .into_iter()
-                    .map(|v| v as f32)
-                    .collect();
-                Some(gauge_gpu::motion::GpuSoundData {
-                    width: out_w,
-                    height: out_h,
-                    origin: [ox as f32, oy as f32],
-                    left_x,
-                    base_y: (middle_y + high / 2.0) as f32,
-                    wide: wide as f32,
-                    high: high as f32,
-                    ratio_or_half_stroke: 0.7,
-                    step_x: (wide / bars as f64) as f32,
-                    mode: 0,
-                    color,
-                    values,
-                })
-            }
-            Heard::Waveform => {
-                let last = (wave.len() - 1) as f64;
-                let values: Vec<f32> = (0..bars)
-                    .map(|index| {
-                        let along = index as f64 / (bars - 1) as f64;
-                        wave[(along * last).round() as usize].clamp(-1.0, 1.0) as f32
-                    })
-                    .collect();
-                Some(gauge_gpu::motion::GpuSoundData {
-                    width: out_w,
-                    height: out_h,
-                    origin: [ox as f32, oy as f32],
-                    left_x,
-                    base_y: middle_y as f32,
-                    wide: wide as f32,
-                    high: high as f32,
-                    ratio_or_half_stroke: (show.line * tall * 0.5) as f32,
-                    step_x: (wide / (bars - 1) as f64) as f32,
-                    mode: 1,
-                    color,
-                    values,
-                })
-            }
-        }
     }
 }
 

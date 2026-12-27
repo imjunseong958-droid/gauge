@@ -2210,96 +2210,6 @@ fn push_proxy_cylinder(
     }
 }
 
-#[cfg(test)]
-fn load_clip_local_mesh(
-    clip: &gauge_model::Clip,
-    t: gauge_model::Time,
-) -> Result<(f64, LocalMesh)> {
-    load_clip_mesh(clip, t, false).map(|(height, mesh, _)| (height, mesh))
-}
-
-/// A `gen=mesh@1` clip's `height` and its mesh as the fit poses it. With `want_cage` the mesh
-/// of a file comes with its cage ([`LocalMesh::skin`]), or the third value says why the clip
-/// has none the fit can bend.
-fn load_clip_mesh(
-    clip: &gauge_model::Clip,
-    t: gauge_model::Time,
-    want_cage: bool,
-) -> Result<(f64, LocalMesh, Option<&'static str>)> {
-    let gauge_model::Content::Generator { fx, params, .. } = &clip.content else {
-        return Err(EngineError::msg(format!(
-            "clip `{}` is not a `gen=mesh@1` clip",
-            clip.id
-        )));
-    };
-    if fx != "mesh" {
-        return Err(EngineError::msg(format!(
-            "clip `{}` is not a `gen=mesh@1` clip",
-            clip.id
-        )));
-    }
-    let h = params
-        .get("height")
-        .and_then(|p| p.value_at(t).as_number())
-        .unwrap_or(0.5)
-        .max(0.05);
-    let val_text = |v: gauge_model::Value| match v {
-        gauge_model::Value::Text(s) | gauge_model::Value::Enum(s) => Some(s),
-        _ => None,
-    };
-    let file_path = params
-        .get("file")
-        .and_then(|p| val_text(p.value_at(t)))
-        .filter(|s| !s.is_empty());
-    let mut no_cage = want_cage.then_some("the clip draws a built-in shape, which has no cage");
-    let mesh = if let Some(fp) = file_path {
-        // Handles ride on an animation the clip plays and on the morphs it is given, neither
-        // of which the fit poses.
-        let told = |name: &str| {
-            params
-                .get(name)
-                .and_then(|p| val_text(p.value_at(t)))
-                .is_some_and(|text| !text.trim().is_empty())
-        };
-        if !want_cage {
-            let (pts, idx) = read_glb_geometry(Path::new(&fp))?;
-            local_mesh_from_gltf_tris(&pts, &idx)?
-        } else {
-            let (mut mesh, why) = local_mesh_from_glb(Path::new(&fp))?;
-            no_cage = if mesh.skin.is_none() {
-                why
-            } else if told("animation") {
-                Some("the clip plays an `animation`")
-            } else if told("morphs") {
-                Some("the clip is given `morphs`")
-            } else {
-                None
-            };
-            if no_cage.is_some() {
-                mesh.skin = None;
-            }
-            mesh
-        }
-    } else {
-        let w = params
-            .get("width")
-            .and_then(|p| p.value_at(t).as_number())
-            .unwrap_or(h)
-            .max(0.05);
-        let l = params
-            .get("length")
-            .and_then(|p| p.value_at(t).as_number())
-            .unwrap_or(h)
-            .max(0.05);
-        let kind = params
-            .get("kind")
-            .and_then(|p| val_text(p.value_at(t)))
-            .unwrap_or_else(|| "box".to_owned());
-        LocalMesh::proxy(&kind, w, h, l)?
-    };
-    Ok((h, mesh, no_cage))
-}
-
 /// Decode the matte frame closest to `at_seconds` from `matte_path` at analysis resolution `(w, h)`.
 pub fn load_matte_mask_at(
     matte_path: &Path,
@@ -2405,16 +2315,7 @@ fn sequence_camera_and_size(
         let cam = AdjointCamera::from_scene_camera(sc, fit_w as usize, fit_h as usize);
         return Ok((cam, fit_w, fit_h, fps));
     }
-    let fov = crate::proxy::active_camera_clip(seq, at)
-        .and_then(|c| {
-            if let gauge_model::Content::Generator { params, .. } = &c.content {
-                params.get("fov")?.value_at(c.time_at(at)).as_number()
-            } else {
-                None
-            }
-        })
-        .or_else(|| crate::proxy::active_world_camera_fov(seq, at))
-        .unwrap_or(40.0);
+    let fov = crate::proxy::active_world_camera_fov(seq, at).unwrap_or(40.0);
     let cam = AdjointCamera::resting(fit_w as usize, fit_h as usize, fov);
     Ok((cam, fit_w, fit_h, fps))
 }
@@ -2445,27 +2346,14 @@ struct KeyframeObservation {
     luma: Vec<f32>,
 }
 
-/// Collect shot-cut timestamps inside `(from, to]` from enabled `gen=camera@1` clips and Layer-E
-/// `ObserverCut`s in `seq`, excluding the sequence end itself.
+/// Collect shot-cut timestamps inside `(from, to]` from Layer-E `ObserverCut`s in `seq`,
+/// excluding the sequence end itself.
 fn collect_camera_shot_cuts(
     seq: &gauge_model::Sequence,
     from: gauge_model::Time,
     to: gauge_model::Time,
 ) -> Vec<gauge_model::Time> {
-    let seq_end = seq.duration();
     let mut cuts = crate::proxy::collect_world_shot_cuts(seq, from, to);
-    for track in seq.tracks.iter().filter(|t| t.enabled) {
-        for clip in track.clips.iter().filter(|c| {
-            c.enabled
-                && matches!(&c.content, gauge_model::Content::Generator { fx, .. } if fx == "camera")
-        }) {
-            for boundary in [clip.start, clip.end()] {
-                if boundary > from && boundary <= to && boundary < seq_end {
-                    cuts.push(boundary);
-                }
-            }
-        }
-    }
     cuts.sort_unstable();
     cuts.dedup();
     cuts
@@ -2733,17 +2621,10 @@ struct ExtractedTargets {
     recoveries: usize,
 }
 
-/// The project with one clip or Layer-P/E entity turned off, to draw what is behind it.
+/// The project with one Layer-P/E entity turned off, to draw what is behind it.
 fn without_clip(project: &gauge_model::Project, clip_id: &str) -> gauge_model::Project {
     let mut cloned = project.clone();
     for s in &mut cloned.sequences {
-        for t in &mut s.tracks {
-            for c in &mut t.clips {
-                if c.id.as_str() == clip_id {
-                    c.enabled = false;
-                }
-            }
-        }
         crate::proxy::hide_world_entity(s, clip_id);
     }
     cloned
@@ -3287,22 +3168,14 @@ fn solve_clip_rigid_4d<'p>(
     want_cage: bool,
 ) -> Result<ClipRigid4dSolve<'p>> {
     let seq = gauge_model::program::program_sequence(project, sequence)?;
-    let legacy_clip = seq
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .find(|c| c.id.as_str() == spec.clip_id);
-    if legacy_clip.is_none() && !crate::proxy::has_world_mesh(seq, spec.clip_id) {
+    if !crate::proxy::has_world_mesh(seq, spec.clip_id) {
         return Err(EngineError::msg(format!(
-            "clip `{}` not found in sequence `{}`",
+            "world mesh `{}` not found in sequence `{}`",
             spec.clip_id, seq.id
         )));
     }
     let (_, fw, fh, _fps) = sequence_camera_and_size(project, sequence, spec.from)?;
-    let load_mesh = |cage: bool| match legacy_clip {
-        Some(clip) => load_clip_mesh(clip, clip.time_at(spec.from), cage),
-        None => load_world_mesh(seq, spec.clip_id, cage),
-    };
+    let load_mesh = |cage: bool| load_world_mesh(seq, spec.clip_id, cage);
     let with_cage = want_cage.then(|| load_mesh(true)).transpose()?;
     let ExtractedTargets {
         obs,
@@ -3332,37 +3205,17 @@ fn solve_clip_rigid_4d<'p>(
 
     let init_poses: Vec<RigidPose7> = obs
         .iter()
-        .map(|ob| match legacy_clip {
-            Some(clip) => {
-                let ct = clip.time_at(ob.at);
-                let n = |k: &str, d: f64| {
-                    clip.props
-                        .get(k)
-                        .and_then(|p| p.value_at(ct).as_number())
-                        .unwrap_or(d)
-                };
-                RigidPose7 {
-                    x: n("x", 0.0),
-                    y: n("y", 0.0),
-                    z: n("z", 1.8).max(0.25),
-                    scale: n("scale", 1.0).max(0.05),
-                    rotate_x: n("rotate_x", 0.0),
-                    rotate_y: n("rotate_y", 0.0),
-                    rotation: n("rotation", 0.0),
-                }
-            }
-            None => {
-                let p = crate::proxy::read_world_mesh_pose7(seq, spec.clip_id, ob.at)
-                    .unwrap_or([0.0, 0.0, 1.8, 1.0, 0.0, 0.0, 0.0]);
-                RigidPose7 {
-                    x: p[0],
-                    y: p[1],
-                    z: p[2].max(0.25),
-                    scale: p[3].max(0.05),
-                    rotate_x: p[4],
-                    rotate_y: p[5],
-                    rotation: p[6],
-                }
+        .map(|ob| {
+            let p = crate::proxy::read_world_mesh_pose7(seq, spec.clip_id, ob.at)
+                .unwrap_or([0.0, 0.0, 1.8, 1.0, 0.0, 0.0, 0.0]);
+            RigidPose7 {
+                x: p[0],
+                y: p[1],
+                z: p[2].max(0.25),
+                scale: p[3].max(0.05),
+                rotate_x: p[4],
+                rotate_y: p[5],
+                rotation: p[6],
             }
         })
         .collect();
@@ -3388,7 +3241,7 @@ fn solve_clip_rigid_4d<'p>(
     let interior_flow_active = interior_pairs.iter().any(Option::is_some);
     Ok(ClipRigid4dSolve {
         seq,
-        clip_start: legacy_clip.map_or(gauge_model::Time::ZERO, |c| c.start),
+        clip_start: gauge_model::Time::ZERO,
         obs,
         clip_height,
         fit_mesh,
@@ -3670,23 +3523,84 @@ mod tests {
     #[test]
     #[ignore = "slow: multi-shot adjoint 3D scene fit"]
     fn shot_boundary_cut_gating_prevents_cross_cut_temporal_smear_and_uses_active_camera() {
+        use gauge_model::world::{
+            ObserverCut, OutputGraph, PhysicsDomainSpec, PhysicsSystem, SensorDecl, SensorKind,
+            VisualMeshProps, World,
+        };
+        use gauge_model::{ColorSpace, Id, Project, Rate, Sequence, Time};
+
         // Multi-shot sequence: Shot 1 (`cam1` [0f, 12f), fov=35), Shot 2 (`cam2` [12f, 24f), fov=65).
-        let doc = concat!(
-            "gauge 1\n",
-            "project name=\"adjoint_cut_gate\"\n",
-            "sequence s1 rate=24 size=320x180 audio=48000\n",
-            "  track V1 video\n",
-            "    clip hero gen=mesh@1 at=0f dur=24f\n",
-            "      set kind=box height=0.55 x=0 y=0 z=2.0\n",
-            "  track V_cam video\n",
-            "    clip cam1 gen=camera@1 at=0f dur=12f\n",
-            "      set fov=35\n",
-            "    clip cam2 gen=camera@1 at=12f dur=12f\n",
-            "      set fov=65\n",
-        );
-        let proj = gauge_lang::parse_document(doc, gauge_model::Catalog::builtin())
-            .expect("valid multi-shot doc")
-            .project;
+        let rate = Rate::FPS_24;
+        let half = rate.time_of(12).flicks();
+        let mut phys = PhysicsSystem::default();
+        phys.domains.push(PhysicsDomainSpec::VisualMesh {
+            id: "hero".into(),
+            asset_path: None,
+            geo_graph: None,
+            pose: gauge_geom::lie::Se3::from_translation([0.0, 0.0, -2.0]),
+            scale: [0.55, 0.55, 0.55],
+            is_environment_shell: false,
+            material_override: None,
+            props: Some(Box::new(VisualMeshProps {
+                fit_height: Some(0.55),
+                ..Default::default()
+            })),
+        });
+        phys.sensors.push(SensorDecl {
+            id: "cam1".into(),
+            kind: SensorKind::Camera,
+            width: Some(320),
+            height: Some(180),
+            fov_y_deg: Some(35.0),
+            ..SensorDecl::default()
+        });
+        phys.sensors.push(SensorDecl {
+            id: "cam2".into(),
+            kind: SensorKind::Camera,
+            width: Some(320),
+            height: Some(180),
+            fov_y_deg: Some(65.0),
+            ..SensorDecl::default()
+        });
+        let mut world = World::metric_y_up();
+        world.physics = Some(Box::new(phys));
+        world.output = Some(Box::new(OutputGraph {
+            cuts: vec![
+                ObserverCut {
+                    id: "c1".into(),
+                    observer_id: "cam1".into(),
+                    out_start_flicks: 0,
+                    duration_flicks: half,
+                    ..ObserverCut::default()
+                },
+                ObserverCut {
+                    id: "c2".into(),
+                    observer_id: "cam2".into(),
+                    out_start_flicks: half,
+                    duration_flicks: half,
+                    world_start_flicks: half,
+                    ..ObserverCut::default()
+                },
+            ],
+            ..OutputGraph::default()
+        }));
+        let mut proj = Project::new("adjoint_cut_gate");
+        proj.sequences.push(Sequence {
+            id: Id::new("s1").unwrap(),
+            name: "s1".into(),
+            rate,
+            drop_frame: false,
+            width: 320,
+            height: 180,
+            sample_rate: 48_000,
+            color: ColorSpace::Rec709,
+            start: Time::ZERO,
+            metres: None,
+            tracks: Vec::new(),
+            markers: Vec::new(),
+            world: Some(world),
+            warp: None,
+        });
         let seq = proj.sequence("s1").expect("sequence s1");
 
         // 1. Verify `sequence_camera_and_size` selects active Shot-2 camera (not time-blind Shot 1).
@@ -3709,9 +3623,7 @@ mod tests {
         //    Shot 1 (frames 2, 6, 10): hero sits at x = -0.35
         //    --- shot cut at 12f ---
         //    Shot 2 (frames 14, 18, 22): hero sits at x = +0.35
-        let clip = &seq.tracks[0].clips[0];
-        let (clip_height, local_mesh) =
-            load_clip_local_mesh(clip, gauge_model::Time::ZERO).unwrap();
+        let (clip_height, local_mesh, _) = load_world_mesh(seq, "hero", false).unwrap();
         let (w, h) = (fw as usize, fh as usize);
         let cam_rest = AdjointCamera::resting(w, h, 40.0);
 

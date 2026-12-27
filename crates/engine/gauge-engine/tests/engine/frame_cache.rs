@@ -74,7 +74,19 @@ fn rendering_again_reads_what_was_drawn() {
     assert!(made.success());
     let project = parse_document(
         &format!(
-            "gauge 1\nproject name=\"t\"\nmedia m path=\"{}\" rate=24 dur=24f video=320x180\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip c1 media=m src=0f at=0f dur=12f\n      fx kernel.fx@1 stdlib=\"grade.exposure\" p0=0.5\n      fx kernel.fx@1 op=unsharp p0=0.5 p1=1.0\n    clip c2 media=m src=12f at=12f dur=12f\n      fx kernel.fx@1 stdlib=\"grade.exposure\" p0=0.2\n      fx kernel.fx@1 op=unsharp p0=0.5 p1=1.0\n",
+            "gauge 1\nproject name=\"t\"\nmedia m path=\"{}\" rate=24 dur=24f video=320x180\n\
+             sequence s1 rate=24 size=320x180 audio=48000\n\
+             \x20 world seconds=1\n\
+             \x20   physics gravity=0,0,0 substeps=1\n\
+             \x20     sensor cam kind=camera pos=0,0,2\n\
+             \x20     media_source m1 kind=backdrop_plate media=m start=0 source_in=0 dur=705600000\n\
+             \x20   output\n\
+             \x20     cut c1 observer=cam out=0 dur=352800000 world=0\n\
+             \x20     cut c2 observer=cam out=352800000 dur=352800000 world=352800000\n\
+             \x20     optical_op g1 kind=grade.exposure start=0 dur=352800000 params=\"{{\\\"p0\\\":0.5}}\"\n\
+             \x20     optical_op u1 kind=kernel.fx op=unsharp start=0 dur=352800000 params=\"{{\\\"p0\\\":0.5,\\\"p1\\\":1.0}}\"\n\
+             \x20     optical_op g2 kind=grade.exposure start=352800000 dur=352800000 params=\"{{\\\"p0\\\":0.2}}\"\n\
+             \x20     optical_op u2 kind=kernel.fx op=unsharp start=352800000 dur=352800000 params=\"{{\\\"p0\\\":0.5,\\\"p1\\\":1.0}}\"\n",
             source.display()
         ),
         Catalog::builtin(),
@@ -99,10 +111,14 @@ fn rendering_again_reads_what_was_drawn() {
     assert_eq!(after.hits - stats.hits, 24, "{after:?}");
     assert_eq!(after.writes, stats.writes, "{after:?}");
     assert_eq!(frames(&first), frames(&second));
-    // A small edit to the second clip draws only it.
-    let edited = apply_script(&project, Catalog::builtin(), "fx c2 set 1 p0=0.3")
-        .expect("edits")
-        .project;
+    // A small edit to the second half's Layer-E optical_op draws only its 12 frames.
+    let edited = apply_script(
+        &project,
+        Catalog::builtin(),
+        "output optical_op u2 kind=kernel.fx op=unsharp start=352800000 dur=352800000 params=\"{\\\"p0\\\":0.3,\\\"p1\\\":1.0}\"",
+    )
+    .expect("edits")
+    .project;
     render(&edited, &third, &folder);
     let last = gauge_compose::frame_cache_stats(&folder);
     assert_eq!(last.hits - after.hits, 12, "{last:?}");
@@ -125,7 +141,10 @@ fn a_cache_variable_set_to_nothing_keeps_nothing_where_a_render_starts() {
     let project = dir.path().join("project.gauge");
     std::fs::write(
         &project,
-        "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip c1 gen=solid@1 at=0f dur=24f\n",
+        "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n\
+         \x20 world seconds=1\n\
+         \x20   output\n\
+         \x20     overlay c1 kind=solid start=0 dur=705600000 rect=0,0,1,1 style=\"{\\\"color\\\":\\\"#406080\\\"}\"\n",
     )
     .expect("writes the project");
     let output = Command::new(env!("CARGO_BIN_EXE_gauge-engine"))

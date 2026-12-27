@@ -9,7 +9,7 @@
 
 use crate::lint;
 use gauge_lang::Clock;
-use gauge_model::{Catalog, Content, Media, Project, Sequence, Time};
+use gauge_model::{Catalog, Media, Project, Sequence, Time};
 use gauge_runtime::CachedFacts;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -522,34 +522,6 @@ pub fn check_with_catalog(project: &Project, catalog: &Catalog, dir: &Path) -> C
         finding.sequence = Some(warning.sequence);
         findings.push(finding);
     }
-    // Propagate kernel compile failures across nested sequence clips so an outer sequence
-    // embedding a broken inner sequence does not emit a duplicate generic `unrenderable` row.
-    if !kernel_error_sequences.is_empty() {
-        loop {
-            let mut grew = false;
-            for sequence in &project.sequences {
-                if kernel_error_sequences.contains(sequence.id.as_str()) {
-                    continue;
-                }
-                let embeds_broken = sequence.tracks.iter().filter(|t| t.enabled).any(|t| {
-                    t.clips.iter().filter(|c| c.enabled).any(|c| {
-                        matches!(
-                            &c.content,
-                            Content::Sequence { sequence: nested, .. }
-                                if kernel_error_sequences.contains(nested.as_str())
-                        )
-                    })
-                });
-                if embeds_broken {
-                    kernel_error_sequences.insert(sequence.id.to_string());
-                    grew = true;
-                }
-            }
-            if !grew {
-                break;
-            }
-        }
-    }
     for sequence in &project.sequences {
         let id = sequence.id.as_str();
         // A sequence with nothing on it yet is no fault of a cut: a new project's first one
@@ -794,24 +766,14 @@ fn place(project: &Project, finding: &mut Finding) {
                 }
             }
         }
-        if let Some(clip) = sequence.tracks.iter().find_map(|track| track.clip(entity)) {
-            let placed = finding.clone().during(sequence, clip.start, clip.end());
-            *finding = placed;
-            return;
-        }
     }
 }
 
-/// Media that some clip or Layer-P/E entity uses.
+/// Media that some Layer-P/E entity uses.
 pub fn used_media(project: &Project) -> impl Iterator<Item = &Media> {
     project.media.iter().filter(|media| {
         project.sequences.iter().any(|sequence| {
-            let in_tracks = sequence.tracks.iter().any(|track| {
-                track.clips.iter().any(|clip| {
-                    matches!(&clip.content, Content::Media { media: id, .. } if *id == media.id)
-                })
-            });
-            let in_world = sequence.world.as_ref().is_some_and(|w| {
+            sequence.world.as_ref().is_some_and(|w| {
                 let in_phys = w.physics.as_ref().is_some_and(|p| {
                     p.media_sources
                         .iter()
@@ -835,8 +797,7 @@ pub fn used_media(project: &Project) -> impl Iterator<Item = &Media> {
                         .any(|p| p == media.path.as_str() || p == media.id.as_str())
                 });
                 in_phys || in_out
-            });
-            in_tracks || in_world
+            })
         })
     })
 }
@@ -905,7 +866,7 @@ pub(crate) fn world_pictured_spans(sequence: &Sequence, duration: Time) -> Vec<(
         return Vec::new();
     };
     let mut spans = Vec::new();
-    let phys_visual = world.physics.as_ref().is_some_and(|p| {
+    let has_3d_visual = world.physics.as_ref().is_some_and(|p| {
         p.domains.iter().any(|d| match d {
             PD::VisualMesh { props, .. } => {
                 props.as_deref().and_then(|pr| pr.enabled).unwrap_or(true)
@@ -915,12 +876,9 @@ pub(crate) fn world_pictured_spans(sequence: &Sequence, duration: Time) -> Vec<(
                 enabled, opacity, ..
             } => *enabled && *opacity > 0.0,
             _ => false,
-        }) || p
-            .media_sources
-            .iter()
-            .any(|m| m.enabled && matches!(m.kind, MK::VideoScreen | MK::BackdropPlate))
+        })
     });
-    if phys_visual {
+    if has_3d_visual {
         let cuts = world
             .output
             .as_ref()
@@ -935,6 +893,21 @@ pub(crate) fn world_pictured_spans(sequence: &Sequence, duration: Time) -> Vec<(
             }));
         } else {
             spans.push((Time::ZERO, duration));
+        }
+    }
+    if let Some(phys) = &world.physics {
+        for m in &phys.media_sources {
+            if !m.enabled || !matches!(m.kind, MK::VideoScreen | MK::BackdropPlate) {
+                continue;
+            }
+            let start = Time::from_flicks(m.start_flicks);
+            let end = m
+                .duration_flicks
+                .map(|d| Time::from_flicks(m.start_flicks.saturating_add(d)))
+                .unwrap_or(duration);
+            if end > start {
+                spans.push((start, end));
+            }
         }
     }
     if let Some(out) = &world.output {

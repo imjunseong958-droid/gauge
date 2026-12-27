@@ -1553,14 +1553,13 @@ fn phase4_typed_ops_lower_warp_and_output_audio_and_expose_view_warp() {
 fn phase5_geo_spreadsheet_request_returns_atomic_and_inline_dag_tables() {
     let directory = std::env::temp_dir().join(format!("gauge-phase5-geo-{}", unique_id()));
     let mut runtime = Runtime::open(&directory).unwrap();
-    let geo_json = r#"{"nodes":[{"id":"s","op":"seed_sphere","radius":0.5,"subdivisions":1},{"id":"w","op":"wrangle","input":"s","code":"vec4(P.x, P.y + p0 + time * 0.1, P.z, 1.0)","target":"P"}],"output":"w"}"#;
-    let escaped = geo_json.replace('\\', "\\\\").replace('"', "\\\"");
+    let tube_json = r#"{"nodes":[{"id":"t","op":"seed_tube","radius_bottom":0.4,"radius_top":0.4,"height":1.0,"cols":16,"rows":2,"capped":true}],"output":"t"}"#;
+    let geo_json = r#"{"nodes":[{"id":"s","op":"seed_sphere","radius":0.5,"subdivisions":1},{"id":"w","op":"wrangle","input":"s","code":"vec4(P.x, P.y + 0.25 + time * 0.1, P.z, 1.0)","target":"P"}],"output":"w"}"#;
     let script = format!(
-        "track add V1 video\n\
-         overwrite gen=mesh@1 at=0s dur=4s on=V1 as=c_tube kind=tube\n\
-         overwrite gen=mesh@1 at=4s dur=4s on=V1 as=c_dag p0=0.25 geo=\"{escaped}\""
+        "world set seconds=8\n  physics gravity=0,-9.81,0\n    visual_mesh c_tube pos=0,0,0 q=1,0,0,0 scale=1,1,1 graph={tube_json:?}\n    visual_mesh c_dag pos=0,0,0 q=1,0,0,0 scale=1,1,1 graph={geo_json:?}"
     );
-    let state = edit(&mut runtime, &script, 0).expect("add 5-seed tube and inline GeoGraph clip");
+    let state =
+        edit(&mut runtime, &script, 0).expect("add 5-seed tube and inline GeoGraph visual_mesh");
     assert_eq!(state.revision, 1);
 
     let resp_tube = runtime

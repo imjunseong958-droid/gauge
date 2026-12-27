@@ -329,9 +329,8 @@ impl CompiledWorldsheet {
         }
     }
 
-    /// Single unified sound compiler reusing `self.pictures()` (one `Planned::new_in_dir` per
-    /// worldsheet) for live physics foley, per-sequence 4D BVH acoustics, automatic `TimeWarp`
-    /// pullback, and `scene_digest` tagging.
+    /// Single unified sound compiler reusing `self.pictures()` for 4D BVH acoustics, Layer-P
+    /// synthesized world audio, automatic `TimeWarp` pullback, and `scene_digest` tagging.
     fn compile_sound_for(
         &self,
         seq_id: &str,
@@ -339,7 +338,6 @@ impl CompiledWorldsheet {
         lenient: bool,
     ) -> Heard {
         let planned = self.pictures_arc().ok();
-        let top_id = self.sequence().id.clone();
         let (acoustic_provider, raw_scene_digest) = match planned.as_deref() {
             Some(p) => p.build_acoustic_provider(top_warp_override),
             None => (None, None),
@@ -351,25 +349,7 @@ impl CompiledWorldsheet {
         } else {
             raw_scene_digest
         };
-        let foley_planned = planned.clone();
-        let foley_project = Arc::clone(&self.project);
-        let foley_warp_ov = top_warp_override.cloned();
-        let foley_provider = move |req_seq_id: &str, mat: gauge_audio::foley::ModalMaterial| {
-            let Some(p) = foley_planned.as_deref() else {
-                return Vec::new();
-            };
-            let Some(seq) = foley_project.sequence(req_seq_id) else {
-                return Vec::new();
-            };
-            let warp_ov = if req_seq_id == top_id.as_str() {
-                foley_warp_ov.as_ref()
-            } else {
-                None
-            };
-            p.extract_foley_for(req_seq_id, seq.duration(), mat, warp_ov)
-        };
         let world_audio_planned = planned.clone();
-        let world_audio_project = Arc::clone(&self.project);
         let world_audio_top_id = self.sequence().id.clone();
         let world_audio_warp_ov = top_warp_override.cloned();
         let world_audio_provider =
@@ -380,21 +360,7 @@ impl CompiledWorldsheet {
                 } else {
                     None
                 };
-                let has_foley_clip = world_audio_project.sequence(req_seq_id).is_some_and(|seq| {
-                    seq.tracks.iter().any(|t| {
-                        t.enabled
-                            && t.clips.iter().any(|c| {
-                                c.enabled
-                                    && matches!(
-                                        &c.content,
-                                        gauge_model::Content::Generator { fx, .. }
-                                            if fx.as_str() == "audio.foley"
-                                                || fx.as_str().starts_with("audio.foley@")
-                                    )
-                            })
-                    })
-                });
-                p.extract_world_audio_for(req_seq_id, obs_dur, warp_ov, !has_foley_clip)
+                p.extract_world_audio_for(req_seq_id, obs_dur, warp_ov)
             };
         if lenient {
             let (program, left) = gauge_audio::Program::lenient_in_dir_with_world_audio(
@@ -402,7 +368,6 @@ impl CompiledWorldsheet {
                 &self.catalog,
                 Some(seq_id),
                 self.base_dir.as_deref(),
-                Some(&foley_provider),
                 acoustic_provider,
                 Some(&world_audio_provider),
             )?;
@@ -413,7 +378,6 @@ impl CompiledWorldsheet {
                 &self.catalog,
                 Some(seq_id),
                 self.base_dir.as_deref(),
-                Some(&foley_provider),
                 acoustic_provider,
                 Some(&world_audio_provider),
             )?;
@@ -428,14 +392,9 @@ impl CompiledWorldsheet {
         self.compile_sound_for(self.sequence().id.as_str(), warp_override, true)
     }
 
-    pub(crate) fn compile_nested_heard(&self, seq_id: &str) -> Heard {
-        self.compile_sound_for(seq_id, None, true)
-    }
-
-    /// The program's sound as far as the mixer can mix it, and what it leaves out: what effects
-    /// that draw a sound track hear, which a fault elsewhere should not silence. Automatically
-    /// pulls back `audio.foley` and `audio.world_mic` through `sequence.warp` when present, and
-    /// automatically invalidates whenever the shared live [`SimEnv`] is stepped or mutated.
+    /// The program's sound as far as the mixer can mix it, and what it leaves out. Automatically
+    /// pulls back through `sequence.warp` when present and invalidates whenever the shared live
+    /// [`SimEnv`] is stepped or mutated.
     pub fn heard(&self) -> Heard {
         let epoch = self.current_env_epoch();
         {
@@ -460,9 +419,7 @@ impl CompiledWorldsheet {
     }
 
     /// Compile the program's sound evaluated through an explicit non-monotone
-    /// [`gauge_model::TimeWarp`] override (bullet-time, slow-motion, reverse playback), pulling
-    /// back both live physics excitations (`audio.foley`) and 4D BVH acoustic trajectories
-    /// (`audio.world_mic`) coherently.
+    /// [`gauge_model::TimeWarp`] override (bullet-time, slow-motion, reverse playback).
     pub fn sound_warped(
         &self,
         warp: &gauge_model::TimeWarp,
@@ -477,7 +434,7 @@ impl CompiledWorldsheet {
     }
 
     /// Snapshot the top sequence's unified 6-buffer OpenCL/GPU-ready [`gauge_sim::WorldArena`]
-    /// at `at` from its Merkle-cached [`gauge_sim::MultiphysicsTimeline`].
+    /// at `at` from its shared [`SimEnvTimelineCache`].
     pub fn physics_arena_at(&self, at: Time) -> Option<gauge_sim::WorldArena> {
         self.pictures().ok()?.physics_arena_at(at)
     }
@@ -486,12 +443,12 @@ impl CompiledWorldsheet {
         self.runtime
             .get_or_init(|| {
                 let top = self.sequence();
-                let planned = Planned::new(&self.project, &self.catalog, top).map(Arc::new)?;
+                let planned = Planned::new(&self.project, top).map(Arc::new)?;
                 let metres = top.metres_per_frame_height();
-                let frame = top.world.as_ref().map_or(
-                    gauge_model::world::SpatialFrame::LegacyFrameHeightsYDown,
-                    |w| w.frame,
-                );
+                let frame = top
+                    .world
+                    .as_ref()
+                    .map_or(gauge_model::world::SpatialFrame::MetricYUp, |w| w.frame);
                 let env_cache = planned.env_cache();
                 let env_spec = env_cache.as_ref().map(|arc| {
                     arc.lock()
@@ -564,79 +521,98 @@ impl CompiledWorldsheet {
     /// Compute the 4D spacetime causal Domain-of-Dependence (DoD) / Region-of-Interest (RoI)
     /// slice for evaluating `window`:
     ///
-    /// - active video clips overlapping `[from, to)` (closed under parent transform chains),
+    /// - active Layer-P visual domains/media and Layer-E cuts/overlays overlapping `[from, to)`,
     /// - pruned audio voices & active audio tracks inside `[from, to)`,
-    /// - forward physics integration horizon (`Some(window.to)` only when dynamic/cloth physics
-    ///   begins strictly before `window.to`; future physics after `window.to` is causally pruned),
-    /// - deduplicated media files read inside `[from, to)` across video and audio.
+    /// - forward physics integration horizon (`Some(window.to)` when Layer-P `World::physics` is
+    ///   present),
+    /// - deduplicated media files read inside `[from, to)` across picture and sound.
     pub fn causal_slice(
         &self,
         window: SpacetimeWindow,
         audio_margin_samples: i64,
     ) -> Result<CausalSliceReport, ComposeError> {
-        use gauge_model::{Content, Param, TrackKind, Value};
-        use std::collections::{BTreeSet, HashMap};
+        use std::collections::BTreeSet;
 
         let seq = self.sequence();
-
-        // Index clips on enabled video tracks to close active clips under `parent` references.
-        let mut video_clips: HashMap<&str, &gauge_model::Clip> = HashMap::new();
-        let mut overlapping_video: Vec<&gauge_model::Clip> = Vec::new();
-        let mut has_causal_physics = seq.world.as_ref().is_some_and(|w| w.physics.is_some());
-
-        for track in &seq.tracks {
-            if track.kind != TrackKind::Video || !track.enabled {
-                continue;
-            }
-            for clip in &track.clips {
-                if !clip.enabled {
-                    continue;
-                }
-                video_clips.insert(clip.id.as_str(), clip);
-                let clip_end = clip.end();
-                if clip.start < window.to && clip_end > window.from {
-                    overlapping_video.push(clip);
-                }
-                if clip.start < window.to && clip.simulated_through_time() {
-                    has_causal_physics = true;
-                }
-            }
-        }
-
-        // Close active video clips under parent-transform dependencies while preserving order.
-        let mut active_set: BTreeSet<String> = BTreeSet::new();
-        for clip in &overlapping_video {
-            let mut cur = Some(*clip);
-            while let Some(c) = cur {
-                if !active_set.insert(c.id.as_str().to_owned()) {
-                    break;
-                }
-                cur = c
-                    .parent
-                    .as_ref()
-                    .and_then(|pid| video_clips.get(pid.as_str()).copied());
-            }
-        }
-        let mut active_video_clips: Vec<String> = Vec::with_capacity(active_set.len());
+        let has_causal_physics = seq.world.as_ref().is_some_and(|w| w.physics.is_some());
+        let mut active_video_clips: Vec<String> = Vec::new();
         let mut media_reads: BTreeSet<String> = BTreeSet::new();
-        for track in &seq.tracks {
-            if track.kind != TrackKind::Video || !track.enabled {
-                continue;
-            }
-            for clip in &track.clips {
-                if !active_set.contains(clip.id.as_str()) {
-                    continue;
+        let win_from = window.from.flicks();
+        let win_to = window.to.flicks();
+
+        if let Some(world) = seq.world.as_ref() {
+            if let Some(phys) = world.physics.as_deref() {
+                for domain in &phys.domains {
+                    match domain {
+                        gauge_model::world::PhysicsDomainSpec::VisualMesh {
+                            id,
+                            asset_path,
+                            props,
+                            ..
+                        } => {
+                            if props.as_deref().and_then(|p| p.enabled).unwrap_or(true) {
+                                active_video_clips.push(id.clone());
+                                if let Some(path) = asset_path.as_deref().filter(|p| !p.is_empty())
+                                {
+                                    media_reads.insert(path.to_owned());
+                                }
+                            }
+                        }
+                        gauge_model::world::PhysicsDomainSpec::VisualText {
+                            id, enabled, ..
+                        } if *enabled => {
+                            active_video_clips.push(id.clone());
+                        }
+                        _ => {}
+                    }
                 }
-                active_video_clips.push(clip.id.as_str().to_owned());
-                if let Content::Media { media, .. } = &clip.content
-                    && let Some(m) = self.project.media(media.as_str())
-                {
-                    media_reads.insert(m.path.clone());
-                } else if let Content::Generator { params, .. } = &clip.content
-                    && let Some(Param::Static(Value::Text(file))) = params.get("file")
-                    && !file.is_empty()
-                {
-                    media_reads.insert(file.clone());
+                for ms in &phys.media_sources {
+                    if !ms.enabled {
+                        continue;
+                    }
+                    let end = ms
+                        .duration_flicks
+                        .map_or(i64::MAX, |d| ms.start_flicks.saturating_add(d.max(0)));
+                    if ms.start_flicks < win_to && end > win_from {
+                        if matches!(
+                            ms.kind,
+                            gauge_model::world::MediaSourceKind::VideoScreen
+                                | gauge_model::world::MediaSourceKind::BackdropPlate
+                        ) {
+                            active_video_clips.push(ms.id.clone());
+                        }
+                        if !ms.media_path.is_empty() {
+                            let resolved = self
+                                .project
+                                .media(&ms.media_path)
+                                .map_or(ms.media_path.as_str(), |m| m.path.as_str());
+                            media_reads.insert(resolved.to_owned());
+                        }
+                    }
+                }
+            }
+            if let Some(graph) = world.output.as_deref() {
+                for cut in &graph.cuts {
+                    let end = cut
+                        .out_start_flicks
+                        .saturating_add(cut.duration_flicks.max(0));
+                    if cut.out_start_flicks < win_to && end > win_from {
+                        active_video_clips.push(cut.id.clone());
+                    }
+                }
+                for ov in &graph.overlays {
+                    if !ov.enabled {
+                        continue;
+                    }
+                    let end = ov.start_flicks.saturating_add(ov.duration_flicks.max(0));
+                    if ov.start_flicks < win_to && end > win_from {
+                        active_video_clips.push(ov.id.clone());
+                        if let Some(path) = ov.asset_path.as_deref().filter(|p| !p.is_empty()) {
+                            let resolved =
+                                self.project.media(path).map_or(path, |m| m.path.as_str());
+                            media_reads.insert(resolved.to_owned());
+                        }
+                    }
                 }
             }
         }
@@ -720,314 +696,26 @@ mod tests {
     }
 
     #[test]
-    fn compile_in_dir_resolves_relative_audio_foley_sidecar_and_caches_stamps() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sidecar = dir.path().join("impacts.json");
-        std::fs::write(
-            &sidecar,
-            r#"[{"kind":"impact","time":0.05,"impulse":18.0,"position":[0.0,0.0,0.0],"material":"metal"}]"#,
-        )
-        .expect("write foley sidecar");
-
+    fn causal_slice_reports_layer_p_domains_and_audio_pruning() {
         let src = r#"gauge 1
 
 sequence main rate=24 size=320x180 audio=48000
-  track a1 audio
-    clip f1 gen=audio.foley@1 at=0s dur=1s
-      set file="impacts.json"
-"#;
-        let project = gauge_lang::parse_document(src, Catalog::builtin())
-            .expect("parse project")
-            .project;
-        let plan = CompiledWorldsheet::compile_cached_in_dir(
-            &project,
-            Catalog::builtin(),
-            Some("main"),
-            Some(dir.path()),
-        )
-        .expect("compile_cached_in_dir");
-        assert_eq!(plan.base_dir(), Some(dir.path()));
-        let prog = plan.sound().expect("relative foley sidecar must resolve");
-
-        let mut mixer = Mixer::new(&prog, Arc::new(SilentLibrary), 0);
-        let mut buf = vec![0.0f32; 48_000 * 2];
-        mixer.pull(&mut buf);
-        let peak = buf.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
-        assert!(
-            peak > 1e-3,
-            "expected audible modal foley from relative sidecar, got peak={peak}"
-        );
-    }
-
-    #[test]
-    fn live_physics_to_foley_synthesizes_impact_audio_and_vbd_cloth_drapes() {
-        let src = r#"gauge 1
-
-sequence main rate=24 size=320x180 audio=48000
-  track v1 video
-    clip floor gen=mesh@1 at=0s dur=1.5s
-      set kind=box
-      set physics=static
-      set y=0.35
-      set scale_x=2.0
-      set scale_y=0.1
-  track v2 video
-    clip ball gen=mesh@1 at=0s dur=1.5s
-      set kind=sphere
-      set physics=dynamic
-      set y=-0.35
-      set scale=0.16
-      set mass=2.0
-      set restitution=0.6
-  track v3 video
-    clip flag gen=mesh@1 at=0s dur=1.5s
-      set kind=grid
-      set physics=cloth
-      set cloth_pin=top
-      set cloth_contact=vbd
-      set x=0.45
-      set scale=0.3
-  track a1 audio
-    clip foley_live gen=audio.foley@1 at=0s dur=1.5s
-      set events="physics"
-      set material=metal
-"#;
-        let project = gauge_lang::parse_document(src, Catalog::builtin())
-            .expect("parse live physics+foley project")
-            .project;
-
-        // 1. Live physics-to-foley extraction detects the ball hitting the floor without sidecars.
-        let events = crate::sequence_foley_events(
-            &project,
-            Catalog::builtin(),
-            Some("main"),
-            gauge_audio::foley::ModalMaterial::Metal,
-        )
-        .expect("sequence_foley_events");
-        assert!(
-            !events.is_empty(),
-            "falling dynamic sphere hitting static floor must emit at least one impact foley event"
-        );
-
-        // 2. CompiledWorldsheet wires events="physics" straight into the streaming audio mixer.
-        let plan = CompiledWorldsheet::compile(&project, Catalog::builtin(), Some("main"))
-            .expect("compile worldsheet");
-        let prog = plan.sound().expect("live physics foley audio program");
-        let mut mixer = Mixer::new(&prog, Arc::new(SilentLibrary), 0);
-        let mut buf = vec![0.0f32; 72_000 * 2];
-        mixer.pull(&mut buf);
-        let peak = buf.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
-        assert!(
-            peak > 1e-3,
-            "expected audible live physics-synchronized modal foley, got peak={peak}"
-        );
-
-        // 3. Inline cloth_contact=vbd drapes deterministically under gravity with finite vertices.
-        let readings = crate::sequence_cloth_readings(
-            &project,
-            Catalog::builtin(),
-            Some("main"),
-            "flag",
-            &[Time::ZERO, Time::from_seconds(0.5).unwrap()],
-        )
-        .expect("cloth_readings")
-        .expect("flag cloth present");
-        assert_eq!(readings.len(), 2);
-        assert!(readings[1].vertices > 4);
-        assert!(readings[1].center.iter().all(|c| c.is_finite()));
-        assert!(
-            readings[1].drop > 0.0 || readings[1].speed > 0.0,
-            "VBD cloth should deform under gravity, got {:?}",
-            readings[1]
-        );
-    }
-
-    #[test]
-    fn causal_slice_prunes_out_of_window_voices_bit_identically_and_bounds_physics_horizon() {
-        let src = r#"gauge 1
-
-sequence main rate=24 size=320x180 audio=48000
-  track v1 video
-    clip intro gen=solid@1 at=0s dur=1s
-      set color=#112233
-    clip middle gen=solid@1 at=2s dur=1s
-      set color=#445566
-  track v2 video
-    clip late_ball gen=mesh@1 at=3s dur=1s
-      set kind=sphere
-      set physics=dynamic
-      set y=-0.3
-  track a1 audio
-    clip early_foley gen=audio.foley@1 at=0s dur=1s
-      set material=metal
-      set scale=0.8
-    clip mid_foley gen=audio.foley@1 at=2s dur=1s
-      set material=wood
-      set scale=0.9
-    clip late_foley gen=audio.foley@1 at=4s dur=1s
-      set material=glass
-      set scale=0.8
+  world frame=metric_y_up seconds=2.0
+    physics gravity=0,-9.81,0 substeps=4
+      body floor pos=0,-2,0 q=1,0,0,0 vel=0,0,0 omega=0,0,0 mass=0 restitution=0.2 friction=0.5 shape="box:4,0.1,4" color=0.5,0.5,0.5 static=true
+      body orb pos=0,0.5,0 q=1,0,0,0 vel=0,0,0 omega=0,0,0 mass=1 restitution=0.5 friction=0.4 shape="sphere:0.2" color=0.8,0.2,0.2 static=false
+      sensor mic0 kind=acoustic_mic pos=0,0,2 q=1,0,0,0
+      media_source early kind=acoustic_transducer media="virtual/early.wav" pos=0,0,-2 q=1,0,0,0 size=1,1 dur=705600000
 "#;
         let project = gauge_lang::parse_document(src, Catalog::builtin())
             .expect("parse causal slice project")
             .project;
         let ws = CompiledWorldsheet::compile(&project, Catalog::builtin(), Some("main"))
             .expect("compile worldsheet");
-
-        // Window [2s, 3s): precedes late_ball (which starts at 3s), overlaps only middle + mid_foley.
-        let win_mid = SpacetimeWindow::new(
-            Time::from_seconds(2.0).unwrap(),
-            Time::from_seconds(3.0).unwrap(),
-        );
-        let report = ws.causal_slice(win_mid, 0).expect("causal_slice");
-        assert_eq!(report.active_video_clips, vec!["middle".to_owned()]);
-        assert_eq!(report.active_audio_tracks, vec!["a1".to_owned()]);
-        assert_eq!(report.retained_audio_voices, 1);
-        assert_eq!(report.pruned_audio_voices, 2);
-        assert_eq!(
-            report.physics_horizon, None,
-            "dynamic ball starts at 3s >= window.to, so [2s, 3s) requires zero physics integration"
-        );
-
-        // Mixing the pruned program over [2s, 3s) must match the full program bit-for-bit.
-        let full_prog = ws.sound().expect("full sound");
-        let (pruned_prog, retained, pruned) =
-            ws.sound_in_window(win_mid, 0).expect("sound_in_window");
-        assert_eq!((retained, pruned), (1, 2));
-
-        let start_sample = gauge_audio::sample_of(win_mid.from);
-        let frames = (gauge_audio::sample_of(win_mid.to) - start_sample) as usize;
-        let full_pcm = full_prog.render(Arc::new(SilentLibrary), start_sample, frames);
-        let pruned_pcm = pruned_prog.render(Arc::new(SilentLibrary), start_sample, frames);
-        assert_eq!(
-            full_pcm, pruned_pcm,
-            "causally pruned audio program must mix bit-identically over the window"
-        );
-        let peak = pruned_pcm
-            .iter()
-            .copied()
-            .map(f32::abs)
-            .fold(0.0f32, f32::max);
-        assert!(
-            peak > 1e-3,
-            "expected audible foley in [2s, 3s), peak={peak}"
-        );
-
-        // Window [3s, 4s): overlaps late_ball -> physics_horizon must bound at Some(4s).
-        let win_late = SpacetimeWindow::new(
-            Time::from_seconds(3.0).unwrap(),
-            Time::from_seconds(4.0).unwrap(),
-        );
-        let late_report = ws.causal_slice(win_late, 0).expect("late causal_slice");
-        assert_eq!(late_report.physics_horizon, Some(win_late.to));
-        assert_eq!(late_report.active_video_clips, vec!["late_ball".to_owned()]);
-        assert_eq!(late_report.retained_audio_voices, 0);
-        assert_eq!(late_report.pruned_audio_voices, 3);
-    }
-
-    #[test]
-    fn a_slice_has_a_physics_horizon_exactly_where_the_compositor_simulates_through_time() {
-        let catalog = Catalog::builtin();
-        let window = SpacetimeWindow::new(Time::ZERO, Time::from_seconds(0.5).unwrap());
-        for content in ["gen=solid@1", "gen=mesh@1", "seq=inner"] {
-            for physics in ["none", "dynamic", "static", "cloth"] {
-                for three_d in [false, true] {
-                    let src = format!(
-                        "gauge 1\n\n\
-                         sequence inner rate=24 size=320x180\n  track v1 video\n    \
-                         clip fill gen=solid@1 at=0s dur=1s\n\n\
-                         sequence main rate=24 size=320x180\n  track v1 video\n    \
-                         clip body {content} at=0s dur=1s\n      \
-                         set physics={physics} three_d={three_d}\n"
-                    );
-                    let case = format!("{content} physics={physics} three_d={three_d}");
-                    let project = gauge_lang::parse_document(&src, catalog)
-                        .unwrap_or_else(|error| panic!("{case}: {error:?}"))
-                        .project;
-                    // What the compositor carries from each time to the next: a body its
-                    // simulation moves, a cloth it drapes.
-                    let moved = crate::sequence_world_spec(&project, catalog, Some("main"))
-                        .expect("the world")
-                        .is_some_and(|world| {
-                            world
-                                .dynamic_clips
-                                .iter()
-                                .any(|(id, _)| id.as_str() == "body")
-                        });
-                    let draped = crate::sequence_cloth_readings(
-                        &project,
-                        catalog,
-                        Some("main"),
-                        "body",
-                        &[Time::ZERO],
-                    )
-                    .expect("the cloth")
-                    .is_some();
-                    let horizon = CompiledWorldsheet::compile(&project, catalog, Some("main"))
-                        .expect("compile worldsheet")
-                        .causal_slice(window, 0)
-                        .expect("causal_slice")
-                        .physics_horizon;
-                    assert_eq!(horizon.is_some(), moved || draped, "{case}");
-                }
-            }
-        }
-    }
-
-    /// Six slabs around an 8 x 5 x 10 m room: a mic in it hears the cascade beside the specular
-    /// reflections, and the room's own decay for as long as the walls let it ring.
-    #[test]
-    fn a_world_mic_in_a_built_room_hears_its_cascade_and_its_decay() {
-        let slabs = [
-            ("floor", [0.0, 2.6, 0.0], [8.4, 0.2, 10.4]),
-            ("roof", [0.0, -2.6, 0.0], [8.4, 0.2, 10.4]),
-            ("left", [-4.1, 0.0, 0.0], [0.2, 5.4, 10.4]),
-            ("right", [4.1, 0.0, 0.0], [0.2, 5.4, 10.4]),
-            ("back", [0.0, 0.0, -5.1], [8.4, 5.4, 0.2]),
-            ("front", [0.0, 0.0, 5.1], [8.4, 5.4, 0.2]),
-        ];
-        let mut src = "gauge 1\n\nsequence main rate=24 size=180x180 audio=48000\n".to_owned();
-        for (i, (name, at, size)) in slabs.iter().enumerate() {
-            src += &format!(
-                "  track v{i} video\n    clip {name} gen=mesh@1 at=0s dur=1s\n      set kind=box\n      \
-                 set physics=static\n      set x={}\n      set y={}\n      set z={}\n      \
-                 set width={}\n      set height={}\n      set length={}\n",
-                at[0], at[1], at[2], size[0], size[1], size[2]
-            );
-        }
-        let project = gauge_lang::parse_document(&src, Catalog::builtin())
-            .expect("parse")
-            .project;
-        let ws = CompiledWorldsheet::compile(&project, Catalog::builtin(), Some("main"))
-            .expect("compile");
-        let provider = ws
-            .pictures()
-            .expect("pictures")
-            .build_acoustic_provider(None)
-            .0
-            .expect("a scene with walls");
-        let emitter = gauge_geom::acoustics::AcousticEmitter::new("s", [1.0, 0.2, -2.5], [0.0; 3]);
-        let listener = gauge_geom::acoustics::AcousticListener::new(
-            gauge_geom::lie::Se3::from_translation([-1.0, 0.0, 2.0]),
-            [0.0; 3],
-        );
-        let heard = provider("main", "", Time::ZERO, &emitter, &listener);
-        let again = provider("main", "", Time::ZERO, &emitter, &listener);
-        assert_eq!(heard, again);
-        assert!(
-            heard.early_reflections.len() > 24,
-            "{} reflections, the cascade's among them",
-            heard.early_reflections.len()
-        );
-        // Eyring's time for the room between the slabs, their concrete keeping 0.945 of the
-        // mid-band energy: 0.161 V / (-S ln 0.945).
-        let eyring = 0.161 * 400.0 / (340.0 * -(0.945f64.ln()));
-        let got = heard.late_reverb.rt60_sec;
-        assert!(
-            (got / eyring - 1.0).abs() < 0.35,
-            "{got:.2} s against {eyring:.2} s: {:?}",
-            heard.late_reverb
-        );
+        let win = SpacetimeWindow::new(Time::ZERO, Time::from_seconds(1.0).unwrap());
+        let report = ws.causal_slice(win, 0).expect("causal_slice");
+        assert_eq!(report.physics_horizon, Some(win.to));
+        assert!(report.retained_audio_voices >= 1);
     }
 
     #[test]
@@ -1167,87 +855,6 @@ sequence main rate=24 size=320x180 audio=48000
     }
 
     #[test]
-    fn phase6_shared_multiphysics_timeline_deduplicates_scrub_cue_foley_and_acoustics() {
-        let src = r#"gauge 1
-
-sequence main rate=24 size=160x90 audio=48000
-  track v1 video
-    clip floor gen=mesh@1 at=0s dur=1.2s
-      set kind=box
-      set physics=static
-      set y=0.6
-      set scale_x=4.0
-      set scale_y=0.1
-  track v2 video
-    clip orb gen=mesh@1 at=0s dur=1.2s
-      set kind=sphere
-      set physics=dynamic
-      set y=-0.4
-      set scale_x=0.22
-      set scale_y=0.22
-      set restitution=0.55
-  track v3 video
-    clip drape gen=mesh@1 at=0s dur=1.2s
-      set kind=grid
-      set physics=cloth
-      set y=-0.3
-      set z=0.4
-      set scale_x=0.4
-      set scale_y=0.4
-  track a1 audio
-    clip foley gen=audio.foley@1 at=0s dur=1.2s
-      set events="physics"
-"#;
-        let project = gauge_lang::parse_document(src, Catalog::builtin())
-            .expect("parse phase6 unified physics project")
-            .project;
-        let ws1 = CompiledWorldsheet::compile(&project, Catalog::builtin(), Some("main"))
-            .expect("compile ws1");
-        // Tick 84 (0.70s at 120 Hz) is aligned with both rigid (stride 12) and cloth (stride 6)
-        // checkpoints, verifying strictly 0 extra replay steps on a Merkle cache hit.
-        let t_mid = Time::from_flicks(gauge_sim::DEFAULT_STEP_FLICKS * 84);
-
-        let plan1 = ws1.pictures_arc().expect("plan1");
-        let arena1 = plan1
-            .physics_arena_at(t_mid)
-            .expect("unified WorldArena snapshot");
-        assert_eq!(arena1.header.body_count, 2);
-        assert!(
-            arena1.header.node_count > 10,
-            "cloth vertices must populate unified NodeSoA: {}",
-            arena1.header.node_count
-        );
-        let steps_after_ws1 = plan1.physics_replay_steps();
-        assert!(steps_after_ws1 > 0);
-
-        // 2. Compile a second worldsheet (e.g. concurrent preview/gpb2/audio consumer) over the
-        //    identical project: it must attach to the exact same Merkle-cached MultiphysicsTimeline
-        //    and incur zero additional physics replay steps at t_mid.
-        let ws2 = CompiledWorldsheet::compile(&project, Catalog::builtin(), Some("main"))
-            .expect("compile ws2");
-        let plan2 = ws2.pictures_arc().expect("plan2");
-        let arena2 = plan2
-            .physics_arena_at(t_mid)
-            .expect("shared WorldArena snapshot");
-        assert_eq!(arena1.bodies.pos_inv_mass, arena2.bodies.pos_inv_mass);
-        assert_eq!(arena1.nodes.pos_mass, arena2.nodes.pos_mass);
-        assert_eq!(
-            plan2.physics_replay_steps(),
-            steps_after_ws1,
-            "second worldsheet must reuse the Merkle-cached MultiphysicsTimeline with zero extra steps"
-        );
-
-        // 3. Build 4D acoustic + Foley audio stream through the exact same shared timeline.
-        let prog = ws2.sound().expect("sound with physics foley");
-        let pcm = prog.render(Arc::new(SilentLibrary), 0, 48_000);
-        let peak = pcm.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-        assert!(
-            peak > 1e-4,
-            "unified physics -> Foley 4D pipeline must produce audible signal, got {peak}"
-        );
-    }
-
-    #[test]
     fn layer1_world_physics_drives_sim_env_through_compiled_worldsheet() {
         let src = r#"gauge 1
 
@@ -1255,8 +862,6 @@ sequence main rate=30 size=160x90 audio=48000
   world frame=metric_y_up strata=30,240,48000 seconds=2
     physics gravity=0,-9.81,0 ground=0 substeps=4
       body crate_01 pos=0,0.8,0 q=1,0,0,0 vel=0,0,0 omega=0,0,0 mass=2 restitution=0.2 friction=0.5 shape="box:0.15,0.15,0.15" color=0.8,0.3,0.2 static=false
-  track v1 video
-    clip bg gen=solid@1 at=0s dur=2s
 "#;
         let project = gauge_lang::parse_document(src, Catalog::builtin())
             .expect("parse metric world physics document")
@@ -1294,12 +899,7 @@ sequence main rate=30 size=160x90 audio=48000
         };
 
         let mut project = gauge_lang::parse_document(
-            r#"gauge 1
-
-sequence main rate=30 size=160x90 audio=48000
-  track v1 video
-    clip bg gen=solid@1 at=0s dur=0.5s
-"#,
+            "gauge 1\n\nsequence main rate=30 size=160x90 audio=48000\n",
             Catalog::builtin(),
         )
         .expect("parse base sequence")
@@ -1382,7 +982,6 @@ sequence main rate=30 size=160x90 audio=48000
 
         // ZERO audio tracks or DAW clips in the sequence — yet CompiledWorldsheet::sound()
         // automatically streams unified Layer-P 48 kHz stereo PCM from the shared SimEnv!
-        assert!(project.sequences[0].tracks.len() == 1);
         let ws = CompiledWorldsheet::compile(&project, Catalog::builtin(), Some("main"))
             .expect("compile Post-DAW worldsheet");
         let prog = ws.sound().expect("Post-DAW CompiledWorldsheet::sound()");

@@ -10,7 +10,7 @@
 //! an edit can be checked by its numbers without anyone listening to it.
 
 use gauge_lang::{is_a_sound_note, Clock, EdgeSound, Facts, Heard, Sound, Speech, Word};
-use gauge_model::{Clip, Content, Id, Media, Project, Sequence, Time, Track, TrackKind};
+use gauge_model::{Id, Media, Project, Sequence, Time};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -49,7 +49,7 @@ const MORE_IN_WORDS: usize = 3;
 /// once, or after the one word more a second saying may hold.
 const GOES_ON_WORDS: usize = 2;
 
-/// Which end of a clip a cut is.
+/// Which end of a sound span a cut is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
     Starts,
@@ -65,7 +65,7 @@ impl End {
     }
 }
 
-/// A cut into a media's sound: an end of a clip or Layer-P/E sound span that is not an end of
+/// A cut into a media's sound: an end of a Layer-P/E sound span that is not an end of
 /// its media and that the next span does not play on from.
 pub struct SoundCut<'a> {
     pub clip: &'a str,
@@ -76,54 +76,19 @@ pub struct SoundCut<'a> {
     /// The frame of the sequence the span plays beside the cut: its first,
     /// or its last.
     pub frame: Time,
-    /// A transition plays across the cut, or the gain is down by
-    /// [`FADED_GAIN_DB`] or more on its frame beside the cut, which fades
-    /// what it goes through.
+    /// Whether gain is down by [`FADED_GAIN_DB`] or more, fading what it goes through.
     pub faded: bool,
-    /// It is the gain that fades it, under hearing: there is no word
-    /// for anybody to hear cut, so nothing is left unchecked.
+    /// Gain fades it under hearing: there is no word for anybody to hear cut.
     pub silenced: bool,
-    /// What of its media the clip plays past the cut under that transition,
-    /// fading: from when to when, in seconds of the media.
+    /// Optional fade range past the cut, in seconds of the media.
     pub fade: Option<(f64, f64)>,
 }
 
-/// A clip's gain this low on its first or last frame fades its sound in or
-/// out there, as a transition across the cut would: speech at -24 dB plays
-/// under -60, which nobody hears as a cut.
+/// Gain this low fades sound in or out: speech at -24 dB plays under -60, which nobody hears.
 pub const FADED_GAIN_DB: f64 = -36.0;
 
-/// Whether `clip`'s gain at clip time `at` is down by [`FADED_GAIN_DB`] or more.
-fn faded_by_gain(clip: &Clip, at: Time) -> bool {
-    clip.props
-        .get("gain")
-        .and_then(|gain| gain.value_at(at).as_number())
-        .is_some_and(|db| db <= FADED_GAIN_DB)
-}
-
-/// The tracks of `sequence` that sound.
-fn sounding(sequence: &Sequence) -> impl Iterator<Item = &Track> {
-    sequence
-        .tracks
-        .iter()
-        .filter(|track| track.kind == TrackKind::Audio && track.enabled && !track.muted)
-}
-
-/// `clip`'s media and the range of it the clip plays, where it plays one
-/// forward.
-fn played<'a>(project: &'a Project, clip: &Clip) -> Option<(&'a Media, Time, Time)> {
-    let Content::Media { media, speed, .. } = &clip.content else {
-        return None;
-    };
-    if !clip.enabled || speed.is_reverse() {
-        return None;
-    }
-    let (from, to) = clip.source_range()?;
-    Some((project.media(media.as_str())?, from, to))
-}
-
-/// Unified playable forward audio span backed by either Layer-P `MediaSourceDecl` (optionally
-/// windowed through Layer-E `ObserverCut`s) or a legacy audio track `Clip`.
+/// Playable forward audio span backed by Layer-P `MediaSourceDecl` (optionally windowed through
+/// Layer-E `ObserverCut`s).
 #[derive(Clone, Copy)]
 pub(crate) struct SoundSpan<'a> {
     pub(crate) id: &'a str,
@@ -135,14 +100,10 @@ pub(crate) struct SoundSpan<'a> {
     pub(crate) speed: f64,
     pub(crate) lane: usize,
     pub(crate) gain_db: Option<f64>,
-    pub(crate) legacy: Option<(&'a Clip, &'a Track)>,
 }
 
 impl SoundSpan<'_> {
     pub(crate) fn played_at(&self, source: Time) -> Option<Time> {
-        if let Some((clip, _)) = self.legacy {
-            return clip.played_at(source);
-        }
         if self.speed <= 0.0 || !self.speed.is_finite() {
             return None;
         }
@@ -163,8 +124,8 @@ impl SoundSpan<'_> {
     }
 }
 
-/// Collect all playable forward sound spans in `sequence` across Layer-P/E and legacy tracks,
-/// grouped by lane and sorted by start time within each lane.
+/// Collect all playable forward sound spans in `sequence` across Layer-P/E, grouped by lane
+/// and sorted by start time within each lane.
 pub(crate) fn sound_spans<'a>(project: &'a Project, sequence: &'a Sequence) -> Vec<SoundSpan<'a>> {
     let mut spans = Vec::new();
     if let Some(world) = &sequence.world
@@ -223,7 +184,6 @@ pub(crate) fn sound_spans<'a>(project: &'a Project, sequence: &'a Sequence) -> V
                         speed: src_speed,
                         lane: src_idx,
                         gain_db: Some(src.gain_db),
-                        legacy: None,
                     });
                 }
             } else {
@@ -262,39 +222,17 @@ pub(crate) fn sound_spans<'a>(project: &'a Project, sequence: &'a Sequence) -> V
                             speed: src_speed * cut.time_scale,
                             lane: (cut.layer.max(0) as usize) * 1024 + src_idx,
                             gain_db: Some(src.gain_db),
-                            legacy: None,
                         });
                     }
                 }
             }
         }
     }
-    for (track_idx, track) in sounding(sequence).enumerate() {
-        let lane = 1_000_000 + track_idx;
-        for clip in &track.clips {
-            let Some((media, source_in, source_out)) = played(project, clip) else {
-                continue;
-            };
-            spans.push(SoundSpan {
-                id: clip.id.as_str(),
-                media,
-                start: clip.start,
-                end: clip.end(),
-                source_in,
-                source_out,
-                speed: clip.speed().constant().map_or(1.0, |r| r.value()),
-                lane,
-                gain_db: None,
-                legacy: Some((clip, track)),
-            });
-        }
-    }
     spans.sort_by_key(|s| (s.lane, s.start));
     spans
 }
 
-/// Every cut into a media's sound across Layer-P/E spans and legacy tracks that sound,
-/// in lane order and then in time.
+/// Every cut into a media's sound across Layer-P/E spans that sound, in lane order and time.
 pub fn sound_cuts<'a>(project: &'a Project, sequence: &'a Sequence) -> Vec<SoundCut<'a>> {
     let frame = sequence.rate.frame_duration();
     let spans = sound_spans(project, sequence);
@@ -305,60 +243,30 @@ pub fn sound_cuts<'a>(project: &'a Project, sequence: &'a Sequence) -> Vec<Sound
             .map(|i| &spans[i])
             .filter(|b| b.lane == span.lane);
         if span.source_in > Time::ZERO && !before.is_some_and(|b| b.plays_on_to(span)) {
-            let (faded, silenced, fade) = match span.legacy {
-                Some((clip, track)) => {
-                    let t = track.transitions.iter().find(|t| t.to == clip.id);
-                    let sil = faded_by_gain(clip, Time::ZERO);
-                    let range = t
-                        .map(|f| f.split_at_cut(sequence.rate).0)
-                        .filter(|b| b.is_positive())
-                        .and_then(|b| clip.source_at(clip.start - b))
-                        .map(|from| (from.seconds(), span.source_in.seconds()));
-                    (t.is_some() || sil, sil, range)
-                }
-                None => {
-                    let sil = span.gain_db.is_some_and(|db| db <= FADED_GAIN_DB);
-                    (sil, sil, None)
-                }
-            };
+            let sil = span.gain_db.is_some_and(|db| db <= FADED_GAIN_DB);
             cuts.push(SoundCut {
                 clip: span.id,
                 media: span.media,
                 end: End::Starts,
                 source: span.source_in,
                 frame: span.start,
-                faded,
-                silenced,
-                fade,
+                faded: sil,
+                silenced: sil,
+                fade: None,
             });
         }
         let after = spans.get(index + 1).filter(|a| a.lane == span.lane);
         if span.source_out < span.media.duration && !after.is_some_and(|a| span.plays_on_to(a)) {
-            let (faded, silenced, fade) = match span.legacy {
-                Some((clip, track)) => {
-                    let t = track.transitions.iter().find(|t| t.from == clip.id);
-                    let sil = faded_by_gain(clip, clip.duration - frame);
-                    let range = t
-                        .map(|f| f.split_at_cut(sequence.rate).1)
-                        .filter(|a| a.is_positive())
-                        .and_then(|a| clip.source_at(clip.end() + a))
-                        .map(|to| (span.source_out.seconds(), to.seconds()));
-                    (t.is_some() || sil, sil, range)
-                }
-                None => {
-                    let sil = span.gain_db.is_some_and(|db| db <= FADED_GAIN_DB);
-                    (sil, sil, None)
-                }
-            };
+            let sil = span.gain_db.is_some_and(|db| db <= FADED_GAIN_DB);
             cuts.push(SoundCut {
                 clip: span.id,
                 media: span.media,
                 end: End::Ends,
                 source: span.source_out,
                 frame: span.end - frame,
-                faded,
-                silenced,
-                fade,
+                faded: sil,
+                silenced: sil,
+                fade: None,
             });
         }
     }

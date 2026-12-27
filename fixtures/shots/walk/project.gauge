@@ -16,23 +16,15 @@ media layers path="shots/layers.mp4" rate=16 dur=81f video=832x480
 media moved path="shots/moved.mp4" rate=16 dur=81f video=832x480
   render s2 {out}
 sequence s1 rate=16 size=832x480
-  track V1 video
-    clip back media=walk src=0f at=0f dur=81f
-  track V2 video
-    clip words gen=title@1 at=0f dur=81f
-      set text="WALK" size=0.4 color=#ffffff y=0.1
-  track V3 video
-    clip front media=walk src=0f at=0f dur=81f
-      fx kernel.fx@1 stdlib="matte.luma"
-  track V4 video enabled=false
-    clip cut media=man src=0f at=0f dur=81f
+  world seconds=5.0625
+    physics gravity=0,0,0 substeps=1
+      media_source back kind=backdrop_plate media=walk start=0 source_in=0 dur=3572100000
+      media_source cut kind=backdrop_plate media=man start=0 source_in=0 dur=3572100000 enabled=false
+    output
+      overlay words kind=title start=0 dur=3572100000 rect=0,0.1,1,0.4 text="WALK" style="{\"color\":\"#ffffff\",\"size\":\"0.4\"}"
 sequence s2 rate=16 size=832x480
-  track V1 video
-    clip plate media=gone src=0f at=0f dur=81f
-  track V2 video
-    clip mover media=walk src=0f at=0f dur=81f
-      set x=0.25 scale=1.5
-      fx kernel.fx@1 stdlib="matte.luma"
-  track V3 video enabled=false
-    clip moves media=man src=0f at=0f dur=81f
-      set x=0.25 scale=1.5
+  world seconds=5.0625
+    physics gravity=0,0,0 substeps=1
+      media_source plate kind=backdrop_plate media=gone start=0 source_in=0 dur=3572100000
+      media_source mover kind=video_screen media=walk pos=0.25,0,2 size=2.4,1.35 start=0 source_in=0 dur=3572100000
+      media_source moves kind=video_screen media=man pos=0.25,0,2 size=2.4,1.35 start=0 source_in=0 dur=3572100000 enabled=false

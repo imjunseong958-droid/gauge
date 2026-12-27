@@ -17,7 +17,6 @@ pub(crate) use gauge_decode::sound;
 use gauge_model::{Catalog, Project, Rate, Time};
 
 pub use draw::kernel::{kernel_scene_warnings, validate_kernels, KernelCompileError};
-pub use draw::three_d::mesh::clip_geo_spreadsheet;
 pub use draw::three_d::surface::apply_geometry_wrangle_gpu;
 pub use gauge_decode::footage::decode_video_frame_rgb8;
 pub use gauge_model::program::ComposeError;
@@ -81,27 +80,16 @@ pub struct ComposeOptions {
     pub frame_folder: Option<std::path::PathBuf>,
     /// What is drawn: the picture, unless it says otherwise.
     pub pass: Pass,
-    /// The clips of the sequence to draw alone as one matte, in place of any pass: white where
-    /// a pixel is one of those clips', as [`Pass::Ids`] has it, and black everywhere else, so
-    /// what stands before them is cut out of it. None draws no matte.
+    /// The elements of the sequence to draw alone as one matte, in place of any pass.
     pub matte: Vec<String>,
-    /// In [`Pass::Ids`] and a matte, each clip is laid down whole where it covers half a pixel
-    /// or more and not at all where it covers less, so that every pixel is one clip's color or
-    /// black, with none between two: as a file of the pass is written, for what reads it to take
-    /// each pixel for one clip's. A feathered mask then cuts where it is half through. Else a
-    /// clip covers as much of a pixel as it does, and where two share a pixel it is between
-    /// their colors, as measuring how much of each clip shows reads it.
+    /// In [`Pass::Ids`] and a matte, each element is laid down whole where it covers half a pixel
+    /// or more and not at all where it covers less.
     pub hard_edges: bool,
-    /// The rate frames are asked for at, where it is not the sequence's: a motion pass says how
-    /// far things go from one frame to the next, and a frame is this long.
+    /// The rate frames are asked for at, where it is not the sequence's.
     pub rate: Option<Rate>,
-    /// The size of the file the frames are fitted into, filling it and cut to its shape, where
-    /// that is not the sequence's shape: a motion pass measures by the height of what such a
-    /// file keeps of a frame, so that what it says is true of the file.
+    /// The size of the file the frames are fitted into, filling it and cut to its shape.
     pub shape: Option<(u32, u32)>,
-    /// Draw only the clips of the sequence a model films (`filmed=true`), with its cameras and
-    /// lights and what its clips move with: a guide without what Gauge draws over the take.
-    /// Refused where the sequence has no such clip.
+    /// Draw only the Layer-P elements a model films (`filmed=true`).
     pub only_filmed: bool,
     /// Optional non-monotone observer-to-world [`gauge_model::TimeWarp`] decoupling observer/camera
     /// time from simulated physics proper time (bullet-time freezes, rewinds, per-shot retiming).
@@ -128,8 +116,8 @@ pub use disk::{
     remove_stamped, FrameCacheStats,
 };
 pub use draw::{
-    gpu_settled, sequence_cloth_readings, sequence_foley_events, sequence_world_spec, ClothReading,
-    Form, InDepth, SequenceWorldSpec, World, ID_COLORS,
+    gpu_settled, sequence_cloth_readings, sequence_world_spec, ClothReading, Form, InDepth,
+    SequenceWorldSpec, World, ID_COLORS,
 };
 
 /// One frame of straight RGBA, row by row: 8 bits a component, or 16 from
@@ -450,19 +438,14 @@ impl Compositor {
         options: &[ComposeOptions],
     ) -> Result<Vec<Self>, ComposeError> {
         one_sequence(options)?;
-        let mut compositors = Vec::with_capacity(options.len());
-        for together in options.chunks(draw::MOST_SHARING) {
-            let shared = (together.len() > 1)
-                .then(|| std::sync::Arc::new(draw::Shared::new(together.len())));
-            for (me, options) in together.iter().enumerate() {
-                let mut drawing = draw::Drawing::of(plan, options)?;
-                if let Some(shared) = &shared {
-                    drawing.share_with(shared.clone(), me);
-                }
-                compositors.push(Self { drawing });
-            }
-        }
-        Ok(compositors)
+        options
+            .iter()
+            .map(|opt| {
+                Ok(Self {
+                    drawing: draw::Drawing::of(plan, opt)?,
+                })
+            })
+            .collect()
     }
 
     /// The color each clip that draws has in [`Pass::Ids`], as the bytes of a frame: the program's
@@ -762,7 +745,7 @@ fn one_sequence(options: &[ComposeOptions]) -> Result<(), ComposeError> {
 }
 
 /// Evaluate every procedural geometry domain in `sequence.world.physics` (`VisualMesh`,
-/// `Fracture`, `Cloth`, `TetFem`, `Mpm`) plus any legacy `gen=mesh@1` clips on `sequence.tracks`,
+/// `Fracture`, `Cloth`, `TetFem`, `Mpm`) from Layer-P `sequence.world`,
 /// returning their 4-class Geometry Spreadsheets keyed by domain/clip id.
 pub fn sequence_geo_spreadsheets(
     sequence: &gauge_model::Sequence,
@@ -808,21 +791,6 @@ pub fn sequence_geo_spreadsheets(
             };
             if let Ok(eval) = gauge_world::geo_graph::eval_geo_graph_with_context(graph, &ctx) {
                 sheets.insert(id.to_owned(), eval.geo.spreadsheet(rows));
-            }
-        }
-    }
-    for track in &sequence.tracks {
-        for clip in &track.clips {
-            if let Some(want) = target_id
-                && clip.id.as_str() != want
-            {
-                continue;
-            }
-            if sheets.contains_key(clip.id.as_str()) {
-                continue;
-            }
-            if let Some(sheet) = clip_geo_spreadsheet(clip, at, rows) {
-                sheets.insert(clip.id.to_string(), sheet);
             }
         }
     }

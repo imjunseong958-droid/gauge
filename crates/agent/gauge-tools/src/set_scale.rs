@@ -13,7 +13,7 @@
 //! the same at every size, which is said (`sure`).
 
 use gauge_compose::{ComposeOptions, Compositor, FileView};
-use gauge_model::{Catalog, Clip, Content, Id, Param, Project, Time, Track, Value};
+use gauge_model::{Catalog, Project, Time};
 
 /// The sizes tried first: each a quarter of a doubling from the last, from a sixty-fourth
 /// to sixty-four.
@@ -41,7 +41,7 @@ pub(crate) struct Fit {
     pub frames: Vec<usize>,
 }
 
-/// What draws a mesh clip alone through a camera at a place in its file's space.
+/// What draws a Layer-P `VisualMesh` alone through a camera at a place in its file's space.
 pub(crate) struct Seen<'a> {
     /// The project with its media where they are.
     pub project: &'a Project,
@@ -53,62 +53,11 @@ pub(crate) struct Seen<'a> {
 }
 
 impl Seen<'_> {
-    /// The project with the mesh's sequence holding the mesh clip alone, and a camera at
-    /// `place` where one is given.
+    /// The project with the mesh's sequence holding the Layer-P `VisualMesh` alone, and a camera
+    /// at `place` where one is given.
     fn alone(&self, place: Option<(&gauge_compose::CameraPlace, f64)>) -> Option<Project> {
         let mut project = self.project.clone();
         let sequence = project.sequences.get_mut(self.sequence)?;
-        if let Some(mesh) = sequence
-            .tracks
-            .iter()
-            .flat_map(|track| &track.clips)
-            .find(|clip| clip.id.as_str() == self.clip)
-            .cloned()
-        {
-            let model = sequence
-                .tracks
-                .iter()
-                .find(|track| track.clips.iter().any(|clip| clip.id.as_str() == self.clip))?;
-            let track = |id: &str, clip: Clip| Track {
-                id: Id::new(id).expect("called only with \"V1\" and \"V2\", which are valid ids"),
-                clips: vec![clip],
-                transitions: Vec::new(),
-                ..model.clone()
-            };
-            let mut tracks = vec![track("V1", mesh.clone())];
-            if let Some((place, fov)) = place {
-                let mut camera = Clip::new(
-                    Id::new("fitcamera").expect("\"fitcamera\" is a valid id"),
-                    Content::Generator {
-                        fx: Id::new("camera").expect("\"camera\" is a valid id"),
-                        version: 1,
-                        params: Default::default(),
-                    },
-                    mesh.start,
-                    mesh.duration,
-                );
-                for (name, value) in [("x", place.x), ("y", place.y), ("z", place.z)] {
-                    camera
-                        .props
-                        .insert(name.to_owned(), Param::Static(Value::Number(value)));
-                }
-                let Content::Generator { params, .. } = &mut camera.content else {
-                    return None;
-                };
-                for (name, value) in [
-                    ("pan", place.pan),
-                    ("tilt", place.tilt),
-                    ("roll", place.roll),
-                    ("fov", fov),
-                ] {
-                    params.insert(name.to_owned(), Param::Static(Value::Number(value)));
-                }
-                tracks.push(track("V2", camera));
-            }
-            sequence.tracks = tracks;
-            return Some(project);
-        }
-        // Trackless Layer-P VisualMesh branch
         let aspect = f64::from(sequence.width.max(1)) / f64::from(sequence.height.max(1));
         let is_metric = sequence
             .world
@@ -158,7 +107,6 @@ impl Seen<'_> {
                 ..gauge_model::world::ObserverCut::default()
             }];
         }
-        sequence.tracks.clear();
         Some(project)
     }
 
@@ -185,19 +133,11 @@ impl Seen<'_> {
     fn start(&self) -> Option<Time> {
         let sequence = self.project.sequences.get(self.sequence)?;
         sequence
-            .tracks
-            .iter()
-            .flat_map(|track| &track.clips)
-            .find(|clip| clip.id.as_str() == self.clip)
-            .map(|clip| clip.start)
-            .or_else(|| {
-                sequence
-                    .world
-                    .as_ref()
-                    .and_then(|w| w.physics.as_deref())
-                    .is_some_and(|p| p.domains.iter().any(|d| d.id() == self.clip))
-                    .then_some(Time::ZERO)
-            })
+            .world
+            .as_ref()
+            .and_then(|w| w.physics.as_deref())
+            .is_some_and(|p| p.domains.iter().any(|d| d.id() == self.clip))
+            .then_some(Time::ZERO)
     }
 
     /// The set as a camera at `view` in its file's space sees it through a lens of `fov`.
@@ -384,19 +324,11 @@ fn file_in_sequence(
 ) -> Option<([f64; 3], f64)> {
     let planned = project.sequences.get(sequence)?;
     let start = planned
-        .tracks
-        .iter()
-        .flat_map(|track| &track.clips)
-        .find(|found| found.id.as_str() == clip)
-        .map(|found| found.start)
-        .or_else(|| {
-            planned
-                .world
-                .as_ref()
-                .and_then(|w| w.physics.as_deref())
-                .is_some_and(|p| p.domains.iter().any(|d| d.id() == clip))
-                .then_some(Time::ZERO)
-        })?;
+        .world
+        .as_ref()
+        .and_then(|w| w.physics.as_deref())
+        .is_some_and(|p| p.domains.iter().any(|d| d.id() == clip))
+        .then_some(Time::ZERO)?;
     let compositor = Compositor::new(
         project,
         catalog,
@@ -426,17 +358,7 @@ fn file_in_sequence(
     Some((origin, unit))
 }
 
-fn clip_of<'a>(project: &'a mut Project, sequence: usize, id: &str) -> Option<&'a mut Clip> {
-    project
-        .sequences
-        .get_mut(sequence)?
-        .tracks
-        .iter_mut()
-        .flat_map(|track| &mut track.clips)
-        .find(|clip| clip.id.as_str() == id)
-}
-
-/// The line that puts the file of mesh clip or Layer-P `VisualMesh` `clip` where `other` is,
+/// The line that puts the file of Layer-P `VisualMesh` `clip` where `other` is,
 /// the two files being in one space: as tall as `other` has a unit of its file, and moved until
 /// the two origins are one place.
 pub(crate) fn beside(
@@ -447,68 +369,7 @@ pub(crate) fn beside(
     other: &str,
 ) -> Result<String, String> {
     let mut project = project.clone();
-    if clip_of(&mut project, sequence, clip).is_none() {
-        return beside_world(&mut project, catalog, sequence, clip, other);
-    }
-    let number = |param: Option<&Param>, otherwise: f64| match param {
-        None => Some(otherwise),
-        Some(Param::Static(Value::Number(value))) => Some(*value),
-        Some(_) => None,
-    };
-    for id in [clip, other] {
-        let found = clip_of(&mut project, sequence, id).ok_or(format!("no clip `{id}`"))?;
-        let turned = ["rotate_x", "rotate_y", "rotation"]
-            .iter()
-            .any(|name| number(found.props.get(*name), 0.0) != Some(0.0));
-        let keyed = ["x", "y", "z"]
-            .iter()
-            .any(|name| number(found.props.get(*name), 0.0).is_none());
-        if turned || keyed || found.parent.is_some() {
-            return Err(format!(
-                "`{id}` is turned, keyed, or moves with another clip: `beside` places a mesh that stands still and square"
-            ));
-        }
-    }
-    let wanted = |project: &Project, id: &str| {
-        file_in_sequence(project, catalog, sequence, id)
-            .ok_or(format!("`{id}`: it is no `gen=mesh@1` clip with a `file`"))
-    };
-    let (to, unit) = wanted(&project, other)?;
-    let (_, own) = wanted(&project, clip)?;
-    let default = Catalog::builtin()
-        .fx("mesh")
-        .and_then(|def| def.find("height"))
-        .and_then(|def| def.default.as_number())
-        .unwrap_or(1.0);
-    let moved = clip_of(&mut project, sequence, clip).ok_or("no clip")?;
-    let Content::Generator { params, .. } = &mut moved.content else {
-        return Err(format!("`{clip}` is no mesh"));
-    };
-    let height = number(params.get("height"), default)
-        .ok_or(format!("the `height` of `{clip}` is keyed"))?
-        * unit
-        / own;
-    params.insert("height".to_owned(), Param::Static(Value::Number(height)));
-    // A place is not quite a straight line of a clip's own, so twice more from where it lands.
-    let mut place = [0.0; 3];
-    for _ in 0..3 {
-        let (from, _) = wanted(&project, clip)?;
-        let moved = clip_of(&mut project, sequence, clip).ok_or("no clip")?;
-        for (axis, name) in ["x", "y", "z"].into_iter().enumerate() {
-            place[axis] = number(moved.props.get(name), 0.0).unwrap_or(0.0) + to[axis] - from[axis];
-            moved
-                .props
-                .insert(name.to_owned(), Param::Static(Value::Number(place[axis])));
-        }
-    }
-    let rounded = |value: f64| (value * 1e5).round() / 1e5 + 0.0;
-    Ok(format!(
-        "set {clip} height={} x={} y={} z={}",
-        rounded(height),
-        rounded(place[0]),
-        rounded(place[1]),
-        rounded(place[2])
-    ))
+    beside_world(&mut project, catalog, sequence, clip, other)
 }
 
 fn beside_world(

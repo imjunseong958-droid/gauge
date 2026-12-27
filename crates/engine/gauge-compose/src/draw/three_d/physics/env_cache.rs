@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use gauge_draw::{Blend, Image};
 use gauge_geom::acoustics::{AcousticEmitter, AcousticListener, AcousticScene, AcousticTransfer};
-use gauge_geom::lie::{Quat, Se3};
+use gauge_geom::lie::Se3;
 use gauge_geom::place::Camera;
 use gauge_geom::vdb::SparseVolume;
 use gauge_gpu::Gpu;
@@ -104,66 +104,6 @@ impl SimEnvRendered {
             clears: false,
             hides,
         }
-    }
-}
-
-/// GPU-resident depth-bearing `SimEnv` foreground layer for `gauge-gpu`'s `by_depth` pass.
-pub(in crate::draw) struct GpuSimEnvLayer {
-    pic: gauge_gpu::Picture,
-    depth_px: Vec<f32>,
-    laid: bool,
-}
-
-impl GpuSimEnvLayer {
-    /// Upload `rendered` into a GPU canvas base and optional depth-tested foreground layer.
-    pub(in crate::draw) fn upload(
-        frame: &mut gauge_gpu::Frame<'static>,
-        rendered: Option<SimEnvRendered>,
-        depth_enabled: bool,
-        (w, h): (u32, u32),
-    ) -> (gauge_gpu::Picture, Option<Self>) {
-        match rendered {
-            Some(r) if depth_enabled => {
-                let bg = match r.sky.as_ref() {
-                    Some(s) => frame.image(s),
-                    None => frame.clear(w, h),
-                };
-                let layer = Self {
-                    pic: frame.image(&r.picture),
-                    depth_px: r.depth_px,
-                    laid: false,
-                };
-                (bg, Some(layer))
-            }
-            Some(r) => (frame.image(&r.into_flat_image()), None),
-            None => (frame.clear(w, h), None),
-        }
-    }
-
-    #[inline]
-    pub(in crate::draw) fn is_hiding(&self) -> bool {
-        self.laid
-    }
-
-    /// Lay this `SimEnv` layer into `layers` when its role (`as_hider`) matches `self.laid`.
-    pub(in crate::draw) fn lay(
-        &mut self,
-        frame: &mut gauge_gpu::Frame<'static>,
-        layers: &mut gauge_gpu::depth::Layers,
-        w: u32,
-        blend: Blend,
-        as_hider: bool,
-    ) {
-        if self.laid != as_hider {
-            return;
-        }
-        frame.lay_depths(layers, &self.depth_px, w);
-        frame.lay(layers, &self.pic, 1.0, blend);
-        self.laid = true;
-    }
-
-    pub(in crate::draw) fn release(self, frame: &mut gauge_gpu::Frame<'static>) {
-        frame.release(self.pic);
     }
 }
 
@@ -389,32 +329,6 @@ impl SimEnvTimelineCache {
         self.env_at_tick(tick)
     }
 
-    /// Snapshot unified geometry soup for `plan` at `world_at`, automatically hiding proxy boxes
-    /// for props already rendered as active 3D mesh clips or Layer-P `VisualMesh` domains.
-    pub(in crate::draw) fn sample_frame_for_plan(
-        &mut self,
-        plan: &SequencePlan,
-        obs_at: Time,
-        world_at: Time,
-    ) -> Option<SimEnvFrameSample> {
-        let mut active_mesh_ids: std::collections::HashSet<&str> = plan
-            .tracks
-            .iter()
-            .filter(|t| t.shows)
-            .flat_map(|t| t.shown.iter())
-            .filter(|s| {
-                s.shows(obs_at)
-                    && s.plan.three_d
-                    && matches!(s.plan.source, crate::draw::Source::Mesh)
-            })
-            .map(|s| s.plan.clip.id.as_str())
-            .collect();
-        for vm in &plan.visual_meshes {
-            active_mesh_ids.insert(vm.raw_id.as_str());
-        }
-        self.sample_frame_excluding(world_at, &active_mesh_ids)
-    }
-
     /// Snapshot unified geometry soup, fluid/MPM sparse volumes, lighting, and default metric camera
     /// at sequence time `at`, excluding proxy primitive triangles for props already rendered as
     /// active 3D mesh clips (`hidden_prop_names`).
@@ -477,51 +391,6 @@ impl SimEnvTimelineCache {
         sample.soup.tri_materials = keep_mats;
         sample.soup.tri_surface_materials = keep_surf;
         Some(sample)
-    }
-
-    /// Sample simulated rigid-body poses and twists for all props in compositor Y-Down
-    /// frame-height coordinates so 3D mesh clips mirrored via `set_collider("dynamic")` move in
-    /// lockstep with `SimEnv`.
-    pub(in crate::draw) fn sample_clip_poses_warped(
-        &mut self,
-        obs_at: Time,
-        warp: Option<&TimeWarp>,
-        metres_per_frame_height: f64,
-    ) -> std::collections::HashMap<gauge_model::Id, (Se3, gauge_geom::lie::Twist)> {
-        let world_at = warp.map_or(obs_at, |w| w.eval(obs_at).max(Time::ZERO));
-        let rate = warp.map_or(1.0, |w| w.rate_at(obs_at));
-        let Some(env) = self.env_at(world_at) else {
-            return std::collections::HashMap::new();
-        };
-        let inv_m = if metres_per_frame_height.is_finite() && metres_per_frame_height > 0.0 {
-            1.0 / metres_per_frame_height
-        } else {
-            1.0
-        };
-        let mut out = std::collections::HashMap::with_capacity(env.spec.props.len());
-        for (pi, p) in env.spec.props.iter().enumerate() {
-            let Some(body) = env.props.get(pi) else {
-                continue;
-            };
-            let pose =
-                gauge_geom::space::metric_to_legacy_world_se3(body.pose, metres_per_frame_height);
-            let twist = gauge_geom::lie::Twist {
-                v: [
-                    body.twist.v[0] * inv_m * rate,
-                    -body.twist.v[1] * inv_m * rate,
-                    -body.twist.v[2] * inv_m * rate,
-                ],
-                omega: [
-                    body.twist.omega[0] * rate,
-                    -body.twist.omega[1] * rate,
-                    -body.twist.omega[2] * rate,
-                ],
-            };
-            if let Ok(id) = gauge_model::Id::new(p.name.as_str()) {
-                out.insert(id, (pose, twist));
-            }
-        }
-        out
     }
 
     /// Snapshot unified geometry soup, fluid/MPM sparse volumes, lighting, and default metric camera
@@ -772,23 +641,6 @@ impl SimEnvTimelineCache {
         self.env_at(at).map(SimEnv::arena_snapshot)
     }
 
-    /// Extract accumulated physics-synchronized 48 kHz Modal Foley events over `[0, duration]`.
-    pub(in crate::draw) fn foley_events_up_to(
-        &mut self,
-        duration: Time,
-    ) -> Vec<gauge_audio::foley::FoleyEvent> {
-        let saved_last = self.last.clone();
-        let saved_cam = self.prev_cam_pose;
-        let end_tick = self.tick_for(duration).max(1);
-        let events = match self.env_at_tick(end_tick) {
-            Some(env) => env.foley_events().to_vec(),
-            None => Vec::new(),
-        };
-        self.last = saved_last;
-        self.prev_cam_pose = saved_cam;
-        events
-    }
-
     /// Synthesize unified Layer-P 48 kHz stereo PCM (`AcousticBody` + `AnalogCircuit` +
     /// `AcousticCavity` + collider foley captured by the active `AcousticMic`) over `[0, obs_duration]`,
     /// applying continuous [`TimeWarp`] pullback resampling when present.
@@ -800,14 +652,10 @@ impl SimEnvTimelineCache {
         &mut self,
         obs_duration: Time,
         warp: Option<&TimeWarp>,
-        include_foley_only: bool,
     ) -> Option<std::sync::Arc<Vec<f32>>> {
         let has_sounding_domains = !self.spec.acoustic_bodies.is_empty()
             || !self.spec.analog_circuits.is_empty()
             || !self.spec.acoustic_cavities.is_empty();
-        if !has_sounding_domains && !include_foley_only {
-            return None;
-        }
         let world_duration = match warp {
             Some(w) => {
                 let mut max_w = obs_duration.max(Time::ZERO);
@@ -940,27 +788,6 @@ impl SimEnvTimelineCache {
     }
 }
 
-/// Convert a legacy Y-down pixel-space [`gauge_geom::place::Camera`] into a Right-Handed Y-up SI
-/// meter `(Se3, fov_y_deg)` pose matching [`gauge_world::env::SimEnv`]'s camera convention
-/// (`+X` right, `+Y` down on image plane, `+Z` forward into scene, in Metric Y-Up world space).
-fn legacy_camera_to_metric(
-    cam: &gauge_geom::place::Camera,
-    metres_per_frame_height: f64,
-) -> (Se3, f64) {
-    let h = cam.height.max(1.0);
-    let eye_fh = [cam.eye[0] / h, cam.eye[1] / h, cam.eye[2] / h];
-    let eye_m = gauge_geom::place::legacy_world_to_metric(eye_fh, metres_per_frame_height);
-    let flip = |[x, y, z]: [f64; 3]| [x, -y, -z];
-    let right = flip(cam.right);
-    let down = flip(cam.down);
-    let forward = flip(cam.forward);
-    let rot = Quat::from_basis(right, down, forward);
-    let fov_y_deg = (2.0 * (0.5 * h / cam.focal.max(1e-6)).atan())
-        .to_degrees()
-        .clamp(5.0, 160.0);
-    (Se3::new(rot, eye_m), fov_y_deg)
-}
-
 /// Resolved Metric Y-Up camera parameters (`pose`, `prev_pose`, `fov_y_deg`, `camera_index`).
 #[derive(Clone, Copy, Debug)]
 pub(in crate::draw) struct MetricCam {
@@ -970,38 +797,11 @@ pub(in crate::draw) struct MetricCam {
     pub camera_index: usize,
 }
 
-/// Resolve the active Metric Y-Up camera for rendering `sample` on `sequence` at `at`:
-/// - When `sequence` declares an active `gen=camera@1` clip OR has 3D tracks to Z-composite
-///   against `SimEnv`, project through the sequence's 3D camera lifted cleanly into SI meters
-///   Y-up (`legacy_camera_to_metric`) so `SimEnv` and 3D tracks share one exact frustum & Z-buffer.
-/// - Otherwise (e.g. a pure Layer-1 `MetricYUp` `World` using `SensorKind::Camera` or default
-///   camera with no 3D tracks), use `SimEnv`'s native Metric Y-Up camera directly.
+/// Resolve the active Metric Y-Up camera for rendering `sample` on `sequence`.
 pub(in crate::draw) fn resolve_env_camera(
     sequence: &SequencePlan,
     sample: &SimEnvFrameSample,
-    at: Time,
-    step: Time,
-    size: (usize, usize),
-    has_3d_tracks: bool,
 ) -> MetricCam {
-    if sequence.active_camera(at).is_some() || has_3d_tracks {
-        let now_scene = super::super::Scene::at(sequence, at, size);
-        let (pose, fov_y_deg) =
-            legacy_camera_to_metric(&now_scene.camera, sequence.metres_per_frame_height);
-        let before = at - step;
-        let prev_pose = if before >= Time::ZERO {
-            let prev_scene = super::super::Scene::ahead(sequence, at, Time::ZERO - step, size);
-            legacy_camera_to_metric(&prev_scene.camera, sequence.metres_per_frame_height).0
-        } else {
-            pose
-        };
-        return MetricCam {
-            pose,
-            prev_pose,
-            fov_y_deg,
-            camera_index: 0,
-        };
-    }
     let _ = sequence.frame == SpatialFrame::MetricYUp;
     MetricCam {
         pose: sample.default_camera_pose,

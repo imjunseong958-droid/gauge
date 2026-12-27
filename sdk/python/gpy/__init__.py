@@ -65,7 +65,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "compile_check": (".kernel", "compile_check"),
     # project
     "FLICKS_PER_SECOND": (".project", "FLICKS_PER_SECOND"),
-    "ClipRef": (".project", "ClipRef"),
     "DocumentError": (".project", "DocumentError"),
     "EngineUnavailable": (".project", "EngineUnavailable"),
     "Project": (".project", "Project"),
@@ -111,7 +110,6 @@ __all__ = [
     "BLEND_MODES",
     "CameraKey",
     "CLI_CONTRACT",
-    "ClipRef",
     "ClockStrata",
     "Collider",
     "ContractMismatch",

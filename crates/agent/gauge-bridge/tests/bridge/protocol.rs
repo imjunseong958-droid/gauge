@@ -249,18 +249,20 @@ fn media(path: &Path, picture: &str, sound: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// A 1 kHz tone at -23 dBFS in both channels (so -23 LUFS) on A1, under a
-/// silent A2.
+/// A 1 kHz tone at -23 dBFS in both channels (so -23 LUFS) on a1, under a
+/// silent a2, with backdrop plate c1.
 const TONE_PROJECT: &str = "gauge 1\nproject name=\"Tone\"\n\
     media m1 path=\"media/tone.mp4\" rate=24 dur=96f video=320x180 audio=2ch@48000\n\
     media m2 path=\"media/quiet.mp4\" rate=24 dur=96f video=320x180 audio=2ch@48000\n\
     sequence s1 rate=24 size=320x180 audio=48000\n\
-    \x20 track V1 video\n\
-    \x20   clip c1 media=m1 src=0f at=0f dur=96f\n\
-    \x20 track A1 audio\n\
-    \x20   clip a1 media=m1 src=0f at=0f dur=96f\n\
-    \x20 track A2 audio\n\
-    \x20   clip a2 media=m2 src=0f at=0f dur=96f\n";
+    \x20 world seconds=4\n\
+    \x20   physics\n\
+    \x20     sensor cam kind=camera pos=0,0,0 q=1,0,0,0\n\
+    \x20     media_source c1 kind=backdrop_plate media=\"m1\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=2822400000\n\
+    \x20     media_source a1 kind=audio_bed media=\"m1\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=2822400000\n\
+    \x20     media_source a2 kind=audio_bed media=\"m2\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=2822400000\n\
+    \x20   output\n\
+    \x20     cut cut_0 observer=cam out=0 dur=2822400000 world=0\n";
 
 /// The tone project, or `None` when FFmpeg cannot make its media.
 fn tone_project(tag: &str) -> Option<Project> {
@@ -348,13 +350,13 @@ fn the_meter_reads_a_tone_and_keys_hold_across_a_gauged_restart() {
     });
     editor.send(json!({"type": "pause"}));
 
-    // Keys set on the project by another client of gauged: persisted in snapshot document.
+    // Edits set on the project by another client of gauged: persisted in snapshot document.
     RuntimeClient::new(&project.0)
         .unwrap()
         .apply_script_request(
             "ui",
             "keys",
-            "set c1 opacity={0f:1 24f:0.25:ease}",
+            "output cut cut_0 observer=cam out=0 dur=2822400000 world=0 opacity=0.25",
             opened["revision"].as_u64().unwrap(),
         )
         .unwrap();
@@ -364,9 +366,9 @@ fn the_meter_reads_a_tone_and_keys_hold_across_a_gauged_restart() {
     assert!(keyed["document"]
         .as_str()
         .unwrap_or("")
-        .contains("set opacity={0f:1 24f:0.25:ease}"));
+        .contains("opacity=0.25"));
 
-    // gauged goes away and comes back: the keys come back from the project gauged wrote.
+    // gauged goes away and comes back: the edits come back from the project gauged wrote.
     drop(daemon);
     editor.expect("gauged gone", |event| {
         event["type"] == "connection" && event["status"] == "disconnected"
@@ -381,10 +383,10 @@ fn the_meter_reads_a_tone_and_keys_hold_across_a_gauged_restart() {
     assert!(reopened["document"]
         .as_str()
         .unwrap_or("")
-        .contains("set opacity={0f:1 24f:0.25:ease}"));
+        .contains("opacity=0.25"));
     assert!(fs::read_to_string(project.0.join("project.gauge"))
         .unwrap()
-        .contains("set opacity={0f:1 24f:0.25:ease}"));
+        .contains("opacity=0.25"));
     drop(editor);
     drop(daemon);
 }
@@ -538,6 +540,20 @@ fn a_stale_proposal_is_brought_forward_or_refused_by_the_clip_that_changed() {
     let Some(project) = tone_project("forward") else {
         return;
     };
+    fs::write(
+        project.0.join("project.gauge"),
+        "gauge 1\nproject name=\"Tone\"\n\
+         media m1 path=\"media/tone.mp4\" rate=24 dur=96f video=320x180 audio=2ch@48000\n\
+         media m2 path=\"media/quiet.mp4\" rate=24 dur=96f video=320x180 audio=2ch@48000\n\
+         sequence s1 rate=24 size=320x180 audio=48000\n\
+         \x20 track V1 video\n\
+         \x20   clip c1 media=m1 src=0f at=0f dur=96f\n\
+         \x20 track A1 audio\n\
+         \x20   clip a1 media=m1 src=0f at=0f dur=96f\n\
+         \x20 track A2 audio\n\
+         \x20   clip a2 media=m2 src=0f at=0f dur=96f\n",
+    )
+    .unwrap();
     let mut editor = Editor::open(&project.0);
     ready(&mut editor);
     let client = RuntimeClient::new(&project.0).unwrap();
@@ -1114,9 +1130,18 @@ fn a_proposal_previews_live_as_accepting_it_makes_it_and_ends_when_it_cannot_be_
 
     // Proposals of several kinds: each previewed is, frame for frame, what accepting it makes.
     for (at, (script, position)) in [
-        ("set c1 opacity=0.25", 1.0),
-        ("move c1 by=+12f", 0.25),
-        ("insert gen=solid at=0f dur=24f on=V1 as=g1", 0.5),
+        (
+            "output cut cut_0 observer=cam out=0 dur=2822400000 world=0 opacity=0.25",
+            1.0,
+        ),
+        (
+            "output cut cut_0 observer=cam out=352800000 dur=2469600000 world=0 opacity=0.25",
+            0.25,
+        ),
+        (
+            "output overlay g1 kind=title start=0 dur=705600000 text=\"HELLO\" opacity=1",
+            0.5,
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -1175,8 +1200,14 @@ fn a_proposal_previews_live_as_accepting_it_makes_it_and_ends_when_it_cannot_be_
             .proposal_id
             .clone()
     };
-    let first = stage("first", "set c1 opacity=0.5");
-    let second = stage("second", "set c1 opacity=0.75");
+    let first = stage(
+        "first",
+        "output cut cut_0 observer=cam out=352800000 dur=2469600000 world=0 opacity=0.5",
+    );
+    let second = stage(
+        "second",
+        "output cut cut_0 observer=cam out=352800000 dur=2469600000 world=0 opacity=0.75",
+    );
     editor.state("both", |snapshot| pending(snapshot) == 2);
     editor.forget("preview");
     editor.send(json!({"type": "preview_live", "proposalId": first}));
@@ -1191,7 +1222,12 @@ fn a_proposal_previews_live_as_accepting_it_makes_it_and_ends_when_it_cannot_be_
     editor.send(json!({"type": "preview_live", "proposalId": first}));
     editor.live(&first, "proposed");
     client
-        .apply_script_request("ui", "edit", "marker add at=0f name=\"later\"", revision)
+        .apply_script_request(
+            "ui",
+            "edit",
+            "output overlay later kind=title start=0 dur=705600000 text=\"later\"",
+            revision,
+        )
         .unwrap();
     editor.ended(&first);
     editor.forget("error");
@@ -1208,7 +1244,12 @@ fn a_proposal_previews_live_as_accepting_it_makes_it_and_ends_when_it_cannot_be_
     // Left, it ends.
     let revision = client.get_state().unwrap().revision;
     let third = client
-        .stage_script_proposal("third", revision, "set c1 opacity=0.4", None)
+        .stage_script_proposal(
+            "third",
+            revision,
+            "output cut cut_0 observer=cam out=352800000 dur=2469600000 world=0 opacity=0.4",
+            None,
+        )
         .unwrap()
         .proposals[0]
         .proposal_id
@@ -1256,7 +1297,12 @@ fn a_live_preview_and_the_other_previews_take_the_viewer_from_each_other() {
     editor.state("the project", |_| true);
     let revision = client.get_state().unwrap().revision;
     let id = client
-        .stage_script_proposal("agent", revision, "set c1 opacity=0.5", None)
+        .stage_script_proposal(
+            "agent",
+            revision,
+            "output cut cut_0 observer=cam out=0 dur=2822400000 world=0 opacity=0.5",
+            None,
+        )
         .unwrap()
         .proposals[0]
         .proposal_id
@@ -1410,8 +1456,12 @@ fn an_effects_preview_is_of_the_frame_of_the_media_the_program_shows() {
         "gauge 1\nproject name=\"Count\"\n\
          media m1 path=\"media/count.mp4\" rate=24 dur=12f video=320x180\n\
          sequence s1 rate=30 size=320x180 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip c1 media=m1 src=0f at=0f dur=15f\n",
+         \x20 world seconds=0.5\n\
+         \x20   physics\n\
+         \x20     sensor cam kind=camera pos=0,0,0 q=1,0,0,0\n\
+         \x20     media_source c1 kind=backdrop_plate media=\"m1\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=352800000\n\
+         \x20   output\n\
+         \x20     cut cut_0 observer=cam out=0 dur=352800000 world=0\n",
     )
     .unwrap();
     let mut editor = Editor::open(&project.0);

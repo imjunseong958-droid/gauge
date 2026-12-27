@@ -189,9 +189,42 @@ class WorkerEngineIntegrationTests(unittest.TestCase):
             root = Path(tmp)
             proj = Project("WorkerSDK", dir=root, rate=24, size=(160, 90))
             seq = proj.sequence("main")
-            seq.solid("bg", color="#182436", track="V1", at="0f", dur="24f")
-            seq.mesh("cube", kind="box", track="V2", at="0f", dur="24f", z=2.0, width=0.5, height=0.5, length=0.5)
-            seq.title("WORKER", id="t1", track="V3", at="0f", dur="24f")
+            seq.world = {
+                "frame": "metric_y_up",
+                "seconds": 1.0,
+                "physics": {
+                    "gravity": [0.0, 0.0, 0.0],
+                    "substeps": 1,
+                    "sensors": [
+                        {"id": "cam", "kind": "camera", "pos": [0.0, 0.0, 0.0], "fov": 45.0}
+                    ],
+                    "domains": [
+                        {
+                            "id": "cube",
+                            "kind": "visual_mesh",
+                            "pos": [0.0, 0.0, -2.0],
+                            "graph": {
+                                "nodes": [
+                                    {"id": "b", "op": "seed_box", "size": [0.5, 0.5, 0.5], "divs": [1, 1, 1]}
+                                ],
+                                "output": "b",
+                            },
+                            "color": [0.2, 0.5, 0.85],
+                        }
+                    ],
+                    "lights": [
+                        {"id": "key", "kind": "directional", "pos": [1.0, 2.0, 1.0], "intensity": 1.4}
+                    ],
+                },
+                "output": {
+                    "cuts": [
+                        {"id": "c0", "observer": "cam", "out": 0, "dur": 705600000, "world": 0}
+                    ],
+                    "overlays": [
+                        {"id": "t1", "kind": "title", "start": 0, "dur": 705600000, "text": "WORKER"}
+                    ],
+                },
+            }
             proj.save()
 
             prev_no = os.environ.get("GAUGE_NO_WORKER")
@@ -225,7 +258,7 @@ class WorkerEngineIntegrationTests(unittest.TestCase):
                 self.assertGreater(out_png.stat().st_size, 100)
 
                 staged = proj.submit(
-                    [{"op": "script", "script": "set t1 opacity=0.75"}],
+                    [{"op": "output-op-set", "channel": "optical", "id": "grade_a", "kind": "grade.cdl"}],
                     mode="stage",
                     base_revision=rev,
                     compile_project=False,
@@ -245,6 +278,7 @@ class WorkerEngineIntegrationTests(unittest.TestCase):
                 self.assertEqual(inspected["sequence"], "main", inspected)
                 applied = proj.apply_preset(
                     "presets/demo.gpreset",
+                    texts={"t1": "UPDATED"},
                     mode="stage",
                     base_revision=rev,
                     gauged=gauged_bin,

@@ -13,7 +13,7 @@
 use gauge_generate::Generator;
 use gauge_mcp::permissions::{Mode, Permissions};
 use gauge_mcp::GaugeMcpRouter;
-use gauge_model::{Catalog, Content, Project, Time};
+use gauge_model::{Catalog, Project, Time};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -32,22 +32,22 @@ media depth path=\"shots/depth.mp4\" rate=12 dur=6f video=160x90
   render s3 {guide.mp4} pass=depth size=160x90 rate=12
   generate model=shot prompt=\"a red car on a wet street\" guide={guide.mp4} seed=7
 sequence s1 rate=12 size=160x90
-  track V1 video
-    clip shot media=depth src=0f at=0f dur=6f
+  world seconds=0.5
+    physics gravity=0,0,0 substeps=1
+      media_source shot kind=backdrop_plate media=depth start=0 source_in=0 dur=352800000
 sequence s2 rate=16 size=160x90
-  track V1 video
-    clip plate media=gone src=0f at=0f dur=16f
-  track V2 video
-    clip mover media=walk src=0f at=0f dur=16f
-      set x=0.25 scale=1.5
-      fx kernel.fx@1 stdlib=\"grade.basic\" p0=0.2
-  track V3 video enabled=false
-    clip moves media=man src=0f at=0f dur=16f
-      set x=0.25 scale=1.5
+  world seconds=1
+    physics gravity=0,0,0 substeps=1
+      media_source plate kind=backdrop_plate media=gone start=0 source_in=0 dur=705600000
+      media_source mover kind=video_screen media=walk pos=0.25,0,2 size=2.4,1.35 start=0 source_in=0 dur=705600000
+      media_source moves kind=video_screen media=man pos=0.25,0,2 size=2.4,1.35 start=0 source_in=0 dur=705600000 enabled=false
+    output
+      optical_op grade kind=kernel.fx op=\"grade.basic\" start=0 dur=705600000 params=\"{\\\"p0\\\":0.2}\"
 sequence s3 rate=24 size=320x180
-  track V1 video
-    clip road gen=solid@1 at=0f dur=12f
-      set color=#404448 three_d=true rotate_x=-84 y=0.75 z=4 scale=16
+  world frame=legacy_y_down seconds=0.5
+    physics gravity=0,0,0 substeps=1
+      visual_mesh road pos=0,0.75,4 q=0.743145,-0.669131,0,0 scale=16,16,0.02 color=0.251,0.267,0.282 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[1,1,1],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"
+      light fill kind=ambient color=1,1,1 intensity=0.8 shadow=false
 ";
 
 /// The project it is applied in: other footage, two seconds of it.
@@ -55,10 +55,11 @@ const ELSEWHERE: &str = "gauge 1
 project name=\"Elsewhere\"
 media other path=\"footage/other.mp4\" rate=16 dur=32f video=160x90
 sequence main rate=16 size=160x90
-  track V1 video
-    clip old media=other src=0f at=0f dur=8f
+  world seconds=0.5
+    physics gravity=0,0,0 substeps=1
+      media_source old kind=backdrop_plate media=other start=0 source_in=0 dur=352800000
 sequence car rate=12 size=160x90
-  track V1 video
+  world seconds=0.5
 ";
 
 /// A model's program that answers with its guide: the file the request names as `guide`
@@ -110,21 +111,19 @@ fn project(router: &GaugeMcpRouter) -> Project {
         .project
 }
 
-/// The media a clip plays, and from where in it.
-fn plays(project: &Project, clip: &str) -> (String, Time) {
-    let clip = project
+/// The media a Layer-P media_source plays, and from where in it.
+fn plays(project: &Project, id: &str) -> (String, Time) {
+    let ms = project
         .sequences
         .iter()
-        .flat_map(|s| &s.tracks)
-        .flat_map(|t| &t.clips)
-        .find(|c| c.id == clip)
-        .unwrap_or_else(|| panic!("no clip {clip}"));
-    match &clip.content {
-        Content::Media {
-            media, source_in, ..
-        } => (media.to_string(), *source_in),
-        other => panic!("{other:?}"),
-    }
+        .filter_map(|s| s.world.as_ref()?.physics.as_deref())
+        .flat_map(|p| &p.media_sources)
+        .find(|m| m.id == id)
+        .unwrap_or_else(|| panic!("no media_source {id}"));
+    (
+        ms.media_path.clone(),
+        Time::from_flicks(ms.source_in_flicks),
+    )
 }
 
 /// What the last model of a media's first take was asked. A take one model made has its
@@ -281,15 +280,15 @@ fn a_preset_carries_how_its_media_are_made_and_they_are_made_where_it_is_applied
         ("moves", man.as_str()),
         ("plate", gone.as_str()),
     ] {
-        assert_eq!(
-            plays(&now, ids[clip].as_str().unwrap()),
-            (media.to_owned(), from),
-            "{clip}"
-        );
+        assert_eq!(plays(&now, clip), (media.to_owned(), from), "{clip}");
     }
     let main = now.sequence("main").unwrap();
-    assert!(!main.tracks[2].enabled);
-    assert_eq!(main.tracks[1].clips[0].effects[0].fx.as_str(), "kernel.fx");
+    let world = main.world.as_ref().unwrap();
+    assert!(!world.physics.as_ref().unwrap().media_sources[2].enabled);
+    assert_eq!(
+        world.output.as_ref().unwrap().optical_ops[0].kind,
+        "kernel.fx"
+    );
 
     // Made there: each model is handed the other footage.
     for media in [&man, &gone] {
@@ -320,7 +319,7 @@ fn a_preset_carries_how_its_media_are_made_and_they_are_made_where_it_is_applied
     );
     assert_ne!(scene, "s3");
     let now = project(&applier);
-    assert_eq!(now.sequence(&scene).unwrap().tracks.len(), 1);
+    assert!(now.sequence(&scene).unwrap().world.is_some());
     assert_eq!(
         gauge_lang::print_step(&now.media(&depth).unwrap().steps[0]),
         format!("render {scene} {{guide.mp4}} pass=depth size=160x90 rate=12")

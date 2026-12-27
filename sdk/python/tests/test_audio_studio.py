@@ -46,12 +46,12 @@ def test_unified_atomic_graph_and_minimum_jerk() -> None:
     assert len(spec["curves"]) == 1
 
 
-def test_sequence_exposes_audio_atomic_and_drops_legacy_synth_sfx() -> None:
-    """`Sequence` exposes `audio_atomic` and `audio_foley`, with legacy `audio_synth`/`audio_sfx` removed."""
-    assert not hasattr(gpy.Sequence, "audio_synth")
-    assert not hasattr(gpy.Sequence, "audio_sfx")
-    assert hasattr(gpy.Sequence, "audio_atomic")
-    assert hasattr(gpy.Sequence, "audio_foley")
+def test_sequence_drops_legacy_audio_clip_builders_in_favor_of_layer_p_world() -> None:
+    """Legacy NLE `Sequence` audio clip builders are excised; unified 5-Atom audio lives on `World`."""
+    for removed in ("audio_synth", "audio_sfx", "audio_atomic", "audio_foley", "track"):
+        assert not hasattr(gpy.Sequence, removed), f"legacy `Sequence.{removed}` must be deleted"
+    assert hasattr(gpy.World, "add_circuit")
+    assert hasattr(gpy.World, "add_acoustic_body")
 
 
 def test_render_atomic_produces_real_wav_via_gauge_audio() -> None:

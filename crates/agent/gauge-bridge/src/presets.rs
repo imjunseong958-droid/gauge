@@ -5,7 +5,7 @@
 use crate::event::{PresetMade, PresetSlot};
 use gauge_lang::preset::{self, Preset};
 use gauge_mcp::PRESET_FOLDERS;
-use gauge_model::{Catalog, Content, Id, Project};
+use gauge_model::{Catalog, Id, Project};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
@@ -66,7 +66,7 @@ pub(crate) fn read_with_catalog(
 }
 
 /// A preset's media slots (`{id, seconds, video, audio, clips}`, where
-/// `clips` counts the pattern's clips that use it) and its text slots. The
+/// `clips` counts the pattern's world sources/overlays that use it) and its text slots. The
 /// media it makes from steps are not slots: nothing binds them.
 pub(crate) fn summary(preset: &Preset) -> (Vec<PresetSlot>, BTreeMap<String, String>) {
     let pattern = &preset.pattern;
@@ -104,14 +104,7 @@ fn clips_using(pattern: &Project, slot: &Id) -> usize {
     let slot_path = pattern.media(slot.as_str()).map(|m| m.path.as_str());
     let matches_slot =
         |s: &str| s == slot.as_str() || slot_path.is_some_and(|p| !p.is_empty() && s == p);
-    let legacy = pattern
-        .sequences
-        .iter()
-        .flat_map(|sequence| &sequence.tracks)
-        .flat_map(|track| &track.clips)
-        .filter(|clip| matches!(&clip.content, Content::Media { media, .. } if media == slot))
-        .count();
-    let world: usize = pattern
+    pattern
         .sequences
         .iter()
         .filter_map(|s| s.world.as_ref())
@@ -130,6 +123,5 @@ fn clips_using(pattern: &Project, slot: &Id) -> usize {
             });
             ms + ov
         })
-        .sum();
-    legacy + world
+        .sum()
 }

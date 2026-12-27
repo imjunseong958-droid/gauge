@@ -21,36 +21,26 @@ media views path="shots/views.mp4" rate=16 dur=65f video=832x480
   generate model=cameras guide={guide.mp4} out={cameras.txt}
   generate model=depth guide={guide.mp4}
 sequence s1 rate=24 size=1664x960
-  track V1 video
+  world seconds=4
 sequence s2 rate=24 size=1664x960
-  track V1 video
-    clip sky gen=solid@1 at=0f dur=96f
-      set color=#7fa8d8
-  track V2 video
-    clip road gen=solid@1 at=0f dur=96f
-      set color=#404448 three_d=true rotate_x=-84 y=0.75 z=4 scale=16
-  track V3 video
-    clip body gen=shape@1 at=0f dur=96f
-      set kind=rect width=0.9 height=0.22 fill=#c02020 three_d=true depth=0.4 x={0f:-0.45 96f:0.45} y=0.84 z=2
-  track V4 video
-    clip cabin gen=shape@1 at=0f dur=96f
-      set kind=rect width=0.45 height=0.18 fill=#c02020 three_d=true depth=0.4 x={0f:-0.45 96f:0.45} y=0.64 z=2
-  track V5 video
-    clip cam gen=camera@1 at=0f dur=96f
-      set z={0f:0 96f:0.6} pan={0f:0 96f:10}
+  world frame=legacy_y_down seconds=4
+    physics gravity=0,0,0 substeps=1
+      visual_mesh road pos=0,0.75,4 q=0.743145,-0.669131,0,0 scale=16,16,0.02 color=0.251,0.267,0.282 graph="{\"nodes\":[{\"id\":\"b\",\"op\":\"seed_box\",\"size\":[1,1,1],\"divs\":[1,1,1]}],\"output\":\"b\"}"
+      visual_mesh body pos=0,0.84,2 scale=0.9,0.22,0.4 color=0.753,0.125,0.125 graph="{\"nodes\":[{\"id\":\"b\",\"op\":\"seed_box\",\"size\":[1,1,1],\"divs\":[1,1,1]}],\"output\":\"b\"}"
+      visual_mesh cabin pos=0,0.64,2 scale=0.45,0.18,0.4 color=0.753,0.125,0.125 graph="{\"nodes\":[{\"id\":\"b\",\"op\":\"seed_box\",\"size\":[1,1,1],\"divs\":[1,1,1]}],\"output\":\"b\"}"
+      light fill kind=ambient color=1,1,1 intensity=0.8 shadow=false
+      sensor cam kind=camera pos=0,0,0 fov=40
+    output
+      cut c1 observer=cam out=0 dur=2822400000 world=0
+      overlay sky kind=solid stage=pre_grade start=0 dur=2822400000 rect=0,0,1,1 style="{\"color\":\"#7fa8d8\"}"
 sequence s3 rate=24 size=1664x960
-  track V1 video
-    clip parked_sky gen=solid@1 at=0f dur=96f
-      set color=#7fa8d8
-  track V2 video
-    clip parked_road gen=solid@1 at=0f dur=96f
-      set color=#404448 three_d=true rotate_x=-84 y=0.75 z=4 scale=16
-  track V3 video
-    clip parked_body gen=shape@1 at=0f dur=96f
-      set kind=rect width=0.9 height=0.22 fill=#c02020 three_d=true depth=0.4 y=0.84 z=2
-  track V4 video
-    clip parked_cabin gen=shape@1 at=0f dur=96f
-      set kind=rect width=0.45 height=0.18 fill=#c02020 three_d=true depth=0.4 y=0.64 z=2
-  track V5 video
-    clip parked_cam gen=camera@1 at=0f dur=96f
-      set x={0f:0 19f:0.504 38f:0.973 58f:1.376 77f:1.686 96f:1.88} z={0f:0 19f:0.115 38f:0.452 58f:0.988 77f:1.687 96f:2.501} pan={0f:0 96f:-75}
+  world frame=legacy_y_down seconds=4
+    physics gravity=0,0,0 substeps=1
+      visual_mesh parked_road pos=0,0.75,4 q=0.743145,-0.669131,0,0 scale=16,16,0.02 color=0.251,0.267,0.282 graph="{\"nodes\":[{\"id\":\"b\",\"op\":\"seed_box\",\"size\":[1,1,1],\"divs\":[1,1,1]}],\"output\":\"b\"}"
+      visual_mesh parked_body pos=0,0.84,2 scale=0.9,0.22,0.4 color=0.753,0.125,0.125 graph="{\"nodes\":[{\"id\":\"b\",\"op\":\"seed_box\",\"size\":[1,1,1],\"divs\":[1,1,1]}],\"output\":\"b\"}"
+      visual_mesh parked_cabin pos=0,0.64,2 scale=0.45,0.18,0.4 color=0.753,0.125,0.125 graph="{\"nodes\":[{\"id\":\"b\",\"op\":\"seed_box\",\"size\":[1,1,1],\"divs\":[1,1,1]}],\"output\":\"b\"}"
+      light fill kind=ambient color=1,1,1 intensity=0.8 shadow=false
+      sensor parked_cam kind=camera pos=0,0,0 fov=40
+    output
+      cut c1 observer=parked_cam out=0 dur=2822400000 world=0
+      overlay parked_sky kind=solid stage=pre_grade start=0 dur=2822400000 rect=0,0,1,1 style="{\"color\":\"#7fa8d8\"}"

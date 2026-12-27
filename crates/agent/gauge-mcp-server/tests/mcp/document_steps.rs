@@ -21,12 +21,16 @@ const PROJECT: &str = "gauge 1
 project name=\"A walk\"
 media walk path=\"footage/walk.mp4\" rate=16 dur=16f video=160x90
 sequence s1 rate=16 size=160x90
-  track V1 video
-    clip back media=walk src=0f at=0f dur=16f
+  world seconds=1
+    physics gravity=0,0,0 substeps=1
+      media_source back kind=backdrop_plate media=walk start=0 source_in=0 dur=705600000
 sequence s2 rate=24 size=320x180
-  track V1 video
-    clip road gen=solid@1 at=0f dur=12f
-      set color=#404448 three_d=true rotate_x=-84 y=0.75 z=4 scale=16
+  world frame=legacy_y_down seconds=0.5
+    physics gravity=0,0,0 substeps=1
+      visual_mesh road pos=0,0.75,4 q=0.743145,-0.669131,0,0 scale=16,16,0.02 color=0.251,0.267,0.282 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[1,1,1],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"
+      sensor cam kind=camera pos=0,0,0 fov=40
+    output
+      cut c1 observer=cam out=0 dur=352800000 world=0
 ";
 
 /// A model's program that answers with its guide: the file the request names as `guide`
@@ -358,7 +362,11 @@ fn an_agent_writes_a_makings_steps_in_the_document_and_makes_it() {
 
     // The scene its guide is drawn from changes: the shot wants making, and says which
     // sequence. Nothing but the document ties the two.
-    let moved = ok(&router, "edit", json!({"script": "use s2\nset road z=3"}));
+    let moved = ok(
+        &router,
+        "edit",
+        json!({"script": "use s2\noutput cut c1 observer=cam out=0 dur=352800000 world=29400000"}),
+    );
     assert_eq!(
         to_make(&moved, "depth").unwrap()["why"],
         "sequence s2 changed after its file was made"

@@ -85,15 +85,23 @@ fn seconds(samples: &[f32], from: f64, to: f64) -> &[f32] {
 }
 
 const TONE: &str = "0.5*sin(2*PI*440*t)";
-const CLIP: &str = "    clip c1 media=m src=0f at=0f dur=192f\n";
+const BED: &str =
+    "      media_source c1 kind=audio_bed media=m start=0 source_in=0 dur=2822400000\n";
 
-/// Each effect against the same sound with nothing on it.
-fn with_effect(dir: &Path, path: &str, fx: &str) -> (Vec<f32>, Vec<f32>) {
-    let plain = mixed(dir, &[("m", path)], &format!("  track A1 audio\n{CLIP}"));
+/// Each Layer-E audio_op against the same Layer-P audio_bed with nothing on it.
+fn with_effect(dir: &Path, path: &str, kind: &str, params_json: &str) -> (Vec<f32>, Vec<f32>) {
+    let plain = mixed(
+        dir,
+        &[("m", path)],
+        &format!("  world seconds=4\n    physics gravity=0,0,0 substeps=1\n{BED}"),
+    );
+    let escaped = params_json.replace('"', "\\\"");
     let effected = mixed(
         dir,
         &[("m", path)],
-        &format!("  track A1 audio\n{CLIP}      fx {fx}\n"),
+        &format!(
+            "  world seconds=4\n    physics gravity=0,0,0 substeps=1\n{BED}    output\n      audio_op fx1 kind={kind} params=\"{escaped}\"\n"
+        ),
     );
     (plain, effected)
 }
@@ -105,7 +113,8 @@ fn a_compressor_brings_a_loud_sound_down_and_makeup_brings_it_back() {
     let (plain, squeezed) = with_effect(
         dir.path(),
         &path,
-        "audio.compressor threshold_db=-30 ratio=8 attack_ms=5",
+        "audio.compressor",
+        r#"{"threshold_db":-30,"ratio":8,"attack_ms":5}"#,
     );
     let (before, after) = (
         rms(seconds(&plain, 1.0, 3.0)),
@@ -115,7 +124,8 @@ fn a_compressor_brings_a_loud_sound_down_and_makeup_brings_it_back() {
     let (_, raised) = with_effect(
         dir.path(),
         &path,
-        "audio.compressor threshold_db=-30 ratio=8 attack_ms=5 makeup_db=12",
+        "audio.compressor",
+        r#"{"threshold_db":-30,"ratio":8,"attack_ms":5,"makeup_db":12}"#,
     );
     let louder = rms(seconds(&raised, 1.0, 3.0));
     assert!((louder / after - 3.98).abs() < 0.5, "{after} to {louder}");
@@ -134,7 +144,8 @@ fn a_gate_closes_on_what_is_quiet_and_leaves_what_is_loud() {
     let (plain, gated) = with_effect(
         dir.path(),
         &path,
-        "audio.gate threshold_db=-30 ratio=20 release_ms=50",
+        "audio.gate",
+        r#"{"threshold_db":-30,"ratio":20,"release_ms":50}"#,
     );
     assert!(rms(seconds(&gated, 0.5, 1.5)) > rms(seconds(&plain, 0.5, 1.5)) * 0.7);
     assert!(rms(seconds(&gated, 3.0, 3.9)) < rms(seconds(&plain, 3.0, 3.9)) * 0.5);
@@ -153,7 +164,8 @@ fn a_delay_repeats_the_sound_when_it_says() {
     let (plain, echoed) = with_effect(
         dir.path(),
         &path,
-        "audio.delay time_ms=500 feedback=0.5 mix=1",
+        "audio.delay",
+        r#"{"time_ms":500,"feedback":0.5,"mix":1}"#,
     );
     assert!(rms(seconds(&plain, 0.5, 0.56)) < 1e-4);
     let first = rms(seconds(&echoed, 0.5, 0.56));
@@ -175,7 +187,12 @@ fn reverb_leaves_a_tail() {
         "if(lt(t\\,0.05)\\,0.5*sin(2*PI*1000*t)\\,0)",
         4.0,
     );
-    let (plain, wet) = with_effect(dir.path(), &path, "audio.reverb size=0.8 mix=0.8");
+    let (plain, wet) = with_effect(
+        dir.path(),
+        &path,
+        "audio.reverb",
+        r#"{"size":0.8,"mix":0.8}"#,
+    );
     assert!(rms(seconds(&plain, 0.1, 0.3)) < 1e-4);
     assert!(rms(seconds(&wet, 0.1, 0.3)) > 0.01);
 }
@@ -196,11 +213,11 @@ fn denoising_takes_a_steady_noise_down_and_keeps_what_stands_above_it() {
         "pcm_f32le",
         path,
     ]);
-    let fx = "audio.denoise reduction_db=30 noise_db=-20";
-    let (plain, clean) = with_effect(dir.path(), path, fx);
+    let params = r#"{"reduction_db":30,"noise_db":-20}"#;
+    let (plain, clean) = with_effect(dir.path(), path, "audio.denoise", params);
     assert!(rms(seconds(&clean, 2.0, 3.5)) < rms(seconds(&plain, 2.0, 3.5)) * 0.6);
     let loud = source(dir.path(), "loud.wav", TONE, 4.0);
-    let (plain, kept) = with_effect(dir.path(), &loud, fx);
+    let (plain, kept) = with_effect(dir.path(), &loud, "audio.denoise", params);
     assert!(rms(seconds(&kept, 2.0, 3.5)) > rms(seconds(&plain, 2.0, 3.5)) * 0.8);
 }
 
@@ -208,10 +225,10 @@ fn denoising_takes_a_steady_noise_down_and_keeps_what_stands_above_it() {
 fn a_de_esser_takes_down_highs_and_leaves_lows() {
     let dir = tempfile::tempdir().expect("a folder");
     let high = source(dir.path(), "high.wav", "0.4*sin(2*PI*9000*t)", 4.0);
-    let (plain, softer) = with_effect(dir.path(), &high, "audio.deesser amount=1");
+    let (plain, softer) = with_effect(dir.path(), &high, "audio.deesser", r#"{"amount":1}"#);
     assert!(rms(seconds(&softer, 1.0, 3.0)) < rms(seconds(&plain, 1.0, 3.0)) * 0.9);
     let low = source(dir.path(), "low.wav", "0.4*sin(2*PI*200*t)", 4.0);
-    let (plain, same) = with_effect(dir.path(), &low, "audio.deesser amount=1");
+    let (plain, same) = with_effect(dir.path(), &low, "audio.deesser", r#"{"amount":1}"#);
     let (a, b) = (
         rms(seconds(&plain, 1.0, 3.0)),
         rms(seconds(&same, 1.0, 3.0)),
@@ -220,44 +237,42 @@ fn a_de_esser_takes_down_highs_and_leaves_lows() {
 }
 
 #[test]
-fn track_gains_and_keyframes_scale_audio() {
+fn audio_bed_gain_scales_audio() {
     let dir = tempfile::tempdir().expect("a folder");
     let path = source(dir.path(), "tone.wav", TONE, 4.0);
     let media = [("m", path.as_str())];
-    let plain = rms(seconds(
-        &mixed(dir.path(), &media, &format!("  track A1 audio\n{CLIP}")),
-        1.0,
-        3.0,
-    ));
-    let through = |body: &str| rms(seconds(&mixed(dir.path(), &media, body), 1.0, 3.0));
-    let one = through(&format!("  track A1 audio gain=-6\n{CLIP}"));
-    assert!((one / plain - 0.501).abs() < 0.01, "{plain} {one}");
-    // A gain that moves is read from the sequence's start.
-    let moving = mixed(
-        dir.path(),
-        &media,
-        &format!("  track A1 audio gain={{0f:0 96f:-12}}\n{CLIP}"),
+    let through = |gain: &str| {
+        rms(seconds(
+            &mixed(
+                dir.path(),
+                &media,
+                &format!(
+                    "  world seconds=4\n    physics gravity=0,0,0 substeps=1\n      media_source c1 kind=audio_bed media=m start=0 source_in=0 dur=2822400000{gain}\n"
+                ),
+            ),
+            1.0,
+            3.0,
+        ))
+    };
+    let plain = through("");
+    let minus_6 = through(" gain=-6");
+    let minus_12 = through(" gain=-12");
+    assert!((minus_6 / plain - 0.501).abs() < 0.01, "{plain} {minus_6}");
+    assert!(
+        (minus_12 / plain - 0.251).abs() < 0.01,
+        "{plain} {minus_12}"
     );
-    let (early, late) = (
-        rms(seconds(&moving, 0.0, 0.2)),
-        rms(seconds(&moving, 1.9, 2.1)),
-    );
-    assert!((early / plain - 0.93).abs() < 0.1, "{plain} {early}");
-    assert!((late / plain - 0.25).abs() < 0.03, "{plain} {late}");
 }
 
 #[test]
-fn track_insert_compressor_hears_clip_audio() {
+fn master_audio_op_compressor_hears_world_audio() {
     let dir = tempfile::tempdir().expect("a folder");
     let a = source(dir.path(), "a.wav", "0.5*sin(2*PI*300*t)", 4.0);
-    let media = [("a", a.as_str())];
-    let clip = "    clip c1 media=a src=0f at=0f dur=192f\n";
-    let fx = "audio.compressor threshold_db=-24 ratio=20 attack_ms=2 release_ms=50";
-    let dry = mixed(dir.path(), &media, &format!("  track A1 audio\n{clip}"));
-    let compressed = mixed(
+    let (dry, compressed) = with_effect(
         dir.path(),
-        &media,
-        &format!("  track A1 audio\n    fx {fx}\n{clip}"),
+        &a,
+        "audio.compressor",
+        r#"{"threshold_db":-24,"ratio":20,"attack_ms":2,"release_ms":50}"#,
     );
     let (before, after) = (
         rms(seconds(&dry, 1.0, 3.0)),

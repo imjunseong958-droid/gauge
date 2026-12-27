@@ -9,8 +9,12 @@ use gauge_engine::analysis::projection::{
 };
 use gauge_engine::render::gpb2::{pack, Anchors, HoldoutOptions, PackOptions, PacketOptions};
 use gauge_generate_api::gpb2::{verify_cross_time_holdout, Container, Gpb2Manifest, Kind};
-use gauge_lang::parse_document;
-use gauge_model::Catalog;
+use gauge_model::world::physics::{GeoGraphSpec, Quat, Se3};
+use gauge_model::world::{
+    LightDecl, LightKind, ObserverCut, OutputGraph, PhysicsDomainSpec, PhysicsSystem, SensorDecl,
+    SensorKind, SpatialFrame, VisualMeshProps, World,
+};
+use gauge_model::{Catalog, ColorSpace, Id, Project, Rate, Sequence, Time};
 
 const WIDTH: usize = 64;
 const HEIGHT: usize = 36;
@@ -34,24 +38,107 @@ const ASIDE: WorldCameraKey = WorldCameraKey {
     ..AHEAD
 };
 
+fn sensor_of(id: &str, key: WorldCameraKey) -> SensorDecl {
+    let cam = key.to_gauge_camera(ASPECT);
+    SensorDecl {
+        id: id.into(),
+        kind: SensorKind::Camera,
+        pose: Se3::new(
+            Quat::from_euler_yxz_deg(key.tilt, key.pan, key.roll),
+            cam.eye,
+        ),
+        mount_domain: None,
+        width: None,
+        height: None,
+        fov_y_deg: Some(key.fov),
+        toric: None,
+    }
+}
+
 #[test]
 fn a_held_out_pixel_is_known_as_the_projection_knows_its_surface_point() {
     // Frame 1 of a box seen head on, held out and observed from frame 0, through the same
     // camera, and from frame 2, through one that sees its front at a grazing angle.
-    let text = format!(
-        concat!(
-            "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size={}x{} audio=48000\n",
-            "  track V1 video\n    clip cg gen=mesh@1 at=0f dur=3f\n",
-            "      set kind=box width=0.9 height=0.6 length=0.2 z=0.5 color=#cc7733\n",
-            "  track V2 video\n    clip fill gen=light@1 at=0f dur=3f\n      set kind=ambient intensity=0.8\n",
-            "  track V3 video\n    clip ahead gen=camera@1 at=0f dur=2f\n      set fov={}\n",
-            "    clip aside gen=camera@1 at=2f dur=1f\n      set fov={} x={} pan={}\n",
-        ),
-        WIDTH, HEIGHT, AHEAD.fov, ASIDE.fov, ASIDE.x, ASIDE.pan
-    );
-    let project = parse_document(&text, Catalog::builtin())
-        .unwrap_or_else(|errors| panic!("{errors:?}"))
-        .project;
+    let f24 = |frame: i64| Rate::FPS_24.time_of(frame).flicks();
+    let mut phys = PhysicsSystem {
+        ground_y: None,
+        ..PhysicsSystem::default()
+    };
+    let box_graph: GeoGraphSpec = serde_json::from_str(
+        r#"{"nodes":[{"id":"b","op":"seed_box","size":[0.9,0.6,0.2],"divs":[1,1,1]}],"output":"b"}"#,
+    )
+    .expect("box graph");
+    phys.domains.push(PhysicsDomainSpec::VisualMesh {
+        id: "cg".into(),
+        asset_path: None,
+        geo_graph: Some(box_graph),
+        pose: Se3::from_translation([0.0, 0.0, 0.5]),
+        scale: [1.0; 3],
+        is_environment_shell: false,
+        material_override: None,
+        props: Some(Box::new(VisualMeshProps {
+            color_rgb: Some([
+                0xcc as f64 / 255.0,
+                0x77 as f64 / 255.0,
+                0x33 as f64 / 255.0,
+            ]),
+            ..VisualMeshProps::default()
+        })),
+    });
+    phys.lights.push(LightDecl {
+        id: "fill".into(),
+        kind: LightKind::Ambient,
+        intensity: 0.8,
+        shadow: false,
+        ..LightDecl::default()
+    });
+    phys.sensors.push(sensor_of("ahead", AHEAD));
+    phys.sensors.push(sensor_of("aside", ASIDE));
+    let output = OutputGraph {
+        cuts: vec![
+            ObserverCut {
+                id: "c_ahead".into(),
+                observer_id: "ahead".into(),
+                out_start_flicks: f24(0),
+                duration_flicks: f24(2),
+                world_start_flicks: f24(0),
+                ..ObserverCut::default()
+            },
+            ObserverCut {
+                id: "c_aside".into(),
+                observer_id: "aside".into(),
+                out_start_flicks: f24(2),
+                duration_flicks: f24(1),
+                world_start_flicks: f24(2),
+                ..ObserverCut::default()
+            },
+        ],
+        ..OutputGraph::default()
+    };
+    let mut project = Project::new("t");
+    project.sequences.push(Sequence {
+        id: Id::new("s1").unwrap(),
+        name: "s1".into(),
+        rate: Rate::FPS_24,
+        drop_frame: false,
+        width: WIDTH as u32,
+        height: HEIGHT as u32,
+        sample_rate: 48_000,
+        color: ColorSpace::Rec709,
+        start: Time::ZERO,
+        metres: None,
+        tracks: Vec::new(),
+        markers: Vec::new(),
+        world: Some(World {
+            frame: SpatialFrame::LegacyFrameHeightsYDown,
+            fps: Some(24.0),
+            seconds: Some(3.0 / 24.0),
+            physics: Some(Box::new(phys)),
+            output: Some(Box::new(output)),
+            ..World::default()
+        }),
+        warp: None,
+    });
     let folder = tempfile::tempdir().expect("a folder");
     let out = folder.path().join("held.gpb2");
     let options = PackOptions {

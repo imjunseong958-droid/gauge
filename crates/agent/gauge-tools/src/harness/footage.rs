@@ -11,7 +11,7 @@ use gauge_compose::ProgramIdentity;
 use gauge_engine::media::derivatives::{DerivativeCache, SourceIdentity};
 use gauge_engine::render::still;
 use gauge_lang::Clock;
-use gauge_model::{Clip, Content, Media, Project, Time};
+use gauge_model::{Media, Project, Time};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -44,8 +44,6 @@ const AT_ITS_SIZE: [&str; 10] = [
     "Time",
     "Utility",
 ];
-/// Transitions that reveal each picture where it lands and at its size.
-const REVEALS: [&str; 2] = ["crossfade", "kernel.transition"];
 
 /// The cues of `transcript`, `offset` seconds later, on `clock`; with
 /// `words`, each word's time too.
@@ -130,26 +128,6 @@ impl GaugeMcpRouter {
         let mut uses = Vec::new();
         for sequence in &project.sequences {
             let at = Clock::of_sequence(sequence);
-            for track in &sequence.tracks {
-                for clip in &track.clips {
-                    let Content::Media { media: id, .. } = &clip.content else {
-                        continue;
-                    };
-                    if *id != media.id {
-                        continue;
-                    }
-                    let (source_in, source_out) = clip.source_range().unwrap_or_default();
-                    uses.push(json!({
-                        "clip": clip.id.to_string(),
-                        "sequence": sequence.id.to_string(),
-                        "track": track.id.to_string(),
-                        "at": at.print_position(clip.start),
-                        "end": at.print_position(clip.end()),
-                        "src": clock.print_position(source_in),
-                        "out": clock.print_position(source_out),
-                    }));
-                }
-            }
             if let Some(phys) = sequence.world.as_ref().and_then(|w| w.physics.as_deref()) {
                 for ms in &phys.media_sources {
                     if ms.media_path != media.id.as_str() && ms.media_path != media.path {
@@ -540,52 +518,31 @@ impl GaugeMcpRouter {
             across,
             across * f64::from(canvas.1) / f64::from(canvas.0.max(1)),
         );
-        let rate = drawn.rate;
-        let clips: HashMap<&str, &Clip> = drawn
-            .tracks
-            .iter()
-            .flat_map(|track| &track.clips)
-            .map(|clip| (clip.id.as_str(), clip))
+        let media_by_source: HashMap<&str, &str> = drawn
+            .world
+            .as_ref()
+            .and_then(|w| w.physics.as_deref())
+            .into_iter()
+            .flat_map(|p| &p.media_sources)
+            .filter_map(|ms| {
+                let media_id = project
+                    .media
+                    .iter()
+                    .find(|m| m.id.as_str() == ms.media_path || m.path == ms.media_path)
+                    .map(|m| m.id.as_str())?;
+                Some((ms.id.as_str(), media_id))
+            })
             .collect();
         let mut original = HashSet::new();
         for &at in times {
-            // What is drawn then, past a clip's ends where a transition draws it.
             for id in compositor.showing(at) {
-                match clips.get(id.as_str()).map(|clip| &clip.content) {
-                    Some(Content::Media { media, .. }) => {
-                        let Some((_, of)) = proxies.get(media.as_str()) else {
-                            continue;
-                        };
-                        let shown = compositor.lands(&id, at);
-                        if !shown.is_ok_and(|landing| within_proxy(&landing, of, frame)) {
-                            original.insert(media.to_string());
-                        }
-                    }
-                    Some(Content::Sequence { sequence, .. }) => {
-                        nested_media(project, sequence.as_str(), &mut original);
-                    }
-                    _ => {}
-                }
-            }
-            for track in &drawn.tracks {
-                let mixes = track
-                    .transitions
-                    .iter()
-                    .filter(|transition| !REVEALS.contains(&transition.fx.as_str()));
-                for transition in mixes {
-                    let Some(from) = track.clip(transition.from.as_str()) else {
+                if let Some(&media) = media_by_source.get(id.as_str()) {
+                    let Some((_, of)) = proxies.get(media) else {
                         continue;
                     };
-                    let (before, after) = transition.split_at_cut(rate);
-                    let cut = from.end();
-                    if cut - before <= at && at < cut + after {
-                        for clip in [&transition.from, &transition.to] {
-                            if let Some(Content::Media { media, .. }) =
-                                track.clip(clip.as_str()).map(|clip| &clip.content)
-                            {
-                                original.insert(media.to_string());
-                            }
-                        }
+                    let shown = compositor.lands(&id, at);
+                    if !shown.is_ok_and(|landing| within_proxy(&landing, of, frame)) {
+                        original.insert(media.to_owned());
                     }
                 }
             }
@@ -1349,27 +1306,6 @@ fn within_proxy(landing: &gauge_compose::Landing, media: &Media, frame: (f64, f6
     let tall = proxy * f64::from(video.height) / f64::from(video.width.max(1));
     // A proxy's height is made even: as much as a pixel either way.
     edge([1.0, 0.0]) <= proxy + 1.0 && edge([0.0, 1.0]) <= tall + 1.0
-}
-
-/// Add the media of every clip in `sequence` of `project`, and in the sequences it nests, to
-/// `media`.
-fn nested_media(project: &Project, sequence: &str, media: &mut HashSet<String>) {
-    let mut seen = HashSet::new();
-    let mut open = vec![sequence.to_owned()];
-    while let Some(id) = open.pop() {
-        let Some(nested) = project.sequence(&id).filter(|_| seen.insert(id.clone())) else {
-            continue;
-        };
-        for clip in nested.tracks.iter().flat_map(|track| &track.clips) {
-            match &clip.content {
-                Content::Media { media: of, .. } => {
-                    media.insert(of.to_string());
-                }
-                Content::Sequence { sequence, .. } => open.push(sequence.to_string()),
-                Content::Generator { .. } | Content::Caption { .. } => {}
-            }
-        }
-    }
 }
 
 /// The font file a sheet's times are drawn in: Gauge's own Inter, written out once where

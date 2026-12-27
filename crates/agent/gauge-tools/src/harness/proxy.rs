@@ -535,11 +535,11 @@ impl GaugeMcpRouter {
                             || p.lights.iter().any(|l| l.id == *clip)
                             || p.media_sources.iter().any(|m| m.id == *clip)
                     });
-                if !in_world && seq.tracks.iter().all(|t| t.clip(clip).is_none()) {
+                if !in_world {
                     return Err(McpError::new(
                         McpCode::InvalidArguments,
                         format!(
-                            "`compare.weigh` names `{clip}`, which is no clip or world entity of `{}`",
+                            "`compare.weigh` names `{clip}`, which is no world entity of `{}`",
                             seq.id
                         ),
                     ));

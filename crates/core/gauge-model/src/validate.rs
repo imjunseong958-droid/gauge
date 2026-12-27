@@ -232,6 +232,54 @@ impl Validator<'_> {
             for (code, msg) in p.validate_issues(id.as_str()) {
                 self.error(code, id, msg);
             }
+            for ms in &p.media_sources {
+                let Some(media) = self
+                    .project
+                    .media(&ms.media_path)
+                    .or_else(|| self.project.media.iter().find(|m| m.path == ms.media_path))
+                else {
+                    continue;
+                };
+                let needs_video = matches!(
+                    ms.kind,
+                    crate::world::MediaSourceKind::BackdropPlate
+                        | crate::world::MediaSourceKind::VideoScreen
+                );
+                if needs_video && media.video.is_none() {
+                    self.error(
+                        "media.stream",
+                        id,
+                        format!("media_source `{}` needs picture from `{}`", ms.id, media.id),
+                    );
+                } else if !needs_video && media.audio.is_none() {
+                    self.error(
+                        "media.stream",
+                        id,
+                        format!("media_source `{}` needs sound from `{}`", ms.id, media.id),
+                    );
+                }
+                if !ms.loop_media {
+                    let rate = if ms.rate_scale.is_finite() && ms.rate_scale > 0.0 {
+                        ms.rate_scale
+                    } else {
+                        1.0
+                    };
+                    let src_in = ms.source_in_flicks.max(0);
+                    let src_end = ms.duration_flicks.map_or(src_in, |d| {
+                        src_in.saturating_add((d.max(0) as f64 * rate).round() as i64)
+                    });
+                    if src_end > media.duration.flicks() {
+                        self.error(
+                            "media.range",
+                            id,
+                            format!(
+                                "media_source `{}` reads past the end of `{}`",
+                                ms.id, media.id
+                            ),
+                        );
+                    }
+                }
+            }
         }
         if let Some(out) = &world.output {
             for (code, msg) in out.validate_issues(id.as_str()) {

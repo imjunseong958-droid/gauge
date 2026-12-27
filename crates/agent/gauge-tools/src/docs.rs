@@ -253,7 +253,7 @@ fn project_summary_markdown(metadata: &Value, project: &Project) -> String {
         output.push_str("No sequences.\n\n");
     } else {
         output.push_str(
-            "| ID | Name | Rate | Size | Duration | Tracks | Clips | World |\n| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |\n",
+            "| ID | Name | Rate | Size | Duration | World |\n| --- | --- | ---: | ---: | ---: | --- |\n",
         );
         for sequence in &project.sequences {
             let clock = Clock::of_sequence(sequence);
@@ -274,19 +274,13 @@ fn project_summary_markdown(metadata: &Value, project: &Project) -> String {
             };
             let _ = writeln!(
                 output,
-                "| `{}` | {} | `{}` | `{}×{}` | `{}` | `{}` | `{}` | `{}` |",
+                "| `{}` | {} | `{}` | `{}×{}` | `{}` | `{}` |",
                 markdown_inline(sequence.id.as_str()),
                 markdown_table_text(&sequence.name),
                 sequence.rate,
                 sequence.width,
                 sequence.height,
                 clock.print_duration(sequence.duration()),
-                sequence.tracks.len(),
-                sequence
-                    .tracks
-                    .iter()
-                    .map(|track| track.clips.len())
-                    .sum::<usize>(),
                 world_summary
             );
         }

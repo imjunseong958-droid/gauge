@@ -122,6 +122,10 @@ fn style_text<'a>(ov: &'a OutputOverlay, key: &str, fallback: &'a str) -> &'a st
         .unwrap_or(fallback)
 }
 
+fn caption_size(sequence: &SequencePlan, scale: f64) -> f64 {
+    (f64::from(sequence.height) * 0.045).max(12.0) * scale
+}
+
 fn format_hud_timecode(at: Time, rate: Rate) -> String {
     let fps = rate.fps().round().max(1.0) as i64;
     let total_frames = ((at.seconds().max(0.0)) * fps as f64).floor() as i64;
@@ -310,7 +314,7 @@ impl Drawing {
         canvas
     }
 
-    fn render_default_world_pass(
+    pub(in crate::draw) fn render_default_world_pass(
         &self,
         plan: &SequencePlan,
         at: Time,
@@ -531,12 +535,9 @@ impl Drawing {
         }
     }
 
-    /// Resolve a dual-input `aux` id for `OutputGraph` kernels or transitions: checks legacy tracks
-    /// first, then named `OutputOverlay`s, then named Layer-P `SensorKind::Camera` observers.
+    /// Resolve a dual-input `aux` id for `OutputGraph` kernels or transitions: checks named
+    /// `OutputOverlay`s first, then named Layer-P `SensorKind::Camera` observers.
     fn resolve_output_aux(&self, ctx: OutputCtx<'_>, aux_id: &str) -> Option<Image> {
-        if let Some(track_img) = self.render_aux_track_cpu(ctx.plan, aux_id, ctx.at, ctx.scale) {
-            return Some(track_img);
-        }
         let _guard = AuxTrackGuard::enter(aux_id)?;
         if let Some(ov) = ctx
             .graph

@@ -117,36 +117,26 @@ fn the_live_mix_sounds_like_a_render() {
         "-f lavfi -i anoisesrc=color=pink:sample_rate=44100:seed=7:amplitude=0.3 \
          -t 4 -ac 2 -c:a pcm_s16le",
     );
-    // Dialog crossfades on A1 under music on A2; A3 plays a clip backward and a nested
-    // sequence of both.
+    // Multiple audio beds across 48 kHz AAC and 44.1 kHz WAV, retimed and gained, under Layer-E EQ.
     let project = parse(&format!(
         "gauge 1\nproject name=\"Mix\"\n\
          media d path=\"{dialog}\" rate=30 dur=4s video=64x36 audio=2ch@48000\n\
          media m path=\"{music}\" rate=30 dur=4s audio=2ch@44100\n\
          sequence s1 rate=30 size=64x36 audio=48000\n\
-         \x20 track A1 audio\n\
-         \x20   clip a1 media=d src=0.5s at=0s dur=1s\n\
-         \x20   clip a2 media=d src=2s at=1s dur=1s\n\
-         \x20     set gain={{0f:-12 15f:0:ease}}\n\
-         \x20   transition x1 from=a1 to=a2 fx=crossfade@1 dur=10f\n\
-         \x20 track A2 audio\n\
-         \x20   clip m1 media=m src=0s at=0.5s dur=2s\n\
-         \x20     set gain=-6 pan=-0.3\n\
-         \x20     fx audio.eq3 low=4 high=-3\n\
-         \x20 track A3 audio\n\
-         \x20   clip r1 media=d src=1s at=1.5s dur=1s speed=-1\n\
-         \x20   clip n1 seq=inner src=0s at=2.5s dur=1s\n\
-         \x20     set gain=-3\n\
-         sequence inner rate=30 size=64x36 audio=48000\n\
-         \x20 track A1 audio\n\
-         \x20   clip i1 media=m src=1s at=0s dur=1s\n\
-         \x20 track A2 audio\n\
-         \x20   clip i2 media=d src=0s at=0.5s dur=1s\n"
+         \x20 world seconds=3.5\n\
+         \x20   physics gravity=0,0,0 substeps=1\n\
+         \x20     media_source a1 kind=audio_bed media=d start=0 source_in=352800000 dur=705600000\n\
+         \x20     media_source a2 kind=audio_bed media=d start=705600000 source_in=1411200000 dur=705600000 gain=-6\n\
+         \x20     media_source m1 kind=audio_bed media=m start=352800000 source_in=0 dur=1411200000 gain=-6\n\
+         \x20     media_source r1 kind=audio_bed media=d start=1058400000 source_in=705600000 dur=705600000 rate=0.5 gain=-3\n\
+         \x20     media_source n1 kind=audio_bed media=m start=1764000000 source_in=705600000 dur=705600000 gain=-3\n\
+         \x20   output\n\
+         \x20     audio_op eq kind=audio.eq3 params=\"{{\\\"low\\\":4,\\\"high\\\":-3}}\"\n"
     ));
     let whole = rendered(&project, None, directory.path());
     assert_eq!(whole.len(), 168_000 * CHANNELS);
     let from_start = difference(&whole, &live(&project, 0.0, whole.len()));
-    // From inside the crossfade, against a render of the rest.
+    // From mid-sequence, against a render of the rest.
     let at = Time::from_seconds(1.1).unwrap();
     let rest = rendered(
         &project,
@@ -163,7 +153,7 @@ fn the_live_mix_sounds_like_a_render() {
     assert!(from_seek < 1e-6, "{from_seek}");
 
     // A sound that starts 40 ms after the picture in Matroska: a render places it by the file's
-    // times as it probes them, playback by the first frame its decoder gives. Clips from its
+    // times as it probes them, playback by the first frame its decoder gives. Spans from its
     // start and from past a render's first block.
     let late = encode(
         &ffmpeg,
@@ -176,9 +166,10 @@ fn the_live_mix_sounds_like_a_render() {
         "gauge 1\nproject name=\"Late\"\n\
          media l path=\"{late}\" rate=25 dur=14s video=64x36 audio=2ch@48000\n\
          sequence s1 rate=25 size=64x36 audio=48000\n\
-         \x20 track A1 audio\n\
-         \x20   clip l1 media=l src=0s at=0s dur=2s\n\
-         \x20   clip l2 media=l src=11s at=2s dur=2s\n"
+         \x20 world seconds=4\n\
+         \x20   physics gravity=0,0,0 substeps=1\n\
+         \x20     media_source l1 kind=audio_bed media=l start=0 source_in=0 dur=1411200000\n\
+         \x20     media_source l2 kind=audio_bed media=l start=1411200000 source_in=7761600000 dur=1411200000\n"
     ));
     let whole = rendered(&project, None, directory.path());
     let late = difference(&whole, &live(&project, 0.0, whole.len()));
@@ -200,8 +191,9 @@ fn the_live_mix_sounds_like_a_render() {
         "gauge 1\nproject name=\"Two\"\n\
          media t path=\"{two}\" rate=25 dur=4s video=64x36 audio=2ch@48000\n\
          sequence s1 rate=25 size=64x36 audio=48000\n\
-         \x20 track A1 audio\n\
-         \x20   clip t1 media=t src=0s at=0s dur=3s\n"
+         \x20 world seconds=3\n\
+         \x20   physics gravity=0,0,0 substeps=1\n\
+         \x20     media_source t1 kind=audio_bed media=t start=0 source_in=0 dur=2116800000\n"
     ));
     let whole = rendered(&project, None, directory.path());
     let two = difference(&whole, &live(&project, 0.0, whole.len()));

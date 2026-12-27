@@ -126,17 +126,10 @@ fn nonzero_rgb_slice(slice: &[f32], expected_len: usize) -> Option<&[f32]> {
 }
 
 impl Drawing {
-    fn has_active_3d_meshes(&self, at: Time) -> bool {
-        self.sequences.first().is_some_and(|seq| {
-            seq.tracks.iter().any(|track| {
-                track.shows
-                    && track.shown.iter().any(|shown| {
-                        shown.shows(at)
-                            && shown.plan.three_d
-                            && matches!(shown.plan.source, Source::Mesh)
-                    })
-            })
-        })
+    fn has_active_3d_meshes(&self) -> bool {
+        self.sequences
+            .first()
+            .is_some_and(|seq| !seq.visual_meshes.is_empty())
     }
 
     fn has_active_sim_env(&self) -> bool {
@@ -194,7 +187,7 @@ impl Drawing {
         }
 
         let (w, h) = (canvas.w as usize, canvas.h as usize);
-        let has_meshes = self.has_active_3d_meshes(at);
+        let has_meshes = self.has_active_3d_meshes();
         let has_env = self.has_active_sim_env();
         let metric_out = self
             .sequences
@@ -388,7 +381,7 @@ impl Drawing {
             base_rgb.extend_from_slice(&px[0..3]);
         }
 
-        let has_meshes = self.has_active_3d_meshes(at);
+        let has_meshes = self.has_active_3d_meshes();
         let has_env = self.has_active_sim_env();
         let surface_opt = (has_meshes || has_env)
             .then(|| self.mesh_aovs(at, scale))

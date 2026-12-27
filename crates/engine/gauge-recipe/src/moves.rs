@@ -63,10 +63,9 @@ impl Moves {
                 }
             }
         }
-        let at = project
-            .locate(id)
-            .ok_or_else(|| format!("`moves={id}`: {}", project.no_clip(id)))?;
-        Ok(project.sequences[at.sequence].id.to_string())
+        Err(format!(
+            "`moves={id}`: no world entity or overlay `{id}` in project"
+        ))
     }
 
     /// Where the clip `id` of `project` goes, as a guide of its sequence shows it: one of

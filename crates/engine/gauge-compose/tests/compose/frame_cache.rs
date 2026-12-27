@@ -5,13 +5,30 @@ use gauge_lang::{apply_script, parse_document};
 use gauge_model::{Catalog, Project, Rate};
 use std::path::Path;
 
+const HALF_SEC: i64 = 352_800_000;
+const ONE_SEC: i64 = 705_600_000;
+
 fn document() -> Project {
-    parse_document(
-        "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=160x90 audio=48000\n  track V1 video\n    clip g1 gen=solid@1 at=0f dur=12f\n      set color=#336699\n      fx kernel.fx@1 stdlib=\"grade.basic\" p0=0.25\n    clip g2 gen=solid@1 at=12f dur=12f\n      set color=#996633\n",
-        Catalog::builtin(),
-    )
-    .unwrap_or_else(|errors| panic!("{errors:?}"))
-    .project
+    let text = format!(
+        concat!(
+            "gauge 1\n",
+            "project name=\"t\"\n",
+            "sequence s1 rate=24 size=160x90 audio=48000\n",
+            "  world seconds=1.0\n",
+            "    physics gravity=0,0,0\n",
+            "      sensor cam kind=camera pos=0,0,3 fov=50\n",
+            "    output\n",
+            "      cut c0 observer=cam out=0 dur={ONE_SEC} world=0\n",
+            "      overlay g1 kind=solid start=0 dur={HALF_SEC} style=\"{{\\\"color\\\":\\\"#336699\\\"}}\"\n",
+            "      overlay g2 kind=solid start={HALF_SEC} dur={HALF_SEC} style=\"{{\\\"color\\\":\\\"#996633\\\"}}\"\n",
+            "      optical_op fx1 kind=grade.basic start=0 dur={HALF_SEC} params=\"{{\\\"p0\\\":0.25}}\"\n",
+        ),
+        ONE_SEC = ONE_SEC,
+        HALF_SEC = HALF_SEC,
+    );
+    parse_document(&text, Catalog::builtin())
+        .unwrap_or_else(|errors| panic!("{errors:?}"))
+        .project
 }
 
 fn compositor(project: &Project, folder: &Path) -> Compositor {
@@ -50,7 +67,6 @@ fn only_what_an_edit_changes_is_drawn_again() {
     first.flush_frames();
     let before = frame_cache_stats(dir.path());
     assert_eq!((before.hits, before.writes), (0, 24), "{before:?}");
-    // A new compositor, as a new render or session makes, has nothing of its own.
     let again = compositor(&project, dir.path());
     for (at, frame) in frames.iter().enumerate() {
         assert_eq!(&again.frame(Rate::FPS_24.time_of(at as i64), 1.0), frame);
@@ -58,14 +74,16 @@ fn only_what_an_edit_changes_is_drawn_again() {
     let read = frame_cache_stats(dir.path());
     assert_eq!(read.hits - before.hits, 24, "{read:?}");
     assert_eq!(read.writes, before.writes, "{read:?}");
-    // An edit to the second clip leaves the first's frames kept.
-    let edited = apply_script(&project, Catalog::builtin(), "set g2 color=#113355")
+    // An edit to the second-half overlay leaves the first half's frames kept.
+    let script = format!(
+        "output overlay g2 kind=solid start={HALF_SEC} dur={HALF_SEC} style=\"{{\\\"color\\\":\\\"#113355\\\"}}\""
+    );
+    let edited = apply_script(&project, Catalog::builtin(), &script)
         .expect("edits")
         .project;
     let after_edit = compositor(&edited, dir.path());
     for at in 0..24 {
         let frame = after_edit.frame(Rate::FPS_24.time_of(at), 1.0);
-        // What is drawn matches what comes with nothing kept.
         assert_eq!(frame, plain(&edited).frame(Rate::FPS_24.time_of(at), 1.0));
     }
     after_edit.flush_frames();
@@ -93,22 +111,6 @@ fn a_scale_and_a_depth_are_different_frames() {
     assert_eq!(again.frame16(at, 1.0), deep);
     assert_eq!(frame_cache_stats(dir.path()).hits, 3);
     assert_eq!(deep, plain(&project).frame16(at, 1.0));
-}
-
-#[test]
-fn a_frame_that_reads_what_the_document_does_not_hold_is_not_kept() {
-    let dir = tempfile::tempdir().expect("a folder");
-    // An environment light wrapping another track depends on what that track draws.
-    let project = parse_document(
-        "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=160x90 audio=48000\n  track V1 video\n    clip g1 gen=solid@1 at=0f dur=12f\n      set color=#336699 three_d=true\n  track V2 video enabled=false\n    clip g2 gen=solid@1 at=0f dur=12f\n      set color=#ffffff\n  track V3 video\n    clip l1 gen=light@1 at=0f dur=12f\n      set kind=environment image=V2\n",
-        Catalog::builtin(),
-    )
-    .unwrap_or_else(|errors| panic!("{errors:?}"))
-    .project;
-    let kept = compositor(&project, dir.path());
-    kept.frame(Rate::FPS_24.time_of(3), 1.0);
-    kept.flush_frames();
-    assert_eq!(frame_cache_stats(dir.path()).writes, 0);
 }
 
 // What the stamp of the code that draws frames is made of, as its build script takes it in.
@@ -147,11 +149,6 @@ fn rust_files(folder: &Path, out: &mut Vec<std::path::PathBuf>) {
 
 #[test]
 fn the_stamp_reads_every_file_built_into_what_draws() {
-    // Frames kept on disk are read back only under the stamp they were drawn under, so a file
-    // of a kind the stamp passes over can change what is drawn and leave the frames drawn
-    // before it to be read: the prelude every kernel is written out with for OpenCL was one.
-    // A look is none of the stamp's kinds and need not be: its lines become the effects of
-    // each clip that takes it, and those are in the key of every frame the clip is in.
     let in_the_key = "gaugelook";
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut sources = Vec::new();
@@ -171,8 +168,6 @@ fn the_stamp_reads_every_file_built_into_what_draws() {
             }
         }
     }
-    // The kernels, the catalogs and the fonts are built in this way: finding none of them
-    // would be finding nothing.
     assert!(built > 40, "{built} files built in");
     assert!(
         passed_over.is_empty(),

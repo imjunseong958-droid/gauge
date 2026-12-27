@@ -7,7 +7,7 @@
 //! drawn, so the model is told what is where. Clips that say the same words are one region.
 
 use gauge_model::making::{Ask, Source, Step};
-use gauge_model::{Project, TrackKind};
+use gauge_model::Project;
 
 /// Words clips of a guide say they are, and the clips that say them, by their ids.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,12 +27,9 @@ pub(crate) fn guide_drawn<'a>(steps: &'a [Step], ask: &Ask) -> Option<&'a Step> 
         .find(|step| matches!(step, Step::Render { to, .. } if to == name))
 }
 
-/// What the clips of a guide of `sequence` say they are, as the guide draws them: of only what
-/// a model films where `only_filmed` says so. Each prompt once, with the clips that say it, in
-/// the order the first of them is told. A clip says nothing to a model where the guide does not
-/// draw it: one that is off, on a track that is off, that draws no picture (a camera, a light),
-/// or that a model does not film in a guide of only what one films. A nested sequence is drawn
-/// as one clip, so what its own clips say is not heard.
+/// What the entities of a guide of `sequence` say they are, as the guide draws them: of only what
+/// a model films where `only_filmed` says so. Each prompt once, with the entities that say it, in
+/// the order the first of them is told.
 pub fn said(project: &Project, sequence: &str, only_filmed: bool) -> Vec<Said> {
     let Some(sequence) = project.sequence(sequence) else {
         return Vec::new();
@@ -116,19 +113,6 @@ pub fn said(project: &Project, sequence: &str, only_filmed: bool) -> Vec<Said> {
                 }
                 _ => {}
             }
-        }
-    }
-    let tracks = sequence
-        .tracks
-        .iter()
-        .filter(|track| track.enabled && track.kind == TrackKind::Video);
-    for track in tracks {
-        for clip in &track.clips {
-            let drawn = clip.enabled && clip.draws() && (!only_filmed || clip.filmed());
-            let Some(prompt) = clip.prompt().filter(|_| drawn) else {
-                continue;
-            };
-            record(prompt, clip.id.to_string());
         }
     }
     said

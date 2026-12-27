@@ -81,8 +81,9 @@ fn a_minus_23_lufs_tone_measures_minus_23() {
         "gauge 1\nproject name=\"loudness\"\n\
          media t path=\"{tone}\" rate=24 dur=6s audio=2ch@48000\n\
          sequence s1 rate=24 size=160x90 audio=48000\n\
-         \x20 track A1 audio\n\
-         \x20   clip a media=t src=0f at=0f dur=6s\n"
+         \x20 world seconds=6\n\
+         \x20   physics gravity=0,0,0 substeps=1\n\
+         \x20     media_source a kind=audio_bed media=t start=0 source_in=0 dur=4233600000\n"
     ));
     let mut progress = Vec::new();
     let loudness = gauge_engine::analysis::loudness::measure_program_with_progress(
@@ -157,8 +158,9 @@ fn strobing_is_flashing_and_a_black_segment_is_found() {
         "gauge 1\nproject name=\"qc\"\n\
          media s path=\"{}\" rate=24 dur=96f video=160x90\n\
          sequence s1 rate=24 size=160x90 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip v media=s src=0f at=0f dur=96f\n",
+         \x20 world seconds=4\n\
+         \x20   physics gravity=0,0,0 substeps=1\n\
+         \x20     media_source v kind=backdrop_plate media=s start=0 source_in=0 dur=2822400000\n",
         path.display()
     ));
     let qc = picture_qc(&project, None, dir.path(), &CancellationToken::new()).expect("measures");
@@ -192,8 +194,9 @@ fn a_refusal_of_the_program_is_said_once() {
     let project = project(
         "gauge 1\nproject name=\"qc\"\n\
          sequence s1 rate=24 size=160x90 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip c1 gen=solid@1 at=0f dur=24f\n",
+         \x20 world seconds=1\n\
+         \x20   output\n\
+         \x20     overlay c1 kind=solid start=0 dur=705600000 rect=0,0,1,1 style=\"{\\\"color\\\":\\\"#808080\\\"}\"\n",
     );
     let error = picture_qc(&project, Some("s9"), dir.path(), &CancellationToken::new())
         .expect_err("no sequence s9");
@@ -238,16 +241,22 @@ fn a_later_pass_measures_only_what_changed_and_finds_the_same() {
             "gauge 1\nproject name=\"qc\"\n\
              media s path=\"{}\" rate=24 dur=120f video=160x90\n\
              sequence s1 rate=24 size=160x90 audio=48000\n\
-             \x20 track V1 video\n\
-             \x20   clip a media=s src=0f at=0f dur=48f\n\
+             \x20 world seconds=5\n\
+             \x20   physics gravity=0,0,0 substeps=1\n\
+             \x20     sensor cam kind=camera pos=0,0,2\n\
+             \x20     media_source plate kind=backdrop_plate media=s start=0 source_in=0 dur=3528000000\n\
+             \x20   output\n\
+             \x20     cut a observer=cam out=0 dur=1411200000 world=0\n\
              {second}\
-             \x20   clip c media=s src=96f at=96f dur=24f\n",
+             \x20     cut c observer=cam out=2822400000 dur=705600000 world=2822400000\n",
             path.display()
         ))
     };
-    let before = document("\x20   clip b media=s src=48f at=48f dur=48f\n");
-    // The second clip plays the black instead: two seconds of the program change.
-    let after = document("\x20   clip b media=s src=96f at=48f dur=24f\n");
+    let before =
+        document("\x20     cut b observer=cam out=1411200000 dur=1411200000 world=1411200000\n");
+    // The second cut plays the black instead: two seconds of the program change.
+    let after =
+        document("\x20     cut b observer=cam out=1411200000 dur=705600000 world=2822400000\n");
     let pass = |project: &Project, dir: &Path| {
         let mut progress = Vec::new();
         let qc = picture_qc_with_progress(project, None, dir, &CancellationToken::new(), |done| {
@@ -282,7 +291,7 @@ fn a_later_pass_measures_only_what_changed_and_finds_the_same() {
         "as a pass that measures every frame finds"
     );
     assert_ne!(edited, first);
-    // The black now runs from where the second clip starts.
+    // The black now runs from where the second cut starts.
     assert_eq!(first.black.ranges[0].start, 4.0, "{:?}", first.black);
     assert_eq!(edited.black.ranges[0].start, 2.0, "{:?}", edited.black);
 
@@ -325,8 +334,9 @@ fn a_sound_measurement_is_kept_until_the_programme_or_its_files_change() {
             "gauge 1\nproject name=\"loud\"\n\
              media t path=\"{path}\" rate=24 dur=144f audio=2ch@48000\n\
              sequence s1 rate=24 size=160x90 audio=48000\n\
-             \x20 track A1 audio\n\
-             \x20   clip a media=t src=0f at=0f dur=144f\n{gain}"
+             \x20 world seconds=6\n\
+             \x20   physics gravity=0,0,0 substeps=1\n\
+             \x20     media_source a kind=audio_bed media=t start=0 source_in=0 dur=4233600000{gain}\n"
         ))
     };
     let hear = |project: &Project| {
@@ -347,7 +357,7 @@ fn a_sound_measurement_is_kept_until_the_programme_or_its_files_change() {
     assert_eq!(again, first);
     assert_eq!(progress, [1.0], "kept, not measured");
     // Six decibels down is another programme.
-    let (quiet, progress) = hear(&document("\x20     set gain=-6\n"));
+    let (quiet, progress) = hear(&document(" gain=-6"));
     assert!(progress.len() > 1, "measured: {progress:?}");
     assert!((quiet.integrated - (first.integrated - 6.0)).abs() < 0.2);
     // And the same programme over another file is not the one kept.
@@ -411,10 +421,10 @@ fn a_prores_master_probes_back_as_prores_hq_with_24_bit_pcm() {
         "gauge 1\nproject name=\"master\"\n\
          media s path=\"{}\" rate=25 dur=50f video=320x180 audio=2ch@48000\n\
          sequence s1 rate=25 size=320x180 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip v media=s src=0f at=0f dur=50f\n\
-         \x20 track A1 audio\n\
-         \x20   clip a media=s src=0f at=0f dur=50f\n",
+         \x20 world seconds=2\n\
+         \x20   physics gravity=0,0,0 substeps=1\n\
+         \x20     media_source v kind=backdrop_plate media=s start=0 source_in=0 dur=1411200000\n\
+         \x20     media_source a kind=audio_bed media=s start=0 source_in=0 dur=1411200000\n",
         source.display()
     ));
     let master = dir
@@ -488,7 +498,10 @@ fn an_hdr_sequence_masters_as_hdr_and_comes_back_as_it() {
         ),
     ] {
         let project = project(&format!(
-            "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000 color={id}\n  track V1 video\n    clip g1 gen=solid@1 at=0f dur=12f\n      set color=#ffffff\n"
+            "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000 color={id}\n\
+             \x20 world seconds=0.5\n\
+             \x20   output\n\
+             \x20     overlay g1 kind=solid start=0 dur=352800000 rect=0,0,1,1 style=\"{{\\\"color\\\":\\\"#ffffff\\\"}}\"\n"
         ));
         let master = dir.path().join(format!("{id}.mov"));
         render_program::<fn(f64)>(
@@ -571,8 +584,7 @@ fn number_after(text: &str, name: &str) -> f64 {
     }
 }
 
-/// A sequence finished in `color` holding one flat clip of 10-bit `transfer` footage and a white
-/// solid under a mask over part of it.
+/// A sequence finished in `color` holding one flat Layer-P plate of 10-bit `transfer` footage.
 #[expect(
     clippy::disallowed_methods,
     reason = "a test runs the programs it checks, and git or FFmpeg to set itself up, and waits on each"
@@ -598,7 +610,11 @@ fn hdr_project(dir: &Path, color: &str, transfer: &str, gray: u8) -> gauge_model
     );
     gauge_lang::parse_document(
         &format!(
-            "gauge 1\nproject name=\"t\"\nmedia m path=\"{}\" rate=24 dur=24f video=320x180 bits=10 color={color}\nsequence s1 rate=24 size=320x180 audio=48000 color={color}\n  track V1 video\n    clip c1 media=m src=0f at=0f dur=12f\n",
+            "gauge 1\nproject name=\"t\"\nmedia m path=\"{}\" rate=24 dur=24f video=320x180 bits=10 color={color}\n\
+             sequence s1 rate=24 size=320x180 audio=48000 color={color}\n\
+             \x20 world seconds=0.5\n\
+             \x20   physics gravity=0,0,0 substeps=1\n\
+             \x20     media_source c1 kind=backdrop_plate media=m start=0 source_in=0 dur=352800000\n",
             source.display()
         ),
         gauge_model::Catalog::builtin(),
@@ -780,7 +796,10 @@ fn hdr_delivery_refuses_an_sdr_sequence() {
     }
     let dir = tempfile::tempdir().expect("a folder");
     let project = gauge_lang::parse_document(
-        "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=160x90 audio=48000\n  track V1 video\n    clip g gen=solid@1 at=0f dur=4f\n",
+        "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=160x90 audio=48000\n\
+         \x20 world\n\
+         \x20   output\n\
+         \x20     overlay g kind=solid start=0 dur=117600000 rect=0,0,1,1 style=\"{\\\"color\\\":\\\"#808080\\\"}\"\n",
         gauge_model::Catalog::builtin(),
     )
     .unwrap_or_else(|errors| panic!("{errors:?}"))

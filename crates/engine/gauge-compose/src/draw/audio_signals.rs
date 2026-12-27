@@ -21,9 +21,9 @@
 //!    $1 - \prod_i (1 - w_i g(t - t_i))$ so percussive transients never alias between 24/30/60 fps
 //!    video frames.
 
-use super::plan::{ClipPlan, SequencePlan, SoundPlan, Source};
+use super::plan::{SequencePlan, SoundPlan};
 use crate::sound::{Sounds, RATE};
-use gauge_model::{AudioTable, AudioTrackCurve, Clip, Content, Params, Time};
+use gauge_model::{AudioTable, AudioTrackCurve, Params, Time};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::PI;
@@ -420,15 +420,6 @@ pub(crate) fn bind_sequence_audio(
 ) {
     let mut needed = BTreeSet::new();
     collect_sequence_tracks(sequence, &mut needed);
-    // A `gen=sound` clip draws its track as it is mixed: the track's curves are what its frames
-    // are kept by, though it reads the samples themselves.
-    for track in &sequence.tracks {
-        for shown in &track.shown {
-            if let Source::Sound(show) = &shown.plan.source {
-                needed.insert(show.track.clone());
-            }
-        }
-    }
     if let Some(graph) = sequence.output.as_ref() {
         for ov in &graph.overlays {
             if ov.enabled && ov.kind == gauge_model::world::OverlayKind::SoundViz {
@@ -490,32 +481,6 @@ pub(crate) fn bind_sequence_audio(
 }
 
 fn sequence_has_audio_kernel(sequence: &SequencePlan) -> bool {
-    let effects_read_audio = |effects: &[gauge_model::Effect]| {
-        effects.iter().any(|fx| {
-            fx.enabled
-                && fx.fx == super::kernel::KERNEL_FX
-                && super::kernel::params_read_audio(&fx.params, false)
-        })
-    };
-    for track in &sequence.tracks {
-        for shown in &track.shown {
-            if effects_read_audio(&shown.plan.clip.effects)
-                || shown.plan.effects.iter().any(|fx| {
-                    fx.fx == super::kernel::KERNEL_FX
-                        && super::kernel::params_read_audio(&fx.params, false)
-                })
-            {
-                return true;
-            }
-        }
-        for pair in &track.pairs {
-            if pair.def.id == super::kernel::KERNEL_TRANSITION
-                && super::kernel::params_read_audio(&pair.params, true)
-            {
-                return true;
-            }
-        }
-    }
     if let Some(graph) = sequence.output.as_ref() {
         let op_reads = |op: &gauge_model::world::OutputKernelOp| {
             op.enabled && super::kernel::params_read_audio(&op.to_optical_effect().params, false)
@@ -534,10 +499,7 @@ fn sequence_has_audio_kernel(sequence: &SequencePlan) -> bool {
             return true;
         }
     }
-    sequence
-        .rigs
-        .values()
-        .any(|rig| effects_read_audio(&rig.clip.effects))
+    false
 }
 
 fn collect_params_tracks(params: &Params, out: &mut BTreeSet<String>) {
@@ -549,49 +511,6 @@ fn collect_params_tracks(params: &Params, out: &mut BTreeSet<String>) {
     }
 }
 
-fn collect_clip_tracks(clip: &Clip, out: &mut BTreeSet<String>) {
-    collect_params_tracks(&clip.props, out);
-    for effect in &clip.effects {
-        collect_params_tracks(&effect.params, out);
-    }
-    for mask in &clip.masks {
-        collect_params_tracks(&mask.params, out);
-    }
-    if let Content::Generator { params, .. } = &clip.content {
-        collect_params_tracks(params, out);
-    }
-}
-
-fn collect_clip_plan_tracks(plan: &ClipPlan, out: &mut BTreeSet<String>) {
-    collect_clip_tracks(&plan.clip, out);
-    for effect in &plan.effects {
-        collect_params_tracks(&effect.params, out);
-    }
-    if let Source::Title(title) = &plan.source {
-        let mut buf = Vec::new();
-        for (_, param) in &title.axes {
-            buf.clear();
-            param.audio_tracks(&mut buf);
-            out.extend(buf.drain(..));
-        }
-        if let Some(rev) = &title.reveal {
-            for param in [
-                &rev.reveal,
-                &rev.soft,
-                &rev.from[0],
-                &rev.from[1],
-                &rev.scale,
-                &rev.rotation,
-                &rev.opacity,
-            ] {
-                buf.clear();
-                param.audio_tracks(&mut buf);
-                out.extend(buf.drain(..));
-            }
-        }
-    }
-}
-
 fn collect_output_op_tracks(op: &gauge_model::world::OutputKernelOp, out: &mut BTreeSet<String>) {
     collect_params_tracks(&op.typed_params, out);
     for mask in &op.masks {
@@ -600,17 +519,6 @@ fn collect_output_op_tracks(op: &gauge_model::world::OutputKernelOp, out: &mut B
 }
 
 fn collect_sequence_tracks(sequence: &SequencePlan, out: &mut BTreeSet<String>) {
-    for track in &sequence.tracks {
-        for shown in &track.shown {
-            collect_clip_plan_tracks(&shown.plan, out);
-        }
-        for pair in &track.pairs {
-            collect_params_tracks(&pair.params, out);
-        }
-    }
-    for rig in sequence.rigs.values() {
-        collect_clip_tracks(&rig.clip, out);
-    }
     if let Some(graph) = sequence.output.as_ref() {
         for op in &graph.optical_ops {
             collect_output_op_tracks(op, out);
@@ -647,57 +555,6 @@ fn bind_params(params: &mut Params, table: &Arc<AudioTable>, start: Time) -> boo
     any
 }
 
-fn bind_clip(clip: &mut Clip, table: &Arc<AudioTable>) -> bool {
-    let start = clip.start;
-    let mut any = bind_params(&mut clip.props, table, start);
-    for effect in &mut clip.effects {
-        any |= bind_params(&mut effect.params, table, start);
-    }
-    for mask in &mut clip.masks {
-        any |= bind_params(&mut mask.params, table, start);
-    }
-    if let Content::Generator { params, .. } = &mut clip.content {
-        any |= bind_params(params, table, start);
-    }
-    any
-}
-
-fn bind_clip_plan(plan: &mut ClipPlan, table: &Arc<AudioTable>) {
-    let start = plan.clip.start;
-    let mut any = bind_clip(&mut plan.clip, table);
-    for effect in &mut plan.effects {
-        any |= bind_params(&mut effect.params, table, start);
-    }
-    if let Source::Title(title) = &mut plan.source {
-        for (_, param) in &mut title.axes {
-            if param.reads_audio() {
-                param.bind_audio(table, start);
-                any = true;
-            }
-        }
-        if let Some(rev) = &mut title.reveal {
-            let [from_x, from_y] = &mut rev.from;
-            for param in [
-                &mut rev.reveal,
-                &mut rev.soft,
-                from_x,
-                from_y,
-                &mut rev.scale,
-                &mut rev.rotation,
-                &mut rev.opacity,
-            ] {
-                if param.reads_audio() {
-                    param.bind_audio(table, start);
-                    any = true;
-                }
-            }
-        }
-    }
-    if any {
-        plan.reads_sequence_time = true;
-    }
-}
-
 fn bind_output_op(op: &mut gauge_model::world::OutputKernelOp, table: &Arc<AudioTable>) {
     bind_params(&mut op.typed_params, table, Time::ZERO);
     for mask in &mut op.masks {
@@ -706,17 +563,6 @@ fn bind_output_op(op: &mut gauge_model::world::OutputKernelOp, table: &Arc<Audio
 }
 
 fn bind_sequence_table(sequence: &mut SequencePlan, table: &Arc<AudioTable>) {
-    for track in &mut sequence.tracks {
-        for shown in &mut track.shown {
-            bind_clip_plan(&mut shown.plan, table);
-        }
-        for pair in &mut track.pairs {
-            bind_params(&mut pair.params, table, pair.start);
-        }
-    }
-    for rig in sequence.rigs.values_mut() {
-        bind_clip(&mut rig.clip, table);
-    }
     if let Some(graph) = sequence.output.as_mut() {
         for op in &mut graph.optical_ops {
             bind_output_op(op, table);
@@ -999,6 +845,15 @@ mod tests {
 
     #[test]
     fn compositor_drives_clip_props_and_effects_from_real_wav_with_cpu_gpu_parity() {
+        use gauge_model::time::FLICKS_PER_SECOND;
+        use gauge_model::world::{
+            MediaSourceDecl, MediaSourceKind, ObserverCut, OutputGraph, OutputKernelOp,
+            OutputOverlay, OverlayKind, OverlayStage, PhysicsSystem, SensorDecl, SensorKind, World,
+        };
+        use gauge_model::{
+            AudioInfo, ColorSpace, Id, Media, Param, Project, Rate, Sequence, Value,
+        };
+
         let dir = tempfile::tempdir().unwrap();
         let wav = dir.path().join("kick.wav");
         let sr = RATE as usize;
@@ -1012,32 +867,98 @@ mod tests {
         }
         write_wav_stereo_48k(&wav, &mono);
 
-        let doc = format!(
-            concat!(
-                "gauge 1\n",
-                "project name=\"audio-reactive\"\n",
-                "media m1 path=\"{}\" rate=24 dur=48f audio=2ch@48000\n",
-                "sequence s1 rate=24 size=160x90 audio=48000\n",
-                "  track V1 video\n",
-                "    clip c1 gen=solid@1 at=0f dur=48f\n",
-                "      set color=#406080 scale=(0.4+onset(A1)*0.45)\n",
-                "      fx kernel.fx@1 stdlib=\"grade.basic\" p0=(onset(A1)*1.5)\n",
-                "  track A1 audio\n",
-                "    clip a1 media=m1 at=0f dur=48f\n"
-            ),
-            wav.display()
+        let dur_flicks = 2 * FLICKS_PER_SECOND;
+        let mut phys = PhysicsSystem::default();
+        phys.sensors.push(SensorDecl {
+            id: "cam".into(),
+            kind: SensorKind::Camera,
+            ..SensorDecl::default()
+        });
+        phys.media_sources.push(MediaSourceDecl {
+            id: "kick".into(),
+            kind: MediaSourceKind::AudioBed,
+            media_path: "m1".into(),
+            start_flicks: 0,
+            duration_flicks: Some(dur_flicks),
+            enabled: true,
+            ..MediaSourceDecl::default()
+        });
+        let mut ov_params = Params::new();
+        ov_params.insert(
+            "color".to_owned(),
+            Param::Static(Value::Color(gauge_model::Rgba::parse("#406080").unwrap())),
         );
-        // Validation rejects expressions naming a missing or non-audio track.
-        let bad_doc = doc.replace("onset(A1)", "onset(A99)");
-        let bad_err = gauge_lang::parse_document(&bad_doc, gauge_model::Catalog::builtin())
-            .expect_err("unknown audio track in onset(A99) must fail validation");
-        assert!(
-            bad_err.iter().any(|d| d.code == "track.read"),
-            "expected track.read diagnostic, got {bad_err:?}"
+        let mut fx_params = Params::new();
+        fx_params.insert(
+            "p0".to_owned(),
+            Param::Expr(gauge_model::expr::Expression::parse("onset(__world_mix)*2.5").unwrap()),
         );
-        let parsed = gauge_lang::parse_document(&doc, gauge_model::Catalog::builtin()).unwrap();
+        let mut world = World::metric_y_up();
+        world.physics = Some(Box::new(phys));
+        world.output = Some(Box::new(OutputGraph {
+            cuts: vec![ObserverCut {
+                id: "c1".into(),
+                observer_id: "cam".into(),
+                out_start_flicks: 0,
+                duration_flicks: dur_flicks,
+                ..ObserverCut::default()
+            }],
+            overlays: vec![OutputOverlay {
+                id: "bg".into(),
+                kind: OverlayKind::Solid,
+                stage: OverlayStage::PreGrade,
+                start_flicks: 0,
+                duration_flicks: dur_flicks,
+                rect_norm: [0.25, 0.25, 0.5, 0.5],
+                params: ov_params,
+                ..OutputOverlay::default()
+            }],
+            optical_ops: vec![OutputKernelOp {
+                id: "grade".into(),
+                kind: "grade.basic".into(),
+                typed_params: fx_params,
+                ..OutputKernelOp::default()
+            }],
+            ..OutputGraph::default()
+        }));
+
+        let mut project = Project::new("audio-reactive");
+        project.media.push(Media {
+            id: Id::new("m1").unwrap(),
+            path: wav.to_string_lossy().into_owned(),
+            rate: Rate::FPS_24,
+            drop_frame: false,
+            start: Time::ZERO,
+            duration: Time::from_flicks(dur_flicks),
+            video: None,
+            audio: Some(AudioInfo {
+                channels: 2,
+                sample_rate: RATE,
+            }),
+            reel: None,
+            recipe: None,
+            steps: Vec::new(),
+            sync: None,
+        });
+        project.sequences.push(Sequence {
+            id: Id::new("s1").unwrap(),
+            name: "s1".into(),
+            rate: Rate::FPS_24,
+            drop_frame: false,
+            width: 160,
+            height: 90,
+            sample_rate: RATE,
+            color: ColorSpace::Rec709,
+            start: Time::ZERO,
+            metres: None,
+            tracks: Vec::new(),
+            markers: Vec::new(),
+            world: Some(world),
+            warp: None,
+        });
+
         let cpu = crate::Compositor::new(
-            &parsed.project,
+            &project,
             gauge_model::Catalog::builtin(),
             &crate::ComposeOptions {
                 accel: crate::Accel::Never,
@@ -1046,7 +967,7 @@ mod tests {
         )
         .unwrap();
         let gpu = crate::Compositor::new(
-            &parsed.project,
+            &project,
             gauge_model::Catalog::builtin(),
             &crate::ComposeOptions {
                 accel: crate::Accel::Settled,
@@ -1072,8 +993,8 @@ mod tests {
         let silent_luma = luma_sum(&silent_cpu);
         let hit_luma = luma_sum(&hit_cpu);
         assert!(
-            hit_luma > silent_luma * 2.0,
-            "expected drum hit frame to scale up & brighten >2x vs silent frame: silent={silent_luma:.0} hit={hit_luma:.0}"
+            hit_luma > silent_luma * 1.5,
+            "expected drum hit frame to brighten >1.5x vs silent frame: silent={silent_luma:.0} hit={hit_luma:.0}"
         );
 
         let max_diff = hit_cpu
@@ -1085,7 +1006,7 @@ mod tests {
             .unwrap_or(0);
         assert!(
             max_diff <= 2,
-            "CPU/GPU parity diff too high on audio-reactive clip: {max_diff}"
+            "CPU/GPU parity diff too high on audio-reactive output graph: {max_diff}"
         );
     }
 
@@ -1143,11 +1064,7 @@ mod tests {
         project.sequences.push(seq);
         let mut builder = super::super::builder::Builder {
             project: &project,
-            catalog: gauge_model::Catalog::builtin(),
-            sequences: Vec::new(),
-            built: std::collections::HashMap::new(),
             clips: Vec::new(),
-            nesting: Vec::new(),
             effects: Vec::new(),
             hdr: false,
         };

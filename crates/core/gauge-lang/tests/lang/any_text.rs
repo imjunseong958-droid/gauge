@@ -123,19 +123,16 @@ sequence remove s2
 
 /// Edits of the car fixture.
 const CAR_SCRIPT: &str = r#"use s2
-set body x={0f:-0.4 96f:0.4} depth=0.2
-trim sky out -6f
-split road at=48f as=road2
-move cam by=+2f
+output overlay tag kind=title start=0 dur=705600000 text="CAR"
+output optical_op grade kind=kernel.fx start=0 dur=705600000 op="grade.basic"
 use s3
-blade at=24f
+output optical_op dim kind=kernel.fx start=0 dur=705600000 code="vec4(color.rgb * 0.8, color.a)"
 "#;
 
-/// Edits of the solids fixture: a mesh's cage handles keyframed, then cut between two keys.
+/// Edits of the solids fixture.
 const SOLIDS_SCRIPT: &str = r#"use snowman
-set snow_arm_l handles={0f:0:0,0,0 12f:0:0.1,0,0,0,0,10;top:0,0.2,0:ease 24f:top:0,0.1,0,45,0,0:0.3,0,0.7,1}
-set snow_arm_r handles="0:0.1,0,0 top:0,0.2,0"
-split snow_arm_l at=6f as=snow_arm_l2
+output overlay cap kind=title start=0 dur=705600000 text="SNOW"
+output optical_op tint kind=kernel.fx start=0 dur=705600000 code="vec4(color.rgb * 0.9, color.a)"
 "#;
 
 /// Values a line may hold where another was meant.

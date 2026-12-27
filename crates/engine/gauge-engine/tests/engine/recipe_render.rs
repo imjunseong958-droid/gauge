@@ -18,10 +18,11 @@ fn a_render_step_draws_a_sequence_of_the_project_as_a_take() {
          media m1 path=\"shots/block.mp4\" rate=24 dur=1s video=160x90\n\
          \x20 render s2 {out}\n\
          sequence s1 rate=24 size=160x90 audio=48000\n\
-         \x20 track V1 video\n\
+         \x20 world seconds=0.5\n\
          sequence s2 rate=24 size=160x90 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip g1 gen=solid@1 at=0f dur=12f\n",
+         \x20 world seconds=0.5\n\
+         \x20   output\n\
+         \x20     overlay g1 kind=solid start=0 dur=352800000 rect=0,0,1,1 style=\"{\\\"color\\\":\\\"#406080\\\"}\"\n",
         Catalog::builtin(),
     )
     .unwrap_or_else(|errors| panic!("{errors:?}"))
@@ -74,11 +75,14 @@ fn a_guide_is_drawn_from_a_sequence_and_handed_to_a_model_by_steps_in_the_docume
          \x20 render s2 {guide.mp4} pass=depth size=160x90 rate=12\n\
          \x20 generate model=shot prompt=\"a red car on a wet street\" guide={guide.mp4} seed=7\n\
          sequence s1 rate=24 size=320x180 audio=48000\n\
-         \x20 track V1 video\n\
+         \x20 world seconds=0.5\n\
          sequence s2 rate=24 size=320x180 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip road gen=solid@1 at=0f dur=12f\n\
-         \x20     set color=#404448 three_d=true rotate_x=-84 y=0.75 z=4 scale=16\n";
+         \x20 world frame=legacy_y_down seconds=0.5\n\
+         \x20   physics gravity=0,0,0 substeps=1\n\
+         \x20     visual_mesh road pos=0,0.75,4 q=0.743145,-0.669131,0,0 scale=16,16,0.02 color=0.251,0.267,0.282 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[1,1,1],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n\
+         \x20     sensor cam kind=camera pos=0,0,0 fov=40\n\
+         \x20   output\n\
+         \x20     cut c1 observer=cam out=0 dur=352800000 world=0\n";
     let project = parse_document(document, Catalog::builtin())
         .unwrap_or_else(|errors| panic!("{errors:?}"))
         .project;
@@ -147,7 +151,7 @@ fn a_guide_is_drawn_from_a_sequence_and_handed_to_a_model_by_steps_in_the_docume
     };
     assert_eq!(wants(&taken(document)), None);
     assert_eq!(
-        wants(&taken(&document.replace("z=4", "z=3"))),
+        wants(&taken(&document.replace("pos=0,0.75,4", "pos=0,0.75,3"))),
         Some("sequence s2 changed after its file was made".to_owned())
     );
 }
@@ -162,17 +166,16 @@ fn clay_pass_and_frame_anchored_first_and_ref_extract_exact_frames() {
 
     // 1. Render a 12-frame 3-color source video `src.mp4`:
     //    frames 0..4 RED, frames 4..8 GREEN, frames 8..12 BLUE.
+    //    At 12 fps: 4f = 235_200_000, 8f = 470_400_000, 12f = 705_600_000.
     let src_doc = "gauge 1\nproject name=\"src\"\n\
          media m_src path=\"src.mp4\" rate=12 dur=12f video=160x90\n\
          \x20 render s_src {out}\n\
          sequence s_src rate=12 size=160x90 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip c0 gen=solid@1 at=0f dur=4f\n\
-         \x20     set color=#e02020\n\
-         \x20   clip c1 gen=solid@1 at=4f dur=4f\n\
-         \x20     set color=#20c020\n\
-         \x20   clip c2 gen=solid@1 at=8f dur=4f\n\
-         \x20     set color=#2040e0\n";
+         \x20 world seconds=1\n\
+         \x20   output\n\
+         \x20     overlay c0 kind=solid start=0 dur=235200000 rect=0,0,1,1 style=\"{\\\"color\\\":\\\"#e02020\\\"}\"\n\
+         \x20     overlay c1 kind=solid start=235200000 dur=235200000 rect=0,0,1,1 style=\"{\\\"color\\\":\\\"#20c020\\\"}\"\n\
+         \x20     overlay c2 kind=solid start=470400000 dur=235200000 rect=0,0,1,1 style=\"{\\\"color\\\":\\\"#2040e0\\\"}\"\n";
     let src_proj = parse_document(src_doc, Catalog::builtin()).unwrap().project;
     let src_plan = recipe::plan(&src_proj, directory, "m_src", &none()).unwrap();
     let src_made = recipe::make(
@@ -233,9 +236,12 @@ fn clay_pass_and_frame_anchored_first_and_ref_extract_exact_frames() {
          \x20 render s_proxy {clay.mp4} pass=clay size=160x90 rate=12\n\
          \x20 generate model=shot prompt=\"clay test\" guide={clay.mp4} first=src.mp4@0f ref=src.mp4@6f seed=1\n\
          sequence s_proxy rate=12 size=160x90 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip cube gen=mesh@1 at=0f dur=12f\n\
-         \x20     set kind=box width=0.6 height=0.6 length=0.6 z=2.0\n";
+         \x20 world frame=legacy_y_down seconds=1\n\
+         \x20   physics gravity=0,0,0 substeps=1\n\
+         \x20     visual_mesh cube pos=0,0,2 scale=0.6,0.6,0.6 color=0.8,0.8,0.8 graph=\"{\\\"nodes\\\":[{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[1,1,1],\\\"divs\\\":[1,1,1]}],\\\"output\\\":\\\"b\\\"}\"\n\
+         \x20     sensor cam kind=camera pos=0,0,0 fov=40\n\
+         \x20   output\n\
+         \x20     cut c1 observer=cam out=0 dur=705600000 world=0\n";
     let proj_anchored = parse_document(doc_anchored, Catalog::builtin())
         .unwrap()
         .project;

@@ -23,7 +23,7 @@ use std::f64::consts::PI;
 
 use gauge_compose::{ComposeOptions, Compositor};
 use gauge_media::error::{EngineError, Result};
-use gauge_model::{Catalog, Project, Time, TrackKind};
+use gauge_model::{Catalog, Project, Time};
 use gauge_raster::klt::{track as klt_track, GrayPyramid, LkOpts};
 use gauge_raster::plane::Plane;
 use gauge_track::planar::{corners_inside, fit_robustly, is_plausible_homography, Homography};
@@ -874,15 +874,6 @@ pub fn analyze_sequence(
                     add_boundary(src.start_flicks.saturating_add(dur));
                 }
             }
-        }
-    }
-    for track in &target.tracks {
-        if track.kind != TrackKind::Video || !track.enabled {
-            continue;
-        }
-        for clip in &track.clips {
-            add_boundary(clip.start.flicks());
-            add_boundary(clip.end().flicks());
         }
     }
 

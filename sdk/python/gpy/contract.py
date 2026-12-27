@@ -21,9 +21,6 @@ CLI_CONTRACT = 3
 adds commands, flags and fields without moving it; it moves when a command or flag is renamed
 or taken away, or a field of that JSON renamed, retyped or taken away."""
 
-WORLD_ANCHOR_SCHEMA = "gauge.world.v2"
-"""What a world's anchor file names itself by, under `asset.extras.gauge.schema`."""
-
 WORLD_SHEET_SCHEMA = "gauge.world.sheet.v1"
 """What a world's matrix sheet names itself by."""
 
@@ -45,7 +42,7 @@ a clip's role as a document says them (`world` and `role` of the view, `world-bl
 project read and changed as an agent's `observe` and `tx` tools do (`gauge observe`, `gauge tx`,
 `tx-observe`)."""
 
-SCHEMAS = (WORLD_ANCHOR_SCHEMA, WORLD_SHEET_SCHEMA)
+SCHEMAS = (WORLD_SHEET_SCHEMA,)
 """Every world schema this package names, which the `gauge` it runs must read."""
 
 

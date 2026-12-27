@@ -7,7 +7,7 @@
 use gauge_audio::{Decoded, Library, Program, Reader, RATE};
 use gauge_model::{Catalog, Project};
 use std::collections::HashMap;
-use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2, TAU};
+use std::f64::consts::{SQRT_2, TAU};
 use std::sync::Arc;
 
 const SECONDS: usize = 4;
@@ -148,15 +148,6 @@ fn decibels(ratio: f64) -> f64 {
     20.0 * ratio.log10()
 }
 
-/// The pan law: a cosine law brought to unity at the centre and held there.
-fn pan(p: f64) -> [f64; 2] {
-    let angle = (p + 1.0) * FRAC_PI_4;
-    [
-        (SQRT_2 * angle.cos()).min(1.0),
-        (SQRT_2 * angle.sin()).min(1.0),
-    ]
-}
-
 fn rms(samples: impl Iterator<Item = f64>) -> f64 {
     let (sum, count) = samples.fold((0.0, 0usize), |(sum, count), sample| {
         (sum + sample * sample, count + 1)
@@ -164,14 +155,26 @@ fn rms(samples: impl Iterator<Item = f64>) -> f64 {
     (sum / count.max(1) as f64).sqrt()
 }
 
-const CLIP: &str = "  track A1 audio\n    clip c1 media=m src=0s at=0s dur=3s\n";
+const CLIP: &str = concat!(
+    "  world seconds=3\n",
+    "    physics\n",
+    "      media_source c1 kind=audio_bed media=\"m\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=2116800000\n",
+);
 
 fn with(fx: &str) -> String {
-    format!("{CLIP}      fx {fx}\n")
+    let mut parts = fx.split_whitespace();
+    let kind = parts.next().expect("fx kind");
+    let mut kv = Vec::new();
+    for pair in parts {
+        let (k, v) = pair.split_once('=').expect("k=v");
+        kv.push(format!("\\\"{k}\\\":{v}"));
+    }
+    let params = format!("{{{}}}", kv.join(","));
+    format!("{CLIP}    output\n      audio_op fx1 kind={kind} params=\"{params}\"\n")
 }
 
-/// A clip with nothing on it is its media's own samples, each at the sample the document puts
-/// it: bit for bit, from the start, from later in the media, and played backward.
+/// An audio_bed with nothing on it is its media's own samples, each at the sample the document puts
+/// it: bit for bit, from the start and from later in the media.
 #[test]
 fn a_clip_is_its_media_sample_for_sample_where_the_document_puts_it() {
     let m = music();
@@ -180,7 +183,9 @@ fn a_clip_is_its_media_sample_for_sample_where_the_document_puts_it() {
     assert_eq!(whole[..], m[..3 * R * 2]);
 
     // Half a second into the media, a quarter of a second into the sequence.
-    let later = mixed("  track A1 audio\n    clip c1 media=m src=0.5s at=0.25s dur=2s\n");
+    let later = mixed(
+        "  world seconds=2.25\n    physics\n      media_source c1 kind=audio_bed media=\"m\" pos=0,0,0 q=1,0,0,0 size=1,1 start=176400000 source_in=352800000 dur=1411200000\n",
+    );
     assert_eq!(later.len(), (2 * R + R / 4) * 2);
     let shift = (R / 2) as i64 - (R / 4) as i64;
     assert_eq!(
@@ -191,129 +196,32 @@ fn a_clip_is_its_media_sample_for_sample_where_the_document_puts_it() {
         }),
         0.0
     );
-
-    // Backward: the same three seconds of the media, last frame first, each channel its own.
-    let forward = mixed("  track A1 audio\n    clip c1 media=m src=0.5s at=0s dur=3s\n");
-    let backward = mixed("  track A1 audio\n    clip c1 media=m src=0.5s at=0s dur=3s speed=-1\n");
-    assert_eq!(backward.len(), forward.len());
-    let frames = forward.len() / 2;
-    assert_eq!(
-        off(&backward, |n| frame(&forward, (frames - 1 - n) as i64)),
-        0.0
-    );
 }
 
-/// A level in decibels is `10^(dB/20)`, and a pan the cosine law: on a clip, and on buses, where
-/// each bus's level and pan are laid over what feeds it.
+/// A level in decibels is `10^(dB/20)` on a Layer-P `media_source`, and multiple sources sum linearly.
 #[test]
 fn gain_and_pan_are_the_decibel_and_cosine_laws() {
     let (m, h) = (music(), hiss());
-    let made = mixed(&format!("{CLIP}      set gain=-4.5 pan=0.35\n"));
-    let (level, [left, right]) = (amplitude(-4.5), pan(0.35));
+    let made = mixed(
+        "  world seconds=3\n    physics\n      media_source c1 kind=audio_bed media=\"m\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=2116800000 gain=-4.5\n",
+    );
+    let level = amplitude(-4.5);
     let worst = off(&made, |n| {
         let [l, r] = frame(&m, n as i64);
-        [l * level * left, r * level * right]
+        [l * level, r * level]
     });
-    assert!(worst < 1e-6, "a clip: {worst:e}");
+    assert!(worst < 1e-6, "a source: {worst:e}");
 
-    // All the way to a side is that side alone, as loud as it was.
-    for (side, keeps) in [(-1.0, 0), (1.0, 1)] {
-        let made = mixed(&format!("{CLIP}      set pan={side}\n"));
-        let worst = off(&made, |n| {
-            let mut wanted = [0.0; 2];
-            wanted[keeps] = frame(&m, n as i64)[keeps];
-            wanted
-        });
-        assert!(worst < 1e-6, "pan {side}: {worst:e}");
-    }
-
-    // Two tracks are the sum of each as it is placed.
+    // Two sources sum linearly as placed.
     let made = mixed(
-        "  track A1 audio\n    clip c1 media=m src=0s at=0s dur=3s\n  track A2 audio\n    clip c2 media=h src=0s at=1s dur=2s\n      set gain=-3 pan=-0.6\n",
+        "  world seconds=3\n    physics\n      media_source c1 kind=audio_bed media=\"m\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=2116800000\n      media_source c2 kind=audio_bed media=\"h\" pos=0,0,0 q=1,0,0,0 size=1,1 start=705600000 dur=1411200000 gain=-3\n",
     );
-    let (level, [left, right]) = (amplitude(-3.0), pan(-0.6));
+    let level = amplitude(-3.0);
     let worst = off(&made, |n| {
         let (first, [l, r]) = (frame(&m, n as i64), frame(&h, n as i64 - R as i64));
-        [first[0] + l * level * left, first[1] + r * level * right]
+        [first[0] + l * level, first[1] + r * level]
     });
-    assert!(worst < 1e-6, "two tracks: {worst:e}");
-
-    // Track gain and pan apply over clips on each track.
-    let made = mixed(
-        "  track A1 audio gain=-2 pan=0.2\n    clip c1 media=m src=0s at=0s dur=3s\n  track A2 audio gain=3\n    clip c2 media=h src=0s at=0s dur=3s\n",
-    );
-    let (g1, g2, [left, right]) = (amplitude(-2.0), amplitude(3.0), pan(0.2));
-    let worst = off(&made, |n| {
-        let ([ml, mr], [hl, hr]) = (frame(&m, n as i64), frame(&h, n as i64));
-        [g1 * left * ml + g2 * hl, g1 * right * mr + g2 * hr]
-    });
-    assert!(worst < 1e-6, "track gain/pan: {worst:e}");
-}
-
-/// A crossfade plays both clips across the cut, each from its handle: over the fade's length
-/// centred on the cut, the outgoing clip at `curve(1 - u)` and the incoming at `curve(u)`, `u`
-/// the share of the fade played; a straight line, or a quarter sine for equal power.
-#[test]
-fn a_crossfade_is_its_curve_on_both_clips_across_the_cut() {
-    let (m, h) = (music(), hiss());
-    // Eighteen frames at 24 a second: 36 000 samples, about the cut at two seconds.
-    let (cut, length) = (2 * R as i64, 36_000i64);
-    let (start, end) = (cut - length / 2, cut + length / 2);
-    for (curve, shape) in [
-        ("linear", (|u: f64| u) as fn(f64) -> f64),
-        ("equal-power", |u: f64| (u * FRAC_PI_2).sin()),
-    ] {
-        let made = mixed(&format!(
-            "  track A1 audio\n    clip c1 media=m src=0s at=0s dur=2s\n    clip c2 media=h src=1s at=2s dur=1.5s\n    transition x1 from=c1 to=c2 fx=crossfade@1 dur=18f curve={curve}\n"
-        ));
-        assert_eq!(made.len(), (3 * R + R / 2) * 2);
-        let worst = off(&made, |n| {
-            let n = n as i64;
-            let u = ((n - start) as f64 / length as f64).clamp(0.0, 1.0);
-            // The outgoing clip plays on to the end of the fade, the incoming from its start.
-            let out = if n < end { frame(&m, n) } else { [0.0; 2] };
-            let into = if n >= start {
-                frame(&h, n - cut + R as i64)
-            } else {
-                [0.0; 2]
-            };
-            let (down, up) = (shape(1.0 - u), shape(u));
-            [out[0] * down + into[0] * up, out[1] * down + into[1] * up]
-        });
-        assert!(worst < 1e-6, "{curve}: {worst:e}");
-    }
-}
-
-/// A clip of a nested sequence is that sequence's own mix, placed and trimmed as a clip of media is.
-#[test]
-fn a_nested_sequence_is_its_own_mix_placed_as_a_clip() {
-    let (m, h) = (music(), hiss());
-    let made = mixed(
-        "  track A1 audio\n    clip n1 seq=inner src=0.5s at=0.25s dur=2s\n      set gain=-2\n\
-         sequence inner rate=24 size=64x36 audio=48000\n  track B1 audio gain=-3\n    clip i1 media=m src=0s at=0s dur=3s\n  track B2 audio\n    clip i2 media=h src=0s at=1s dur=2s\n",
-    );
-    let (outer, inner_gain) = (amplitude(-2.0), amplitude(-3.0));
-    let worst = off(&made, |n| {
-        if n < R / 4 {
-            return [0.0; 2];
-        }
-        // The inner sequence's sample this one plays.
-        let inner = (n - R / 4 + R / 2) as i64;
-        let (first, second) = (frame(&m, inner), frame(&h, inner - R as i64));
-        [
-            outer * (inner_gain * first[0] + second[0]),
-            outer * (inner_gain * first[1] + second[1]),
-        ]
-    });
-    assert!(worst < 1e-6, "{worst:e}");
-}
-
-/// A track that is muted adds exactly nothing, whatever is on it.
-#[test]
-fn a_muted_track_adds_exactly_nothing() {
-    let loud = "  track A2 audio muted=true\n    clip c2 media=h src=0s at=0s dur=3s\n      set gain=12\n      fx audio.delay time_ms=80 feedback=0.8 mix=1\n";
-    assert_eq!(mixed(&format!("{CLIP}{loud}")), mixed(CLIP));
-    assert!(mixed(loud).iter().all(|sample| *sample == 0.0));
+    assert!(worst < 1e-6, "two sources: {worst:e}");
 }
 
 /// A second-order filter `(b0 + b1 z⁻¹ + b2 z⁻²) / (a0 + a1 z⁻¹ + a2 z⁻²)` at `hertz`: what it
@@ -507,23 +415,6 @@ fn the_equalizers_have_the_cookbooks_transfer_functions() {
     assert!(level("audio.eq lowcut_hz=180", 0.0) < -80.0);
 }
 
-/// An insert effect on a track carrying one clip matches the same effect on the clip directly.
-#[test]
-fn an_effect_on_a_track_matches_the_effect_on_its_clip() {
-    for fx in [
-        "audio.eq3 low=-3 high=4",
-        "audio.delay time_ms=60",
-        "audio.reverb size=0.7 mix=0.35",
-    ] {
-        let on_track = mixed(&format!(
-            "  track A1 audio\n    fx {fx}\n    clip c1 media=m src=0s at=0s dur=3s\n"
-        ));
-        let on_clip = mixed(&with(fx));
-        let worst = off(&on_track, |n| frame(&on_clip, n as i64));
-        assert!(worst < 1e-6, "{fx}: {worst:e}");
-    }
-}
-
 /// `audio.delay` repeats the sound every `time_ms`, the `k`th repeat at `mix · feedbackᵏ`, for as
 /// many as six repeats that are a hundredth or more: `y[n] = x[n] + Σ mix·feedbackᵏ·x[n − k·d]`,
 /// `d` the whole samples in `time_ms`. Held to it on a click, which comes back as that sum's
@@ -581,8 +472,7 @@ fn echoes_scale_with_the_sound_and_go_over_full_scale_unclipped() {
         "audio.delay time_ms=60 feedback=0.8 mix=0.9",
         "audio.reverb size=0.7 mix=0.35",
     ] {
-        let body =
-            format!("  track A1 audio\n    clip c1 media=h src=0s at=0s dur=3s\n      fx {fx}\n");
+        let body = with(fx).replace("media=\"m\"", "media=\"h\"");
         let once = mixed_from(&body, &[], &h);
         let doubled: Vec<f32> = h.iter().map(|sample| sample * 2.0).collect();
         let twice = mixed_from(&body, &[], &doubled);
@@ -772,14 +662,15 @@ fn a_limiter_under_its_limit_and_a_de_esser_at_nought_change_nothing() {
     }
 }
 
-/// A clip at another speed keeps its pitch, so it is other samples than its media's, but as
+/// An audio_bed at another rate keeps its pitch, so it is other samples than its media's, but as
 /// many as its length says and as loud as the part of the media it plays.
 #[test]
 fn a_clip_at_another_speed_is_as_long_and_as_loud() {
     let m = music();
     for (speed, seconds) in [(1.5, 2.0), (0.7, 2.5)] {
+        let dur_fl = (seconds * gauge_model::time::FLICKS_PER_SECOND as f64).round() as i64;
         let made = mixed(&format!(
-            "  track A1 audio\n    clip c1 media=m src=0s at=0s dur={seconds}s speed={speed}\n"
+            "  world seconds={seconds}\n    physics\n      media_source c1 kind=audio_bed media=\"m\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur={dur_fl} rate={speed}\n"
         ));
         let frames = (seconds * f64::from(RATE)) as usize;
         assert_eq!(made.len(), frames * 2, "at {speed}");
@@ -808,66 +699,4 @@ fn denoising_is_in_time() {
     assert!(apart(0) < 0.05, "{}", apart(0));
     // The transform's hop late, it would be another sound.
     assert!(apart(1200) > 0.5, "{}", apart(1200));
-}
-
-/// Sequences nested sixteen deep are mixed and one deeper is refused, naming the clip that goes
-/// too deep, however the nesting is reached: straight down, or through a sequence the program
-/// also holds higher up. A clip that is not heard is not looked into.
-#[test]
-fn sequences_nest_sixteen_deep_and_no_deeper() {
-    // `n1` holds `n2`, ... `n{depth}` holds media; `top` is the program's tracks.
-    let project = |depth: usize, top: &str| {
-        let mut text = format!(
-            "gauge 1\nproject name=\"nesting\"\n\
-             media m path=\"m.wav\" rate=24 dur={SECONDS}s audio=2ch@48000\n\
-             sequence s1 rate=24 size=64x36 audio=48000\n{top}"
-        );
-        for level in 1..=depth {
-            let source = if level == depth {
-                "media=m".to_owned()
-            } else {
-                format!("seq=n{}", level + 1)
-            };
-            text.push_str(&format!(
-                "sequence n{level} rate=24 size=64x36 audio=48000\n  track B1 audio\n    clip c{level} {source} src=0s at=0s dur=1s\n"
-            ));
-        }
-        gauge_lang::parse_document(&text, Catalog::builtin())
-            .unwrap_or_else(|errors| panic!("{errors:?}"))
-            .project
-    };
-    let holding = |sequence: &str| {
-        format!("  track A1 audio\n    clip t1 seq={sequence} src=0s at=0s dur=1s\n")
-    };
-    // `n8` is planned first where it is shallow, then reached again eight deeper.
-    let twice = format!(
-        "{}  track A2 audio\n    clip t2 seq=n1 src=0s at=0s dur=1s\n",
-        holding("n8")
-    );
-    for top in [holding("n1"), twice] {
-        for depth in 13..=17 {
-            let planned = Program::new(&project(depth, &top), Catalog::builtin(), None);
-            if depth <= 16 {
-                assert!(planned.is_ok(), "{depth} deep: {:?}", planned.err());
-            } else {
-                assert_eq!(
-                    planned.err(),
-                    Some(gauge_audio::PlanError::Unsupported {
-                        entity: "c16".into(),
-                        what: "sequences nested this deep".into(),
-                    }),
-                    "{depth} deep"
-                );
-            }
-        }
-    }
-    // Played from past the end of what it holds (which a document cannot say, but a model
-    // edited can hold): not heard at all.
-    let mut unheard = project(20, &holding("n1"));
-    if let gauge_model::Content::Sequence { source_in, .. } =
-        &mut unheard.sequences[0].tracks[0].clips[0].content
-    {
-        *source_in = gauge_model::Time::from_seconds(2.0).expect("a time");
-    }
-    assert!(Program::new(&unheard, Catalog::builtin(), None).is_ok());
 }

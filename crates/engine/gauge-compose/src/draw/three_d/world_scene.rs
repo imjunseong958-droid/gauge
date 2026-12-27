@@ -44,106 +44,13 @@ impl Scene {
         Self {
             camera,
             lights,
-            casters: Vec::new(),
             standing,
             focus: 0.0,
             aperture: 0.0,
-            carried: HashMap::new(),
-            rigged: HashMap::new(),
-            simulated: HashMap::new(),
-            simulated_surfaces: HashMap::new(),
             materials,
             audio: [0.0; 4],
             onset: 0.0,
             indirect,
-        }
-    }
-
-    /// This scene as the GPU's depth kernels take it: camera and lights measured from the eye.
-    pub(in crate::draw) fn seen(&self) -> gauge_gpu::depth::Seen {
-        use gauge_gpu::depth::{Light as GpuLight, LightKind};
-        let mut sh_lights = Vec::new();
-        let mut spot_lights = Vec::new();
-        let lights = self
-            .lights
-            .iter()
-            .enumerate()
-            .map(|(index, light)| match light {
-                Light::Ambient(color) => GpuLight {
-                    kind: LightKind::Ambient,
-                    place: [0.0; 3],
-                    color: *color,
-                    shadow: 0.0,
-                    wide: 0.0,
-                },
-                Light::Point(place, color, shadow, radius) => GpuLight {
-                    kind: LightKind::Point,
-                    place: narrow(minus(*place, self.camera.eye)),
-                    color: *color,
-                    shadow: *shadow,
-                    wide: *radius as f32,
-                },
-                Light::Spot {
-                    place,
-                    aim,
-                    color,
-                    shadow,
-                    radius,
-                    cos_inner,
-                    cos_outer,
-                } => {
-                    let a = narrow(*aim);
-                    spot_lights.push((index, [a[0], a[1], a[2], *cos_inner, *cos_outer]));
-                    GpuLight {
-                        kind: LightKind::Spot,
-                        place: narrow(minus(*place, self.camera.eye)),
-                        color: *color,
-                        shadow: *shadow,
-                        wide: *radius as f32,
-                    }
-                }
-                Light::Directional(way, color, shadow, spread) => GpuLight {
-                    kind: LightKind::Directional,
-                    place: narrow(times(*way, -1.0)),
-                    color: *color,
-                    shadow: *shadow,
-                    wide: *spread as f32,
-                },
-                Light::Environment(color, _, _) => GpuLight {
-                    kind: LightKind::Environment,
-                    place: [0.0; 3],
-                    color: *color,
-                    shadow: 0.0,
-                    wide: 0.0,
-                },
-                Light::Sh { tint, coeffs } => {
-                    sh_lights.push((index, *coeffs));
-                    GpuLight {
-                        kind: LightKind::Sh,
-                        place: [0.0; 3],
-                        color: *tint,
-                        shadow: 0.0,
-                        wide: 0.0,
-                    }
-                }
-            })
-            .collect();
-        gauge_gpu::depth::Seen {
-            right: narrow(self.camera.right),
-            down: narrow(self.camera.down),
-            forward: narrow(self.camera.forward),
-            focal: self.camera.focal as f32,
-            center: [self.camera.center.0 as f32, self.camera.center.1 as f32],
-            near: (NEAR * self.camera.height) as f32,
-            lights,
-            spiral: spiral()
-                .iter()
-                .map(|(a, b)| [*a as f32, *b as f32])
-                .collect(),
-            share: share() as f32,
-            materials: Vec::new(),
-            sh_lights,
-            spot_lights,
         }
     }
 }
@@ -466,12 +373,15 @@ pub(super) fn eval_visual_mesh(
         let read = mesh::loaded(path).ok()?;
         super::world::gltf_metric_mesh(
             &read,
-            time_s,
-            vm.fps,
-            color,
-            unlit_override,
-            fit_height,
-            handles,
+            &super::world::GltfMeshBuild {
+                time_s,
+                fps: vm.fps,
+                color,
+                unlit_override,
+                fit_height,
+                mpfh,
+                handles_text: handles,
+            },
         )
     };
     if mesh.tris().is_empty() {
@@ -1001,12 +911,7 @@ pub(in crate::draw) fn render_world_view_rendered(req: WorldView<'_>) -> SimEnvR
             Pass::Clay => mesh::Shade::Clay,
             Pass::Ids => mesh::Shade::Flat(id_color(&vm.id)),
             Pass::Cue => mesh::Shade::Cue(id_color(&vm.id)),
-            Pass::Motion => {
-                let (next_scene, _) = motion_next
-                    .as_ref()
-                    .expect("motion_next initialized for Pass::Motion");
-                mesh::Shade::Moving(next_scene, None, h as f64, step.seconds())
-            }
+            Pass::Motion => mesh::Shade::Moving(h as f64),
         };
         let surf_colors = if pass == Pass::Picture
             && let Some(shader) = vm.surface_shader.as_deref()
@@ -1148,7 +1053,7 @@ pub(super) fn pack_visual_meshes_for_aovs(
         .iter()
         .map(|(i, cur)| {
             let vm = &plan.visual_meshes[*i];
-            let rest = eval_visual_mesh(vm, None, None, mpfh, h)?;
+            let rest = eval_visual_mesh(vm, None, None, mpfh, 1)?;
             (rest.points.len() == cur.points.len()).then_some(rest.points)
         })
         .collect();
@@ -1213,37 +1118,31 @@ pub(in crate::draw) fn resolve_world_time_and_cut(
     plan: &SequencePlan,
     at: Time,
 ) -> (Option<&gauge_model::world::ObserverCut>, Time, f64) {
-    let active_cut = plan
-        .tracks
-        .is_empty()
-        .then(|| {
-            plan.output.as_ref().and_then(|g| {
-                let out_flicks = at.flicks();
-                g.cuts
-                    .iter()
-                    .filter(|c| c.contains_out_flicks(out_flicks))
-                    .max_by_key(|c| c.layer)
-            })
-        })
-        .flatten();
+    let (seq_t, seq_rate) = match plan.warp.as_ref() {
+        Some(w) => (w.eval(at).max(Time::ZERO), w.rate_at(at)),
+        None => (at, 1.0),
+    };
+    let active_cut = plan.output.as_ref().and_then(|g| {
+        let out_flicks = at.flicks();
+        g.cuts
+            .iter()
+            .filter(|c| c.contains_out_flicks(out_flicks))
+            .max_by_key(|c| c.layer)
+    });
     if let Some(cut) = active_cut {
-        let world_at = Time::from_flicks(cut.out_to_world_flicks(at.flicks()));
-        let rate = if let Some(warp) = cut.warp.as_ref() {
-            let local = Time::from_flicks(at.flicks().saturating_sub(cut.out_start_flicks).max(0));
+        let world_at = Time::from_flicks(cut.out_to_world_flicks(seq_t.flicks()));
+        let cut_rate = if let Some(warp) = cut.warp.as_ref() {
+            let local =
+                Time::from_flicks(seq_t.flicks().saturating_sub(cut.out_start_flicks).max(0));
             warp.rate_at(local)
         } else if cut.time_scale.is_finite() {
             cut.time_scale
         } else {
             1.0
         };
-        (Some(cut), world_at, rate)
+        (Some(cut), world_at, cut_rate * seq_rate)
     } else {
-        let world_at = plan
-            .warp
-            .as_ref()
-            .map_or(at, |w| w.eval(at).max(Time::ZERO));
-        let rate = plan.warp.as_ref().map_or(1.0, |w| w.rate_at(at));
-        (None, world_at, rate)
+        (None, seq_t, seq_rate)
     }
 }
 
@@ -1434,9 +1333,25 @@ pub(in crate::draw) fn render_world_radiance_images(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let sampled = cache.sample_frame_for_observer_excluding(world_at, obs_id, &hidden);
-            let tr = sampled
-                .as_ref()
-                .and_then(|(_, cam)| cache.render_transport_radiance_at(world_at, *cam, size));
+            let tr = sampled.as_ref().and_then(|(sample, cam)| {
+                if sample.soup.triangles.is_empty() && !sample.ground_y.is_finite() {
+                    return None;
+                }
+                let mut tr = cache.render_transport_radiance_at(world_at, *cam, size)?;
+                if !hidden.is_empty() {
+                    for (i, eid) in tr.entity_id.iter_mut().enumerate() {
+                        if *eid != 0
+                            && cache
+                                .entity_name_for_id(*eid)
+                                .is_some_and(|name| hidden.contains(name))
+                        {
+                            *eid = 0;
+                            tr.depth[i] = f32::INFINITY;
+                        }
+                    }
+                }
+                Some(tr)
+            });
             (sampled, tr)
         }
         None => (None, None),
@@ -1536,7 +1451,7 @@ pub(in crate::draw) fn render_world_radiance_images(
                     picture: pic,
                     within,
                     depth,
-                    opacity: vm.opacity,
+                    opacity: 1.0,
                     blend: Blend::Normal,
                     clears: false,
                     hides: false,

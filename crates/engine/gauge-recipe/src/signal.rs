@@ -25,7 +25,7 @@
 //! track is turned off, the signal is 0. A model's program brings the values to the frames
 //! the model makes; Gauge does not know how a model reads one.
 
-use gauge_model::{Content, Project, Value, SIGNAL, SIGNAL_VALUE};
+use gauge_model::Project;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -41,7 +41,7 @@ pub struct Signal {
 }
 
 impl Signal {
-    /// The signal clip `id` of `project` is. What is wrong is said as a
+    /// The signal annotation `id` of `project` is. What is wrong is said as a
     /// `generate` line's `signal=` is read.
     pub fn read(project: &Project, id: &str) -> std::result::Result<Self, String> {
         for sequence in &project.sequences {
@@ -95,42 +95,9 @@ impl Signal {
                 });
             }
         }
-        let at = project
-            .locate(id)
-            .ok_or_else(|| format!("`signal={id}`: {}", project.no_clip(id)))?;
-        let clip = project.clip_at(at);
-        let params = match &clip.content {
-            Content::Generator { fx, params, .. } if fx.as_str() == SIGNAL => params,
-            _ => {
-                return Err(format!(
-                    "`signal={id}` names a clip that is not a signal: a signal is a `gen={SIGNAL}@1` clip, whose `{SIGNAL_VALUE}` is keyframed"
-                ))
-            }
-        };
-        let sequence = &project.sequences[at.sequence];
-        let on = clip.enabled && sequence.tracks[at.track].enabled;
-        let rate = sequence.rate;
-        let value = params.get(SIGNAL_VALUE);
-        let frames = rate.frames_round(sequence.duration()).max(0);
-        let values = (0..frames)
-            .map(|frame| {
-                let time = rate.time_of(frame);
-                if !on || time < clip.start || time >= clip.end() {
-                    return 0.0;
-                }
-                let read = match value.map(|value| value.value_at(clip.time_at(time))) {
-                    Some(Value::Number(number)) if number.is_finite() => number,
-                    _ => 0.0,
-                };
-                // To four places, which is finer than a model follows and the same on any machine.
-                (read.clamp(0.0, 1.0) * 1e4).round() / 1e4
-            })
-            .collect();
-        Ok(Self {
-            name: id.to_owned(),
-            rate: rate.fps(),
-            values,
-        })
+        Err(format!(
+            "`signal={id}`: no control annotation `{id}` in project"
+        ))
     }
 
     /// As a model is handed it, in a request.

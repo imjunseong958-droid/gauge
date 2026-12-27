@@ -39,16 +39,6 @@ struct AsyncSlotMeta {
     on_disk: Option<(u128, disk::DiskFormat)>,
 }
 
-/// A frame being drawn, which the drawings that share their work are told the drawing is done
-/// with once it is, whichever way it was drawn ([`Drawing::done_with`]).
-pub(super) struct DoneWith<'a>(pub(super) &'a Drawing, pub(super) Time);
-
-impl Drop for DoneWith<'_> {
-    fn drop(&mut self) {
-        self.0.done_with(self.1);
-    }
-}
-
 /// Store `frame` into whichever of the in-memory and on-disk caches are active, cloning pixel
 /// bytes at most once and sharing the `Arc<Frame>` across both when both are active.
 fn cache_frame(
@@ -72,7 +62,6 @@ impl Drawing {
     /// The picture at sequence time `at` over black, at `scale` of the
     /// canvas (1 is full size).
     pub fn frame(&self, at: Time, scale: f64) -> Frame {
-        let _done = DoneWith(self, at);
         let key = (self.keep_frames || self.disk.is_some())
             .then(|| self.frame_key(at, scale))
             .flatten();
@@ -122,7 +111,6 @@ impl Drawing {
 
     /// See [`Compositor::frame16`](crate::Compositor::frame16).
     pub fn frame16(&self, at: Time, scale: f64) -> Frame {
-        let _done = DoneWith(self, at);
         let key = self
             .disk
             .is_some()
@@ -149,7 +137,6 @@ impl Drawing {
             PassOutput::Rgba16 => self.frame16(at, scale),
             PassOutput::Grey16 | PassOutput::Grey10 => {
                 let ten_bit = output == PassOutput::Grey10;
-                let _done = DoneWith(self, at);
                 let key = self
                     .disk
                     .is_some()
@@ -177,7 +164,6 @@ impl Drawing {
                 }
             }
             PassOutput::Yuv420p => {
-                let _done = DoneWith(self, at);
                 let key = self
                     .disk
                     .is_some()
@@ -199,7 +185,6 @@ impl Drawing {
                 frame
             }
             PassOutput::Yuv420p10 => {
-                let _done = DoneWith(self, at);
                 let key = self
                     .disk
                     .is_some()
@@ -288,7 +273,6 @@ impl Drawing {
 
         for &at in times {
             check_stop()?;
-            let _done = DoneWith(self, at);
             let want_mem = self.keep_frames && output == PassOutput::Rgba8;
             let key = (want_mem || self.disk.is_some())
                 .then(|| self.frame_key(at, clamped))
@@ -435,7 +419,6 @@ impl Drawing {
         if drawings.len() == 1 {
             return vec![drawings[0].frame_as(at, scale, outputs[0])];
         }
-        let _dones: Vec<DoneWith<'_>> = drawings.iter().map(|d| DoneWith(d, at)).collect();
         let mut out: Vec<Option<Frame>> = vec![None; drawings.len()];
         let mut keys: Vec<(Option<u64>, Option<u128>)> = Vec::with_capacity(drawings.len());
         let mut missing_idx: Vec<usize> = Vec::with_capacity(drawings.len());
@@ -620,14 +603,6 @@ impl Drawing {
     }
 
     pub(super) fn draw_frame(&self, at: Time, scale: f64) -> Frame {
-        if scale >= 1.0
-            && self.hdr.is_none()
-            && self.pass == Pass::Picture
-            && !self.current_optical_oracle().is_active()
-            && let Some(frame) = self.plain_frame(at)
-        {
-            return frame;
-        }
         let scale = scale.clamp(1.0 / 16.0, 1.0);
         if let Some(frame) = self.gpu_frame(at, scale) {
             return frame;
@@ -799,10 +774,24 @@ impl Drawing {
         // A motion pass (or a Picture pass whose active camera optics read velocity AOV) depends
         // on how far things go in a frame and the height of what the file keeps of it.
         let camera_reads_velocity = self.pass == Pass::Picture
-            && self.sequences[0].active_camera(at).is_some_and(|cam| {
-                !cam.effects.is_empty()
-                    && kernel::required_inputs(&cam.effects)
-                        .contains(gauge_kernel::program::InputMask::VELOCITY)
+            && self.sequences[0].output.as_ref().is_some_and(|graph| {
+                let out_flicks = at.flicks();
+                let ops_read_vel = |ops: &[gauge_model::world::OutputKernelOp]| {
+                    let fx: Vec<Effect> = ops
+                        .iter()
+                        .filter(|op| op.is_active_at(out_flicks))
+                        .map(|op| op.to_optical_effect())
+                        .collect();
+                    !fx.is_empty()
+                        && kernel::required_inputs(&fx)
+                            .contains(gauge_kernel::program::InputMask::VELOCITY)
+                };
+                ops_read_vel(&graph.optical_ops)
+                    || graph
+                        .cuts
+                        .iter()
+                        .filter(|c| c.contains_out_flicks(out_flicks))
+                        .any(|c| ops_read_vel(&c.optical_ops))
             });
         if self.pass == Pass::Motion || camera_reads_velocity {
             self.step.flicks().hash(&mut hash);
@@ -813,9 +802,6 @@ impl Drawing {
         if self.hard {
             self.hard.hash(&mut hash);
         }
-        // And so with this. Each clip left out keeps its place among the colors of an ids
-        // pass, which the clips drawn do not say: a frame of the same clips with no other
-        // in the sequence has other colors.
         if self.only_filmed {
             self.only_filmed.hash(&mut hash);
         }
@@ -834,17 +820,6 @@ impl Drawing {
         index: usize,
         at: Time,
     ) -> Option<()> {
-        self.hash_sequence_of(hash, index, at, None)
-    }
-
-    /// [`Drawing::hash_sequence`], of the one track `angle` when it names one.
-    pub(super) fn hash_sequence_of(
-        &self,
-        hash: &mut DefaultHasher,
-        index: usize,
-        at: Time,
-        angle: Option<&Id>,
-    ) -> Option<()> {
         let plan = &self.sequences[index];
         (
             plan.width,
@@ -858,6 +833,10 @@ impl Drawing {
             gauge_sim::accel::physics_accelerator_digest_u64().hash(hash);
             at.flicks().hash(hash);
         }
+        for wm in &plan.world_media {
+            wm.id.hash(hash);
+            wm.file_stamp.hash(hash);
+        }
         if let Some(warp) = plan.warp.as_ref() {
             1u8.hash(hash);
             warp.eval(at).flicks().hash(hash);
@@ -865,7 +844,60 @@ impl Drawing {
         } else {
             0u8.hash(hash);
         }
-        if let Some(digest) = plan.output_digest {
+        if let Some(graph) = plan.output.as_ref() {
+            let out_flicks = at.flicks();
+            out_flicks.hash(hash);
+            let active = gauge_model::world::OutputGraph {
+                cuts: graph
+                    .cuts
+                    .iter()
+                    .filter(|cut| {
+                        let pad = cut.transition_flicks.max(0);
+                        let lo = cut.out_start_flicks.saturating_sub(pad);
+                        let hi = cut
+                            .out_start_flicks
+                            .saturating_add(cut.duration_flicks.max(0))
+                            .saturating_add(pad);
+                        out_flicks >= lo && out_flicks < hi
+                    })
+                    .cloned()
+                    .collect(),
+                optical_ops: graph
+                    .optical_ops
+                    .iter()
+                    .filter(|op| op.is_active_at(out_flicks))
+                    .cloned()
+                    .collect(),
+                overlays: graph
+                    .overlays
+                    .iter()
+                    .filter(|ov| {
+                        ov.enabled
+                            && out_flicks >= ov.start_flicks
+                            && out_flicks
+                                < ov.start_flicks.saturating_add(ov.duration_flicks.max(0))
+                    })
+                    .cloned()
+                    .collect(),
+                annotations: graph
+                    .annotations
+                    .iter()
+                    .filter(|ann| {
+                        out_flicks >= ann.t_flicks
+                            && ann
+                                .duration_flicks
+                                .is_none_or(|d| out_flicks <= ann.t_flicks.saturating_add(d.max(0)))
+                    })
+                    .cloned()
+                    .collect(),
+                ..gauge_model::world::OutputGraph::default()
+            };
+            let slice_world = gauge_model::World {
+                output: Some(Box::new(active)),
+                ..gauge_model::World::default()
+            };
+            slice_world.output_digest().hash(hash);
+        } else if let Some(digest) = plan.output_digest {
             digest.hash(hash);
             at.flicks().hash(hash);
         }
@@ -873,107 +905,8 @@ impl Drawing {
             digest.hash(hash);
             at.flicks().hash(hash);
         }
-        for track in plan.tracks.iter().filter(|track| track.drawn(angle)) {
-            for (place, shown) in track.shown.iter().enumerate() {
-                if !shown.shows(at) {
-                    continue;
-                }
-                self.hash_shown(hash, plan, shown, at)?;
-                hash_pairs(hash, track, place, at)?;
-            }
-        }
-        if self.captions {
-            for caption in plan.captions.iter().filter(|caption| caption.shows(at)) {
-                caption.text.hash(hash);
-            }
-        }
         Some(())
     }
-
-    /// Hash everything clip `shown` of sequence `plan` at its time `at` draws from, but for the
-    /// transitions that mix it: the clip, its parents, and a sequence it nests.
-    fn hash_shown(
-        &self,
-        hash: &mut DefaultHasher,
-        plan: &SequencePlan,
-        shown: &Shown,
-        at: Time,
-    ) -> Option<()> {
-        let clip = &shown.plan;
-        let time = clip.clip.time_at(at);
-        clip.digest?.hash(hash);
-        time.flicks().hash(hash);
-        clip.shown.to_bits().hash(hash);
-        clip.letterboxed.hash(hash);
-        // All of a parent, its place in depth with the rest, and when in it this is.
-        for rig in plan.parents_of(&clip.clip) {
-            rig.digest?.hash(hash);
-            rig.clip.time_at(at).flicks().hash(hash);
-        }
-        if clip.reads_sequence_time {
-            at.flicks().hash(hash);
-        }
-        if let Source::Nested {
-            sequence: nested,
-            map,
-            angle,
-        } = &clip.source
-        {
-            let inner = &self.sequences[*nested];
-            let shown = map.nested_clamped(time, inner.rate, inner.duration);
-            self.hash_sequence_of(hash, *nested, shown, angle.as_ref())?;
-        }
-        Some(())
-    }
-
-    /// A frame that is one media clip alone, untouched, at full size: its
-    /// picture as decoded, which drawing it would give again.
-    pub(super) fn plain_frame(&self, at: Time) -> Option<Frame> {
-        let plan = &self.sequences[0];
-        if plan.output.is_some() {
-            return None;
-        }
-        if self.captions && plan.captions.iter().any(|caption| caption.shows(at)) {
-            return None;
-        }
-        let mut showing = plan
-            .tracks
-            .iter()
-            .filter(|track| track.shows)
-            .flat_map(|track| track.shown.iter().filter(|shown| shown.shows(at)));
-        let shown = showing.next()?;
-        if showing.next().is_some() || !shown.plan.plain {
-            return None;
-        }
-        let Source::Media { picture } = shown.plan.source else {
-            return None;
-        };
-        let rgba = self.pictures.rgba(picture, shown.plan.clip.time_at(at))?;
-        Some(Frame {
-            width: plan.width,
-            height: plan.height,
-            rgba,
-        })
-    }
-}
-
-/// Hash the transitions of `track` that mix its clip `place` at `at`, and how far each has got.
-/// None where one names a track to read: what that track shows is not in the hash.
-fn hash_pairs(hash: &mut DefaultHasher, track: &TrackPlan, place: usize, at: Time) -> Option<()> {
-    for pair in track.pairs.iter().filter(|pair| {
-        pair.start <= at && at < pair.end && (pair.from == place || pair.to == place)
-    }) {
-        if kernel::aux_track(&pair.params).is_some() {
-            return None;
-        }
-        format!("{}{:?}", pair.def.id, pair.params).hash(hash);
-        (pair.from == place, pair.from_nothing).hash(hash);
-        progress(at, pair.start, pair.end).to_bits().hash(hash);
-        if pair.def.id.as_str() == kernel::KERNEL_TRANSITION {
-            at.flicks().hash(hash);
-        }
-    }
-    Some(())
 }
 
 /// A depth pass's greys stretched to the nearest and the farthest it has, as they are

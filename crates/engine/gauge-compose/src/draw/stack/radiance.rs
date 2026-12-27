@@ -2,13 +2,11 @@
 //! parts that add up to it.
 
 use super::*;
-use output::DoneWith;
-use three_d::mesh::indirect::{self, LightPart};
+use three_d::mesh::indirect::LightPart;
 
 impl Drawing {
     /// See [`Compositor::scene_radiance`](crate::Compositor::scene_radiance).
     pub fn scene_radiance(&self, at: Time, scale: f64) -> crate::LinearFrame {
-        let _done = DoneWith(self, at);
         let mut drawn =
             self.scene_radiance_images(at, scale.clamp(1.0 / 16.0, 1.0), &[LightPart::All], 0);
         linear_frame(drawn.remove(0))
@@ -21,7 +19,6 @@ impl Drawing {
         scale: f64,
         quality: crate::ReferenceQuality,
     ) -> crate::LinearFrame {
-        let _done = DoneWith(self, at);
         let scale = scale.clamp(1.0 / 16.0, 1.0);
         let across = quality.across.max(1);
         let plan = &self.sequences[0];
@@ -37,7 +34,6 @@ impl Drawing {
 
     /// See [`Compositor::scene_radiance_parts`](crate::Compositor::scene_radiance_parts).
     pub fn scene_radiance_parts(&self, at: Time, scale: f64) -> crate::RadianceParts {
-        let _done = DoneWith(self, at);
         let parts = [
             LightPart::Direct,
             LightPart::IndirectDiffuse,
@@ -66,51 +62,40 @@ impl Drawing {
     /// See [`Compositor::has_indirect_light`](crate::Compositor::has_indirect_light).
     pub fn has_indirect_light(&self) -> bool {
         let plan = &self.sequences[0];
-        let legacy = plan
-            .tracks
+        if plan
+            .world_lights
             .iter()
-            .flat_map(|track| &track.shown)
-            .any(|shown| indirect::asked_of(&shown.plan.clip));
-        if legacy {
+            .any(|l| l.kind == gauge_model::world::LightKind::Bounce)
+        {
             return true;
         }
         plan.env_cache.as_ref().is_some_and(|env_arc| {
             let cache = env_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.spec().has_indirect_transport()
+            let spec = cache.spec();
+            spec.has_indirect_transport()
+                && (!spec.fluids.is_empty()
+                    || !spec.mpms.is_empty()
+                    || spec
+                        .props
+                        .iter()
+                        .any(|p| p.sss_mfp.iter().any(|&v| v > 0.0)))
         })
     }
 
-    /// The program's meshes at `at`, at `scale` of its canvas, as lit, transparent where none
-    /// is: the meshes [`Drawing::mesh_aovs`] sees, each whole (no transition, fade, mask or ink)
-    /// and nearest first by the pixel, lit and shadowed by the whole scene, with nothing else
-    /// drawn (no flat clip, title, solid or adjustment, in depth or not), no effect beyond a
-    /// mesh's surface, no camera effect and no caption.
-    ///
-    /// One picture for each of `parts`, the light of that part, or what the surfaces are: those of
-    /// every part that is light, but the whole, add up to it. Light by way of other surfaces is
-    /// gathered as [`Drawing::scene`] says of `paths`.
+    /// The program's Layer-P meshes at `at`, at `scale` of its canvas, as lit, transparent where
+    /// none is. One picture for each of `parts`.
     pub(super) fn scene_radiance_images(
         &self,
         at: Time,
         scale: f64,
         parts: &[LightPart],
-        paths: u32,
+        _paths: u32,
     ) -> Vec<Image> {
-        let _memo = CpuNestedMemoGuard::enter();
         let plan = &self.sequences[0];
         let (w, h) = output_size(plan.width, plan.height, scale);
-        let has_track_meshes = plan
-            .tracks
-            .iter()
-            .filter(|track| track.shows)
-            .flat_map(|track| &track.shown)
-            .any(|shown| {
-                shown.shows(at) && shown.plan.three_d && matches!(shown.plan.source, Source::Mesh)
-            });
-        if !has_track_meshes
-            && (plan.env_cache.is_some() || !plan.visual_meshes.is_empty())
+        if (plan.env_cache.is_some() || !plan.visual_meshes.is_empty())
             && let Some(world_images) = three_d::world_scene::render_world_radiance_images(
                 plan,
                 at,
@@ -121,40 +106,7 @@ impl Drawing {
         {
             return world_images;
         }
-        let tracks = self.in_order(plan, at, scale, None);
-        // Lit by the whole scene, whatever of it is drawn.
-        let mut scene =
-            in_depth(&tracks, at).then(|| self.scene(plan, &tracks, at, scale, (w, h), paths));
-        let mut draw = |part: &LightPart| {
-            if let Some(scene) = &mut scene {
-                scene.indirect.part = *part;
-            }
-            let moment = Moment {
-                at,
-                scale,
-                scene: scene.as_ref(),
-                clears: false,
-                radiance: true,
-            };
-            // The meshes `mesh_aovs` sees, each whole, by the pixel: the clips in depth that are
-            // meshes and show then, on tracks that show, transitions, fades and masks aside.
-            let meshes: Vec<three_d::Layer> = plan
-                .tracks
-                .iter()
-                .filter(|track| track.shows)
-                .flat_map(|track| &track.shown)
-                .filter(|shown| {
-                    shown.shows(at)
-                        && shown.plan.three_d
-                        && matches!(shown.plan.source, Source::Mesh)
-                })
-                .filter_map(|shown| self.mesh(plan, shown, &moment, (w, h)))
-                .collect();
-            let mut canvas = spare::clear(w, h);
-            three_d::composite_by_depth(&mut canvas, &meshes, false, None);
-            canvas
-        };
-        parts.iter().map(&mut draw).collect()
+        parts.iter().map(|_| spare::clear(w, h)).collect()
     }
 }
 

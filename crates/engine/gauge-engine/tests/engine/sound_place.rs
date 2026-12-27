@@ -83,25 +83,34 @@ fn every_sample_of_a_mix_is_the_one_the_document_puts_there() {
         eprintln!("skipping: ffmpeg is not installed");
         return;
     }
-    // (source frame, sequence frame, frames) of each clip: on A1 cut one after another with a
-    // gap before the last, and on A2 over two of them.
+    // (source frame, sequence frame, frames) of each span: four sequential spans with a gap
+    // before the last, plus two overlapping spans.
     let first = [(0, 0, 45), (100, 45, 31), (300, 76, 77), (700, 180, 40)];
     let second = [(500, 60, 50), (900, 110, 20)];
-    let clip = |name: &str, (source, at, frames): (i64, i64, i64)| {
-        format!("    clip {name} media=m src={source}f at={at}f dur={frames}f\n")
+    let flicks = |frame: i64| gauge_model::Rate::FPS_29_97.time_of(frame).flicks();
+    let total_flicks = flicks(220);
+    let span_line = |name: &str, (source, at, frames): (i64, i64, i64)| {
+        let start = flicks(at);
+        let dur = flicks(at + frames) - start;
+        let src_in = flicks(source);
+        format!(
+            "      media_source {name} kind=audio_bed media=m start={start} source_in={src_in} dur={dur}\n"
+        )
     };
     let mut document = format!(
         "gauge 1\nproject name=\"t\"\nmedia m path=\"{}\" rate=29.97 dur=1198f audio=2ch@48000\n\
-         sequence s1 rate=29.97 size=320x180 audio=48000\n  track A1 audio\n",
+         sequence s1 rate=29.97 size=320x180 audio=48000\n  world\n    physics gravity=0,0,0 substeps=1\n",
         source.display()
     );
     for (index, placed) in first.iter().enumerate() {
-        document.push_str(&clip(&format!("a{index}"), *placed));
+        document.push_str(&span_line(&format!("a{index}"), *placed));
     }
-    document.push_str("  track A2 audio\n");
     for (index, placed) in second.iter().enumerate() {
-        document.push_str(&clip(&format!("b{index}"), *placed));
+        document.push_str(&span_line(&format!("b{index}"), *placed));
     }
+    document.push_str(&format!(
+        "    output\n      overlay span kind=solid start=0 dur={total_flicks} rect=0,0,1,1 style=\"{{\\\"color\\\":\\\"#000000\\\"}}\"\n"
+    ));
     let project = parse_document(&document, Catalog::builtin())
         .unwrap_or_else(|errors| panic!("{errors:?}"))
         .project;

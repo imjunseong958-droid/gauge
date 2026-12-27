@@ -377,6 +377,14 @@ impl World {
     /// Resolve all relative asset file paths stored across Layer-P physics declarations, Layer-E
     /// [`OutputGraph`], and legacy auto-lights.
     pub fn resolve_paths(&mut self, resolve: &mut impl FnMut(&mut String)) {
+        self.resolve_paths_skipping_media(resolve, |_| false);
+    }
+
+    pub(crate) fn resolve_paths_skipping_media(
+        &mut self,
+        resolve: &mut impl FnMut(&mut String),
+        is_media_id: impl Fn(&str) -> bool,
+    ) {
         for light in &mut self.auto_lights {
             if let Some(said) = &mut light.said
                 && let Some(image) = &mut said.image
@@ -400,7 +408,9 @@ impl World {
                 }
             }
             for ms in &mut phys.media_sources {
-                resolve(&mut ms.media_path);
+                if !is_media_id(ms.media_path.as_str()) {
+                    resolve(&mut ms.media_path);
+                }
             }
         }
         if let Some(out) = self.output.as_deref_mut() {

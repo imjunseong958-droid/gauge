@@ -43,7 +43,7 @@ use crate::placed::{around, box_of, looked_for};
 use gauge_compose::{ComposeOptions, Compositor, Frame, Landing, Pass};
 use gauge_media::error::Result;
 use gauge_model::making::Step;
-use gauge_model::{Catalog, Clip, Content, Media, Project, Rate, Time, TrackKind};
+use gauge_model::{Catalog, Media, Project, Rate, Time};
 
 /// The height of the frames read, in pixels, where a guide's sequence is as tall: what
 /// [`crate::placed`] reads, a subject being a small part of a frame.
@@ -244,18 +244,17 @@ struct Guide {
     duration: Time,
 }
 
-/// Source span for one side of a cut in [`eye_with_catalog`]: either a legacy video clip or a
-/// Layer-P visual [`gauge_model::world::MediaSourceDecl`].
+/// Source span for one side of a cut in [`eye_with_catalog`]: a Layer-P visual
+/// [`gauge_model::world::MediaSourceDecl`].
 #[derive(Clone, Copy)]
 struct ShotTarget<'a> {
     id: &'a str,
     start: Time,
     end: Time,
-    media_ref: Option<&'a str>,
-    legacy: Option<&'a Clip>,
+    media_ref: &'a str,
 }
 
-/// A clip or Layer-P media source of the program that plays a shot, and what its guide says the eye is on.
+/// A Layer-P media source of the program that plays a shot, and what its guide says the eye is on.
 struct Shot<'a> {
     target: ShotTarget<'a>,
     media: &'a Media,
@@ -299,21 +298,6 @@ fn within(around: [f64; 4]) -> Option<[f64; 4]> {
         around[3].min(1.0),
     ];
     (within[2] > within[0] && within[3] > within[1]).then_some(within)
-}
-
-/// Whether `next` plays on from where `clip` stops, as the two halves of a split do: no
-/// cut is seen between them.
-fn plays_on(clip: &Clip, next: &Clip) -> bool {
-    match (&clip.content, &next.content) {
-        (Content::Media { media, speed, .. }, Content::Media { media: other, .. }) => {
-            media == other
-                && !speed.is_reverse()
-                && clip.speed() == next.speed()
-                && clip.source_range().map(|(_, out)| out)
-                    == next.source_range().map(|(into, _)| into)
-        }
-        _ => false,
-    }
 }
 
 /// Whether effect `id` leaves a picture where it is.
@@ -362,12 +346,8 @@ fn on_frame(landing: &Landing, shot: &Shot, of: [f64; 4]) -> std::result::Result
     })
 }
 
-/// Locate the sequence index containing `subject` across legacy tracks, Layer-P domains/media,
-/// and Layer-E overlays.
+/// Locate the sequence index containing `subject` across Layer-P domains/media and Layer-E overlays.
 fn locate_subject_sequence(project: &Project, subject: &str) -> Option<usize> {
-    if let Some(place) = project.locate(subject) {
-        return Some(place.sequence);
-    }
     for (idx, seq) in project.sequences.iter().enumerate() {
         let Some(world) = seq.world.as_ref() else {
             continue;
@@ -504,31 +484,10 @@ impl<'a> Reader<'a> {
     fn shot(&mut self, target: ShotTarget<'a>) -> std::result::Result<Shot<'a>, String> {
         let id = target.id;
         let project = self.project;
-        let media = if let Some(clip) = target.legacy {
-            match &clip.content {
-                Content::Media { media, .. } => project
-                    .media(media.as_str())
-                    .ok_or_else(|| format!("`{id}` plays a media the project does not have"))?,
-                Content::Sequence { sequence, .. } => {
-                    return Err(format!(
-                        "`{id}` plays the sequence `{sequence}`, not a shot with a guide"
-                    ))
-                }
-                Content::Generator { fx, .. } => {
-                    return Err(format!(
-                        "`{id}` is a `gen={fx}` clip, not a shot with a guide"
-                    ))
-                }
-                Content::Caption { .. } => return Err(format!("`{id}` is a caption")),
-            }
-        } else if let Some(mref) = target.media_ref {
-            project
-                .media(mref)
-                .or_else(|| project.media.iter().find(|m| m.path == mref))
-                .ok_or_else(|| format!("`{id}` plays a media the project does not have"))?
-        } else {
-            return Err(format!("`{id}` does not play a media shot with a guide"));
-        };
+        let media = project
+            .media(target.media_ref)
+            .or_else(|| project.media.iter().find(|m| m.path == target.media_ref))
+            .ok_or_else(|| format!("`{id}` plays a media the project does not have"))?;
         let name = media.id.as_str();
         if media.steps.is_empty() {
             return Err(format!("`{id}` plays footage with no guide"));
@@ -567,18 +526,19 @@ impl<'a> Reader<'a> {
                 })
                 .ok_or_else(|| {
                     format!(
-                        "nothing says what the eye is on in `{name}`, which `{id}` plays: its `generate` step names no `moves=<clip>`, and `subjects` gives none"
+                        "nothing says what the eye is on in `{name}`, which `{id}` plays: its `generate` step names no `moves=<entity>`, and `subjects` gives none"
                     )
                 })?,
         };
-        let seq_idx = locate_subject_sequence(project, &subject)
-            .ok_or_else(|| format!("the subject of `{name}`: {}", project.no_clip(&subject)))?;
+        let seq_idx = locate_subject_sequence(project, &subject).ok_or_else(|| {
+            format!("the subject of `{name}`: no world entity or overlay `{subject}` in project")
+        })?;
         let sequence = project.sequences[seq_idx].id.to_string();
         // A longer shot is drawn a part at a time, and starts where its first part does.
         let of_it = || drawn.iter().filter(|drawn| drawn.sequence == sequence);
         let Some(Drawn { size, .. }) = of_it().next() else {
             return Err(format!(
-                "`{subject}` is a clip of `{sequence}`, which no `render` step of `{name}` draws"
+                "`{subject}` is an entity of `{sequence}`, which no `render` step of `{name}` draws"
             ));
         };
         let from = of_it()
@@ -596,9 +556,7 @@ impl<'a> Reader<'a> {
             .find(|(drawn, _)| *drawn == subject)
             .map(|(_, color)| color)
             .ok_or_else(|| {
-                format!(
-                    "`{subject}` draws nothing in `{sequence}`, so it is nowhere on the frame: a camera, a light, a null, and a signal are not looked at"
-                )
+                format!("`{subject}` draws nothing in `{sequence}`, so it is nowhere on the frame")
             })?;
         // The sequence fills its guide's size, and the guide the take's, what is over cut
         // off evenly each time: one scale, about the middle.
@@ -816,7 +774,7 @@ impl<'a> Reader<'a> {
 /// Where the eye is either side of each cut of the picture of `sequence` (the first when
 /// `None`) of `project`: those within `range`, from its start up to its end, or all of
 /// them. `subjects` says what the eye is on in a shot whose steps do not, or in place of
-/// what they say: a clip of its guide's sequence, by the shot's media. `takes` gives the
+/// what they say: an entity of its guide's sequence, by the shot's media. `takes` gives the
 /// pictures of the shots that have a file ([`file_picture`]). Media is read from where the
 /// project's paths say, so resolve them first.
 pub fn eye(
@@ -864,53 +822,8 @@ pub fn eye_with_catalog(
         guides: HashMap::new(),
     };
     let frame = target.rate.frame_duration();
-    // A camera, a light, a null, and a signal draw nothing: no picture ends or starts
-    // with one, and none is over a cut.
-    let draws = |clip: &Clip| {
-        !matches!(
-            &clip.content,
-            Content::Generator { fx, .. }
-                if matches!(fx.as_str(), "null" | "camera" | "light" | gauge_model::SIGNAL)
-        )
-    };
-    // Every cut: legacy video tracks first, then abutting Layer-P visual MediaSourceDecls.
-    let mut found: Vec<(Time, Option<usize>, ShotTarget<'_>, ShotTarget<'_>)> = Vec::new();
-    for (index, track) in target.tracks.iter().enumerate() {
-        if track.kind != TrackKind::Video || !track.enabled {
-            continue;
-        }
-        for pair in track.clips.windows(2) {
-            let (leaves, enters) = (&pair[0], &pair[1]);
-            let at = enters.start;
-            if leaves.enabled
-                && enters.enabled
-                && draws(leaves)
-                && draws(enters)
-                && leaves.end() == at
-                && !plays_on(leaves, enters)
-                && range.is_none_or(|(from, to)| from <= at && at < to)
-            {
-                found.push((
-                    at,
-                    Some(index),
-                    ShotTarget {
-                        id: leaves.id.as_str(),
-                        start: leaves.start,
-                        end: leaves.end(),
-                        media_ref: None,
-                        legacy: Some(leaves),
-                    },
-                    ShotTarget {
-                        id: enters.id.as_str(),
-                        start: enters.start,
-                        end: enters.end(),
-                        media_ref: None,
-                        legacy: Some(enters),
-                    },
-                ));
-            }
-        }
-    }
+    // Every cut between abutting Layer-P visual MediaSourceDecls.
+    let mut found: Vec<(Time, ShotTarget<'_>, ShotTarget<'_>)> = Vec::new();
     if let Some(phys) = target.world.as_ref().and_then(|w| w.physics.as_deref()) {
         let mut visual_media: Vec<_> = phys
             .media_sources
@@ -950,20 +863,17 @@ pub fn eye_with_catalog(
             {
                 found.push((
                     at,
-                    None,
                     ShotTarget {
                         id: leaves.id.as_str(),
                         start: Time::from_flicks(leaves.start_flicks),
                         end: Time::from_flicks(l_end),
-                        media_ref: Some(leaves.media_path.as_str()),
-                        legacy: None,
+                        media_ref: leaves.media_path.as_str(),
                     },
                     ShotTarget {
                         id: enters.id.as_str(),
                         start: at,
                         end: Time::from_flicks(e_end),
-                        media_ref: Some(enters.media_path.as_str()),
-                        legacy: None,
+                        media_ref: enters.media_path.as_str(),
                     },
                 ));
             }
@@ -974,19 +884,8 @@ pub fn eye_with_catalog(
     found.truncate(MOST_CUTS);
     let cuts = found
         .into_iter()
-        .map(|(at, index, leaves, enters)| {
-            let mut under: Vec<String> = if let Some(idx) = index {
-                target.tracks[idx + 1..]
-                    .iter()
-                    .filter(|above| above.kind == TrackKind::Video && above.enabled)
-                    .flat_map(|above| &above.clips)
-                    .filter(|clip| clip.enabled && draws(clip))
-                    .filter(|clip| clip.start <= at && at - frame < clip.end())
-                    .map(|clip| clip.id.to_string())
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        .map(|(at, leaves, enters)| {
+            let mut under: Vec<String> = Vec::new();
             if let Some(out) = target.world.as_ref().and_then(|w| w.output.as_deref()) {
                 for ov in out.overlays.iter().filter(|ov| {
                     ov.enabled
@@ -997,18 +896,11 @@ pub fn eye_with_catalog(
                     under.push(ov.id.clone());
                 }
             }
-            let transition = index.and_then(|idx| {
-                target.tracks[idx]
-                    .transitions
-                    .iter()
-                    .find(|t| t.from.as_str() == leaves.id && t.to.as_str() == enters.id)
-                    .map(|t| t.fx.to_string())
-            });
             Cut {
                 at,
                 from: leaves.id.to_owned(),
                 to: enters.id.to_owned(),
-                transition,
+                transition: None,
                 under,
                 read: reader.read((leaves, enters), at, target.rate, takes),
             }

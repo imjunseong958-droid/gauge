@@ -378,22 +378,17 @@ impl GaugeMcpRouter {
             if mesh.stage
                 && let Some(script) = out.get("script").and_then(Value::as_str).map(str::to_owned)
             {
-                let clip_seq = project
-                    .locate(&mesh.clip)
-                    .map(|at| project.sequences[at.sequence].id.as_str())
-                    .or_else(|| {
-                        project.sequences.iter().find_map(|s| {
-                            s.world
-                                .as_ref()
-                                .and_then(|w| w.physics.as_deref())
-                                .and_then(|p| {
-                                    p.domains
-                                        .iter()
-                                        .any(|d| d.id() == mesh.clip)
-                                        .then_some(s.id.as_str())
-                                })
+                let clip_seq = project.sequences.iter().find_map(|s| {
+                    s.world
+                        .as_ref()
+                        .and_then(|w| w.physics.as_deref())
+                        .and_then(|p| {
+                            p.domains
+                                .iter()
+                                .any(|d| d.id() == mesh.clip)
+                                .then_some(s.id.as_str())
                         })
-                    });
+                });
                 self.stage_solver_script(
                     &mut out,
                     &script,

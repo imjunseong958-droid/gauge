@@ -529,22 +529,30 @@ fn fixture(text: &str) -> String {
 
 /// `fixtures/shots/walk`, its layers playing frames 8 to 48 of the footage.
 fn walk() -> Project {
+    let f16 = |n: i64| gauge_model::Rate::new(16, 1).unwrap().time_of(n).flicks();
     parse(
         &fixture(include_str!(
             "../../../../../fixtures/shots/walk/project.gauge"
         ))
-        .replace("src=0f at=0f dur=81f", "src=8f at=0f dur=40f"),
+        .replace(
+            "source_in=0 dur=3572100000",
+            &format!("source_in={} dur={}", f16(8), f16(40)),
+        ),
     )
 }
 
 /// `fixtures/shots/car`, its program playing the shot of the depth of `s2`,
 /// whose model is handed where the car's body goes.
 fn car() -> Project {
+    let f16 = |n: i64| gauge_model::Rate::new(16, 1).unwrap().time_of(n).flicks();
     parse(
         &fixture(include_str!("../../../../../fixtures/shots/car/project.gauge"))
             .replace(
-                "sequence s1 rate=24 size=1664x960\n  track V1 video\n",
-                "sequence s1 rate=16 size=832x480\n  track V1 video\n    clip shot media=depth src=0f at=0f dur=65f\n",
+                "sequence s1 rate=24 size=1664x960\n  world seconds=4\n",
+                &format!(
+                    "sequence s1 rate=16 size=832x480\n  world seconds=4.0625\n    physics gravity=0,0,0 substeps=1\n      media_source shot kind=backdrop_plate media=depth start=0 source_in=0 dur={}\n",
+                    f16(65)
+                ),
             )
             .replace("seconds=4 seed=7\nmedia ids", "seconds=4 seed=7 moves=body\nmedia ids"),
     )
@@ -566,20 +574,33 @@ fn elsewhere() -> Project {
 project name="Elsewhere"
 media run path="footage/run.mp4" rate=24 dur=100f video=640x360
 sequence main rate=24 size=640x360
-  track V1 video
-    clip old media=run src=0f at=0f dur=1s
+  world seconds=1
+    physics gravity=0,0,0 substeps=1
+      media_source old kind=backdrop_plate media=run start=0 source_in=0 dur=705600000
 "#,
     )
 }
 
-fn media_of<'a>(project: &'a Project, clip: &str) -> (&'a str, Time) {
+fn media_of<'a>(project: &'a Project, id: &str) -> (&'a str, Time) {
+    if let Some(ms) = project
+        .sequences
+        .iter()
+        .filter_map(|s| s.world.as_ref()?.physics.as_deref())
+        .flat_map(|p| &p.media_sources)
+        .find(|m| m.id == id)
+    {
+        return (
+            ms.media_path.as_str(),
+            Time::from_flicks(ms.source_in_flicks),
+        );
+    }
     let clip = project
         .sequences
         .iter()
         .flat_map(|s| &s.tracks)
         .flat_map(|t| &t.clips)
-        .find(|c| c.id == clip)
-        .unwrap_or_else(|| panic!("no clip {clip}"));
+        .find(|c| c.id == id)
+        .unwrap_or_else(|| panic!("no clip or media_source {id}"));
     match &clip.content {
         Content::Media {
             media, source_in, ..
@@ -599,8 +620,8 @@ fn a_moved_layer_travels_with_the_matte_and_plate_it_is_made_of() {
         "media slot1 path=\"slot:slot1\" rate=16 dur=00:00:02:08 video=832x480\n",
         "media man path=\"made:man.mp4\" rate=16 dur=00:00:02:08 video=832x480\n  generate model=matte prompt=\"man\" guide=slot:slot1\n",
         "media gone path=\"made:gone.mp4\" rate=16 dur=00:00:02:08 video=832x480\n  generate model=matte prompt=\"man\" guide=slot:slot1 out={man.mp4}\n  generate model=plate prompt=\"an empty dirt path below a dry grassy hillside, bushes and trees, daylight\" guide=slot:slot1 guide_mask={man.mp4} seed=7 reach=72\n",
-        "clip moves media=man src=00:00:00:00",
-        "clip plate media=gone src=00:00:00:00",
+        "media_source moves kind=video_screen media=\"man\"",
+        "media_source plate kind=backdrop_plate media=\"gone\"",
     ] {
         assert!(document.contains(line), "{line}\n{document}");
     }
@@ -657,18 +678,15 @@ fn a_moved_layer_travels_with_the_matte_and_plate_it_is_made_of() {
         "generate model=matte prompt=\"man\" guide=footage/run.mp4"
     );
     // The layers are as in the pattern, each frame of the matte over its own frame of
-    // the footage: every clip plays from where the binding starts.
+    // the footage: every media_source plays from where the binding starts.
     let from = Time::from_seconds(4.0 / 24.0).unwrap();
-    assert_eq!(media_of(&applied, &ids["mover"]), ("run", from));
-    assert_eq!(media_of(&applied, &ids["moves"]), (man.as_str(), from));
-    assert_eq!(media_of(&applied, &ids["plate"]), (gone.as_str(), from));
+    assert_eq!(media_of(&applied, "mover"), ("run", from));
+    assert_eq!(media_of(&applied, "moves"), (man.as_str(), from));
+    assert_eq!(media_of(&applied, "plate"), (gone.as_str(), from));
     let target = applied.sequence("main").unwrap();
-    assert_eq!(target.tracks.len(), 3);
-    assert!(!target.tracks[2].enabled);
-    assert_eq!(
-        target.tracks[1].clips[0].effects[0].fx.as_str(),
-        "kernel.fx"
-    );
+    let phys = target.world.as_ref().unwrap().physics.as_deref().unwrap();
+    assert_eq!(phys.media_sources.len(), 3);
+    assert!(!phys.media_sources[2].enabled);
 
     // A made media takes no binding.
     let mut wrong = bound.clone();
@@ -708,7 +726,7 @@ fn a_blocked_scene_travels_with_the_shot_its_guide_is_drawn_from() {
         &BTreeMap::new(),
     )
     .unwrap();
-    let (depth, scene, body) = (&ids["depth"], &ids["s2"], &ids["body"]);
+    let (depth, scene) = (&ids["depth"], &ids["s2"]);
     assert_ne!(scene, "s2");
     let applied = apply_script(&project, Catalog::builtin(), &script)
         .unwrap()
@@ -725,12 +743,12 @@ fn a_blocked_scene_travels_with_the_shot_its_guide_is_drawn_from() {
         made.steps.iter().map(gauge_lang::print_step).collect::<Vec<_>>(),
         [
             format!("render {scene} {{guide.mp4}} pass=depth size=832x480 rate=16"),
-            format!("generate model=shot prompt=\"a red sports car drives along a wet city street at dusk, cinematic, photorealistic\" guide={{guide.mp4}} moves={body} seconds=4 seed=7"),
+            "generate model=shot prompt=\"a red sports car drives along a wet city street at dusk, cinematic, photorealistic\" guide={guide.mp4} moves=body seconds=4 seed=7".to_owned(),
         ]
     );
-    assert_eq!(applied.sequence(scene).unwrap().tracks.len(), 5);
+    assert!(applied.sequence(scene).unwrap().world.is_some());
     assert!(applied.sequence("s2").is_none());
-    assert_eq!(media_of(&applied, &ids["shot"]).0, depth.as_str());
+    assert_eq!(media_of(&applied, "shot").0, depth.as_str());
     // The steps are written once the scene is there.
     assert!(
         script.find(&format!("sequence add {scene}"))
@@ -745,8 +763,8 @@ fn what_a_preset_cannot_make_is_refused() {
     let recipe = parse(
         &fixture(include_str!("../../../../../fixtures/shots/car/project.gauge"))
             .replace(
-                "sequence s1 rate=24 size=1664x960\n  track V1 video\n",
-                "sequence s1 rate=24 size=1664x960\n  track V1 video\n    clip shot media=open src=0f at=0f dur=1s\n",
+                "sequence s1 rate=24 size=1664x960\n  world seconds=4\n",
+                "sequence s1 rate=24 size=1664x960\n  world seconds=1\n    physics gravity=0,0,0 substeps=1\n      media_source shot kind=backdrop_plate media=open start=0 source_in=0 dur=705600000\n",
             )
             .replace(
                 "media color ",

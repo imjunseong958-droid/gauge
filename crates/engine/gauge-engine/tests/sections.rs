@@ -129,19 +129,27 @@ fn a_render_in_stretches_is_the_render_and_an_edit_encodes_only_what_it_touched(
         eprintln!("skipping: ffmpeg is not installed");
         return;
     }
-    // Sixteen seconds of three clips, with their sound.
+    // Sixteen seconds of three segments, with their sound.
+    let f24 = |frames: i64| gauge_model::Rate::FPS_24.time_of(frames).flicks();
     let project = parse_document(
         &format!(
             "gauge 1\nproject name=\"t\"\n\
              media m path=\"{}\" rate=24 dur=480f video=320x180 audio=1ch@48000\n\
-             sequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    \
-             clip c1 media=m src=0f at=0f dur=144f link=L1\n    \
-             clip c2 media=m src=192f at=144f dur=144f link=L2\n    \
-             clip c3 media=m src=360f at=288f dur=96f link=L3\n  track A1 audio\n    \
-             clip a1 media=m src=0f at=0f dur=144f link=L1\n    \
-             clip a2 media=m src=192f at=144f dur=144f link=L2\n    \
-             clip a3 media=m src=360f at=288f dur=96f link=L3\n",
-            source.display()
+             sequence s1 rate=24 size=320x180 audio=48000\n\
+             \x20 world seconds=16\n\
+             \x20   physics gravity=0,0,0 substeps=1\n\
+             \x20     media_source c1 kind=backdrop_plate media=m start=0 source_in=0 dur={d144}\n\
+             \x20     media_source c2 kind=backdrop_plate media=m start={d144} source_in={s192} dur={d144}\n\
+             \x20     media_source c3 kind=backdrop_plate media=m start={d288} source_in={s360} dur={d96}\n\
+             \x20     media_source a1 kind=audio_bed media=m start=0 source_in=0 dur={d144}\n\
+             \x20     media_source a2 kind=audio_bed media=m start={d144} source_in={s192} dur={d144}\n\
+             \x20     media_source a3 kind=audio_bed media=m start={d288} source_in={s360} dur={d96}\n",
+            source.display(),
+            d144 = f24(144),
+            s192 = f24(192),
+            d288 = f24(288),
+            s360 = f24(360),
+            d96 = f24(96),
         ),
         Catalog::builtin(),
     )
@@ -223,12 +231,20 @@ fn a_render_in_stretches_is_the_render_and_an_edit_encodes_only_what_it_touched(
         "the sound differs"
     );
 
-    // The last clip drawn another way: its stretches are encoded again and the rest joined.
+    // The last segment drawn another way: its stretches are encoded again and the rest joined.
     // Where a stretch ends changes from run to run, with the footage's file, but the first is
-    // no longer than ten seconds, and the last clip starts twelve in.
-    let edited = apply_script(&project, Catalog::builtin(), "set c3 opacity=0.5")
-        .expect("edits")
-        .project;
+    // no longer than ten seconds, and the last segment starts twelve in.
+    let edited = apply_script(
+        &project,
+        Catalog::builtin(),
+        &format!(
+            "output optical_op dim kind=kernel.fx start={} dur={} code=\"vec4(color.rgb * 0.5, color.a)\"",
+            f24(288),
+            f24(96)
+        ),
+    )
+    .expect("edits")
+    .project;
     render(&edited, &file("third.mp4"), kept_in.clone());
     let third_stats = section_stats();
     let (kept, encoded) = (
@@ -242,14 +258,14 @@ fn a_render_in_stretches_is_the_render_and_an_edit_encodes_only_what_it_touched(
     );
     let third = frames(&file("third.mp4"));
     assert_eq!(third.len(), FRAMES);
-    // What was joined is the very frames of the first render; the last clip is not.
+    // What was joined is the very frames of the first render; the last segment is not.
     let same = (0..FRAMES)
         .filter(|frame| third[*frame] == first[*frame])
         .count();
     assert!(same as u64 >= kept, "{same} the same, {kept} kept");
     assert!((288..FRAMES).all(|frame| apart(&third[frame], &first[frame]) > 2.0));
     assert_eq!(times(&file("third.mp4")), shown);
-    // A clip drawn another way sounds as it did: the sound is not mixed again.
+    // A segment drawn another way sounds as it did: the sound is not mixed again.
     assert_eq!(
         (third_stats.sound_kept, third_stats.sound_mixed),
         (2, 1),
@@ -260,10 +276,28 @@ fn a_render_in_stretches_is_the_render_and_an_edit_encodes_only_what_it_touched(
         "the sound differs"
     );
 
-    // The first clip taken out: what follows closes up, and is the render of that.
-    let cut = apply_script(&project, Catalog::builtin(), "ripple-delete c1")
-        .expect("edits")
-        .project;
+    // The first segment taken out: what follows closes up, and is the render of that.
+    let cut = parse_document(
+        &format!(
+            "gauge 1\nproject name=\"t\"\n\
+             media m path=\"{}\" rate=24 dur=480f video=320x180 audio=1ch@48000\n\
+             sequence s1 rate=24 size=320x180 audio=48000\n\
+             \x20 world seconds=10\n\
+             \x20   physics gravity=0,0,0 substeps=1\n\
+             \x20     media_source c2 kind=backdrop_plate media=m start=0 source_in={s192} dur={d144}\n\
+             \x20     media_source c3 kind=backdrop_plate media=m start={d144} source_in={s360} dur={d96}\n\
+             \x20     media_source a2 kind=audio_bed media=m start=0 source_in={s192} dur={d144}\n\
+             \x20     media_source a3 kind=audio_bed media=m start={d144} source_in={s360} dur={d96}\n",
+            source.display(),
+            d144 = f24(144),
+            s192 = f24(192),
+            s360 = f24(360),
+            d96 = f24(96),
+        ),
+        Catalog::builtin(),
+    )
+    .unwrap_or_else(|errors| panic!("{errors:?}"))
+    .project;
     render(&cut, &file("fourth.mp4"), kept_in.clone());
     let fourth_stats = section_stats();
     assert_eq!(

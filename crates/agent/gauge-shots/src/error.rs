@@ -25,8 +25,7 @@ pub enum ShotError {
         have: Vec<String>,
         note: Option<String>,
     },
-    /// The project has no clip by the id asked for: what [`gauge_model::Project::no_clip`]
-    /// says of it.
+    /// The project has no world target by the id asked for.
     #[error("{0}")]
     NoClip(String),
     /// Anything else, as it is said.

@@ -9,18 +9,17 @@
 
 use super::mesh::Mesh;
 use super::{dot, minus, unit, Scene, Vector};
-use crate::draw::kernel::{self, KernelOp};
-use crate::draw::ClipPlan;
+use crate::draw::kernel;
 use gauge_geom::dec::CotangentOperator;
 use gauge_geom::geo::{GeoError, GeoTable};
 use gauge_gpu::{Gpu, PointKernelSpec};
 use gauge_kernel::program::{
     pack_geo_points, pack_surface_points, CompiledProgram, InputMask, KernelDomain,
-    ProgramUniforms, SurfacePoint, MAX_COMPOSED_STAGES, SURFACE_WORKGROUP_SIZE,
+    ProgramUniforms, SurfacePoint, SURFACE_WORKGROUP_SIZE,
 };
 use gauge_kernel::stdlib::{self, StdlibKernel, StdlibKind};
 use gauge_kernel::wrangle::{apply_wrangle_with_eval, WrangleTarget};
-use gauge_model::{Effect, Params, Time};
+use gauge_model::Params;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -61,75 +60,9 @@ pub(in crate::draw) fn compile_surface_cached(
     kernel::compile_cached_in(KernelDomain::Surface, sources)
 }
 
-/// True when `effects` contains at least one active `kernel.fx@1 op=surface` stage at `at`.
-pub(super) fn has_surface_effects(effects: &[Effect], at: Time) -> bool {
-    effects.iter().any(|fx| {
-        fx.enabled
-            && fx.fx.as_str() == kernel::KERNEL_FX
-            && kernel::kernel_op(&fx.params) == KernelOp::Surface
-            && !kernel::leaves_alone(fx, at)
-    })
-}
-
 struct SurfaceBatch {
     program: Arc<CompiledProgram>,
     uniforms: ProgramUniforms,
-}
-
-fn fuse_surface_effects(
-    effects: &[&Effect],
-    at: Time,
-    audio: [f32; 4],
-    onset: f32,
-) -> Option<Vec<SurfaceBatch>> {
-    let mut batches = Vec::new();
-    let mut i = 0;
-    while i < effects.len() {
-        let (src0, std0) = resolve_surface_source(&effects[i].params).ok()?;
-        let mut program = compile_surface_cached(std::slice::from_ref(&src0)).ok()?;
-        let mix0 = kernel::eval_mix(&effects[i].params, at);
-        let stage0 = kernel::eval_stage_params(&effects[i].params, std0, at);
-
-        let mut sources = vec![src0];
-        let mut stages = vec![stage0];
-        let mut j = i + 1;
-
-        if (mix0 - 1.0).abs() <= 1e-6 {
-            while j < effects.len() && sources.len() < MAX_COMPOSED_STAGES {
-                let mix_j = kernel::eval_mix(&effects[j].params, at);
-                if (mix_j - 1.0).abs() > 1e-6 {
-                    break;
-                }
-                let (src_j, std_j) = resolve_surface_source(&effects[j].params).ok()?;
-                sources.push(src_j);
-                match compile_surface_cached(&sources) {
-                    Ok(composed) => {
-                        program = composed;
-                        stages.push(kernel::eval_stage_params(&effects[j].params, std_j, at));
-                        j += 1;
-                    }
-                    Err(_) => {
-                        sources.pop();
-                        break;
-                    }
-                }
-            }
-        }
-
-        batches.push(SurfaceBatch {
-            program,
-            uniforms: ProgramUniforms {
-                time: at.seconds() as f32,
-                progress: 0.0,
-                onset,
-                mix: if sources.len() == 1 { mix0 } else { 1.0 },
-                audio,
-                stages,
-            },
-        });
-        i = j;
-    }
-    Some(batches)
 }
 
 /// Weld coincident vertices in frame-height world coordinates using a 27-cell spatial hash
@@ -308,50 +241,6 @@ pub fn apply_geometry_wrangle_gpu(
             }
             program.eval_geometry_slice(points, u)
         },
-    )
-}
-
-/// Evaluate all active `kernel.fx@1 op=surface` shaders on `plan`'s mesh vertices, returning
-/// per-vertex linear RGB base colors (in `[0, +∞)`) or `None` when the clip has no active surface
-/// effects.
-///
-/// Coordinates and DEC curvature are evaluated in resolution-independent `.gauge` frame-height
-/// units (`1.0 / scene.camera.height`) so preview and full-resolution renders agree identically.
-pub(super) fn evaluate_mesh_surface(
-    scene: &Scene,
-    plan: &ClipPlan,
-    mesh: &Mesh,
-    points: &[Vector],
-    normals: &[Vector],
-    time: Time,
-    gpu: Option<&'static Gpu>,
-) -> Option<Vec<[f32; 3]>> {
-    if points.is_empty() || !has_surface_effects(&plan.effects, time) {
-        return None;
-    }
-    let active: Vec<&Effect> = plan
-        .effects
-        .iter()
-        .filter(|fx| {
-            fx.enabled
-                && fx.fx.as_str() == kernel::KERNEL_FX
-                && kernel::kernel_op(&fx.params) == KernelOp::Surface
-                && !kernel::leaves_alone(fx, time)
-        })
-        .collect();
-    if active.is_empty() {
-        return None;
-    }
-
-    let batches = fuse_surface_effects(&active, time, scene.audio(), scene.onset())?;
-    eval_surface_batches(
-        scene,
-        scene.material(&plan.clip.id),
-        mesh,
-        points,
-        normals,
-        &batches,
-        gpu,
     )
 }
 

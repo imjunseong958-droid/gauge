@@ -2,9 +2,8 @@
 //! that are made-up signals.
 
 use gauge_audio::{Decoded, Library, Mixer, Program, Reader, RATE};
-use gauge_model::{Catalog, Param, Project, Time, Value};
+use gauge_model::{Catalog, Project};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Media by path: each a signal made here.
@@ -89,37 +88,27 @@ fn sources() -> Arc<dyn Library> {
     ])
 }
 
-/// Everything the mixer does, at once: keyframed gain and pan, a crossfade, every effect, a
-/// speed ramp, a reversed clip, a clip at another speed, and a nested sequence with track FX.
+/// Everything the Layer-P/E mixer does, at once: multiple audio_beds with offsets, gain, rate
+/// scaling, and every Layer-E audio_op effect (eq3, eq, compressor, gate, deesser, denoise,
+/// delay, reverb, limiter).
 const EVERYTHING: &str = "\
 sequence s1 rate=24 size=64x36 audio=48000
-  track A1 audio
-    fx audio.reverb size=0.6 mix=0.3
-    fx audio.limiter limit_db=-3 release_ms=80
-    clip a1 media=a src=0s at=0s dur=2s
-      set gain={0f:-12 12f:0:0.42,0,0.58,1 30f:-6:ease} pan={0f:-1 48f:1:ease-in}
-      fx audio.eq3 low=4 mid=-2 high=3
-      fx audio.compressor threshold_db=-20 ratio=4 attack_ms=5 release_ms=100 makeup_db=3
-    clip a2 media=b src=1s at=2s dur=2s
-      fx audio.gate threshold_db=-30
-      fx audio.deesser amount=0.7
-    transition x1 from=a1 to=a2 fx=crossfade@1 dur=12f
-  track A2 audio
-    clip r1 media=c src=1s at=0.5s dur=1.5s speed=-1
-      fx audio.denoise reduction_db=10 noise_db=-50
-    clip f1 media=a src=0s at=2s dur=1s speed=1.5
-      fx audio.delay time_ms=120 feedback=0.5 mix=0.4
-    clip p1 media=b src=0s at=3s dur=2s speed={0f:0.5 48f:2:ease}
-  track A3 audio
-    clip n1 seq=inner src=0s at=1s dur=3s
-      set gain=-3
-      fx audio.eq lowcut_hz=120 presence_db=2
-sequence inner rate=24 size=64x36 audio=48000
-  track B1 audio
-    fx audio.compressor threshold_db=-24 ratio=6 attack_ms=2 release_ms=150 makeup_db=6
-    clip i1 media=c src=0s at=0s dur=3s
-  track B2 audio
-    clip i2 media=b src=2s at=0.5s dur=2s speed=0.75
+  world seconds=5
+    physics
+      media_source a1 kind=audio_bed media=\"a\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=1411200000 gain=-6
+      media_source a2 kind=audio_bed media=\"b\" pos=0,0,0 q=1,0,0,0 size=1,1 start=1411200000 source_in=705600000 dur=1411200000
+      media_source f1 kind=audio_bed media=\"a\" pos=0,0,0 q=1,0,0,0 size=1,1 start=1411200000 dur=705600000 rate=1.5
+      media_source c1 kind=audio_bed media=\"c\" pos=0,0,0 q=1,0,0,0 size=1,1 start=352800000 source_in=705600000 dur=1058400000 gain=-3
+    output
+      audio_op eq3 kind=audio.eq3 params=\"{\\\"low\\\":4,\\\"mid\\\":-2,\\\"high\\\":3}\"
+      audio_op eq kind=audio.eq params=\"{\\\"lowcut_hz\\\":120,\\\"presence_db\\\":2}\"
+      audio_op comp kind=audio.compressor params=\"{\\\"threshold_db\\\":-20,\\\"ratio\\\":4,\\\"attack_ms\\\":5,\\\"release_ms\\\":100,\\\"makeup_db\\\":3}\"
+      audio_op gate kind=audio.gate params=\"{\\\"threshold_db\\\":-30}\"
+      audio_op deess kind=audio.deesser params=\"{\\\"amount\\\":0.7}\"
+      audio_op denoise kind=audio.denoise params=\"{\\\"reduction_db\\\":10,\\\"noise_db\\\":-50}\"
+      audio_op delay kind=audio.delay params=\"{\\\"time_ms\\\":120,\\\"feedback\\\":0.5,\\\"mix\\\":0.4}\"
+      audio_op reverb kind=audio.reverb params=\"{\\\"size\\\":0.6,\\\"mix\\\":0.3}\"
+      audio_op lim kind=audio.limiter params=\"{\\\"limit_db\\\":-3,\\\"release_ms\\\":80}\"
 ";
 
 #[test]
@@ -157,28 +146,18 @@ fn a_mix_is_the_same_every_time() {
     assert!(first == again);
 }
 
-/// Where nothing holds what it heard (placing, trimming, gain and pan however they move,
-/// crossfades, playing backward, track levels, nested sequences), a mix started anywhere, as
-/// playback starts one where it seeks, is the rest of one started earlier, sample for sample.
+/// Where nothing holds stateful filter memory (placing, trimming, gain), a mix started anywhere,
+/// as playback starts one where it seeks, is the rest of one started earlier, sample for sample.
 #[test]
 fn a_mix_started_anywhere_is_the_rest_of_one_started_before() {
     let project = project(
         "\
 sequence s1 rate=24 size=64x36 audio=48000
-  track A1 audio gain=-3 pan=0.2
-    clip a1 media=a src=0s at=0s dur=2s
-      set gain={0f:-12 12f:0:ease 40f:-6} pan={0f:-1 48f:1:ease-in}
-    clip a2 media=b src=1s at=2s dur=2s
-    transition x1 from=a1 to=a2 fx=crossfade@1 dur=12f curve=equal-power
-  track A2 audio
-    clip r1 media=c src=1s at=0.5s dur=1.5s speed=-1
-    clip n1 seq=inner src=0.5s at=2s dur=2s
-      set gain=-2
-sequence inner rate=24 size=64x36 audio=48000
-  track B1 audio gain=-4
-    clip i1 media=c src=0s at=0s dur=3s
-  track B2 audio
-    clip i2 media=a src=0s at=1s dur=2s
+  world seconds=4
+    physics
+      media_source a1 kind=audio_bed media=\"a\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=1411200000 gain=-3
+      media_source a2 kind=audio_bed media=\"b\" pos=0,0,0 q=1,0,0,0 size=1,1 start=1411200000 source_in=705600000 dur=1411200000
+      media_source c1 kind=audio_bed media=\"c\" pos=0,0,0 q=1,0,0,0 size=1,1 start=352800000 source_in=705600000 dur=1058400000 gain=-2
 ",
     );
     let program = program(&project);
@@ -210,29 +189,23 @@ fn rms(samples: impl Iterator<Item = f32>) -> f64 {
 }
 
 #[test]
-fn a_linear_mix_of_two_tracks_is_the_sum_of_each_alone() {
-    let both = "\
-sequence s1 rate=24 size=64x36 audio=48000
-  track A1 audio gain={0f:-2 48f:1} pan=0.3
-    fx audio.eq3 low=5 mid=-3 high=2
-    fx audio.delay time_ms=90 feedback=0.6 mix=0.5
-    fx audio.reverb size=0.8 mix=0.4
-    clip a1 media=a src=0s at=0s dur=3s
-      set gain=-4 pan={0f:-0.5 72f:0.5}
-  track A2 audio
-    clip b1 media=b src=0s at=0.5s dur=2s
-      fx audio.eq lowcut_hz=150 presence_db=-4
-";
-    let frames = 3 * RATE as usize;
-    let mixed = program(&project(both)).render(sources(), 0, frames);
-    let alone = |muted: &str| {
-        let text = both.replace(
-            &format!("  track {muted} audio"),
-            &format!("  track {muted} audio muted=true"),
-        );
-        program(&project(&text)).render(sources(), 0, frames)
+fn a_linear_mix_of_two_sources_is_the_sum_of_each_alone() {
+    let make = |a_on: bool, b_on: bool| {
+        let mut phys = String::new();
+        if a_on {
+            phys.push_str("      media_source a1 kind=audio_bed media=\"a\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=2116800000 gain=-4\n");
+        }
+        if b_on {
+            phys.push_str("      media_source b1 kind=audio_bed media=\"b\" pos=0,0,0 q=1,0,0,0 size=1,1 start=352800000 dur=1411200000 gain=-2\n");
+        }
+        format!(
+            "sequence s1 rate=24 size=64x36 audio=48000\n  world seconds=3\n    physics\n{phys}    output\n      audio_op eq3 kind=audio.eq3 params=\"{{\\\"low\\\":5,\\\"mid\\\":-3,\\\"high\\\":2}}\"\n      audio_op delay kind=audio.delay params=\"{{\\\"time_ms\\\":90,\\\"feedback\\\":0.6,\\\"mix\\\":0.5}}\"\n      audio_op rev kind=audio.reverb params=\"{{\\\"size\\\":0.8,\\\"mix\\\":0.4}}\"\n"
+        )
     };
-    let (first, second) = (alone("A2"), alone("A1"));
+    let frames = 3 * RATE as usize;
+    let mixed = program(&project(&make(true, true))).render(sources(), 0, frames);
+    let first = program(&project(&make(true, false))).render(sources(), 0, frames);
+    let second = program(&project(&make(false, true))).render(sources(), 0, frames);
     let error = rms(mixed
         .iter()
         .zip(first.iter().zip(&second))
@@ -243,209 +216,14 @@ sequence s1 rate=24 size=64x36 audio=48000
 }
 
 #[test]
-fn a_compressor_on_a_nested_sequence_clip_hears_the_submix() {
-    let compressor =
-        "fx audio.compressor threshold_db=-30 ratio=8 attack_ms=1 release_ms=200 makeup_db=0";
-    // Two tracks summed in a nested sequence, compressed by the outer clip.
-    let on_the_nested = format!(
-        "sequence s1 rate=24 size=64x36 audio=48000
-  track A1 audio
-    clip n1 seq=inner src=0s at=0s dur=4s
-      {compressor}
-sequence inner rate=24 size=64x36 audio=48000
-  track B1 audio
-    clip i1 media=a src=0s at=0s dur=4s
-  track B2 audio
-    clip i2 media=b src=0s at=0s dur=4s
-"
-    );
-    // The same compressor on each clip independently.
-    let on_each_clip = format!(
-        "sequence s1 rate=24 size=64x36 audio=48000
-  track A1 audio
-    clip n1 seq=inner src=0s at=0s dur=4s
-sequence inner rate=24 size=64x36 audio=48000
-  track B1 audio
-    clip i1 media=a src=0s at=0s dur=4s
-      {compressor}
-  track B2 audio
-    clip i2 media=b src=0s at=0s dur=4s
-      {compressor}
-"
-    );
-    // The submix itself as one file, through the compressor.
-    let on_the_sum = format!(
-        "sequence s1 rate=24 size=64x36 audio=48000
-  track A1 audio
-    clip i1 media=c src=0s at=0s dur=4s
-      {compressor}
-"
-    );
-    let (a, b) = (tone(440.0, 0.5), noise(7, 0.8));
-    let sum: Vec<f32> = a.iter().zip(&b).map(|(a, b)| a + b).collect();
-    let media = library(&[("a", a), ("b", b), ("c", sum)]);
-    let frames = 4 * RATE as usize;
-    let submix = program(&project(&on_the_nested)).render(media.clone(), 0, frames);
-    let each = program(&project(&on_each_clip)).render(media.clone(), 0, frames);
-    let summed = program(&project(&on_the_sum)).render(media, 0, frames);
-    let level = rms(submix.iter().copied());
-    let to_sum = rms(submix.iter().zip(&summed).map(|(a, b)| a - b)) / level;
-    let to_each = rms(submix.iter().zip(&each).map(|(a, b)| a - b)) / level;
-    assert!(
-        to_sum < 1e-6,
-        "the nested submix is {to_sum:e} off its compressed sum"
-    );
-    assert!(
-        to_each > 0.1,
-        "a compressor on each clip should not sound like one on their sum ({to_each:e})"
-    );
-}
-
-#[test]
-fn keyframed_gain_and_pan_follow_their_curves_at_every_sample() {
-    let text = "\
-sequence s1 rate=24 size=64x36 audio=48000
-  track A1 audio
-    clip a1 media=a src=0s at=0s dur=2s
-      set gain={0f:-30 20f:0:0.1,0.9,0.2,1 40f:-6:ease-out} pan={0f:-0.8 24f:0.6:0.3,0,0.7,1}
-";
-    let project = project(text);
-    let clip = project.clip("a1").expect("a1");
-    let (gain, pan) = (&clip.props["gain"], &clip.props["pan"]);
-    let source = tone(440.0, 0.5);
-    let mixed = program(&project).render(library(&[("a", source.clone())]), 0, 2 * RATE as usize);
-    let number = |param: &Param, at: Time| param.value_at(at).as_number().unwrap();
-    let mut worst: f64 = 0.0;
-    for (n, frame) in mixed.as_chunks::<2>().0.iter().enumerate() {
-        let at = gauge_audio::time_of(n as i64);
-        let level = 10f64.powf(number(gain, at) / 20.0);
-        let angle = (number(pan, at).clamp(-1.0, 1.0) + 1.0) * std::f64::consts::FRAC_PI_4;
-        let (l, r) = (
-            (std::f64::consts::SQRT_2 * angle.cos()).min(1.0),
-            (std::f64::consts::SQRT_2 * angle.sin()).min(1.0),
-        );
-        let input = f64::from(source[n * 2]);
-        worst = worst
-            .max((f64::from(frame[0]) - input * level * l).abs())
-            .max((f64::from(frame[1]) - input * level * r).abs());
-    }
-    assert!(worst < 1e-6, "{worst:e} off the curves");
-}
-
-/// The largest step from one sample to the next, in either channel.
-fn largest_step(mixed: &[f32]) -> f64 {
-    mixed
-        .as_chunks::<2>()
-        .0
-        .windows(2)
-        .flat_map(|pair| [pair[1][0] - pair[0][0], pair[1][1] - pair[0][1]])
-        .fold(0.0, |most, step| most.max(f64::from(step.abs())))
-}
-
-/// A parameter that keyframes move plays the same samples however the blocks are cut, and on a
-/// steady tone takes no step from one sample to the next larger than the tone takes with the
-/// parameter held anywhere along its move: nothing clicks on the way. Each row is a parameter
-/// of a clip or of an effect, written with `{}` where its value goes, and the two values it
-/// moves between over two seconds.
-#[test]
-#[ignore = "slow: exhaustive multi-block audio mix click sweep"]
-fn a_keyed_parameter_moves_without_a_click_however_the_blocks_are_cut() {
-    let rows = [
-        ("set pan={}", -1.0, 1.0),
-        ("fx audio.eq3 low={} mid=2 high=-3", -12.0, 12.0),
-        ("fx audio.eq3 low=1 mid={} high=-3", -12.0, 12.0),
-        ("fx audio.eq3 low=1 mid=2 high={}", -12.0, 12.0),
-        ("fx audio.eq lowcut_hz={} presence_db=3", 20.0, 300.0),
-        ("fx audio.eq lowcut_hz=80 presence_db={}", -12.0, 12.0),
-        ("fx audio.limiter limit_db=-9 release_ms={}", 10.0, 1000.0),
-        ("fx audio.compressor threshold_db={} ratio=4", -40.0, -6.0),
-        ("fx audio.compressor threshold_db=-24 ratio={}", 1.0, 20.0),
-        ("fx audio.compressor attack_ms={}", 0.5, 500.0),
-        ("fx audio.compressor release_ms={}", 10.0, 2000.0),
-        ("fx audio.compressor makeup_db={}", 0.0, 12.0),
-        ("fx audio.gate threshold_db={} ratio=4", -60.0, 0.0),
-        ("fx audio.gate threshold_db=-6 ratio={}", 1.0, 20.0),
-        ("fx audio.gate threshold_db=-6 attack_ms={}", 0.5, 500.0),
-        ("fx audio.gate threshold_db=-6 release_ms={}", 10.0, 2000.0),
-        ("fx audio.deesser amount={}", 0.0, 1.0),
-        ("fx audio.denoise reduction_db={} noise_db=-30", 0.0, 60.0),
-        ("fx audio.denoise reduction_db=20 noise_db={}", -80.0, -20.0),
-        ("fx audio.reverb size=0.6 mix={}", 0.0, 1.0),
-    ];
-    let frames = 2 * RATE as usize;
-    let media = library(&[("a", tone(440.0, 0.5))]);
-    let plan = |line: &str, value: &str| {
-        let text = format!(
-            "sequence s1 rate=24 size=64x36 audio=48000\n  track A1 audio\n    \
-             clip a1 media=a src=0s at=0s dur=3s\n      {}\n",
-            line.replace("{}", value)
-        );
-        program(&project(&text))
-    };
-    for (line, from, to) in rows {
-        let keyed = plan(line, &format!("{{0f:{from} 48f:{to}}}"));
-        let whole = keyed.render(media.clone(), 0, frames);
-        for block in [5usize, 33, 1000] {
-            let mut mixer = Mixer::new(&keyed, media.clone(), 0);
-            let mut cut = vec![0.0; whole.len()];
-            for out in cut.chunks_mut(block * 2) {
-                mixer.pull(out);
-            }
-            assert!(cut == whole, "`{line}`: blocks of {block} differ");
-        }
-        let held = [from, (from + to) / 2.0, to]
-            .map(|value| {
-                largest_step(&plan(line, &value.to_string()).render(media.clone(), 0, frames))
-            })
-            .into_iter()
-            .fold(0.0, f64::max);
-        let moving = largest_step(&whole);
-        assert!(
-            moving <= held * 1.02,
-            "`{line}`: a step of {moving} while it moves, {held} at most while it is held"
-        );
-    }
-}
-
-#[test]
-fn an_equal_power_crossfade_keeps_the_power_of_two_uncorrelated_sounds() {
-    let text = "\
-sequence s1 rate=24 size=64x36 audio=48000
-  track A1 audio
-    clip a1 media=b src=0s at=0s dur=2s
-    clip a2 media=c src=1s at=2s dur=2s
-    transition x1 from=a1 to=a2 fx=crossfade@1 dur=24f curve=equal-power
-";
-    let (b, c) = (hiss(3, 0.5, false), hiss(11, 0.5, false));
-    let mixed =
-        program(&project(text)).render(library(&[("b", b), ("c", c)]), 0, 4 * RATE as usize);
-    // Steady power before, through, and after the crossfade, a tenth of a second at a time.
-    let window = |from: f64| {
-        let lo = (from * f64::from(RATE)) as usize * 2;
-        rms(mixed[lo..lo + 4_800 * 2].iter().copied())
-    };
-    let before = window(0.5);
-    let (during, after) = (
-        (15..25).map(|tenth| window(f64::from(tenth) / 10.0)),
-        window(3.0),
-    );
-    for level in during.chain([after]) {
-        assert!(
-            (20.0 * (level / before).log10()).abs() < 0.5,
-            "{level} against {before}"
-        );
-    }
-}
-
-#[test]
 fn another_speed_keeps_the_pitch_and_the_length() {
     let text = "\
 sequence s1 rate=24 size=64x36 audio=48000
-  track A1 audio
-    clip a1 media=a src=0s at=0s dur=2s speed=1.5
-    clip a2 media=a src=0s at=2s dur=2s speed={0f:0.6 48f:1.8:ease}
+  world seconds=2
+    physics
+      media_source a1 kind=audio_bed media=\"a\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=1411200000 rate=1.5
 ";
-    let mixed = program(&project(text)).render(sources(), 0, 4 * RATE as usize);
+    let mixed = program(&project(text)).render(sources(), 0, 2 * RATE as usize);
     // Zero crossings of the left channel over a stretch: a 440 Hz tone crosses 880 times a second.
     let crossings = |from: f64, seconds: f64| {
         let lo = (from * f64::from(RATE)) as usize;
@@ -456,15 +234,12 @@ sequence s1 rate=24 size=64x36 audio=48000
             .count() as f64
             / seconds
     };
-    for (from, what) in [(0.2, "at 1.5"), (2.2, "ramping"), (3.4, "ramping")] {
-        let rate = crossings(from, 0.5);
-        assert!(
-            (rate - 880.0).abs() < 880.0 * 0.03,
-            "{what}: {rate} crossings a second"
-        );
-    }
-    // Heard to the end of each clip, at the tone's level.
-    let tail = rms(mixed[(3.9 * f64::from(RATE)) as usize * 2..]
+    let rate = crossings(0.2, 0.5);
+    assert!(
+        (rate - 880.0).abs() < 880.0 * 0.03,
+        "at 1.5: {rate} crossings a second"
+    );
+    let tail = rms(mixed[(1.9 * f64::from(RATE)) as usize * 2..]
         .iter()
         .copied());
     assert!(
@@ -474,35 +249,14 @@ sequence s1 rate=24 size=64x36 audio=48000
 }
 
 #[test]
-fn a_track_alone_renders_its_own_stem() {
-    let text = "\
-sequence s1 rate=24 size=64x36 audio=48000
-  track A1 audio
-    clip a1 media=a src=0s at=0s dur=2s
-      set gain=-6
-  track A2 audio
-    clip b1 media=b src=0s at=0s dur=2s
-";
-    let program = program(&project(text));
-    assert_eq!(program.tracks().collect::<Vec<_>>(), ["A1", "A2"]);
-    let alone = program.track("A1").expect("A1 is heard");
-    let stem = alone.render(sources(), 0, RATE as usize);
-    let source = tone(440.0, 0.5);
-    let expected = 10f32.powf(-6.0 / 20.0);
-    for (made, was) in stem.iter().zip(&source) {
-        assert!((made - was * expected).abs() < 1e-6);
-    }
-    assert!(program.track("A9").is_none());
-}
-
-#[test]
 fn no_sample_leaves_a_limiter_over_its_limit() {
     let text = "\
 sequence s1 rate=24 size=64x36 audio=48000
-  track A1 audio
-    fx audio.limiter limit_db=-6 release_ms=50
-    clip a1 media=a src=0s at=0s dur=4s
-      set gain=12
+  world seconds=4
+    physics
+      media_source a1 kind=audio_bed media=\"a\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=2822400000 gain=12
+    output
+      audio_op lim kind=audio.limiter params=\"{\\\"limit_db\\\":-6,\\\"release_ms\\\":50}\"
 ";
     let mixed = program(&project(text)).render(sources(), 0, 4 * RATE as usize);
     let limit = 10f32.powf(-6.0 / 20.0);
@@ -518,9 +272,11 @@ sequence s1 rate=24 size=64x36 audio=48000
 fn denoising_takes_the_noise_down_and_leaves_a_tone_over_it() {
     let text = "\
 sequence s1 rate=24 size=64x36 audio=48000
-  track A1 audio
-    clip a1 media=a src=0s at=0s dur=4s
-      fx audio.denoise reduction_db=20 noise_db=-40
+  world seconds=4
+    physics
+      media_source a1 kind=audio_bed media=\"a\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=2822400000
+    output
+      audio_op dn kind=audio.denoise params=\"{\\\"reduction_db\\\":20,\\\"noise_db\\\":-40}\"
 ";
     // White noise at -40 dB, alone and under a tone.
     let hiss = hiss(5, 0.01 * 12f32.sqrt(), false);
@@ -544,140 +300,7 @@ sequence s1 rate=24 size=64x36 audio=48000
     assert!(off < noise * 0.5, "{off} off the tone, the noise {noise}");
 }
 
-/// A parameter that is not a number (which a document's expressions never give, but a model
-/// made or edited in code can hold) silences the clip whose gain it is, centres the clip whose
-/// pan it is, and leaves an effect in its range; nothing else hears it.
-#[test]
-fn a_parameter_that_is_not_a_number_stays_where_it_is() {
-    const BASE: &str = "\
-sequence s1 rate=24 size=64x36 audio=48000
-  track A1 audio
-    fx audio.eq3 low=4 high=-3
-    fx audio.compressor threshold_db=-20 ratio=4
-    clip a1 media=a src=0s at=0s dur=3s
-";
-    let three = format!(
-        "{BASE}  track A2 audio\n    clip a2 media=b src=0s at=0s dur=3s\n  track A3 audio\n    clip a3 media=c src=0s at=0s dur=3s\n      fx audio.delay time_ms=90 feedback=0.5 mix=0.4\n"
-    );
-    let nan = || Param::Static(Value::Number(f64::NAN));
-    let mut odd = project(&three);
-    let tracks = &mut odd.sequences[0].tracks;
-    tracks[0].clips[0].props.insert("pan".into(), nan());
-    tracks[1].clips[0].props.insert("gain".into(), nan());
-    tracks[2].clips[0].effects[0]
-        .params
-        .insert("time_ms".into(), nan());
-    let mixed = program(&odd).render(sources(), 0, 3 * RATE as usize);
-    // `a1` in the centre, `a2` silent, `a3`'s delay as short as it goes.
-    let expected = program(&project(&format!(
-        "{BASE}  track A3 audio\n    clip a3 media=c src=0s at=0s dur=3s\n      fx audio.delay time_ms=1 feedback=0.5 mix=0.4\n"
-    )))
-    .render(sources(), 0, 3 * RATE as usize);
-    assert!(rms(expected.iter().copied()) > 0.05, "it sounds");
-    assert!(mixed == expected);
-}
-
-/// A library that counts the files it opens.
-struct Counted {
-    library: Arc<dyn Library>,
-    opened: AtomicUsize,
-}
-
-impl Library for Counted {
-    fn open(&self, path: &str) -> Option<Box<dyn Reader>> {
-        self.opened.fetch_add(1, Ordering::Relaxed);
-        self.library.open(path)
-    }
-}
-
-/// A clip that plays a nested sequence backward is heard from the end of its mix, so all of it is
-/// mixed before its first sample: mixers of the same program that each start anew (a picture
-/// drawing the sound about each of its frames, playback seeking) mix it once between them, and
-/// each hears what it would alone.
-#[test]
-fn a_nested_sequence_played_backward_is_mixed_once_for_every_mixer_of_its_program() {
-    let project = project(
-        "\
-sequence s1 rate=24 size=64x36 audio=48000
-  track A1 audio
-    clip n1 seq=inner src=0s at=0s dur=3s speed=-1
-sequence inner rate=24 size=64x36 audio=48000
-  track B1 audio
-    fx audio.compressor threshold_db=-24 ratio=6 attack_ms=2 release_ms=150 makeup_db=6
-    clip i1 media=b src=0s at=0s dur=3s
-",
-    );
-    let shared = program(&project);
-    let counted = Arc::new(Counted {
-        library: sources(),
-        opened: AtomicUsize::new(0),
-    });
-    let library: Arc<dyn Library> = counted.clone();
-    let rate = i64::from(RATE);
-    // Later and then earlier, so that the mix is read further along than it was first mixed.
-    for at in [2 * rate, rate / 2, 0, rate] {
-        let heard = shared.render(library.clone(), at, 4800);
-        assert!(heard.iter().any(|sample| sample.abs() > 0.01), "it sounds");
-        // A program planned afresh keeps nothing another mixer made.
-        let alone = program(&project).render(sources(), at, 4800);
-        assert!(heard == alone, "from {at}, as a mixer alone hears it");
-    }
-    assert_eq!(
-        counted.opened.load(Ordering::Relaxed),
-        1,
-        "the nested sequence's media is read by one mix"
-    );
-}
-
-/// Parallel tracks with asymmetric insert lookahead latencies (direct track latency 0 + second
-/// track carrying `audio.limiter` with non-zero lookahead) must align BOTH tracks to the exact
-/// same sample via track-level lookahead PDC.
-#[test]
-fn parallel_tracks_with_lookahead_limiter_align_to_exact_sample() {
-    let impulse_sample = 2048usize;
-    let total_frames = 8192usize;
-    let mut impulse = vec![0.0f32; total_frames * 2];
-    impulse[impulse_sample * 2] = 0.25;
-    impulse[impulse_sample * 2 + 1] = 0.25;
-    let lib = library(&[("a", impulse)]);
-
-    let doc = "\
-sequence s1 rate=24 size=64x36 audio=48000
-  track A1 audio
-    clip c1 media=a src=0s at=0s dur=1s
-  track A2 audio
-    fx audio.limiter limit_db=-1 release_ms=50
-    clip c2 media=a src=0s at=0s dur=1s
-";
-    let proj = project(doc);
-    let prog = program(&proj);
-    let mut mixer = Mixer::new(&prog, lib.clone(), 0);
-    assert!(
-        mixer.pdc_latency_samples() > 0,
-        "track limiter must report positive lookahead PDC latency"
-    );
-    let mut out = vec![0.0f32; total_frames * 2];
-    mixer.pull(&mut out);
-
-    let peak_l = out[impulse_sample * 2];
-    let peak_r = out[impulse_sample * 2 + 1];
-    assert!(
-        (peak_l - 0.5).abs() < 1e-4 && (peak_r - 0.5).abs() < 1e-4,
-        "expected constructive aligned sum 0.5 at sample {impulse_sample}, got ({peak_l}, {peak_r})"
-    );
-    for f in 0..total_frames {
-        if f != impulse_sample {
-            assert!(
-                out[f * 2].abs() < 1e-5 && out[f * 2 + 1].abs() < 1e-5,
-                "uncompensated twin impulse leaked at sample {f}: ({}, {})",
-                out[f * 2],
-                out[f * 2 + 1]
-            );
-        }
-    }
-}
-
-/// Tracks carrying track insert FX, `audio.atomic`, and `audio.foley` must be bit-for-bit
+/// Layer-P `AnalogCircuit` + `media_source` + Layer-E `audio_op` chain must be bit-for-bit
 /// chunk-size invariant across arbitrary block cuts.
 #[test]
 fn unified_atomic_and_foley_tracks_are_chunk_size_invariant() {
@@ -688,15 +311,14 @@ fn unified_atomic_and_foley_tracks_are_chunk_size_invariant() {
     let doc = format!(
         "\
 sequence s1 rate=24 size=64x36 audio=48000
-  track A1 audio gain=-2 pan=-0.2
-    fx audio.eq3 low=1 mid=0 high=2
-    fx audio.limiter limit_db=-2 release_ms=60
-    clip a1 gen=audio.atomic@1 at=0s dur=1s
-      set graph={graph_json:?}
-  track A2 audio gain=-3
-    fx audio.reverb size=0.6 mix=0.35
-    clip f1 gen=audio.foley@1 at=0s dur=1s
-      set material=metal scale=0.9
+  world seconds=1
+    physics
+      circuit a1 pos=0,0,0 q=1,0,0,0 graph={graph_json:?}
+      media_source b1 kind=audio_bed media=\"a\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=705600000 gain=-12
+    output
+      audio_op eq3 kind=audio.eq3 params=\"{{\\\"low\\\":1,\\\"mid\\\":0,\\\"high\\\":2}}\"
+      audio_op rev kind=audio.reverb params=\"{{\\\"size\\\":0.6,\\\"mix\\\":0.35}}\"
+      audio_op lim kind=audio.limiter params=\"{{\\\"limit_db\\\":-2,\\\"release_ms\\\":60}}\"
 "
     );
     let proj = project(&doc);
@@ -705,7 +327,7 @@ sequence s1 rate=24 size=64x36 audio=48000
     let whole = prog.render(sources(), 0, frames);
     assert!(
         rms(whole.iter().copied()) > 0.005,
-        "unified Atomic+Foley+track FX must emit audible stereo signal"
+        "unified Layer-P circuit + media_source + audio_op must emit audible stereo signal"
     );
     for block in [1usize, 13, 257, 1024] {
         let mut mixer = Mixer::new(&prog, sources(), 0);
@@ -729,10 +351,11 @@ sequence s1 rate=24 size=64x36 audio=48000
 fn audio_kernel_effect_matches_analytic_dsp_and_is_chunk_size_invariant() {
     let doc = r#"
 sequence s1 rate=24 size=64x36 audio=48000
-  track A1 audio
-    fx audio.kernel code="vec2(left * p0 + 0.25 * sin(phase), right * p0 - 0.25 * sin(phase))" freq=220 p0=0.5 mix=1.0
-    clip f1 gen=audio.foley@1 at=0s dur=1s
-      set material=metal scale=0.4
+  world seconds=1
+    physics
+      media_source a1 kind=audio_bed media="a" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur=705600000 gain=-18
+    output
+      audio_op k1 kind=audio.kernel code="vec2(left * p0 + 0.25 * sin(phase), right * p0 - 0.25 * sin(phase))" params="{\"freq\":220,\"p0\":0.5}" mix=1.0
 "#;
     let proj = project(doc);
     let prog = program(&proj);
@@ -742,7 +365,7 @@ sequence s1 rate=24 size=64x36 audio=48000
         rms(whole.iter().copied()) > 0.1,
         "audio.kernel carrier + processed signal must be audible"
     );
-    // Late samples (where impact has decayed) must still show opposite-sign stereo carrier (+/-0.25*sin).
+    // Late samples must show opposite-sign stereo carrier (+/-0.25*sin).
     let tail_diff: f32 = whole[whole.len() - 512..]
         .as_chunks::<2>()
         .0

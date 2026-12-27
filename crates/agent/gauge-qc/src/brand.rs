@@ -24,7 +24,7 @@
 //! Nothing is changed by it: a title is the person's to set.
 
 use crate::qc::{Finding, Severity};
-use gauge_model::{Content, Param, Project, Rgba, TrackKind, Value};
+use gauge_model::{Param, Project, Rgba, Value};
 use serde_json::{json, Value as Json};
 use std::path::Path;
 
@@ -316,34 +316,6 @@ impl Brand {
                             check_color(&mut findings, id, color, gauge_model::Time::ZERO, seq_end);
                             check_words(&mut findings, id, text, gauge_model::Time::ZERO, seq_end);
                         }
-                    }
-                }
-            }
-
-            for track in sequence.tracks.iter().filter(|track| track.enabled) {
-                for clip in track.clips.iter().filter(|clip| clip.enabled) {
-                    let id = clip.id.as_str();
-                    let (start, end) = (clip.start, clip.end());
-                    let text = match &clip.content {
-                        Content::Caption { text } if track.kind == TrackKind::Subtitle => {
-                            Some(text.as_str())
-                        }
-                        Content::Generator { fx, params, .. } if fx.as_str() == "title" => {
-                            if let Some(Param::Static(Value::Text(font))) = params.get("font") {
-                                check_font(&mut findings, id, font, start, end);
-                            }
-                            if let Some(Param::Static(Value::Color(color))) = params.get("color") {
-                                check_color(&mut findings, id, *color, start, end);
-                            }
-                            match params.get("text") {
-                                Some(Param::Static(Value::Text(text))) => Some(text.as_str()),
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    };
-                    if let Some(text) = text {
-                        check_words(&mut findings, id, text, start, end);
                     }
                 }
             }

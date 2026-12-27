@@ -1228,7 +1228,7 @@ fn wiring_scene_btm_diffraction_daw_mixer_studio_and_adjoint() {
     std::fs::create_dir_all(&tmp).unwrap();
     let snare_json = serde_json::to_string(&snare).unwrap();
     let doc = format!(
-        "gauge 1\nproject name=\"wiring\"\nsequence s1 rate=24 size=64x36 audio=48000\n  track A1 audio\n    clip snare_5atom gen=audio.atomic@1 at=0s dur=0.15s\n      set graph={snare_json:?}\n"
+        "gauge 1\nproject name=\"wiring\"\nsequence s1 rate=24 size=64x36 audio=48000\n  world seconds=0.15\n    physics gravity=0,-9.81,0\n      circuit snare_5atom pos=0,0,0 q=1,0,0,0 graph={snare_json:?}\n"
     );
     let parsed =
         gauge_lang::parse_document(&doc, gauge_model::Catalog::builtin()).expect("parse doc");

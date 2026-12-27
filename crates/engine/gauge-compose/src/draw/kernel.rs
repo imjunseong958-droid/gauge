@@ -27,15 +27,10 @@ use gauge_raster::pyramid::{self, BloomSpec, LowRankPsf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 mod transition;
-pub(super) use transition::{
-    compile_transition_cached, run_transition_cpu, run_transition_gpu, transition_program,
-    transition_track,
-};
+pub(super) use transition::{run_transition_cpu, run_transition_gpu, transition_program};
 
 /// Catalog id of the programmable clip/camera kernel effect.
 pub(crate) const KERNEL_FX: &str = "kernel.fx";
-/// Catalog id of the programmable binary transition.
-pub(crate) const KERNEL_TRANSITION: &str = "kernel.transition";
 
 /// 4-plane CPU camera AOV bundle: `(depth, normal, velocity, ids)`.
 pub(super) type CpuAovs<'a> = (
@@ -81,14 +76,6 @@ pub(super) fn kernel_op(params: &Params) -> KernelOp {
         },
         _ => KernelOp::Map,
     }
-}
-
-/// True when `effects` contains at least one enabled effect that runs post-raster in 2D (i.e. not
-/// a 3D manifold `kernel.fx@1 op=surface` shader).
-pub(super) fn has_non_surface_effects(effects: &[Effect]) -> bool {
-    effects.iter().any(|fx| {
-        fx.enabled && !(fx.fx.as_str() == KERNEL_FX && kernel_op(&fx.params) == KernelOp::Surface)
-    })
 }
 
 /// Whether `effect` leaves its picture untouched at clip time `at`.
@@ -1571,130 +1558,11 @@ pub struct KernelCompileError {
     pub message: String,
 }
 
-/// Compile-check every inline `code` expression on `kernel.fx` (`op=map` and `op=surface`) and
-/// `kernel.transition` across all sequences in `project`.
-///
-/// Unknown `stdlib` ids are validated by `gauge_model::validate`; this function focuses on
-/// compiling inline Kernel DSL `code` so syntax, type, and limit errors surface at check/edit
-/// time instead of failing silently at render time.
+/// Compile-check every inline `code` expression on Layer-P `VisualMesh` surface shaders and
+/// Layer-E `OutputGraph` optical/transition/audio kernels across all sequences in `project`.
 pub fn validate_kernels(project: &gauge_model::Project) -> Vec<KernelCompileError> {
-    fn check_audio_kernel(
-        errors: &mut Vec<KernelCompileError>,
-        sequence_id: &str,
-        owner_label: &str,
-        entity: &str,
-        index: usize,
-        effect: &gauge_model::Effect,
-    ) {
-        if !effect.enabled || effect.fx.as_str() != "audio.kernel" {
-            return;
-        }
-        let code = static_text(&effect.params, "code").unwrap_or("").trim();
-        if code.is_empty() {
-            errors.push(KernelCompileError {
-                sequence: sequence_id.to_owned(),
-                entity: entity.to_owned(),
-                message: format!(
-                    "{owner_label} effect #{} (`audio.kernel`): empty `code` expression",
-                    index + 1
-                ),
-            });
-            return;
-        }
-        if let Err(err) = gauge_kernel::program::CompiledProgram::compile_audio(code) {
-            errors.push(KernelCompileError {
-                sequence: sequence_id.to_owned(),
-                entity: entity.to_owned(),
-                message: format!(
-                    "{owner_label} effect #{} (`audio.kernel`): {err}",
-                    index + 1
-                ),
-            });
-        }
-    }
-
     let mut errors = Vec::new();
     for sequence in &project.sequences {
-        for track in &sequence.tracks {
-            if !track.enabled {
-                continue;
-            }
-            for (index, effect) in track.effects.iter().enumerate() {
-                check_audio_kernel(
-                    &mut errors,
-                    sequence.id.as_str(),
-                    &format!("track `{}`", track.id),
-                    track.id.as_str(),
-                    index,
-                    effect,
-                );
-            }
-            for clip in &track.clips {
-                if !clip.enabled {
-                    continue;
-                }
-                for (index, effect) in clip.effects.iter().enumerate() {
-                    if effect.fx.as_str() == "audio.kernel" {
-                        check_audio_kernel(
-                            &mut errors,
-                            sequence.id.as_str(),
-                            &format!("clip `{}`", clip.id),
-                            clip.id.as_str(),
-                            index,
-                            effect,
-                        );
-                        continue;
-                    }
-                    if !effect.enabled || effect.fx.as_str() != KERNEL_FX {
-                        continue;
-                    }
-                    let op = kernel_op(&effect.params);
-                    if !matches!(op, KernelOp::Map | KernelOp::Surface) {
-                        continue;
-                    }
-                    let code = static_text(&effect.params, "code").unwrap_or("").trim();
-                    if code.is_empty() {
-                        continue;
-                    }
-                    let compiled = match op {
-                        KernelOp::Surface => {
-                            three_d::surface::compile_surface_cached(&[code.to_owned()])
-                        }
-                        _ => compile_cached(&[code.to_owned()]),
-                    };
-                    if let Err(err) = compiled {
-                        errors.push(KernelCompileError {
-                            sequence: sequence.id.to_string(),
-                            entity: clip.id.to_string(),
-                            message: format!(
-                                "clip `{}` effect #{} (`kernel.fx`): {err}",
-                                clip.id,
-                                index + 1
-                            ),
-                        });
-                    }
-                }
-            }
-            for transition in &track.transitions {
-                if transition.fx.as_str() != KERNEL_TRANSITION {
-                    continue;
-                }
-                let code = static_text(&transition.params, "code").unwrap_or("").trim();
-                if code.is_empty() {
-                    continue;
-                }
-                if let Err(err) = compile_transition_cached(code.to_owned()) {
-                    errors.push(KernelCompileError {
-                        sequence: sequence.id.to_string(),
-                        entity: transition.id.to_string(),
-                        message: format!(
-                            "transition `{}` (`kernel.transition`): {err}",
-                            transition.id
-                        ),
-                    });
-                }
-            }
-        }
         transition::validate_output_kernels(sequence, &mut errors);
     }
     errors
@@ -1722,18 +1590,9 @@ fn passes_said(passes: &[&str]) -> String {
         .join(", ")
 }
 
-/// Every `kernel.fx` (`op=map`) on a clip that is not a `gen=camera` clip, every
-/// `kernel.fx` (`op=surface`) on a clip that is not a `gen=mesh` clip, and every
-/// `kernel.transition` whose program reads a 3D scene pass (`depth`, `normal`, `velocity`,
-/// `ids`), inline or through its `stdlib` kernel.
-///
-/// Only a camera's effects are given those passes: anywhere else the program reads an empty
-/// scene on every pixel (depth 0, that is as far as can be; a normal facing the camera; no
-/// motion; no ids), so it applies uniformly as if the whole frame were background, without a
-/// word: a depth fog washes the whole clip over, a depth multiply turns it black. Footage carries
-/// no depth of its own, so an effect that means to read it is told so here. Similarly,
-/// `op=surface` executes on a 3D mesh manifold and has no effect on non-mesh clips. Programs that
-/// do not compile are [`validate_kernels`]'s to say.
+/// Warn when a Layer-E overlay effect or cut transition reads a 3D scene AOV pass (`depth`,
+/// `normal`, `velocity`, `ids`) that is only supplied to camera/master optical ops, or uses
+/// `op=surface` on a 2D overlay.
 pub fn kernel_scene_warnings(project: &gauge_model::Project) -> Vec<KernelCompileError> {
     let passes_of = |program: std::result::Result<Arc<CompiledProgram>, String>| {
         program
@@ -1744,80 +1603,75 @@ pub fn kernel_scene_warnings(project: &gauge_model::Project) -> Vec<KernelCompil
         |source: (String, Option<&'static StdlibKernel>)| passes_of(compile_cached(&[source.0]));
     let mut warnings = Vec::new();
     for sequence in &project.sequences {
-        for track in &sequence.tracks {
-            if !track.enabled {
+        let Some(graph) = sequence.world.as_ref().and_then(|w| w.output.as_deref()) else {
+            continue;
+        };
+        for ov in &graph.overlays {
+            if !ov.enabled {
                 continue;
             }
-            for clip in &track.clips {
-                if !clip.enabled {
+            for (index, op) in ov.effects.iter().enumerate() {
+                if !op.enabled {
                     continue;
                 }
-                let is_camera = matches!(
-                    &clip.content,
-                    gauge_model::Content::Generator { fx, .. } if fx == "camera"
-                );
-                let is_mesh = matches!(
-                    &clip.content,
-                    gauge_model::Content::Generator { fx, .. } if fx == "mesh"
-                );
-                for (index, effect) in clip.effects.iter().enumerate() {
-                    if !effect.enabled || effect.fx.as_str() != KERNEL_FX {
-                        continue;
-                    }
-                    match kernel_op(&effect.params) {
-                        KernelOp::Map if !is_camera => {
-                            let Ok(source) = resolve_fx_source(&effect.params) else {
-                                continue;
-                            };
-                            let passes = reads(source);
-                            if passes.is_empty() {
-                                continue;
-                            }
-                            warnings.push(KernelCompileError {
-                                sequence: sequence.id.to_string(),
-                                entity: clip.id.to_string(),
-                                message: format!(
-                                    "clip `{}` effect #{} (`kernel.fx`) reads {}, which only a `gen=camera@1` clip's effects are given; on this clip it reads an empty scene everywhere (depth 0 = as far as can be, a normal facing the camera, no motion, no ids), so the effect applies uniformly as if the whole frame were background. Footage has no depth of its own: put the effect on a camera over a 3D scene",
-                                    clip.id,
-                                    index + 1,
-                                    passes_said(&passes)
-                                ),
-                            });
+                let effect = op.to_optical_effect();
+                if effect.fx.as_str() != KERNEL_FX {
+                    continue;
+                }
+                match kernel_op(&effect.params) {
+                    KernelOp::Map => {
+                        let Ok(source) = resolve_fx_source(&effect.params) else {
+                            continue;
+                        };
+                        let passes = reads(source);
+                        if passes.is_empty() {
+                            continue;
                         }
-                        KernelOp::Surface if !is_mesh => {
-                            warnings.push(KernelCompileError {
-                                sequence: sequence.id.to_string(),
-                                entity: clip.id.to_string(),
-                                message: format!(
-                                    "clip `{}` effect #{} (`kernel.fx op=surface`) runs on 3D mesh manifolds and has no effect on non-mesh clips; attach it to a `gen=mesh@1` clip (or use `op=map` for 2D/camera shaders)",
-                                    clip.id,
-                                    index + 1
-                                ),
-                            });
-                        }
-                        _ => {}
+                        warnings.push(KernelCompileError {
+                            sequence: sequence.id.to_string(),
+                            entity: ov.id.clone(),
+                            message: format!(
+                                "overlay `{}` effect #{} (`kernel.fx`) reads {}, which only cut/master optical ops receive; on a 2D overlay it reads an empty scene",
+                                ov.id,
+                                index + 1,
+                                passes_said(&passes)
+                            ),
+                        });
                     }
+                    KernelOp::Surface => {
+                        warnings.push(KernelCompileError {
+                            sequence: sequence.id.to_string(),
+                            entity: ov.id.clone(),
+                            message: format!(
+                                "overlay `{}` effect #{} (`kernel.fx op=surface`) runs on 3D mesh manifolds and has no effect on 2D overlays",
+                                ov.id,
+                                index + 1
+                            ),
+                        });
+                    }
+                    _ => {}
                 }
             }
-            for transition in &track.transitions {
-                if transition.fx.as_str() != KERNEL_TRANSITION {
-                    continue;
-                }
-                let program = transition_program(&transition.params);
-                let passes = passes_of(program.map(|(program, _)| program));
-                if passes.is_empty() {
-                    continue;
-                }
-                warnings.push(KernelCompileError {
-                    sequence: sequence.id.to_string(),
-                    entity: transition.id.to_string(),
-                    message: format!(
-                        "transition `{}` (`kernel.transition`) reads {}, which a transition is never given (its only images are `a`, `b` and the track its `aux` names); it reads an empty scene everywhere (depth 0 = as far as can be, a normal facing the camera, no motion, no ids)",
-                        transition.id,
-                        passes_said(&passes)
-                    ),
-                });
+        }
+        for cut in &graph.cuts {
+            if cut.transition.is_none() && cut.transition_code.is_none() {
+                continue;
             }
+            let params = cut.to_transition_params();
+            let program = transition_program(&params);
+            let passes = passes_of(program.map(|(program, _)| program));
+            if passes.is_empty() {
+                continue;
+            }
+            warnings.push(KernelCompileError {
+                sequence: sequence.id.to_string(),
+                entity: cut.id.clone(),
+                message: format!(
+                    "cut `{}` transition (`kernel.transition`) reads {}, which a transition is never given (its only images are `a`, `b`, and `aux`)",
+                    cut.id,
+                    passes_said(&passes)
+                ),
+            });
         }
     }
     warnings

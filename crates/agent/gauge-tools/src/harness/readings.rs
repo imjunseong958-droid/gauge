@@ -317,14 +317,18 @@ impl GaugeMcpRouter {
             format!("sequence add {id} rate={rate} size={width}x{height} name=\"Multicam\""),
             format!("use {id}"),
         ];
-        // The document says how each lines up with the first, which a check holds clips to. A
-        // first that was lined up with one of these is let go, since they are now with it.
+        // The document says how each lines up with the first. A first that was lined up with one
+        // of these is let go, since they are now with it.
         if media[1..]
             .iter()
             .any(|media| project.sync_comes_back(&media.id, &first.id))
         {
             lines.push(format!("media sync {} with=\"\"", first.id));
         }
+        let mut world_phys_lines = Vec::new();
+        let mut first_cam_id: Option<String> = None;
+        let mut max_end_flicks: i64 = 0;
+        let mut sync_lines = Vec::new();
         let mut rows = Vec::with_capacity(ids.len());
         for (index, (media, lined)) in media.iter().zip(&lined).enumerate() {
             let mut row = lined.row.clone();
@@ -332,23 +336,29 @@ impl GaugeMcpRouter {
             if lined.left.is_none() {
                 let at = frames(lined.offset) - frames(earliest);
                 let camera = index + 1;
-                // Whole frames of the sequence within the media: the nearer one can be past
-                // the end of media at another rate.
                 let dur = rate.frames_floor(media.duration).max(1);
-                let mut targets = Vec::new();
+                let start_flicks = rate.time_of(at).flicks();
+                let dur_flicks = rate.time_of(dur).flicks();
+                max_end_flicks = max_end_flicks.max(start_flicks + dur_flicks);
                 if media.video.is_some() {
-                    lines.push(format!("track add V{camera} video"));
-                    targets.push(format!("V{camera}"));
+                    let cam_id = format!("cam{camera}");
+                    if first_cam_id.is_none() {
+                        first_cam_id = Some(cam_id.clone());
+                    }
+                    world_phys_lines.push(format!(
+                        "    sensor {cam_id} kind=camera pos=0,1.5,4 q=1,0,0,0"
+                    ));
+                    world_phys_lines.push(format!(
+                        "    media_source cam{camera}_plate kind=backdrop_plate media={} start={start_flicks} dur={dur_flicks}",
+                        media.id
+                    ));
                 }
-                lines.push(format!("track add A{camera} audio"));
-                targets.push(format!("A{camera}"));
-                lines.push(format!(
-                    "overwrite media={} src=0f at={at}f dur={dur}f on={}",
-                    media.id,
-                    targets.join(",")
+                world_phys_lines.push(format!(
+                    "    media_source mic{camera}_bed kind=audio_bed media={} start={start_flicks} dur={dur_flicks}",
+                    media.id
                 ));
                 if index > 0 {
-                    lines.push(format!(
+                    sync_lines.push(format!(
                         "media sync {} with={}@{}s",
                         media.id,
                         first.id,
@@ -359,6 +369,20 @@ impl GaugeMcpRouter {
             }
             rows.push(row);
         }
+        if !world_phys_lines.is_empty() {
+            let seconds =
+                (max_end_flicks as f64 / gauge_model::time::FLICKS_PER_SECOND as f64).max(1.0);
+            lines.push(format!("world set frame=metric_y_up seconds={seconds:.3}"));
+            lines.push("  physics".to_owned());
+            lines.extend(world_phys_lines);
+            if let Some(cam) = first_cam_id {
+                lines.push("  output".to_owned());
+                lines.push(format!(
+                    "    cut c1 observer={cam} out=0 dur={max_end_flicks} world=0"
+                ));
+            }
+        }
+        lines.extend(sync_lines);
         let mut answer = json!({"revision": revision, "recordings": rows});
         // A sequence of one camera lines nothing up.
         if placed().count() >= 2 {

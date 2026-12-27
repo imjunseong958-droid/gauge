@@ -126,8 +126,6 @@ fn legacy_project(
         color: ColorSpace::Rec709,
         start: Time::ZERO,
         metres,
-        tracks: Vec::new(),
-        markers: Vec::new(),
         world: Some(world),
         warp: None,
     });
@@ -2098,8 +2096,6 @@ fn bullet_time_warp_scales_stream_c_speed_ratio_and_physics_twists() {
         color: ColorSpace::Rec709,
         start: Time::ZERO,
         metres: None,
-        tracks: Vec::new(),
-        markers: Vec::new(),
         world: Some(world),
         warp: None,
     });
@@ -2584,7 +2580,6 @@ fn trackless_metric_world_gpb2_packets_units_entities_and_without_foreground() {
     let mut project = gauge_lang::parse_document(doc, Catalog::builtin())
         .expect("parse empty seq")
         .project;
-    assert!(project.sequences[0].tracks.is_empty());
 
     let mut phys = PhysicsSystem {
         gravity: [0.0, 0.0, 0.0],

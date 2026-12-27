@@ -4,7 +4,7 @@
 use super::{fail, Editor, Outcome};
 use crate::id::Id;
 use crate::making::Step;
-use crate::model::{Content, Media, Synced};
+use crate::model::{Media, Synced};
 
 /// So many steps, as an error says it.
 fn counted(steps: usize) -> String {
@@ -23,11 +23,7 @@ fn no_step(steps: usize, index: usize) -> String {
 impl Editor<'_> {
     pub(super) fn add_media(&mut self, media: &Media) -> Outcome {
         self.claim(&media.id)?;
-        let idx = self.project.media.len();
         self.project.media.push(media.clone());
-        if self.unique_ids {
-            self.media_index.insert(media.id.clone(), idx);
-        }
         Ok(())
     }
 
@@ -82,15 +78,31 @@ impl Editor<'_> {
                 fail("ref.missing", format!("no media `{media}`"))
                     .missing(crate::MissingKind::Media, media.as_str())
             })?;
-        let users: Vec<String> = self
-            .project
-            .sequences
-            .iter()
-            .flat_map(|s| &s.tracks)
-            .flat_map(|t| &t.clips)
-            .filter(|c| matches!(&c.content, Content::Media { media: m, .. } if m == media))
-            .map(|c| c.id.to_string())
-            .collect();
+        let media_path = self.project.media[index].path.as_str();
+        let mut users = Vec::new();
+        for seq in &self.project.sequences {
+            let Some(world) = seq.world.as_ref() else {
+                continue;
+            };
+            if let Some(phys) = world.physics.as_deref() {
+                for ms in &phys.media_sources {
+                    if ms.media_path == media.as_str()
+                        || (!media_path.is_empty() && ms.media_path == media_path)
+                    {
+                        users.push(ms.id.clone());
+                    }
+                }
+            }
+            if let Some(out) = world.output.as_deref() {
+                for ov in &out.overlays {
+                    if ov.asset_path.as_deref() == Some(media.as_str())
+                        || (!media_path.is_empty() && ov.asset_path.as_deref() == Some(media_path))
+                    {
+                        users.push(ov.id.clone());
+                    }
+                }
+            }
+        }
         if !users.is_empty() {
             return Err(fail(
                 "media.in_use",
@@ -98,12 +110,6 @@ impl Editor<'_> {
             ));
         }
         self.project.media.remove(index);
-        if self.unique_ids {
-            self.media_index.remove(media);
-            for (i, other) in self.project.media.iter().enumerate().skip(index) {
-                self.media_index.insert(other.id.clone(), i);
-            }
-        }
         self.step_removed_ids.push(media.clone());
         // What was lined up with it is lined up with nothing, as a child of a deleted clip is let
         // go.

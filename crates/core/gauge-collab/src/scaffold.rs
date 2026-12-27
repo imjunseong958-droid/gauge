@@ -166,8 +166,6 @@ pub fn initial_project(name: &str, template: Template, rate: Rate) -> Project {
         color: Default::default(),
         start: Time::ZERO,
         metres: None,
-        tracks: Vec::new(),
-        markers: Vec::new(),
         world: None,
         warp: None,
     });

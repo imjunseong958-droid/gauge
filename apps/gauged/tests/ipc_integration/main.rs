@@ -114,8 +114,8 @@ fn wait_until_ready(client: &RuntimeClient) {
     panic!("gauged did not become ready at {:?}", client.endpoint());
 }
 
-fn has_marker(state: &StateSnapshot, id: &str) -> bool {
-    state.document.contains(&format!("marker {id} "))
+fn has_overlay(state: &StateSnapshot, id: &str) -> bool {
+    state.document.contains(&format!("overlay {id} "))
 }
 
 /// A raw connection to the daemon, past `RuntimeClient`.
@@ -161,7 +161,12 @@ fn two_clients_share_one_daemon_and_recover_after_lost_response_and_restart() {
     let left_client = left.clone();
     let left_thread = thread::spawn(move || {
         left_barrier.wait();
-        left_client.apply_script_request("ui", "simultaneous-left", "marker add at=0f as=left", 0)
+        left_client.apply_script_request(
+            "ui",
+            "simultaneous-left",
+            "output overlay left kind=title start=0 dur=705600000 text=\"left\"",
+            0,
+        )
     });
     let right_barrier = barrier.clone();
     let right_client = right.clone();
@@ -170,7 +175,7 @@ fn two_clients_share_one_daemon_and_recover_after_lost_response_and_restart() {
         right_client.apply_script_request(
             "mcp",
             "simultaneous-right",
-            "marker add at=0f as=right",
+            "output overlay right kind=title start=0 dur=705600000 text=\"right\"",
             0,
         )
     });
@@ -195,12 +200,12 @@ fn two_clients_share_one_daemon_and_recover_after_lost_response_and_restart() {
         .apply_script_request(
             "mcp",
             lost_key,
-            "marker add at=12f name=\"lost\" as=lost",
+            "output overlay lost kind=title start=352800000 dur=705600000 text=\"lost\"",
             1,
         )
         .unwrap();
     assert_eq!(replay.revision, 2);
-    assert!(has_marker(&replay, "lost"));
+    assert!(has_overlay(&replay, "lost"));
 
     // A client has no daemon ownership. Dropping one leaves the other fully
     // usable on the same process.
@@ -214,11 +219,11 @@ fn two_clients_share_one_daemon_and_recover_after_lost_response_and_restart() {
     wait_until_ready(&right);
     let recovered = right.get_state().unwrap();
     assert_eq!(recovered.revision, 2);
-    assert!(has_marker(&recovered, "lost"));
+    assert!(has_overlay(&recovered, "lost"));
     let (revision, document) = right.get_document(false).unwrap();
     assert_eq!(revision, 2);
     assert!(
-        document.contains("marker lost at=00:00:00:12 name=\"lost\""),
+        document.contains("overlay lost kind=title") && document.contains("text=\"lost\""),
         "{document}"
     );
     stop_daemon(restarted);
@@ -319,14 +324,16 @@ gauge 1
 project name=\"Round Trip\"
 
 media src-1 path=\"/media/a.mov\" rate=24 dur=00:01:00:00 video=1920x1080 audio=2ch@48000
+media src-2 path=\"/media/b.mov\" rate=24 dur=00:01:00:00 video=1920x1080 audio=2ch@48000
 
 sequence s1 name=\"Round Trip\" rate=24 size=1920x1080 audio=48000 start=00:00:00:00
-  track v1 video
-    clip clip-a media=src-1 src=00:00:00:00 at=00:00:00:00 dur=00:00:04:00 link=L1
-    clip clip-b media=src-1 src=00:00:10:00 at=00:00:04:00 dur=00:00:02:00 link=L2
-  track A1 audio
-    clip clip-a_a media=src-1 src=00:00:00:00 at=00:00:00:00 dur=00:00:04:00 link=L1
-    clip clip-b_a media=src-1 src=00:00:10:00 at=00:00:04:00 dur=00:00:02:00 link=L2
+  world frame=metric_y_up seconds=6
+    physics
+      sensor cam0 kind=camera pos=0,0,0 q=1,0,0,0
+      media_source bg kind=backdrop_plate media=src-1 start=0 dur=4233600000
+    output
+      cut cut-a observer=cam0 out=0 dur=2822400000 world=0
+      cut cut-b observer=cam0 out=2822400000 dur=1411200000 world=7056000000
 ";
     fs::write(directory.join("project.gauge"), document).unwrap();
 
@@ -337,22 +344,30 @@ sequence s1 name=\"Round Trip\" rate=24 size=1920x1080 audio=48000 start=00:00:0
     assert_eq!(opened.revision, 0);
     assert_eq!(opened.source_version, 3);
 
-    // A ripple trim keeps picture and sound in sync; the clip after moves.
+    // Retime the two observer cuts in lockstep.
     let trimmed = client
-        .apply_script_request("ui", "trim-a", "trim clip-a out -12f ripple", 0)
+        .apply_script_request(
+            "ui",
+            "trim-a",
+            "output cut cut-a observer=cam0 out=0 dur=2469600000 world=0\noutput cut cut-b observer=cam0 out=2469600000 dur=1411200000 world=7056000000",
+            0,
+        )
         .unwrap();
     assert_eq!(trimmed.revision, 1);
     assert!(trimmed.can_undo);
     let (_, after_trim) = client.get_document(false).unwrap();
-    assert!(after_trim.contains("clip clip-b media=src-1 src=00:00:10:00 at=00:00:03:12"));
+    assert!(
+        after_trim.contains("cut cut-b observer=cam0 out=2469600000"),
+        "{after_trim}"
+    );
     assert_eq!(
         fs::read_to_string(directory.join("project.gauge")).unwrap(),
         after_trim
     );
 
-    // Deleting a clip retires its id and its sound's.
+    // Removing a media entry retires its id.
     let deleted = client
-        .apply_script_request("ui", "delete-b", "delete clip-b", 1)
+        .apply_script_request("ui", "delete-b", "media remove src-2", 1)
         .unwrap();
     assert_eq!(deleted.revision, 2);
     let undone = client.undo_request("ui", "undo-delete", 2).unwrap();
@@ -373,19 +388,19 @@ sequence s1 name=\"Round Trip\" rate=24 size=1920x1080 audio=48000 start=00:00:0
         fs::read_to_string(directory.join("project.gauge")).unwrap(),
         after_trim
     );
-    // History survived the restart: redo the delete, then undo the trim.
+    // History survived the restart: redo the delete, then verify id retirement.
     let redone = client.redo_request("ui", "redo-delete", 3).unwrap();
     assert_eq!(redone.revision, 4);
     let (_, after_redo) = client.get_document(false).unwrap();
-    assert!(!after_redo.contains("clip clip-b "), "{after_redo}");
+    assert!(!after_redo.contains("media src-2 "), "{after_redo}");
     assert!(after_redo.contains("retired="), "{after_redo}");
-    assert!(after_redo.contains("clip-b"), "{after_redo}");
-    // A retired id cannot name a new clip.
+    assert!(after_redo.contains("src-2"), "{after_redo}");
+    // A retired id cannot name a new media item.
     let reused = client
         .apply_script_request(
             "ui",
             "reuse-b",
-            "insert media=src-1 src=0f dur=24f at=10s on=v1 as=clip-b",
+            "media add src-2 path=\"/media/c.mov\" rate=24 dur=24f video=1920x1080",
             4,
         )
         .unwrap_err();
@@ -683,7 +698,12 @@ fn what_gauged_warns_of_is_kept_in_the_projects_log() {
     let daemon = start();
     wait_until_ready(&client);
     client
-        .apply_script_request("ui", "logged", "marker add at=0f as=kept", 0)
+        .apply_script_request(
+            "ui",
+            "logged",
+            "output overlay kept kind=title start=0 dur=705600000 text=\"kept\"",
+            0,
+        )
         .unwrap();
     stop_daemon(daemon);
     // Nothing to say, and no log.
@@ -701,7 +721,7 @@ fn what_gauged_warns_of_is_kept_in_the_projects_log() {
     let state = client.get_state().unwrap();
     stop_daemon(daemon);
     assert_eq!(state.revision, 1);
-    assert!(has_marker(&state, "kept"));
+    assert!(has_overlay(&state, "kept"));
     let said = fs::read_to_string(&log).unwrap();
     assert!(said.contains("WARN"), "{said}");
     assert!(said.contains("a record cut short"), "{said}");
@@ -819,7 +839,7 @@ fn a_document_gauged_cannot_read_is_what_the_client_is_told() {
     fs::create_dir_all(&directory).unwrap();
     fs::write(
         directory.join("project.gauge"),
-        "gauge 1\nproject name=\"Bad\"\nsequence s1 rate=24 size=1920x1080 audio=48000\n  track V1 video\n    clip c1 gen=solid@1 at=0f dur=24f\n      fx kernel.fx@1 no_such_thing=1\n",
+        "gauge 1\nproject name=\"Bad\"\nsequence s1 rate=24 size=1920x1080 audio=48000\n  world frame=metric_y_up seconds=1\n    output\n      optical_op fx1 kind=grade.basic no_such_thing=1\n",
     )
     .unwrap();
     let started = std::time::Instant::now();
@@ -1023,7 +1043,12 @@ fn a_client_restarts_a_daemon_that_exited_and_finds_its_project_as_it_was() {
     let lease = client.hold();
     wait_until_held(&lease);
     let edited = client
-        .apply_script_request("ui", "before-exit", "marker add at=0f as=kept", 0)
+        .apply_script_request(
+            "ui",
+            "before-exit",
+            "output overlay kept kind=title start=0 dur=705600000 text=\"kept\"",
+            0,
+        )
         .unwrap();
     assert_eq!(edited.revision, 1);
     drop(lease);
@@ -1033,10 +1058,10 @@ fn a_client_restarts_a_daemon_that_exited_and_finds_its_project_as_it_was() {
     // and its history.
     let restarted = client.get_state().unwrap();
     assert_eq!(restarted.revision, 1);
-    assert!(has_marker(&restarted, "kept"));
+    assert!(has_overlay(&restarted, "kept"));
     let undone = client.undo_request("ui", "after-exit", 1).unwrap();
     assert_eq!(undone.revision, 2);
-    assert!(!has_marker(&undone, "kept"));
+    assert!(!has_overlay(&undone, "kept"));
     // Removing the project ends the daemon the client started.
     fs::remove_dir_all(&directory).unwrap();
 }

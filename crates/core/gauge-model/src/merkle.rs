@@ -1,19 +1,15 @@
 //! Content-addressed Merkle-DAG hashing for Gauge projects.
 //!
-//! Assigns every [`Media`], [`Clip`], [`Transition`], [`Track`], [`Sequence`], and [`Project`]
-//! a deterministic 128-bit domain-separated SHA-256 digest ([`MerkleHash`]). Unchanged subtrees
-//! carry identical digests across sparse edit transactions, allowing downstream stages
-//! (`CompiledWorldsheet` compilation, `gauge-qc` checks, and `tx(stage)` preview synthesis) to
-//! achieve $O(1)$ subtree cutoff invalidation.
+//! Assigns every [`Media`], [`Sequence`], and [`Project`] a deterministic 128-bit
+//! domain-separated SHA-256 digest ([`MerkleHash`]). Unchanged subtrees carry identical digests
+//! across sparse edit transactions, allowing downstream stages (`CompiledWorldsheet` compilation,
+//! `gauge-qc` checks, and `tx(stage)` preview synthesis) to achieve $O(1)$ subtree cutoff
+//! invalidation.
 
 use crate::catalog::Catalog;
 use crate::id::Id;
-use crate::model::{
-    Clip, Content, Effect, Marker, Mask, MaskShape, Media, Params, Project, Sequence, Track,
-    TrackKind, Transition,
-};
-use crate::speed::Speed;
-use crate::time::{Rate, Ratio, Time};
+use crate::model::{Mask, MaskShape, Media, Params, Project, Sequence};
+use crate::time::{Rate, Time};
 use crate::value::{Interp, Param, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,58 +46,10 @@ impl fmt::Display for MerkleHash {
     }
 }
 
-/// Per-track Merkle digests for its clips, transitions, and track metadata.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrackMerkle {
-    pub root: MerkleHash,
-    pub clips: BTreeMap<Id, MerkleHash>,
-    pub transitions: BTreeMap<Id, MerkleHash>,
-}
-
-/// Per-sequence Merkle digests for its tracks and sequence-wide settings.
+/// Per-sequence Merkle digest for sequence settings, Layer-P/E world, and warp.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SequenceMerkle {
     pub root: MerkleHash,
-    pub tracks: BTreeMap<Id, TrackMerkle>,
-}
-
-impl SequenceMerkle {
-    /// Look up the Merkle digest of a clip anywhere inside this sequence.
-    pub fn clip(&self, id: &str) -> Option<MerkleHash> {
-        self.tracks
-            .values()
-            .find_map(|track| track.clips.get(id).copied())
-    }
-
-    /// Return clip IDs added, removed, or modified relative to `other`.
-    pub fn changed_clips(&self, other: &Self) -> Vec<Id> {
-        if self.root == other.root {
-            return Vec::new();
-        }
-        let mut changed = BTreeSet::new();
-        let all_tracks: BTreeSet<&Id> = self.tracks.keys().chain(other.tracks.keys()).collect();
-        for track_id in all_tracks {
-            match (self.tracks.get(track_id), other.tracks.get(track_id)) {
-                (Some(a), Some(b)) if a.root == b.root => {}
-                (Some(a), Some(b)) => {
-                    for (cid, hash) in &a.clips {
-                        if b.clips.get(cid) != Some(hash) {
-                            changed.insert(cid.clone());
-                        }
-                    }
-                    for cid in b.clips.keys() {
-                        if !a.clips.contains_key(cid) {
-                            changed.insert(cid.clone());
-                        }
-                    }
-                }
-                (Some(a), None) => changed.extend(a.clips.keys().cloned()),
-                (None, Some(b)) => changed.extend(b.clips.keys().cloned()),
-                (None, None) => {}
-            }
-        }
-        changed.into_iter().collect()
-    }
 }
 
 /// Complete bottom-up Merkle-DAG for a [`Project`].
@@ -125,9 +73,9 @@ impl ProjectMerkle {
 
         let mut sequences = BTreeMap::new();
         let mut seq_ordered = Vec::with_capacity(project.sequences.len());
-        let mut visiting = BTreeSet::new();
         for seq in &project.sequences {
-            let sh = compute_sequence_entry(project, seq, &media, &mut sequences, &mut visiting);
+            let sh = hash_sequence(seq);
+            sequences.insert(seq.id.clone(), SequenceMerkle { root: sh });
             seq_ordered.push((seq.id.as_str(), sh));
         }
 
@@ -253,10 +201,9 @@ fn hash_param_type(h: &mut Hasher, ty: &crate::ParamType) {
     }
 }
 
-/// Collect every unique non-empty external file path referenced by `project` (media files plus
-/// `ParamType::File` parameters on generators, effects, and transitions), in canonical sorted
-/// order.
-pub fn referenced_files(project: &Project, catalog: &Catalog) -> Vec<String> {
+/// Collect every unique non-empty external file path referenced by `project` (media files,
+/// recipes, making steps, and Layer-P/E world assets), in canonical sorted order.
+pub fn referenced_files(project: &Project, _catalog: &Catalog) -> Vec<String> {
     let mut paths = BTreeSet::new();
     for media in &project.media {
         if !media.path.is_empty() {
@@ -275,19 +222,6 @@ pub fn referenced_files(project: &Project, catalog: &Catalog) -> Vec<String> {
             }
         }
     }
-    let collect_params = |paths: &mut BTreeSet<String>, fx_id: &str, params: &Params| {
-        let Some(def) = catalog.fx(fx_id) else {
-            return;
-        };
-        for pdef in &def.params {
-            if matches!(pdef.ty, crate::ParamType::File(_))
-                && let Some(Param::Static(Value::Text(text))) = params.get(&pdef.name)
-                && !text.is_empty()
-            {
-                paths.insert(text.clone());
-            }
-        }
-    };
     for seq in &project.sequences {
         if let Some(world) = &seq.world {
             for light in &world.auto_lights {
@@ -328,22 +262,6 @@ pub fn referenced_files(project: &Project, catalog: &Catalog) -> Vec<String> {
                         paths.insert(path.to_owned());
                     }
                 }
-            }
-        }
-        for track in &seq.tracks {
-            for fx in &track.effects {
-                collect_params(&mut paths, fx.fx.as_str(), &fx.params);
-            }
-            for clip in &track.clips {
-                if let Content::Generator { fx, params, .. } = &clip.content {
-                    collect_params(&mut paths, fx.as_str(), params);
-                }
-                for fx in &clip.effects {
-                    collect_params(&mut paths, fx.fx.as_str(), &fx.params);
-                }
-            }
-            for tr in &track.transitions {
-                collect_params(&mut paths, tr.fx.as_str(), &tr.params);
             }
         }
     }
@@ -397,34 +315,8 @@ pub fn file_stamps_digest_in_dir(
     h.finish()
 }
 
-fn compute_sequence_entry(
-    project: &Project,
-    seq: &Sequence,
-    media: &BTreeMap<Id, MerkleHash>,
-    out: &mut BTreeMap<Id, SequenceMerkle>,
-    visiting: &mut BTreeSet<Id>,
-) -> MerkleHash {
-    if !visiting.insert(seq.id.clone()) {
-        let mut h = Hasher::new(b"gauge.merkle.seq-cycle.v1");
-        h.str(seq.id.as_str());
-        return h.finish();
-    }
-
-    // Resolve nested sequences first so nested clip hashes include the child sequence digest.
-    for track in &seq.tracks {
-        for clip in &track.clips {
-            if let Content::Sequence { sequence, .. } = &clip.content
-                && !out.contains_key(sequence)
-                && !visiting.contains(sequence)
-                && let Some(nested) = project.sequence(sequence.as_str())
-            {
-                compute_sequence_entry(project, nested, media, out, visiting);
-            }
-        }
-    }
-
-    let mut tracks = BTreeMap::new();
-    let mut h = Hasher::new(b"gauge.merkle.sequence.v1");
+fn hash_sequence(seq: &Sequence) -> MerkleHash {
+    let mut h = Hasher::new(b"gauge.merkle.sequence.v2");
     h.str(seq.id.as_str());
     h.str(&seq.name);
     hash_rate(&mut h, seq.rate);
@@ -435,17 +327,6 @@ fn compute_sequence_entry(
     h.str(seq.color.id());
     hash_time(&mut h, seq.start);
     h.opt_f64(seq.metres);
-    h.usize(seq.tracks.len());
-    for track in &seq.tracks {
-        let tm = hash_track(track, media, out, visiting);
-        h.str(track.id.as_str());
-        h.hash(tm.root);
-        tracks.insert(track.id.clone(), tm);
-    }
-    h.usize(seq.markers.len());
-    for marker in &seq.markers {
-        h.hash(hash_marker(marker));
-    }
     match &seq.world {
         Some(world) => {
             h.u8(1);
@@ -461,11 +342,7 @@ fn compute_sequence_entry(
         }
         None => h.u8(0),
     }
-
-    let root = h.finish();
-    visiting.remove(&seq.id);
-    out.insert(seq.id.clone(), SequenceMerkle { root, tracks });
-    root
+    h.finish()
 }
 
 fn hash_media(media: &Media) -> MerkleHash {
@@ -510,181 +387,6 @@ fn hash_media(media: &Media) -> MerkleHash {
         None => h.u8(0),
     }
     h.finish()
-}
-
-fn hash_marker(marker: &Marker) -> MerkleHash {
-    let mut h = Hasher::new(b"gauge.merkle.marker.v1");
-    h.str(marker.id.as_str());
-    hash_time(&mut h, marker.at);
-    hash_time(&mut h, marker.duration);
-    h.opt_str(marker.name.as_deref());
-    h.opt_str(marker.color.map(|c| c.name()));
-    h.opt_str(marker.note.as_deref());
-    h.finish()
-}
-
-fn hash_track(
-    track: &Track,
-    media: &BTreeMap<Id, MerkleHash>,
-    sequences: &BTreeMap<Id, SequenceMerkle>,
-    visiting: &BTreeSet<Id>,
-) -> TrackMerkle {
-    let mut clips = BTreeMap::new();
-    let mut transitions = BTreeMap::new();
-    let mut h = Hasher::new(b"gauge.merkle.track.v1");
-    h.str(track.id.as_str());
-    h.u8(match track.kind {
-        TrackKind::Video => 0,
-        TrackKind::Audio => 1,
-        TrackKind::Subtitle => 2,
-    });
-    h.opt_str(track.name.as_deref());
-    h.bool(track.enabled);
-    h.bool(track.locked);
-    h.bool(track.muted);
-    h.bool(track.solo);
-    h.opt_str(track.role.as_deref());
-    h.bool(track.sync_locked);
-    hash_params(&mut h, &track.params);
-    h.usize(track.effects.len());
-    for fx in &track.effects {
-        hash_effect(&mut h, fx);
-    }
-    h.usize(track.clips.len());
-    for clip in &track.clips {
-        let ch = hash_clip(clip, media, sequences, visiting);
-        h.str(clip.id.as_str());
-        h.hash(ch);
-        clips.insert(clip.id.clone(), ch);
-    }
-    h.usize(track.transitions.len());
-    for tr in &track.transitions {
-        let th = hash_transition(tr);
-        h.str(tr.id.as_str());
-        h.hash(th);
-        transitions.insert(tr.id.clone(), th);
-    }
-    TrackMerkle {
-        root: h.finish(),
-        clips,
-        transitions,
-    }
-}
-
-fn hash_clip(
-    clip: &Clip,
-    media: &BTreeMap<Id, MerkleHash>,
-    sequences: &BTreeMap<Id, SequenceMerkle>,
-    visiting: &BTreeSet<Id>,
-) -> MerkleHash {
-    let mut h = Hasher::new(b"gauge.merkle.clip.v1");
-    h.str(clip.id.as_str());
-    hash_time(&mut h, clip.start);
-    hash_time(&mut h, clip.duration);
-    h.bool(clip.enabled);
-    h.opt_str(clip.name.as_deref());
-    h.opt_str(clip.link.as_ref().map(Id::as_str));
-    h.opt_str(clip.parent.as_ref().map(Id::as_str));
-    h.opt_str(clip.follows.as_ref().map(Id::as_str));
-    h.str(clip.retime.id());
-    h.opt_str(clip.angle.as_ref().map(Id::as_str));
-    h.str(&format!("{:?}", clip.role));
-    match &clip.content {
-        Content::Media {
-            media: mid,
-            source_in,
-            speed,
-        } => {
-            h.u8(0);
-            h.str(mid.as_str());
-            if let Some(&mh) = media.get(mid) {
-                h.u8(1);
-                h.hash(mh);
-            } else {
-                h.u8(0);
-            }
-            hash_time(&mut h, *source_in);
-            hash_speed(&mut h, speed);
-        }
-        Content::Sequence {
-            sequence: sid,
-            source_in,
-            speed,
-        } => {
-            h.u8(1);
-            h.str(sid.as_str());
-            if let Some(sm) = sequences.get(sid) {
-                h.u8(1);
-                h.hash(sm.root);
-            } else if visiting.contains(sid) {
-                h.u8(2);
-                let mut ch = Hasher::new(b"gauge.merkle.seq-cycle.v1");
-                ch.str(sid.as_str());
-                h.hash(ch.finish());
-            } else {
-                h.u8(0);
-            }
-            hash_time(&mut h, *source_in);
-            hash_speed(&mut h, speed);
-        }
-        Content::Generator {
-            fx,
-            version,
-            params,
-        } => {
-            h.u8(2);
-            h.str(fx.as_str());
-            h.u32(*version);
-            if fx == "mesh"
-                && let Some(Param::Static(Value::Text(geo_json))) = params.get("geo")
-                && !geo_json.trim().is_empty()
-                && let Ok(spec) = gauge_geom::graph::GeoGraphSpec::parse_json(geo_json)
-            {
-                // Hash all other params verbatim and replace raw `geo` text with canonical DAG hash.
-                let mut filtered = params.clone();
-                filtered.remove("geo");
-                hash_params(&mut h, &filtered);
-                h.u8(0x67);
-                h.u64(spec.canonical_hash());
-            } else {
-                hash_params(&mut h, params);
-            }
-        }
-        Content::Caption { text } => {
-            h.u8(3);
-            h.str(text);
-        }
-    }
-    hash_params(&mut h, &clip.props);
-    h.usize(clip.masks.len());
-    for mask in &clip.masks {
-        hash_mask(&mut h, mask);
-    }
-    h.usize(clip.effects.len());
-    for fx in &clip.effects {
-        hash_effect(&mut h, fx);
-    }
-    h.finish()
-}
-
-fn hash_transition(tr: &Transition) -> MerkleHash {
-    let mut h = Hasher::new(b"gauge.merkle.transition.v1");
-    h.str(tr.id.as_str());
-    h.str(tr.from.as_str());
-    h.str(tr.to.as_str());
-    h.str(tr.fx.as_str());
-    h.u32(tr.version);
-    hash_time(&mut h, tr.duration);
-    h.str(tr.align.name());
-    hash_params(&mut h, &tr.params);
-    h.finish()
-}
-
-fn hash_effect(h: &mut Hasher, fx: &Effect) {
-    h.str(fx.fx.as_str());
-    h.u32(fx.version);
-    h.bool(fx.enabled);
-    hash_params(h, &fx.params);
 }
 
 pub(crate) fn digest_params(params: &Params) -> MerkleHash {
@@ -812,32 +514,9 @@ fn hash_interp(h: &mut Hasher, interp: Interp) {
     h.str(&interp.name());
 }
 
-fn hash_speed(h: &mut Hasher, speed: &Speed) {
-    match speed {
-        Speed::Constant(r) => {
-            h.u8(0);
-            hash_ratio(h, *r);
-        }
-        Speed::Ramp(ramp) => {
-            h.u8(1);
-            h.usize(ramp.keys().len());
-            for key in ramp.keys() {
-                hash_time(h, key.at);
-                hash_ratio(h, key.speed);
-                hash_interp(h, key.interp);
-            }
-        }
-    }
-}
-
 fn hash_rate(h: &mut Hasher, rate: Rate) {
     h.u32(rate.num());
     h.u32(rate.den());
-}
-
-fn hash_ratio(h: &mut Hasher, ratio: Ratio) {
-    h.i64(i64::from(ratio.num()));
-    h.i64(i64::from(ratio.den()));
 }
 
 fn hash_time(h: &mut Hasher, time: Time) {
@@ -867,10 +546,6 @@ impl Hasher {
     }
 
     fn u32(&mut self, v: u32) {
-        self.0.update(v.to_le_bytes());
-    }
-
-    fn u64(&mut self, v: u64) {
         self.0.update(v.to_le_bytes());
     }
 
@@ -937,12 +612,27 @@ impl Hasher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Clip, Content, Id, Param, Project, Rate, Sequence, Time, Track, TrackKind, Value};
+    use crate::{
+        Id, OutputOverlay, OverlayKind, OverlayStage, Param, Project, Rate, Sequence, Time, Value,
+        World,
+    };
 
-    fn sample_project() -> Project {
-        let mut project = Project::new("MerkleTest");
-        let mut seq = Sequence {
-            id: Id::new("s1").unwrap(),
+    fn sample_seq(id: &str, x: f64) -> Sequence {
+        let mut world = World::metric_y_up();
+        let mut params = Params::new();
+        params.insert("x".into(), Param::Static(Value::Number(x)));
+        world.output_mut().overlays.push(OutputOverlay {
+            id: format!("ov_{id}"),
+            kind: OverlayKind::Title,
+            stage: OverlayStage::PostGrade,
+            start_flicks: 0,
+            duration_flicks: Rate::FPS_24.time_of(24).flicks(),
+            text: Some("hello".into()),
+            params,
+            ..Default::default()
+        });
+        Sequence {
+            id: Id::new(id).unwrap(),
             name: String::new(),
             rate: Rate::FPS_24,
             drop_frame: false,
@@ -952,44 +642,15 @@ mod tests {
             color: crate::ColorSpace::Rec709,
             start: Time::ZERO,
             metres: None,
-            tracks: Vec::new(),
-            markers: Vec::new(),
-            world: None,
+            world: Some(world),
             warp: None,
-        };
-        let mut v1 = Track::new(Id::new("V1").unwrap(), TrackKind::Video);
-        let mut c1 = Clip::new(
-            Id::new("c1").unwrap(),
-            Content::Generator {
-                fx: Id::new("solid").unwrap(),
-                version: 1,
-                params: Params::new(),
-            },
-            Time::ZERO,
-            Rate::FPS_24.time_of(24),
-        );
-        c1.props
-            .insert("opacity".into(), Param::Static(Value::Number(1.0)));
-        v1.clips.push(c1);
+        }
+    }
 
-        let mut v2 = Track::new(Id::new("V2").unwrap(), TrackKind::Video);
-        let mut c2 = Clip::new(
-            Id::new("c2").unwrap(),
-            Content::Generator {
-                fx: Id::new("title").unwrap(),
-                version: 1,
-                params: Params::new(),
-            },
-            Time::ZERO,
-            Rate::FPS_24.time_of(24),
-        );
-        c2.props
-            .insert("x".into(), Param::Static(Value::Number(-0.0)));
-        v2.clips.push(c2);
-
-        seq.tracks.push(v1);
-        seq.tracks.push(v2);
-        project.sequences.push(seq);
+    fn sample_project() -> Project {
+        let mut project = Project::new("MerkleTest");
+        project.sequences.push(sample_seq("s1", 1.0));
+        project.sequences.push(sample_seq("s2", -0.0));
         project
     }
 
@@ -998,33 +659,23 @@ mod tests {
         let a = sample_project();
         let mut b = sample_project();
         // Canonical -0.0 == +0.0 invariance.
-        b.sequences[0].tracks[1].clips[0]
-            .props
+        b.sequences[1].world.as_mut().unwrap().output_mut().overlays[0]
+            .params
             .insert("x".into(), Param::Static(Value::Number(0.0)));
 
         let ma = ProjectMerkle::compute(&a);
         let mb = ProjectMerkle::compute(&b);
         assert_eq!(ma.root, mb.root);
-        assert!(ma.sequences[&Id::new("s1").unwrap()]
-            .changed_clips(&mb.sequences[&Id::new("s1").unwrap()])
-            .is_empty());
+        assert!(ma.changed_sequences(&mb).is_empty());
 
-        // Mutating c2 must invalidate V2 & s1 & root, while V1 & c1 stay bit-identical!
-        b.sequences[0].tracks[1].clips[0]
-            .props
+        // Mutating s2 must invalidate s2 & root, while s1 stays bit-identical.
+        b.sequences[1].world.as_mut().unwrap().output_mut().overlays[0]
+            .params
             .insert("x".into(), Param::Static(Value::Number(0.25)));
         let mc = ProjectMerkle::compute(&b);
         assert_ne!(ma.root, mc.root);
-        let sa = &ma.sequences[&Id::new("s1").unwrap()];
-        let sc = &mc.sequences[&Id::new("s1").unwrap()];
-        assert_ne!(sa.root, sc.root);
-        assert_eq!(
-            sa.tracks[&Id::new("V1").unwrap()].root,
-            sc.tracks[&Id::new("V1").unwrap()].root,
-            "untouched track V1 must keep identical Merkle digest"
-        );
-        assert_eq!(sa.clip("c1"), sc.clip("c1"));
-        assert_ne!(sa.clip("c2"), sc.clip("c2"));
-        assert_eq!(sa.changed_clips(sc), vec![Id::new("c2").unwrap()]);
+        assert_eq!(ma.sequence("s1"), mc.sequence("s1"));
+        assert_ne!(ma.sequence("s2"), mc.sequence("s2"));
+        assert_eq!(ma.changed_sequences(&mc), vec![Id::new("s2").unwrap()]);
     }
 }

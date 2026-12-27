@@ -9,7 +9,6 @@ mod diff;
 mod doc;
 mod facts;
 mod forward;
-pub mod legacy;
 mod lex;
 mod making;
 pub mod preset;
@@ -20,8 +19,8 @@ mod text;
 mod world;
 
 pub use captions::{
-    caption_characters, caption_script, is_a_sound_note, to_srt, to_vtt, Word, CAPTION_GAP_FRAMES,
-    READING_SPEED, SHORT_CAPTION_SIXTHS,
+    caption_characters, is_a_sound_note, to_srt, to_vtt, Word, CAPTION_GAP_FRAMES, READING_SPEED,
+    SHORT_CAPTION_SIXTHS,
 };
 pub use diff::diff_text;
 pub use doc::{
@@ -41,3 +40,4 @@ pub use script::{
 };
 pub use sound::{EdgeSound, Heard, Sound};
 pub use text::{parse_fx_ref, print_param, Clock};
+pub use world::world_json;

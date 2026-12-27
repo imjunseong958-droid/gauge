@@ -37,10 +37,8 @@ use sha2::{Digest, Sha256};
 
 use crate::clock::ClockMorphism;
 use crate::id::Id;
-use crate::model::{Clip, Content};
-use crate::value::{Param, Value};
 
-/// What a clip is to the world it is in.
+/// What an entity is to the world it is in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum EntityRole {
     /// A thing in the world, in front of its environment: what a picture of the background
@@ -79,25 +77,9 @@ impl EntityRole {
     pub const fn is_background(self) -> bool {
         !matches!(self, Self::Foreground)
     }
-
-    /// The role of a new clip that is given none, however it is made (a document's line, an
-    /// edit's `insert` or `overwrite`, a program): a mesh named as an environment shell was
-    /// before roles ([`LEGACY_SHELL_PREFIX`]) is one, and any other clip is a thing in front.
-    /// So a document or a script of before means what it meant.
-    pub fn unsaid(id: &str, content: &Content) -> Self {
-        if is_mesh(content) && id.starts_with(LEGACY_SHELL_PREFIX) {
-            Self::EnvironmentShell
-        } else {
-            Self::Foreground
-        }
-    }
 }
 
-fn is_mesh(content: &Content) -> bool {
-    matches!(content, Content::Generator { fx, .. } if fx.as_str() == "mesh")
-}
-
-/// What a clip is to the simulation of the world it is in (`physics=cloth`).
+/// What a body is to the simulation of the world it is in (`physics=cloth`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Physics {
     /// No part of it: it is where its own numbers put it.
@@ -134,32 +116,6 @@ impl Physics {
         matches!(self, Self::Dynamic | Self::Cloth)
     }
 }
-
-impl Clip {
-    /// What it is to its sequence's simulation. Everything that asks reads it here: a clip
-    /// that says nothing is no part of it.
-    pub fn physics(&self) -> Physics {
-        match self.props.get("physics") {
-            Some(Param::Static(Value::Enum(word))) => Physics::from_id(word).unwrap_or_default(),
-            _ => Physics::None,
-        }
-    }
-
-    /// Whether the simulation carries it from each time to the next, as the compositor runs
-    /// it: a body in depth that it moves, or a mesh of cloth. What such a clip is at one time
-    /// takes every time before it, so nothing of it is known from that time alone.
-    pub fn simulated_through_time(&self) -> bool {
-        match self.physics() {
-            Physics::Dynamic => self.in_depth(),
-            Physics::Cloth => is_mesh(&self.content),
-            Physics::None | Physics::Static => false,
-        }
-    }
-}
-
-/// The id a mesh clip of an environment shell was named by before clips had a role: `bg_shell`,
-/// or any id that starts with it. A document that writes no role for such a clip means a shell.
-pub const LEGACY_SHELL_PREFIX: &str = "bg_shell";
 
 /// What a world keeps that its clips do not say, plus canonical Layer-1 spatial frame,
 /// multirate `Flicks` clock strata, declarative Layer-P [`PhysicsSystem`], and thin functional
@@ -1598,6 +1554,7 @@ pub(crate) fn numbers(world: &World) -> impl Iterator<Item = f64> + '_ {
 mod tests {
     use super::*;
     use crate::catalog::{Catalog, Domain, ParamType};
+    use crate::Value;
     use std::collections::BTreeMap;
 
     #[test]
@@ -1786,8 +1743,6 @@ mod tests {
             color: crate::ColorSpace::Rec709,
             start: crate::Time::ZERO,
             metres: None,
-            tracks: Vec::new(),
-            markers: Vec::new(),
             world: Some(w1),
             warp: None,
         };

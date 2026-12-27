@@ -1936,9 +1936,12 @@ mod gpb2_tests {
                     "  render s1 {{packets.gpb2}} policy=complete preserve=0.5 size={size} from=0.25 seconds=0.25\n",
                     "  generate model=stub prompt=\"test\" guide={{packets.gpb2}}\n",
                     "sequence s1 rate=16 size=320x192 audio=48000\n",
-                    "  track V1 video\n",
-                    "    clip fg_0 gen=mesh@1 at=0f dur=8f\n",
-                    "      set kind=box height=0.6 x={{0f:-0.15 7f:0.15}} y=0 z=2.0 rotate_y=25\n",
+                    "  world frame=metric_y_up seconds=1\n",
+                    "    physics gravity=0,0,0 substeps=2\n",
+                    "      body fg_0 mass=1 pos=-0.15,0,0 q=1,0,0,0 vel=0.6,0,0 shape=\"box:0.3,0.3,0.3\" color=0.7,0.4,0.3\n",
+                    "      sensor cam1 kind=camera pos=0,0,2.5 q=1,0,0,0\n",
+                    "    output\n",
+                    "      cut c1 observer=cam1 out=0 dur=352800000 world=0\n",
                 ),
                 size = size
             )

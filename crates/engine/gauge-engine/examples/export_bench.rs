@@ -5,7 +5,7 @@
 //!     export_bench draw <project.gauge>
 //!
 //! `render` is an export as `gauge-engine render` makes one, of the document
-//! after `edit` when one is given (`ripple-delete c3`, `set c30 opacity=0.5`),
+//! after `edit` when one is given (`output remove cut c3`, `output optical_op g1 kind=grade.basic opacity=0.5`),
 //! and without its sound when `silent` follows. `draw` draws
 //! every frame the same export would, on as many threads, and encodes
 //! nothing, so the difference between the two is what encoding costs. Each

@@ -1228,8 +1228,6 @@ mod tests {
             color: gauge_model::ColorSpace::Rec709,
             start: gauge_model::Time::ZERO,
             metres: None,
-            tracks: Vec::new(),
-            markers: Vec::new(),
             world: Some(world),
             warp: None,
         });

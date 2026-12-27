@@ -95,51 +95,6 @@ pub(crate) fn tx_op_for(op: &Op) -> &'static str {
             gauge_model::OutputEdit::UpsertOverlay(_) => "output-overlay-set",
             gauge_model::OutputEdit::RemoveOverlay { .. } => "output-overlay-remove",
         },
-        Op::Set { changes, .. }
-            if changes
-                .iter()
-                .any(|change| matches!(change, gauge_model::ClipChange::Role(_))) =>
-        {
-            "set-role"
-        }
-        // Legacy NLE/DAW model ops remain script-reachable only until Wave 4C excision.
-        Op::AddTrack { .. }
-        | Op::Overwrite { .. }
-        | Op::Delete { .. }
-        | Op::Split { .. }
-        | Op::Set { .. }
-        | Op::FxAdd { .. }
-        | Op::FxSet { .. }
-        | Op::SetTransition { .. }
-        | Op::TrackFx { .. }
-        | Op::SetTrack { .. }
-        | Op::SetTrackRole { .. }
-        | Op::RemoveTrack { .. }
-        | Op::Insert { .. }
-        | Op::RippleDelete { .. }
-        | Op::Lift { .. }
-        | Op::Extract { .. }
-        | Op::Trim { .. }
-        | Op::Roll { .. }
-        | Op::Slip { .. }
-        | Op::Slide { .. }
-        | Op::Blade { .. }
-        | Op::Move { .. }
-        | Op::Speed { .. }
-        | Op::FxRemove { .. }
-        | Op::FxMove { .. }
-        | Op::MaskAdd { .. }
-        | Op::MaskSet { .. }
-        | Op::MaskRemove { .. }
-        | Op::AddTransition { .. }
-        | Op::RemoveTransition { .. }
-        | Op::AddMarker { .. }
-        | Op::SetMarker { .. }
-        | Op::RemoveMarker { .. }
-        | Op::Link { .. }
-        | Op::Unlink { .. }
-        | Op::Attach { .. }
-        | Op::Detach { .. } => "script",
     }
 }
 
@@ -267,7 +222,7 @@ impl TxOp {
     }
 }
 
-/// Edit-language lines for ops without a typed form (`snap=`, `said=`, `captions`).
+/// Edit-language lines (`world set`, `output`, `warp`, `media`, `sequence`, `step`) for ops without a typed form.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ScriptOp {

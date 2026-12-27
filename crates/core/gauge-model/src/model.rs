@@ -1,17 +1,15 @@
 //! The project model.
 //!
-//! Times are offsets. A clip's `start` counts from the first frame of its
-//! sequence, `source_in` from the first frame of its media, and a keyframe's
-//! `at` from the first frame of its clip. Timecode (`Media::start`,
-//! `Sequence::start`) is added only when presenting or reading text.
+//! Times are offsets on exact `Flicks`. Timecode (`Media::start`, `Sequence::start`) is added
+//! only when presenting or reading text. Every visual, acoustic, and physical entity lives in
+//! Layer-P [`World::physics`] and every editorial cut, kernel op, or overlay lives in Layer-E
+//! [`World::output`].
 
-use crate::catalog::{Catalog, Domain, ParamType};
+use crate::catalog::{Catalog, Domain};
 use crate::id::{Id, IdGen};
-use crate::speed::Speed;
 use crate::time::{Rate, Time};
-use crate::time_map::TimeMap;
-use crate::value::{Interp, Param, Value};
-use crate::world::{EntityRole, World};
+use crate::value::{Interp, Param};
+use crate::world::World;
 use gauge_color::ColorSpace;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -135,10 +133,8 @@ pub struct Sequence {
     /// How many metres a frame height of its world is ([`Sequence::metres_per_frame_height`]);
     /// none for a sequence that does not say.
     pub metres: Option<f64>,
-    pub tracks: Vec<Track>,
-    pub markers: Vec<Marker>,
-    /// What the 4D world its clips are keeps beyond what they say ([`crate::world`]); none
-    /// for a sequence that holds no world, or one whose clips say all of it.
+    /// The sequence's 4D physical world (Layer-P) and thin functional output graph (Layer-E)
+    /// ([`crate::world`]); none for an empty sequence.
     pub world: Option<World>,
     /// Optional non-monotone stratified observer-to-world time warp (bullet-time freeze, rewind,
     /// or piecewise speed ramp) authored directly on the sequence.
@@ -152,73 +148,10 @@ impl Sequence {
         self.metres.unwrap_or(1.0)
     }
 
-    /// Whether every clip in this sequence is purely procedural (generators, captions,
-    /// single-frame stills, or recursively procedural nested sequences), so transition handles
-    /// can safely hold boundary frames without running out of finite media footage.
-    pub fn is_procedural(&self, project: &Project) -> bool {
-        fn check(seq: &Sequence, project: &Project, seen: &mut Vec<Id>) -> bool {
-            if seen.contains(&seq.id) {
-                return false;
-            }
-            seen.push(seq.id.clone());
-            let mut has_any = false;
-            for track in &seq.tracks {
-                for clip in &track.clips {
-                    has_any = true;
-                    match &clip.content {
-                        Content::Generator { .. } | Content::Caption { .. } => {}
-                        Content::Media { media, .. } => {
-                            let is_still = project.media(media.as_str()).is_some_and(|m| {
-                                m.audio.is_none() && m.duration <= m.rate.time_of(1)
-                            });
-                            if !is_still {
-                                seen.pop();
-                                return false;
-                            }
-                        }
-                        Content::Sequence { sequence, .. } => {
-                            let Some(inner) = project.sequence(sequence.as_str()) else {
-                                seen.pop();
-                                return false;
-                            };
-                            if !check(inner, project, seen) {
-                                seen.pop();
-                                return false;
-                            }
-                        }
-                    }
-                }
-            }
-            seen.pop();
-            has_any
-        }
-        check(self, project, &mut Vec::new())
-    }
-
-    /// The clips a guide of only what a model films leaves out (`only=filmed`): those of its
-    /// picture tracks that show which draw and which no model films. A clip on a hidden
-    /// track draws nothing itself, and stays for the light or the effect that reads it.
-    fn left_out_of_filmed(&self) -> impl Iterator<Item = &Clip> {
-        self.tracks
-            .iter()
-            .filter(|track| track.kind == TrackKind::Video && track.enabled)
-            .flat_map(|track| &track.clips)
-            .filter(|clip| clip.draws() && !clip.filmed())
-    }
-
-    /// Whether a guide of only what a model films has anything of it to draw: a clip of a
-    /// picture track that shows which is on, draws, and which a model films, or an enabled
-    /// Layer-P `VisualMesh` marked `filmed=true` (or tagged `filmed=true` via annotation).
+    /// Whether a guide of only what a model films has anything of it to draw: an enabled
+    /// Layer-P `VisualMesh` marked `filmed=true` (or a domain/media source tagged `filmed=true`
+    /// via annotation).
     pub fn draws_filmed(&self) -> bool {
-        let track_filmed = self
-            .tracks
-            .iter()
-            .filter(|track| track.kind == TrackKind::Video && track.enabled)
-            .flat_map(|track| &track.clips)
-            .any(|clip| clip.enabled && clip.draws() && clip.filmed());
-        if track_filmed {
-            return true;
-        }
         let Some(phys) = self.world.as_ref().and_then(|w| w.physics.as_deref()) else {
             return false;
         };
@@ -245,40 +178,10 @@ impl Sequence {
     }
 
     /// The sequence as a guide of only what a model films is drawn from (`only=filmed`):
-    /// without the clips/domains such a guide leaves out, but for one a clip/domain that stays
-    /// moves with, which places it. What changes in what is left out changes nothing of the guide.
+    /// without the domains such a guide leaves out, except parents needed to place kept domains.
+    /// What changes in what is left out changes nothing of the guide.
     pub fn only_filmed(&self) -> Self {
-        let mut out: std::collections::HashSet<&Id> =
-            self.left_out_of_filmed().map(|clip| &clip.id).collect();
-        // What stays may move with one left out, and that one with another.
-        let parent_of = |id: &Id| {
-            self.tracks
-                .iter()
-                .flat_map(|track| &track.clips)
-                .find(|clip| clip.id == *id)
-                .and_then(|clip| clip.parent.as_ref())
-        };
-        let stays: Vec<&Id> = self
-            .tracks
-            .iter()
-            .flat_map(|track| &track.clips)
-            .filter(|clip| !out.contains(&clip.id))
-            .map(|clip| &clip.id)
-            .collect();
-        for id in stays {
-            let mut next = parent_of(id);
-            while let Some(parent) = next {
-                if !out.remove(parent) {
-                    break;
-                }
-                next = parent_of(parent);
-            }
-        }
-        let out: std::collections::HashSet<Id> = out.into_iter().cloned().collect();
         let mut sequence = self.clone();
-        for track in &mut sequence.tracks {
-            track.clips.retain(|clip| !out.contains(&clip.id));
-        }
         if let Some(world) = sequence.world.as_mut() {
             if let Some(phys) = world.physics.as_deref_mut() {
                 use crate::world::PhysicsDomainSpec as D;
@@ -366,257 +269,13 @@ impl Sequence {
         sequence
     }
 
-    /// Total sequence duration: the maximum of track clips, Layer-E [`OutputGraph`] cuts/overlays,
-    /// and declared [`World::seconds`].
+    /// Total sequence duration from its Layer-P/E [`World`].
     pub fn duration(&self) -> Time {
-        let track_end = self
-            .tracks
-            .iter()
-            .filter_map(|track| track.clips.last())
-            .map(Clip::end)
-            .max()
-            .unwrap_or(Time::ZERO);
-        let world_end = self
-            .world
+        self.world
             .as_ref()
             .map(|w| Time::from_flicks(w.duration_flicks()))
-            .unwrap_or(Time::ZERO);
-        track_end.max(world_end)
+            .unwrap_or(Time::ZERO)
     }
-
-    pub fn track(&self, id: &str) -> Option<&Track> {
-        self.tracks.iter().find(|track| track.id == id)
-    }
-
-    pub fn marker(&self, id: &str) -> Option<&Marker> {
-        self.markers.iter().find(|marker| marker.id == id)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TrackKind {
-    Video,
-    Audio,
-    Subtitle,
-}
-
-impl TrackKind {
-    pub const ALL: [Self; 3] = [Self::Video, Self::Audio, Self::Subtitle];
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Video => "video",
-            Self::Audio => "audio",
-            Self::Subtitle => "subtitle",
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.name() == text)
-    }
-
-    pub const fn domain(self) -> Option<Domain> {
-        match self {
-            Self::Video => Some(Domain::Video),
-            Self::Audio => Some(Domain::Audio),
-            Self::Subtitle => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Track {
-    pub id: Id,
-    pub kind: TrackKind,
-    pub name: Option<String>,
-    pub enabled: bool,
-    pub locked: bool,
-    pub muted: bool,
-    /// When true on any sound track in a sequence, only soloed sound tracks are heard.
-    pub solo: bool,
-    /// What the track carries, for grouping, stems, and the timeline's
-    /// role colours: one of [`TRACK_ROLES`] or free text. `None` means the
-    /// kind's default ([`Track::role_or_default`]).
-    pub role: Option<String>,
-    /// Ripple edits on other tracks move this track's clips too, keeping it
-    /// in sync with them. Off, the track holds still unless the edit is on
-    /// it. Absent from a document means on.
-    pub sync_locked: bool,
-    /// Track-level intrinsic audio properties (`gain`, `pan`), keyframed from sequence start.
-    pub params: Params,
-    /// Track-level insert audio effects applied to the sum of the track's clips.
-    pub effects: Vec<Effect>,
-    /// Ordered by start and never overlapping.
-    pub clips: Vec<Clip>,
-    pub transitions: Vec<Transition>,
-}
-
-/// The track roles every surface knows by name. A role may also be any
-/// other word or phrase.
-pub const TRACK_ROLES: [&str; 5] = ["video", "titles", "dialogue", "music", "effects"];
-
-/// A role as a track keeps it: trimmed, a known role in its own spelling
-/// whatever the case written, and `None` for nothing. `Err` for text that
-/// is not one line.
-pub fn track_role(text: &str) -> Result<Option<String>, &'static str> {
-    let role = text.trim();
-    if role.is_empty() {
-        return Ok(None);
-    }
-    if role.chars().any(char::is_control) {
-        return Err("a track role is one line of text");
-    }
-    Ok(Some(
-        TRACK_ROLES
-            .iter()
-            .find(|known| known.eq_ignore_ascii_case(role))
-            .map_or_else(|| role.to_owned(), |known| (*known).to_owned()),
-    ))
-}
-
-impl Track {
-    pub fn new(id: Id, kind: TrackKind) -> Self {
-        Self {
-            id,
-            kind,
-            name: None,
-            enabled: true,
-            locked: false,
-            muted: false,
-            solo: false,
-            role: None,
-            sync_locked: true,
-            params: Params::new(),
-            effects: Vec::new(),
-            clips: Vec::new(),
-            transitions: Vec::new(),
-        }
-    }
-
-    /// The track's role, or the one its kind implies: `video` for picture,
-    /// `dialogue` for sound, and none for subtitles.
-    pub fn role_or_default(&self) -> Option<&str> {
-        self.role.as_deref().or(match self.kind {
-            TrackKind::Video => Some("video"),
-            TrackKind::Audio => Some("dialogue"),
-            TrackKind::Subtitle => None,
-        })
-    }
-
-    pub fn clip(&self, id: &str) -> Option<&Clip> {
-        self.clips.iter().find(|clip| clip.id == id)
-    }
-
-    pub fn clip_index(&self, id: &str) -> Option<usize> {
-        self.clips.iter().position(|clip| clip.id == id)
-    }
-
-    /// Whether `[from, to)` holds no clip other than those in `ignore`.
-    pub fn is_free(&self, from: Time, to: Time, ignore: &[&Id]) -> bool {
-        self.clips
-            .iter()
-            .filter(|clip| !ignore.contains(&&clip.id))
-            .all(|clip| clip.end() <= from || clip.start >= to)
-    }
-
-    /// O(log C) equivalent of [`Self::is_free`] when `self.clips` is sorted and non-overlapping.
-    pub(crate) fn is_free_sorted(&self, from: Time, to: Time, ignore: &[&Id]) -> bool {
-        let start = self.clips.partition_point(|clip| clip.end() <= from);
-        for clip in &self.clips[start..] {
-            if clip.start >= to {
-                break;
-            }
-            if !ignore.contains(&&clip.id) {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Insert keeping start order. The caller guarantees no overlap.
-    pub fn insert_sorted(&mut self, clip: Clip) {
-        let _ = self.insert_sorted_index(clip);
-    }
-
-    /// Insert keeping start order and return the inserted clip's index.
-    pub(crate) fn insert_sorted_index(&mut self, clip: Clip) -> usize {
-        if self
-            .clips
-            .last()
-            .is_none_or(|last| last.start <= clip.start)
-        {
-            let index = self.clips.len();
-            self.clips.push(clip);
-            return index;
-        }
-        let index = self
-            .clips
-            .partition_point(|other| other.start <= clip.start);
-        self.clips.insert(index, clip);
-        index
-    }
-
-    pub fn transition(&self, id: &str) -> Option<&Transition> {
-        self.transitions
-            .iter()
-            .find(|transition| transition.id == id)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Clip {
-    pub id: Id,
-    pub start: Time,
-    pub duration: Time,
-    pub content: Content,
-    pub enabled: bool,
-    pub name: Option<String>,
-    pub link: Option<Id>,
-    /// The clip of the same sequence this one moves with: its position, scale, and rotation
-    /// apply on top of this clip's own.
-    pub parent: Option<Id>,
-    /// The clip of the same sequence this one follows in time: it starts so long after that
-    /// one starts (or before), which is how a document writes where it is
-    /// (`at=c9.start+12f`), it moves when an edit moves that one, and a ripple edit neither
-    /// cuts nor moves it for where it is itself. A title over a shot follows the shot, and
-    /// music under a whole scene its first.
-    pub follows: Option<Id>,
-    /// What a clip of footage shows between the frames of its file.
-    pub retime: Retime,
-    /// On a clip of a nested sequence, the one track of it that shows or is heard, as a cut of a
-    /// multicam sequence shows one camera.
-    pub angle: Option<Id>,
-    /// What it is to the 4D world it is in: a thing in front, or part of the background.
-    pub role: EntityRole,
-    /// Intrinsic properties from the catalog; absent means default.
-    pub props: Params,
-    /// Masks on a picture clip, combined in order.
-    pub masks: Vec<Mask>,
-    pub effects: Vec<Effect>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Content {
-    Media {
-        media: Id,
-        source_in: Time,
-        speed: Speed,
-    },
-    /// A nested sequence, as used for reels and compound clips.
-    Sequence {
-        sequence: Id,
-        source_in: Time,
-        speed: Speed,
-    },
-    Generator {
-        fx: Id,
-        /// The generator's version, as documents name it (`title@1`).
-        version: u32,
-        params: Params,
-    },
-    Caption {
-        text: String,
-    },
 }
 
 /// What footage shows when its frames do not fall on the sequence's.
@@ -647,256 +306,6 @@ impl Retime {
     }
 }
 
-impl Clip {
-    pub fn new(id: Id, content: Content, start: Time, duration: Time) -> Self {
-        let role = EntityRole::unsaid(id.as_str(), &content);
-        Self {
-            id,
-            start,
-            duration,
-            content,
-            enabled: true,
-            name: None,
-            link: None,
-            parent: None,
-            follows: None,
-            retime: Retime::default(),
-            angle: None,
-            role,
-            props: Params::new(),
-            masks: Vec::new(),
-            effects: Vec::new(),
-        }
-    }
-
-    pub fn mask(&self, name: &str) -> Option<&Mask> {
-        self.masks.iter().find(|mask| mask.name == name)
-    }
-
-    pub fn end(&self) -> Time {
-        self.start + self.duration
-    }
-
-    /// Whether it is in depth, as the compositor places it: it says `three_d=true`, or it
-    /// is a mesh, which is in depth whether it says so or not.
-    pub fn in_depth(&self) -> bool {
-        matches!(
-            self.props.get("three_d"),
-            Some(Param::Static(Value::Bool(true)))
-        ) || matches!(&self.content, Content::Generator { fx, .. } if fx.as_str() == "mesh")
-    }
-
-    /// Whether a model films it (`filmed=true`).
-    pub fn filmed(&self) -> bool {
-        matches!(
-            self.props.get("filmed"),
-            Some(Param::Static(Value::Bool(true)))
-        )
-    }
-
-    /// What a model is told it is, over the part of a guide it shows in (`prompt="…"`):
-    /// its own words, which a step's prompt says of the whole shot. None where it says none.
-    pub fn prompt(&self) -> Option<&str> {
-        match self.props.get("prompt") {
-            Some(Param::Static(Value::Text(words))) if !words.trim().is_empty() => {
-                Some(words.trim())
-            }
-            _ => None,
-        }
-    }
-
-    /// Whether it draws a picture: not a null, a camera, a light, a signal, or an audio generator,
-    /// which draw nothing, nor a caption, which its sequence burns in.
-    pub fn draws(&self) -> bool {
-        match &self.content {
-            Content::Generator { fx, .. } => {
-                !matches!(fx.as_str(), "null" | "camera" | "light" | crate::SIGNAL)
-                    && !fx.as_str().starts_with("audio.")
-            }
-            Content::Caption { .. } => false,
-            Content::Media { .. } | Content::Sequence { .. } => true,
-        }
-    }
-
-    pub fn speed(&self) -> &Speed {
-        match &self.content {
-            Content::Media { speed, .. } | Content::Sequence { speed, .. } => speed,
-            Content::Generator { .. } | Content::Caption { .. } => Speed::normal(),
-        }
-    }
-
-    /// The clip's own time at `at` of its sequence, which its keyframes, masks and effects are
-    /// read at: how long after its first frame, and negative before it.
-    pub fn time_at(&self, at: Time) -> Time {
-        at - self.start
-    }
-
-    /// The time of its sequence at the clip's own time `time`: the inverse of
-    /// [`Clip::time_at`].
-    pub fn sequence_time(&self, time: Time) -> Time {
-        self.start + time
-    }
-
-    /// How the clip maps the time of its sequence onto its media or nested sequence. `None` for
-    /// generators and captions, which play no source.
-    pub fn time_map(&self) -> Option<TimeMap<'_>> {
-        match &self.content {
-            Content::Media {
-                source_in, speed, ..
-            }
-            | Content::Sequence {
-                source_in, speed, ..
-            } => Some(TimeMap::new(self.start, self.duration, *source_in, speed)),
-            Content::Generator { .. } | Content::Caption { .. } => None,
-        }
-    }
-
-    /// The source interval `[in, out)` for media and nested-sequence clips.
-    pub fn source_range(&self) -> Option<(Time, Time)> {
-        Some(self.time_map()?.range())
-    }
-
-    /// Where on its sequence this clip plays `source`, a time on its media or
-    /// nested sequence: past either edge, where it would play it. `None` for
-    /// generators and captions.
-    pub fn played_at(&self, source: Time) -> Option<Time> {
-        Some(self.time_map()?.played_at(source))
-    }
-
-    /// What this clip plays at `time` on its sequence, a time on its media
-    /// or nested sequence: past either edge, what it would play. The
-    /// inverse of [`Clip::played_at`].
-    pub fn source_at(&self, time: Time) -> Option<Time> {
-        Some(self.time_map()?.source(time))
-    }
-
-    /// How long `handle` of unused source lasts before the clip's first frame, at the speed it
-    /// would play there.
-    pub fn time_before(&self, handle: Time) -> Time {
-        -self.speed().time_for(-handle)
-    }
-
-    /// How long `handle` of unused source lasts after the clip's last frame, at the speed it would
-    /// play there.
-    pub fn time_after(&self, handle: Time) -> Time {
-        let speed = self.speed();
-        match speed.constant() {
-            Some(ratio) => ratio.timeline_span(handle),
-            None => speed.time_for(speed.played(self.duration) + handle) - self.duration,
-        }
-    }
-
-    fn source_in_mut(&mut self) -> Option<&mut Time> {
-        match &mut self.content {
-            Content::Media { source_in, .. } | Content::Sequence { source_in, .. } => {
-                Some(source_in)
-            }
-            Content::Generator { .. } | Content::Caption { .. } => None,
-        }
-    }
-
-    /// Every parameter whose keyframes are relative to this clip.
-    fn params_mut(&mut self) -> impl Iterator<Item = &mut Param> {
-        let content = match &mut self.content {
-            Content::Generator { params, .. } => Some(params.values_mut()),
-            _ => None,
-        };
-        self.props
-            .values_mut()
-            .chain(self.effects.iter_mut().flat_map(|e| e.params.values_mut()))
-            .chain(self.masks.iter_mut().flat_map(|m| m.params.values_mut()))
-            .chain(content.into_iter().flatten())
-    }
-
-    /// Move the first frame by `delta`: positive removes material from the
-    /// head, negative reveals it. Source and keyframes follow the content.
-    pub fn move_head(&mut self, delta: Time) {
-        let played = self.speed().played(delta);
-        let reverse = self.speed().is_reverse();
-        self.start += delta;
-        self.duration -= delta;
-        if !reverse && let Some(source_in) = self.source_in_mut() {
-            *source_in += played;
-        }
-        if let Content::Media { speed, .. } | Content::Sequence { speed, .. } = &mut self.content {
-            speed.shift(-delta);
-        }
-        for param in self.params_mut() {
-            *param = param.shifted(-delta);
-        }
-        for mask in &mut self.masks {
-            mask.shape.shift(-delta);
-        }
-    }
-
-    /// Move the frame after the last by `delta`: positive reveals material,
-    /// negative removes it.
-    pub fn move_tail(&mut self, delta: Time) {
-        let speed = self.speed();
-        let reverse = speed.is_reverse();
-        let played = speed.played(self.duration + delta) - speed.played(self.duration);
-        self.duration += delta;
-        if reverse && let Some(source_in) = self.source_in_mut() {
-            *source_in -= played;
-        }
-    }
-
-    /// Show source material `delta` of timeline later (slip).
-    pub fn slip(&mut self, delta: Time) {
-        let span = self.speed().played(delta);
-        let reverse = self.speed().is_reverse();
-        if let Some(source_in) = self.source_in_mut() {
-            *source_in += if reverse { -span } else { span };
-        }
-    }
-
-    /// Split at clip-relative `offset`. `self` keeps the head and the tail
-    /// is returned with `id`, sharing nothing but the content reference.
-    pub fn split_off(&mut self, offset: Time, id: Id) -> Clip {
-        let mut tail = self.clone();
-        tail.id = id;
-        tail.move_head(offset);
-        let split_params = |head: &mut Clip, tail: &mut Clip| {
-            for (name, param) in head.props.iter_mut() {
-                let (left, right) = param.split(offset);
-                *param = left;
-                tail.props.insert(name.clone(), right);
-            }
-            for (head_fx, tail_fx) in head.effects.iter_mut().zip(tail.effects.iter_mut()) {
-                for (name, param) in head_fx.params.iter_mut() {
-                    let (left, right) = param.split(offset);
-                    *param = left;
-                    tail_fx.params.insert(name.clone(), right);
-                }
-            }
-            for (head_mask, tail_mask) in head.masks.iter_mut().zip(tail.masks.iter_mut()) {
-                let (left_shape, right_shape) = head_mask.shape.split(offset);
-                head_mask.shape = left_shape;
-                tail_mask.shape = right_shape;
-                for (name, param) in head_mask.params.iter_mut() {
-                    let (left, right) = param.split(offset);
-                    *param = left;
-                    tail_mask.params.insert(name.clone(), right);
-                }
-            }
-            if let (
-                Content::Generator { params: head, .. },
-                Content::Generator { params: tail, .. },
-            ) = (&mut head.content, &mut tail.content)
-            {
-                for (name, param) in head.iter_mut() {
-                    let (left, right) = param.split(offset);
-                    *param = left;
-                    tail.insert(name.clone(), right);
-                }
-            }
-        };
-        split_params(self, &mut tail);
-        self.move_tail(-(self.duration - offset));
-        tail
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Effect {
     pub fx: Id,
@@ -906,12 +315,12 @@ pub struct Effect {
     pub params: Params,
 }
 
-/// A mask on a clip's picture. It shows the picture inside its outline
+/// A mask on a picture or Layer-E overlay. It shows the picture inside its outline
 /// (or, by its mode, outside it, or only where it overlaps the masks
 /// before it), and effects can read its outline by name.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mask {
-    /// Unique among the clip's masks.
+    /// Unique among the owner's masks.
     pub name: Id,
     pub shape: MaskShape,
     pub mode: MaskMode,
@@ -933,7 +342,7 @@ impl Mask {
     }
 }
 
-/// A mask's outline, in fractions of the clip's picture: 0, 0 is its top
+/// A mask's outline, in fractions of the picture: 0, 0 is its top
 /// left corner and 1, 1 its bottom right.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MaskShape {
@@ -950,12 +359,12 @@ pub enum MaskShape {
         closed: bool,
         soft: Vec<f64>,
     },
-    /// An outline that changes over the clip: outlines of one kind, with the same corners, at times
-    /// relative to the clip's start. Before the first and after the last the nearest one holds.
+    /// An outline that changes over time: outlines of one kind, with the same corners, at times
+    /// relative to the start. Before the first and after the last the nearest one holds.
     Moving(Vec<OutlineKey>),
 }
 
-/// An outline at a time relative to the start of its clip, and how it moves toward the next.
+/// An outline at a time relative to the start, and how it moves toward the next.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutlineKey {
     pub at: Time,
@@ -964,7 +373,7 @@ pub struct OutlineKey {
 }
 
 impl MaskShape {
-    /// The outline at clip time `at`.
+    /// The outline at time `at`.
     pub fn at(&self, at: Time) -> Cow<'_, Self> {
         let Self::Moving(keys) = self else {
             return Cow::Borrowed(self);
@@ -996,7 +405,6 @@ impl MaskShape {
                             ..
                         },
                     ) if a.len() == b.len() => {
-                        // A key that says nothing of it says 0.
                         let soft_at =
                             |soft: &[f64], corner: usize| soft.get(corner).copied().unwrap_or(0.0);
                         Self::Polygon {
@@ -1022,7 +430,7 @@ impl MaskShape {
         }
     }
 
-    /// Split a moving mask outline at clip-relative `at`, inserting the evaluated outline at the
+    /// Split a moving mask outline at `at`, inserting the evaluated outline at the
     /// cut on both sides (splitting cubic/named easings via De Casteljau just as `Param::split`).
     pub fn split(&self, at: Time) -> (Self, Self) {
         let Self::Moving(keys) = self else {
@@ -1132,15 +540,6 @@ impl MaskShape {
             _ => None,
         }
     }
-
-    /// Move its keyframes by `delta`, as when a clip's head is trimmed.
-    fn shift(&mut self, delta: Time) {
-        if let Self::Moving(keys) = self {
-            for key in keys {
-                key.at += delta;
-            }
-        }
-    }
 }
 
 /// How a mask combines with the masks before it, as After Effects'.
@@ -1211,98 +610,6 @@ impl Align {
     }
 }
 
-/// A transition across the cut between two adjacent clips on one track.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Transition {
-    pub id: Id,
-    pub from: Id,
-    pub to: Id,
-    pub fx: Id,
-    /// The transition's version, as documents name it (`dissolve@1`).
-    pub version: u32,
-    pub duration: Time,
-    pub align: Align,
-    pub params: Params,
-}
-
-impl Transition {
-    /// Portions before and after the cut. Centered transitions with an odd
-    /// frame count put the extra frame after the cut.
-    pub fn split_at_cut(&self, rate: Rate) -> (Time, Time) {
-        match self.align {
-            Align::Start => (Time::ZERO, self.duration),
-            Align::End => (self.duration, Time::ZERO),
-            Align::Center => {
-                let before = rate.time_of(rate.frames_floor(self.duration) / 2);
-                (before, self.duration - before)
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MarkerColor {
-    Red,
-    Orange,
-    Yellow,
-    Green,
-    Cyan,
-    Blue,
-    Purple,
-    Pink,
-    White,
-}
-
-impl MarkerColor {
-    pub const ALL: [Self; 9] = [
-        Self::Red,
-        Self::Orange,
-        Self::Yellow,
-        Self::Green,
-        Self::Cyan,
-        Self::Blue,
-        Self::Purple,
-        Self::Pink,
-        Self::White,
-    ];
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Red => "red",
-            Self::Orange => "orange",
-            Self::Yellow => "yellow",
-            Self::Green => "green",
-            Self::Cyan => "cyan",
-            Self::Blue => "blue",
-            Self::Purple => "purple",
-            Self::Pink => "pink",
-            Self::White => "white",
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|color| color.name() == text)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Marker {
-    pub id: Id,
-    pub at: Time,
-    pub duration: Time,
-    pub name: Option<String>,
-    pub color: Option<MarkerColor>,
-    pub note: Option<String>,
-}
-
-/// Where a clip lives: sequence, track, and clip indices.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ClipAt {
-    pub sequence: usize,
-    pub track: usize,
-    pub clip: usize,
-}
-
 impl Project {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -1354,9 +661,8 @@ impl Project {
     }
 
     /// Make the paths a document keeps relative to its project absolute
-    /// against `directory`: media files and the files clips' effects and generators read
-    /// (`ParamType::File`).
-    pub fn resolve_paths(&mut self, catalog: &Catalog, directory: &Path) {
+    /// against `directory`: media files, recipe files, making-step files, and world assets.
+    pub fn resolve_paths(&mut self, _catalog: &Catalog, directory: &Path) {
         let resolve = |path: &mut String| {
             if !path.is_empty() && Path::new(path.as_str()).is_relative() {
                 *path = directory.join(path.as_str()).to_string_lossy().into_owned();
@@ -1380,51 +686,6 @@ impl Project {
                 });
             }
         }
-        // A file a generator reads, as a mesh's.
-        let generators = self
-            .sequences
-            .iter_mut()
-            .flat_map(|sequence| sequence.tracks.iter_mut())
-            .flat_map(|track| track.clips.iter_mut())
-            .filter_map(|clip| match &mut clip.content {
-                Content::Generator { fx, params, .. } => Some((fx, params)),
-                _ => None,
-            });
-        for (fx, params) in generators {
-            let Some(fx) = catalog.fx(fx.as_str()) else {
-                continue;
-            };
-            for (name, param) in params.iter_mut() {
-                let file = fx
-                    .find(name)
-                    .is_some_and(|def| matches!(def.ty, ParamType::File(_)));
-                if let (true, Param::Static(Value::Text(path))) = (file, param) {
-                    resolve(path);
-                }
-            }
-        }
-        let clip_effects = self
-            .sequences
-            .iter_mut()
-            .flat_map(|sequence| sequence.tracks.iter_mut())
-            .flat_map(|track| track.clips.iter_mut())
-            .flat_map(|clip| clip.effects.iter_mut());
-        let resolve_fx = |effect: &mut Effect| {
-            let Some(fx) = catalog.fx(effect.fx.as_str()) else {
-                return;
-            };
-            for (name, param) in &mut effect.params {
-                let file = fx
-                    .find(name)
-                    .is_some_and(|def| matches!(def.ty, ParamType::File(_)));
-                if let (true, Param::Static(Value::Text(path))) = (file, param) {
-                    resolve(path);
-                }
-            }
-        };
-        for effect in clip_effects {
-            resolve_fx(effect);
-        }
         let mut resolve_world = |path: &mut String| {
             if !path.is_empty() && Path::new(path.as_str()).is_relative() {
                 *path = directory.join(path.as_str()).to_string_lossy().into_owned();
@@ -1441,23 +702,6 @@ impl Project {
                     media_ids.iter().any(|known| known == id)
                 });
             }
-            for track in &mut sequence.tracks {
-                for effect in &mut track.effects {
-                    resolve_fx(effect);
-                }
-                for transition in &mut track.transitions {
-                    if let Some(fx) = catalog.fx(transition.fx.as_str()) {
-                        for (name, param) in &mut transition.params {
-                            let file = fx
-                                .find(name)
-                                .is_some_and(|def| matches!(def.ty, ParamType::File(_)));
-                            if let (true, Param::Static(Value::Text(path))) = (file, param) {
-                                resolve(path);
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -1469,58 +713,10 @@ impl Project {
         self.sequences.iter().position(|sequence| sequence.id == id)
     }
 
-    /// What to say of a clip that is not there: its name, and a name it could be a slip for.
-    pub fn no_clip(&self, id: &str) -> String {
-        let names = self
-            .sequences
-            .iter()
-            .flat_map(|sequence| &sequence.tracks)
-            .flat_map(|track| &track.clips)
-            .map(|clip| clip.id.as_str());
-        match crate::catalog::nearest(id, names) {
-            Some(near) => format!("no clip `{id}`; did you mean `{near}`?"),
-            None => format!("no clip `{id}`"),
-        }
-    }
-
-    pub fn locate(&self, clip: &str) -> Option<ClipAt> {
-        self.sequences.iter().enumerate().find_map(|(s, sequence)| {
-            sequence.tracks.iter().enumerate().find_map(|(t, track)| {
-                track.clip_index(clip).map(|c| ClipAt {
-                    sequence: s,
-                    track: t,
-                    clip: c,
-                })
-            })
-        })
-    }
-
-    pub fn clip(&self, id: &str) -> Option<&Clip> {
-        self.locate(id).map(|at| self.clip_at(at))
-    }
-
-    pub fn clip_at(&self, at: ClipAt) -> &Clip {
-        &self.sequences[at.sequence].tracks[at.track].clips[at.clip]
-    }
-
-    pub fn clip_at_mut(&mut self, at: ClipAt) -> &mut Clip {
-        &mut self.sequences[at.sequence].tracks[at.track].clips[at.clip]
-    }
-
-    /// Every id in the project-wide namespace, including link groups.
+    /// Every id in the project-wide namespace.
     pub fn ids(&self) -> impl Iterator<Item = &Id> {
         let media = self.media.iter().map(|media| &media.id);
-        let sequences = self.sequences.iter().flat_map(|sequence| {
-            let markers = sequence.markers.iter().map(|marker| &marker.id);
-            let tracks = sequence.tracks.iter().flat_map(|track| {
-                let clips = track
-                    .clips
-                    .iter()
-                    .flat_map(|clip| std::iter::once(&clip.id).chain(clip.link.as_ref()));
-                clips.chain(track.transitions.iter().map(|transition| &transition.id))
-            });
-            std::iter::once(&sequence.id).chain(markers).chain(tracks)
-        });
+        let sequences = self.sequences.iter().map(|sequence| &sequence.id);
         media.chain(sequences)
     }
 
@@ -1549,193 +745,9 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::time::Ratio;
-    use crate::value::{Keyframe, Value};
 
     fn frames(n: i64) -> Time {
         Rate::FPS_24.time_of(n)
-    }
-
-    fn media_clip(speed: &str) -> Clip {
-        Clip::new(
-            Id::new("c1").unwrap(),
-            Content::Media {
-                media: Id::new("m1").unwrap(),
-                source_in: frames(100),
-                speed: Ratio::parse(speed).unwrap().into(),
-            },
-            frames(10),
-            frames(48),
-        )
-    }
-
-    /// A clip from source frame 100 that slows from 2 to 1/2 over 48 frames, or the reverse of that.
-    fn ramped(reverse: bool) -> Clip {
-        let sign = if reverse { "-" } else { "" };
-        let key = |at: i64, speed: &str| crate::speed::RampKey {
-            at: frames(at),
-            speed: Ratio::parse(&format!("{sign}{speed}")).unwrap(),
-            interp: Interp::Linear,
-        };
-        let mut clip = media_clip("1");
-        let Content::Media { speed, .. } = &mut clip.content else {
-            unreachable!();
-        };
-        *speed = Speed::ramp(vec![key(0, "2"), key(48, "0.5")]).unwrap();
-        clip
-    }
-
-    /// What each frame of `clips` plays, one after another on the sequence.
-    fn plays(clips: &[&Clip], from: i64, to: i64) -> Vec<i64> {
-        (from..to)
-            .map(|frame| {
-                let time = frames(frame);
-                let clip = clips
-                    .iter()
-                    .find(|clip| clip.start <= time && time < clip.end())
-                    .expect("a clip shows");
-                clip.source_at(time).unwrap().flicks()
-            })
-            .collect()
-    }
-
-    fn close(a: &[i64], b: &[i64]) {
-        assert_eq!(a.len(), b.len());
-        for (frame, (a, b)) in a.iter().zip(b).enumerate() {
-            assert!((a - b).abs() <= 2, "frame {frame}: {a} against {b}");
-        }
-    }
-
-    #[test]
-    fn a_split_ramp_plays_what_it_played_on_both_sides() {
-        for reverse in [false, true] {
-            let whole = ramped(reverse);
-            let before = plays(&[&whole], 10, 58);
-            for at in [1, 7, 12, 30, 47] {
-                let mut head = whole.clone();
-                let tail = head.split_off(frames(at), Id::new("c2").unwrap());
-                assert_eq!(head.end(), tail.start);
-                close(&plays(&[&head, &tail], 10, 58), &before);
-                // Their sources meet.
-                let (head_range, tail_range) =
-                    (head.source_range().unwrap(), tail.source_range().unwrap());
-                if reverse {
-                    assert!((tail_range.1 - head_range.0).abs().flicks() <= 2);
-                } else {
-                    assert!((head_range.1 - tail_range.0).abs().flicks() <= 2);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn split_keeps_source_continuity_and_animation() {
-        let mut head = media_clip("1");
-        head.props.insert(
-            "opacity".into(),
-            Param::Animated(vec![
-                Keyframe {
-                    at: frames(0),
-                    value: Value::Number(0.0),
-                    interp: Interp::Linear,
-                },
-                Keyframe {
-                    at: frames(48),
-                    value: Value::Number(1.0),
-                    interp: Interp::Linear,
-                },
-            ]),
-        );
-        let tail = head.split_off(frames(12), Id::new("c2").unwrap());
-        assert_eq!(head.end(), tail.start);
-        assert_eq!(
-            head.source_range().unwrap().1,
-            tail.source_range().unwrap().0
-        );
-        assert_eq!(
-            tail.props["opacity"].value_at(frames(0)),
-            Value::Number(0.25)
-        );
-        assert_eq!(
-            head.props["opacity"].value_at(frames(12)),
-            Value::Number(0.25)
-        );
-
-        let mut reverse = media_clip("-1");
-        let reverse_tail = reverse.split_off(frames(12), Id::new("c3").unwrap());
-        assert_eq!(reverse.source_range(), Some((frames(136), frames(148))));
-        assert_eq!(
-            reverse_tail.source_range(),
-            Some((frames(100), frames(136)))
-        );
-    }
-
-    #[test]
-    fn split_preserves_animated_mask_shape_and_params_across_cut() {
-        let mut head = media_clip("1");
-        let mut mask_params = Params::new();
-        mask_params.insert(
-            "feather".into(),
-            Param::Animated(vec![
-                Keyframe {
-                    at: frames(0),
-                    value: Value::Number(0.0),
-                    interp: Interp::Linear,
-                },
-                Keyframe {
-                    at: frames(48),
-                    value: Value::Number(24.0),
-                    interp: Interp::Linear,
-                },
-            ]),
-        );
-        head.masks.push(Mask {
-            name: Id::new("m1").unwrap(),
-            shape: MaskShape::Moving(vec![
-                OutlineKey {
-                    at: frames(0),
-                    shape: MaskShape::Rect([0.0, 0.0, 0.5, 0.5]),
-                    interp: Interp::Linear,
-                },
-                OutlineKey {
-                    at: frames(48),
-                    shape: MaskShape::Rect([0.5, 0.5, 1.0, 1.0]),
-                    interp: Interp::Linear,
-                },
-            ]),
-            mode: MaskMode::Add,
-            inverted: false,
-            params: mask_params,
-        });
-
-        let original_shape_mid = head.masks[0].shape.at(frames(12)).into_owned();
-        let original_shape_late = head.masks[0].shape.at(frames(36)).into_owned();
-        let tail = head.split_off(frames(12), Id::new("c2").unwrap());
-
-        assert_eq!(
-            head.masks[0].shape.at(frames(12)).as_ref(),
-            &original_shape_mid
-        );
-        assert_eq!(
-            tail.masks[0].shape.at(frames(0)).as_ref(),
-            &original_shape_mid
-        );
-        assert_eq!(
-            tail.masks[0].shape.at(frames(24)).as_ref(),
-            &original_shape_late
-        );
-        assert_eq!(
-            head.masks[0].params["feather"].value_at(frames(12)),
-            Value::Number(6.0)
-        );
-        assert_eq!(
-            tail.masks[0].params["feather"].value_at(frames(0)),
-            Value::Number(6.0)
-        );
-        assert_eq!(
-            tail.masks[0].params["feather"].value_at(frames(24)),
-            Value::Number(18.0)
-        );
     }
 
     #[test]

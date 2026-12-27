@@ -1166,8 +1166,6 @@ mod tests {
             sample_rate: 48_000,
             color: Default::default(),
             metres: None,
-            tracks: Vec::new(),
-            markers: Vec::new(),
             world: Some(world),
             warp: None,
             start: Time::ZERO,

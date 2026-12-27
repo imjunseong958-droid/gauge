@@ -424,7 +424,7 @@ fn proposals_wait_side_by_side_and_one_previews_in_place_of_the_program() {
         .stage_script_proposal_by(
             "gauge-1",
             base,
-            "marker add at=1s name=\"one\"",
+            "output overlay ov_one kind=title start=705600000 dur=705600000 text=\"one\"",
             None,
             &Author::gauge(),
             None,
@@ -435,7 +435,7 @@ fn proposals_wait_side_by_side_and_one_previews_in_place_of_the_program() {
         .stage_script_proposal_by(
             "agent-1",
             base,
-            "marker add at=2s name=\"two\"",
+            "output overlay ov_two kind=title start=1411200000 dur=705600000 text=\"two\"",
             None,
             &agent,
             None,
@@ -469,7 +469,7 @@ fn proposals_wait_side_by_side_and_one_previews_in_place_of_the_program() {
         .stage_script_proposal_by(
             "agent-2",
             accepted["revision"].as_u64().unwrap(),
-            "marker add at=2s name=\"two, again\"",
+            "output overlay ov_two kind=title start=1411200000 dur=705600000 text=\"two, again\"",
             None,
             &agent,
             Some(&agent_id),
@@ -536,7 +536,7 @@ fn proposals_wait_side_by_side_and_one_previews_in_place_of_the_program() {
 }
 
 #[test]
-fn a_stale_proposal_is_brought_forward_or_refused_by_the_clip_that_changed() {
+fn a_stale_proposal_is_brought_forward_or_refused_by_the_entity_that_changed() {
     let Some(project) = tone_project("forward") else {
         return;
     };
@@ -546,12 +546,12 @@ fn a_stale_proposal_is_brought_forward_or_refused_by_the_clip_that_changed() {
          media m1 path=\"media/tone.mp4\" rate=24 dur=96f video=320x180 audio=2ch@48000\n\
          media m2 path=\"media/quiet.mp4\" rate=24 dur=96f video=320x180 audio=2ch@48000\n\
          sequence s1 rate=24 size=320x180 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip c1 media=m1 src=0f at=0f dur=96f\n\
-         \x20 track A1 audio\n\
-         \x20   clip a1 media=m1 src=0f at=0f dur=96f\n\
-         \x20 track A2 audio\n\
-         \x20   clip a2 media=m2 src=0f at=0f dur=96f\n",
+         \x20 world frame=metric_y_up seconds=4\n\
+         \x20   physics\n\
+         \x20     media_source bg kind=backdrop_plate media=m1 start=0 dur=2822400000\n\
+         \x20     media_source bed kind=audio_bed media=m1 start=0 dur=2822400000\n\
+         \x20   output\n\
+         \x20     cut c1 observer=cam_main out=0 dur=2822400000 world=0\n",
     )
     .unwrap();
     let mut editor = Editor::open(&project.0);
@@ -562,24 +562,23 @@ fn a_stale_proposal_is_brought_forward_or_refused_by_the_clip_that_changed() {
         id: Some("codex".into()),
         ..Author::new(AuthorKind::Mcp, "Codex")
     };
-    // A marker where the clips end.
     let staged = client
         .stage_script_proposal_by(
             "agent-1",
             base,
-            "marker add as=end at=96f name=\"end\"",
+            "output overlay end kind=title start=2116800000 dur=705600000 text=\"end\"",
             None,
             &agent,
             None,
         )
         .unwrap();
     let v1 = staged.proposals[0].proposal_id.clone();
-    // A second of colour at the head moves every clip, and their end.
+    // Relinking unrelated media `m2` leaves sequence `s1` untouched, so `forward` succeeds.
     client
         .apply_script_request(
             "ui",
-            "head",
-            "insert gen=solid at=0f dur=24f on=V1 as=g1",
+            "relink-m2",
+            "media relink m2 path=\"media/tone.mp4\"",
             base,
         )
         .unwrap();
@@ -602,20 +601,19 @@ fn a_stale_proposal_is_brought_forward_or_refused_by_the_clip_that_changed() {
     assert_eq!(v2["version"], 2);
     assert_eq!(v2["freshness"], "current");
     assert_eq!(v2["author"]["name"], "Codex");
-    assert_eq!(
-        v2["script"],
-        "marker add as=end at=00:00:05:00 name=\"end\"\n"
+    assert!(
+        v2["script"].as_str().unwrap_or("").contains("overlay end"),
+        "{v2}"
     );
     let v2_id = v2["proposalId"].as_str().unwrap().to_owned();
     assert!(forwarded["proposalTimelines"][&v2_id].is_object());
 
-    // With the clip the place was on cut, it is refused by that clip's
-    // name, and waits as it was.
+    // Changing sequence `s1` makes forwarding refuse by name, leaving v2 waiting.
     client
         .apply_script_request(
             "ui",
-            "cut",
-            "trim c1 out -6f",
+            "rename-s1",
+            "sequence set s1 name=\"Edited\"",
             forwarded["revision"].as_u64().unwrap(),
         )
         .unwrap();
@@ -629,7 +627,7 @@ fn a_stale_proposal_is_brought_forward_or_refused_by_the_clip_that_changed() {
     assert_eq!(refused["code"], "PROPOSAL_NOT_FORWARDED");
     let message = refused["message"].as_str().unwrap();
     assert!(
-        message.contains("00:00:05:00 was on clip `c1`, which was cut since this was proposed"),
+        message.contains("sequence `s1` has changed since this was proposed"),
         "{message}"
     );
     let after = client.get_state().unwrap();
@@ -648,11 +646,21 @@ fn a_stale_proposal_is_rejected_at_the_revision_the_editor_is_at() {
     let client = RuntimeClient::new(&project.0).unwrap();
     let base = client.get_state().unwrap().revision;
     let staged = client
-        .stage_script_proposal("agent-1", base, "marker add at=0f name=\"proposed\"", None)
+        .stage_script_proposal(
+            "agent-1",
+            base,
+            "output overlay proposed kind=title start=0 dur=705600000 text=\"proposed\"",
+            None,
+        )
         .unwrap();
     let id = staged.proposals[0].proposal_id.clone();
     client
-        .apply_script_request("ui", "later", "marker add at=0f name=\"later\"", base)
+        .apply_script_request(
+            "ui",
+            "later",
+            "output overlay later kind=title start=0 dur=705600000 text=\"later\"",
+            base,
+        )
         .unwrap();
     let stale = editor.state("the proposal gone stale", |snapshot| {
         proposal(snapshot, &id).is_some_and(|entry| entry["freshness"] == "stale")
@@ -720,8 +728,12 @@ impl Gauged {
             back.0.join("project.gauge"),
             "gauge 1\nproject name=\"Stand-in\"\n\
              sequence s1 rate=24 size=320x180 audio=48000\n\
-             \x20 track V1 video\n\
-             \x20   clip g1 gen=solid@1 at=0f dur=48f\n",
+             \x20 world frame=metric_y_up seconds=2\n\
+             \x20   physics gravity=0,-9.81,0 substeps=2\n\
+             \x20     body g1 mass=1 static=true pos=0,0,0 q=1,0,0,0 shape=\"box:0.5,0.5,0.5\" color=0.5,0.5,0.5\n\
+             \x20     sensor cam1 kind=camera pos=0,0,3 q=1,0,0,0\n\
+             \x20   output\n\
+             \x20     cut c1 observer=cam1 out=0 dur=1411200000 world=0\n",
         )
         .unwrap();
         let daemon = Daemon::start(&back.0);
@@ -925,7 +937,10 @@ fn a_proposal_made_reaches_the_editor_as_gauged_tells_of_it() {
             .stage_script_proposal(
                 &format!("agent-{at}"),
                 revision,
-                &format!("marker add at={at}f name=\"m{at}\""),
+                &format!(
+                    "output overlay m{at} kind=title start={} dur=705600000 text=\"m{at}\"",
+                    at * 29_400_000
+                ),
                 None,
             )
             .unwrap()
@@ -976,7 +991,10 @@ fn changes_told_faster_than_the_project_is_read_are_read_together() {
             .apply_script_request(
                 "ui",
                 &format!("burst-{at}"),
-                &format!("marker add at={at}f name=\"m{at}\""),
+                &format!(
+                    "output overlay m{at} kind=title start={} dur=705600000 text=\"m{at}\"",
+                    at * 29_400_000
+                ),
                 revision,
             )
             .unwrap()
@@ -1026,7 +1044,12 @@ fn a_gauged_that_does_not_tell_of_changes_is_asked_again_only_once_reached_again
         let client = gauged.client();
         let revision = client.get_state().unwrap().revision;
         let edited = client
-            .apply_script_request("ui", "edit", "marker add at=0f name=\"m\"", revision)
+            .apply_script_request(
+                "ui",
+                "edit",
+                "output overlay m kind=title start=0 dur=705600000 text=\"m\"",
+                revision,
+            )
             .unwrap()
             .revision;
         editor.state_within(5.0, "the edit", |snapshot| {
@@ -1053,7 +1076,12 @@ fn a_document_that_does_not_read_ends_the_live_preview() {
     let client = gauged.client();
     let revision = client.get_state().unwrap().revision;
     let id = client
-        .stage_script_proposal("agent", revision, "set g1 opacity=0.5", None)
+        .stage_script_proposal(
+            "agent",
+            revision,
+            "output overlay g1 kind=title start=0 dur=705600000 opacity=0.5 text=\"preview\"",
+            None,
+        )
         .unwrap()
         .proposals[0]
         .proposal_id

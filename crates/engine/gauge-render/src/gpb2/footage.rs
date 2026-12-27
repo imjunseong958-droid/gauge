@@ -357,7 +357,6 @@ fn only_media(
         .iter_mut()
         .find(|target| target.id == sequence.id)
     {
-        target.tracks.clear();
         target.world = Some(world);
     }
     Ok((only, lasts))

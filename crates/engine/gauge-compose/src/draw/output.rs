@@ -835,7 +835,9 @@ impl Drawing {
         }
         for wm in &plan.world_media {
             wm.id.hash(hash);
+            wm.src_path.hash(hash);
             wm.file_stamp.hash(hash);
+            wm.color_depth.hash(hash);
         }
         if let Some(warp) = plan.warp.as_ref() {
             1u8.hash(hash);

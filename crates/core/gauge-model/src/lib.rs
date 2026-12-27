@@ -1,7 +1,7 @@
 //! The Gauge editing kernel.
 //!
 //! Exact time, the typed project model, the feature catalog, validation, and
-//! the NLE edit operations. Every surface (editor, agent, MCP, render) reads
+//! Layer-P/E edit operations. Every surface (editor, agent, MCP, render) reads
 //! and writes projects through this crate; text and wire formats live outside.
 
 pub mod catalog;
@@ -38,18 +38,13 @@ pub use gauge_geom::graph::{GeoGraphSpec, GeoNode, GeoOp, VdbBoolMode};
 pub use id::{Id, IdGen, InvalidId};
 pub use making::Pass;
 pub use merkle::{
-    catalog_digest, file_stamps_digest, referenced_files, MerkleHash, ProjectMerkle,
-    SequenceMerkle, TrackMerkle,
+    catalog_digest, file_stamps_digest, referenced_files, MerkleHash, ProjectMerkle, SequenceMerkle,
 };
 pub use model::{
-    track_role, Align, AudioInfo, Clip, ClipAt, Content, Effect, Marker, MarkerColor, Mask,
-    MaskMode, MaskShape, Media, OutlineKey, Params, Project, Retime, Sequence, Synced, Track,
-    TrackKind, Transition, VideoInfo, TRACK_ROLES,
+    Align, AudioInfo, Effect, Mask, MaskMode, MaskShape, Media, OutlineKey, Params, Project,
+    Retime, Sequence, Synced, VideoInfo,
 };
-pub use ops::{
-    apply, ChannelFx, ClipChange, Edge, MarkerChange, NewClip, Op, Rejected, Report,
-    SequenceChange, Steps, TrackChange, TrackRoleChange,
-};
+pub use ops::{apply, Op, Rejected, Report, SequenceChange, Steps};
 pub use path::{parse_moves, parse_path_points, parse_points, MotionPath, PathPoint};
 pub use recent::Recent;
 pub use speed::{Ramp, RampKey, Speed};

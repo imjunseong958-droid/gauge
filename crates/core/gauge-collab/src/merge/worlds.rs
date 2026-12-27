@@ -1,17 +1,10 @@
-//! Each sequence's 4D world merged three ways, entry by entry, and made to agree with the
-//! merged clips.
-//!
-//! An edit of a clip changes its sequence's world as well: deleting a clip forgets what the
-//! world kept of it, and splitting one gives the new part what the world kept of the old. So
-//! a side that deleted a clip removed its entry only because the clip went, and that removal
-//! is the clip merge's to decide: where the merge keeps the clip, the entry stays as the
-//! other side has it. What a world names that the merge leaves without a clip goes.
+//! Each sequence's 4D world merged three ways, entry by entry across Layer-P
+//! physics and Layer-E output graph.
 
 use super::three_way::{changed_on_both, merge_list, pick};
 use super::Conflict;
 use gauge_model::world::Entity;
 use gauge_model::{Id, Project, World};
-use std::collections::HashSet;
 
 /// Merge the world of every sequence of the merged `project` from the three sides it was
 /// merged from (`theirs` with its ids renamed as the merge renamed them).
@@ -21,19 +14,16 @@ pub(super) fn merge_worlds(
     conflicts: &mut Vec<Conflict>,
 ) {
     for sequence in &mut project.sequences {
-        let side = |side: &Project| -> (Option<World>, HashSet<Id>) {
+        let side = |side: &Project| -> Option<World> {
             side.sequences
                 .iter()
                 .find(|other| other.id == sequence.id)
-                .map(|other| (other.world.clone(), clips(other)))
-                .unwrap_or_default()
+                .and_then(|other| other.world.clone())
         };
-        let (base_world, _) = side(base);
-        let (ours_world, ours_clips) = side(ours);
-        let (theirs_world, theirs_clips) = side(theirs);
-        let ours_world = as_meant(base_world.as_ref(), ours_world, &ours_clips);
-        let theirs_world = as_meant(base_world.as_ref(), theirs_world, &theirs_clips);
-        let mut world = if ours_world == base_world {
+        let base_world = side(base);
+        let ours_world = side(ours);
+        let theirs_world = side(theirs);
+        let world = if ours_world == base_world {
             theirs_world
         } else if theirs_world == base_world || theirs_world == ours_world {
             ours_world
@@ -63,72 +53,7 @@ pub(super) fn merge_worlds(
             });
             ours_world
         };
-        if let Some(world) = &mut world {
-            let live = clips(sequence);
-            world.keep_live(|id| live.contains(id));
-        }
         sequence.world = world;
-    }
-}
-
-/// The ids of a sequence's clips.
-fn clips(sequence: &gauge_model::Sequence) -> HashSet<Id> {
-    sequence
-        .tracks
-        .iter()
-        .flat_map(|track| &track.clips)
-        .map(|clip| clip.id.clone())
-        .collect()
-}
-
-/// A side's world as it meant it: what it removed from the base's only because it deleted
-/// the clip it was of is put back as the base had it, for the clip merge to settle.
-fn as_meant(base: Option<&World>, side: Option<World>, side_clips: &HashSet<Id>) -> Option<World> {
-    // No world on the side, or none in the base: nothing was removed with a clip.
-    let Some(base) = base else {
-        return side;
-    };
-    let mut world = side?;
-    let gone = |id: &Id| !side_clips.contains(id);
-    for (at, entity) in base.entities.iter().enumerate() {
-        match world.entities.iter_mut().find(|had| had.id == entity.id) {
-            Some(had) => {
-                // A parent forgotten with its clip.
-                if had.parent.is_none()
-                    && matches!(&entity.parent, Some(Some(parent)) if gone(parent))
-                {
-                    had.parent.clone_from(&entity.parent);
-                }
-            }
-            None if gone(&entity.id) => {
-                let after = base.entities[..at]
-                    .iter()
-                    .rev()
-                    .find_map(|before| world.entities.iter().position(|had| had.id == before.id));
-                world
-                    .entities
-                    .insert(after.map_or(0, |after| after + 1), entity.clone());
-            }
-            None => {}
-        }
-    }
-    put_back(&base.light_order, &mut world.light_order, &gone);
-    put_back(&base.object_order, &mut world.object_order, &gone);
-    Some(world)
-}
-
-/// Put the ids of `base`'s order that a side's order lacks because their clips are gone back
-/// after the id before them.
-fn put_back(base: &[Id], order: &mut Vec<Id>, gone: &impl Fn(&Id) -> bool) {
-    for (at, id) in base.iter().enumerate() {
-        if order.contains(id) || !gone(id) {
-            continue;
-        }
-        let after = base[..at]
-            .iter()
-            .rev()
-            .find_map(|before| order.iter().position(|had| had == before));
-        order.insert(after.map_or(0, |after| after + 1), id.clone());
     }
 }
 

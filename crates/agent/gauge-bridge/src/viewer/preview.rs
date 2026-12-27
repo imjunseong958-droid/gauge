@@ -539,8 +539,6 @@ fn rendered_preview(
         sequences: vec![Sequence {
             id: id("program")?,
             name: String::new(),
-            tracks: Vec::new(),
-            markers: Vec::new(),
             world: Some(world),
             warp: None,
             start: Time::ZERO,
@@ -572,8 +570,11 @@ mod tests {
             "gauge 1\nproject name=\"Bridge\"\n\
              media m1 path=\"/media/a.mov\" rate=24 dur=10s video=1920x1080\n\
              sequence s1 rate=24 size=1920x1080 audio=48000\n\
-             \x20 track V1 video\n\
-             \x20   clip c1 media=m1 src=0f at=0f dur=60f\n",
+             \x20 world frame=metric_y_up seconds=3\n\
+             \x20   physics\n\
+             \x20     media_source bg kind=backdrop_plate media=m1 start=0 dur=1764000000\n\
+             \x20   output\n\
+             \x20     cut c1 observer=cam_main out=0 dur=1764000000 world=0\n",
         )
         .unwrap();
         let project = rendered_preview(&program, None, file.to_str().unwrap(), None).unwrap();

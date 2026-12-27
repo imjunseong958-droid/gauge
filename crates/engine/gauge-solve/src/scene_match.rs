@@ -2245,8 +2245,6 @@ mod tests {
                 sample_rate: 48_000,
                 color: gauge_model::ColorSpace::Rec709,
                 metres: None,
-                tracks: Vec::new(),
-                markers: Vec::new(),
                 world: Some(world),
                 warp: None,
                 start: Time::ZERO,

@@ -134,14 +134,16 @@ fn a_master_renders_in_the_queue_and_its_paperwork_follows() {
         "gauge 1\nproject name=\"Deliver\"\n\
          media m1 path=\"media/tone.mp4\" rate=24 dur=48f video=160x90 audio=2ch@48000\n\
          sequence s1 rate=24 size=160x90 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip c1 media=m1 src=0f at=0f dur=24f\n\
-         \x20     fx kernel.fx@1 stdlib=\"grade.basic\" p0=0.3\n\
-         \x20   clip c2 media=m1 src=24f at=24f dur=24f\n\
-         \x20 track A1 audio\n\
-         \x20   clip a1 media=m1 src=0f at=0f dur=48f\n\
-         \x20 track S1 subtitle\n\
-         \x20   clip t1 caption=\"Hello there\" at=0f dur=24f\n",
+         \x20 world frame=metric_y_up seconds=2\n\
+         \x20   physics\n\
+         \x20     sensor cam0 kind=camera pos=0,0,0 q=1,0,0,0\n\
+         \x20     media_source v1 kind=backdrop_plate media=m1 start=0 dur=1411200000\n\
+         \x20     media_source a1 kind=audio_bed media=m1 start=0 dur=1411200000\n\
+         \x20   output\n\
+         \x20     cut c1 observer=cam0 out=0 dur=705600000 world=0\n\
+         \x20     cut c2 observer=cam0 out=705600000 dur=705600000 world=705600000\n\
+         \x20     optical_op g1 kind=grade.basic params=\"{\\\"p0\\\":0.3}\"\n\
+         \x20     overlay t1 kind=subtitle start=0 dur=705600000 text=\"Hello there\"\n",
     )
     .unwrap();
     let mut editor = Editor::open(&project.0);

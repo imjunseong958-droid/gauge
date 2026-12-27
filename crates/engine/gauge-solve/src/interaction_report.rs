@@ -1149,8 +1149,6 @@ mod tests {
             color: ColorSpace::Rec709,
             start: Time::ZERO,
             metres: None,
-            tracks: Vec::new(),
-            markers: Vec::new(),
             warp: None,
             world: Some(world),
         };

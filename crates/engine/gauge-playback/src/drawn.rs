@@ -486,9 +486,12 @@ mod tests {
         let project = gauge_lang::parse_document(
             "gauge 1\nproject name=\"Drawn\"\n\
              sequence s1 rate=10 size=64x36 audio=48000\n\
-             \x20 track V1 video\n\
-             \x20   clip block gen=solid@1 at=0f dur=20f\n\
-             \x20     set color=#e08030\n",
+             \x20 world frame=metric_y_up seconds=2\n\
+             \x20   physics gravity=0,-9.81,0 substeps=2\n\
+             \x20     body block mass=1 static=true pos=0,0,0 q=1,0,0,0 shape=\"box:0.5,0.5,0.5\" color=0.88,0.5,0.19\n\
+             \x20     sensor cam1 kind=camera pos=0,0,3 q=1,0,0,0\n\
+             \x20   output\n\
+             \x20     cut c1 observer=cam1 out=0 dur=1411200000 world=0\n",
             Catalog::builtin(),
         )
         .unwrap_or_else(|errors| panic!("{errors:?}"))
@@ -624,8 +627,6 @@ mod tests {
             color: gauge_model::ColorSpace::Rec709,
             start: gauge_model::Time::ZERO,
             metres: None,
-            tracks: Vec::new(),
-            markers: Vec::new(),
             world: Some(world),
             warp: None,
         });

@@ -103,6 +103,8 @@ pub(super) struct WorldMediaPlan {
     pub(super) rate_scale: f64,
     pub(super) loop_media: bool,
     pub(super) file_stamp: Option<(u64, std::time::SystemTime)>,
+    pub(super) src_path: String,
+    pub(super) color_depth: (gauge_model::ColorSpace, u8, bool),
 }
 
 impl WorldMediaPlan {

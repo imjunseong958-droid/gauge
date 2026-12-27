@@ -1,19 +1,10 @@
-//! Pure, terminating macro lowering for Gauge edit scripts (Two-Tier Authoring).
+//! Pure, terminating macro lowering for Gauge edit scripts.
 //!
-//! Expands compact layout constructs (`let`, bounded `for ... end`, `grid`, `pills ... end`)
-//! into flat, canonical Gauge edit operations before execution, keeping `project.gauge` purely
-//! declarative, Git-mergeable, SHA-256 cacheable, and bidirectionally editable in the GUI.
-//! High-level procedural scenes and lighting rigs live in the standard Python SDK (`sdk/python/gpy`).
-//!
-//! When supplied with the current [`Project`] via [`expand_script_for`], layout macros perform
-//! **idempotent Lens reconciliation**: clips that already exist under deterministic provenance IDs
-//! are updated in-place via `set`/`move`/`trim` (preserving human-added effects, masks, and
-//! keyframes without triggering `id.taken` or `id.retired`), while tombstoned prefixes advance
-//! automatically to a fresh unretired generation.
+//! Expands compact constructs (`let`, bounded `for ... end`, and `${...}` arithmetic/text
+//! interpolation) into flat, canonical Gauge edit operations before execution.
 
-use crate::text::Clock;
-use gauge_model::{Diagnostic, Project, Time};
-use std::collections::{HashMap, HashSet};
+use gauge_model::{Diagnostic, Project};
+use std::collections::HashMap;
 
 /// Hard upper bound on loop iterations so macro expansion is strictly total (terminating).
 const MAX_ITERS: usize = 256;
@@ -24,183 +15,6 @@ const MAX_EXPANDED_LINES: usize = 4096;
 enum MacroVal {
     Text(String),
     Tuple(Vec<String>),
-}
-
-/// Read-only project snapshot + active sequence cursor used for idempotent Lens reconciliation.
-struct MacroCtx<'a> {
-    project: Option<&'a Project>,
-    active_seq: Option<String>,
-    created_tracks: HashSet<(String, String)>,
-    created_clips: HashSet<String>,
-    /// Indexed clip lookup: `(sequence_id, clip_id) -> (track_id, &Clip)`.
-    clips_by_seq: HashMap<(&'a str, &'a str), (&'a str, &'a gauge_model::Clip)>,
-    /// Set of all live clip ids across the project.
-    all_clips: HashSet<&'a str>,
-}
-
-struct ClipUpsert<'a> {
-    mode: &'a str,
-    content: &'a str,
-    at: &'a str,
-    dur: &'a str,
-    track: &'a str,
-    id: &'a str,
-    props: &'a str,
-}
-
-impl<'a> MacroCtx<'a> {
-    fn new(project: Option<&'a Project>) -> Self {
-        let active_seq = project
-            .and_then(|p| p.sequences.first())
-            .map(|s| s.id.to_string());
-        let mut clips_by_seq = HashMap::new();
-        let mut all_clips = HashSet::new();
-        if let Some(p) = project {
-            for seq in &p.sequences {
-                for track in &seq.tracks {
-                    for clip in &track.clips {
-                        all_clips.insert(clip.id.as_str());
-                        clips_by_seq
-                            .entry((seq.id.as_str(), clip.id.as_str()))
-                            .or_insert((track.id.as_str(), clip));
-                    }
-                }
-            }
-        }
-        Self {
-            project,
-            active_seq,
-            created_tracks: HashSet::new(),
-            created_clips: HashSet::new(),
-            clips_by_seq,
-            all_clips,
-        }
-    }
-
-    fn current_seq(&self) -> Option<&'a gauge_model::Sequence> {
-        let p = self.project?;
-        match self.active_seq.as_deref() {
-            Some(id) => p.sequence(id),
-            None => p.sequences.first(),
-        }
-    }
-
-    fn track_exists(&self, track_id: &str) -> bool {
-        let seq_id = self.active_seq.as_deref().unwrap_or("");
-        if self
-            .created_tracks
-            .contains(&(seq_id.to_owned(), track_id.to_owned()))
-        {
-            return true;
-        }
-        self.current_seq()
-            .is_some_and(|s| s.track(track_id).is_some())
-    }
-
-    fn ensure_video_track(&mut self, track_id: &str, name: &str, out: &mut Vec<String>) {
-        if !self.track_exists(track_id) {
-            out.push(format!("track add {track_id} video name=\"{name}\""));
-            let seq_id = self.active_seq.clone().unwrap_or_default();
-            self.created_tracks.insert((seq_id, track_id.to_owned()));
-        }
-    }
-
-    fn clip_live_on_active(&self, id: &str) -> Option<(&'a str, &'a gauge_model::Clip)> {
-        let seq = self.current_seq()?;
-        self.clips_by_seq.get(&(seq.id.as_str(), id)).copied()
-    }
-
-    fn clip_exists_anywhere(&self, id: &str) -> bool {
-        self.created_clips.contains(id) || self.all_clips.contains(id)
-    }
-
-    fn is_retired(&self, id: &str) -> bool {
-        self.project.is_some_and(|p| p.retired.contains(id))
-    }
-
-    /// Resolve a macro prefix against tombstoned IDs: if `<base>_0<suffix>` is live, keep `base`
-    /// so we reconcile in place; if it was deleted/retired, advance to `<base>_g2`, `<base>_g3`, ...
-    fn resolve_prefix(&self, base: &str, probe_suffix: &str) -> String {
-        let probe0 = format!("{base}_0{probe_suffix}");
-        if !self.is_retired(&probe0) {
-            return base.to_owned();
-        }
-        for gen_idx in 2..=64 {
-            let cand = format!("{base}_g{gen_idx}");
-            let probe = format!("{cand}_0{probe_suffix}");
-            if !self.is_retired(&probe) {
-                return cand;
-            }
-        }
-        base.to_owned()
-    }
-
-    fn parse_seq_time(&self, raw: &str) -> Option<Time> {
-        let seq = self.current_seq()?;
-        let clock = Clock::of_sequence(seq);
-        clock
-            .position(raw)
-            .ok()
-            .or_else(|| clock.duration(raw).ok())
-    }
-
-    fn parse_seq_dur(&self, raw: &str) -> Option<Time> {
-        let seq = self.current_seq()?;
-        Clock::of_sequence(seq).duration(raw).ok()
-    }
-
-    /// Emit either a fresh `overwrite` (when `spec.id` does not exist) or minimal in-place
-    /// Lens reconciliation ops (`move`/`trim`/`set`) when `spec.id` is already live on the active
-    /// sequence, preserving human-added effects, masks, keyframes, and Git ID stability.
-    fn emit_clip_upsert(&mut self, spec: ClipUpsert<'_>, out: &mut Vec<String>) {
-        let ClipUpsert {
-            mode,
-            content: content_spec,
-            at,
-            dur,
-            track,
-            id: clip_id,
-            props,
-        } = spec;
-        if let Some((cur_track, existing)) = self.clip_live_on_active(clip_id) {
-            let target_at = self.parse_seq_time(at);
-            let target_dur = self.parse_seq_dur(dur);
-            if let Some(t_at) = target_at
-                && (cur_track != track || existing.start != t_at)
-            {
-                out.push(format!("move {clip_id} on={track} at={at}"));
-            }
-            if let (Some(t_at), Some(t_dur)) = (target_at, target_dur)
-                && existing.duration != t_dur
-                && let Some(seq) = self.current_seq()
-            {
-                let end_frames = seq.rate.frames_round(t_at + t_dur);
-                out.push(format!("trim {clip_id} out to={end_frames}f"));
-            }
-            if !props.trim().is_empty() {
-                out.push(format!("set {clip_id} {props}"));
-            }
-        } else {
-            let id_resolved = if self.clip_exists_anywhere(clip_id) || self.is_retired(clip_id) {
-                (2..=64)
-                    .map(|g| format!("{clip_id}_g{g}"))
-                    .find(|c| !self.clip_exists_anywhere(c) && !self.is_retired(c))
-                    .unwrap_or_else(|| clip_id.to_owned())
-            } else {
-                clip_id.to_owned()
-            };
-            self.created_clips.insert(id_resolved.clone());
-            if props.trim().is_empty() {
-                out.push(format!(
-                    "{mode} {content_spec} at={at} dur={dur} on={track} as={id_resolved}"
-                ));
-            } else {
-                out.push(format!(
-                    "{mode} {content_spec} at={at} dur={dur} on={track} as={id_resolved} {props}"
-                ));
-            }
-        }
-    }
 }
 
 /// Returns true if `line` contains `${` outside double-quoted string literals and `#` comments.
@@ -224,23 +38,15 @@ fn has_unquoted_interp(line: &str) -> bool {
     false
 }
 
-/// Project-aware pure script macro expansion with idempotent Lens reconciliation on live clips.
+/// Pure terminating script macro expansion (`let`, bounded `for ... end`, `${...}`).
 pub fn expand_script_for(
-    project: Option<&Project>,
+    _project: Option<&Project>,
     script: &str,
 ) -> Result<String, Vec<Diagnostic>> {
     // Fast-path: scripts without macro syntax pass through verbatim with exact line numbers.
-    // Ignore `${` inside quoted string literals or `#` comments so literal text like `text="Cost ${10}"`
-    // is never mangled or rejected as a macro expression.
     let has_macro = script.lines().any(|l| {
         let t = l.trim();
-        t.starts_with("let ")
-            || t.starts_with("for ")
-            || t.starts_with("grid ")
-            || t == "pills"
-            || t.starts_with("pills ")
-            || t == "end"
-            || has_unquoted_interp(t)
+        t.starts_with("let ") || t.starts_with("for ") || t == "end" || has_unquoted_interp(t)
     });
     if !has_macro {
         return Ok(script.to_owned());
@@ -252,8 +58,7 @@ pub fn expand_script_for(
         .collect();
     let mut env: HashMap<String, String> = HashMap::new();
     let mut out: Vec<String> = Vec::new();
-    let mut ctx = MacroCtx::new(project);
-    expand_block(&raw_lines, &mut env, &mut ctx, &mut out, 0)?;
+    expand_block(&raw_lines, &mut env, &mut out, 0)?;
     Ok(out.join("\n"))
 }
 
@@ -264,7 +69,6 @@ fn macro_err(line_no: usize, message: impl Into<String>) -> Vec<Diagnostic> {
 fn expand_block(
     lines: &[(usize, &str)],
     env: &mut HashMap<String, String>,
-    ctx: &mut MacroCtx<'_>,
     out: &mut Vec<String>,
     depth: usize,
 ) -> Result<(), Vec<Diagnostic>> {
@@ -327,7 +131,6 @@ fn expand_block(
                         }
                     }
                     (many, MacroVal::Text(v)) if many.len() == 2 => {
-                        // Convenience: `for (i, item) in [...]` binds index + value.
                         env.insert(many[0].clone(), iter_idx.to_string());
                         env.insert(many[1].clone(), v.clone());
                     }
@@ -341,7 +144,7 @@ fn expand_block(
                         ));
                     }
                 }
-                expand_block(body, env, ctx, out, depth + 1)?;
+                expand_block(body, env, out, depth + 1)?;
                 if out.len() > MAX_EXPANDED_LINES {
                     return Err(macro_err(
                         line_no,
@@ -354,52 +157,14 @@ fn expand_block(
             continue;
         }
 
-        // `pills on=<bg_track>,<txt_track> [prefix=sub] [y=0.38] ...` ... `end`
-        if trimmed == "pills" || trimmed.starts_with("pills ") {
-            let body_start = idx + 1;
-            let body_end = find_matching_end(lines, body_start, line_no)?;
-            let header = interpolate(trimmed, env, line_no)?;
-            expand_pills(
-                &header,
-                &lines[body_start..body_end],
-                env,
-                ctx,
-                out,
-                line_no,
-            )?;
-            idx = body_end + 1;
-            continue;
-        }
-
-        // `grid rows=<R> cols=<C> at=<pos> dur=<dur> on=<tracks> ...`
-        if trimmed.starts_with("grid ") {
-            let expanded_line = interpolate(trimmed, env, line_no)?;
-            expand_grid(&expanded_line, ctx, out, line_no)?;
-            idx += 1;
-            continue;
-        }
-
         if trimmed == "end" {
             return Err(macro_err(
                 line_no,
-                "unexpected `end` without matching `for` or `pills`",
+                "unexpected `end` without matching `for`",
             ));
         }
 
         let expanded = interpolate(raw, env, line_no)?;
-        let exp_trim = expanded.trim();
-        if let Some(tok) = exp_trim
-            .strip_prefix("use ")
-            .and_then(|s| s.split_whitespace().next())
-        {
-            ctx.active_seq = Some(tok.to_owned());
-        } else if let Some(tok) = exp_trim
-            .strip_prefix("track add ")
-            .and_then(|s| s.split_whitespace().next())
-        {
-            let seq_id = ctx.active_seq.clone().unwrap_or_default();
-            ctx.created_tracks.insert((seq_id, tok.to_owned()));
-        }
         out.push(expanded);
         if out.len() > MAX_EXPANDED_LINES {
             return Err(macro_err(
@@ -420,7 +185,7 @@ fn find_matching_end(
     let mut nesting = 1usize;
     for (offset, (_, raw)) in lines[start..].iter().enumerate() {
         let t = raw.trim();
-        if t.starts_with("for ") || t == "pills" || t.starts_with("pills ") {
+        if t.starts_with("for ") {
             nesting += 1;
         } else if t == "end" {
             nesting -= 1;
@@ -429,10 +194,7 @@ fn find_matching_end(
             }
         }
     }
-    Err(macro_err(
-        open_line,
-        "unclosed `for`/`pills` block: missing `end`",
-    ))
+    Err(macro_err(open_line, "unclosed `for` block: missing `end`"))
 }
 
 fn parse_for_header(
@@ -819,349 +581,6 @@ fn eval_arith_depth(
     Some((val, p.unit))
 }
 
-fn parse_kv_tokens(line: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let mut chars = line.chars().peekable();
-    // Skip command word
-    while let Some(&c) = chars.peek() {
-        if c.is_whitespace() {
-            break;
-        }
-        chars.next();
-    }
-    loop {
-        while let Some(&c) = chars.peek() {
-            if c.is_whitespace() {
-                chars.next();
-            } else {
-                break;
-            }
-        }
-        if chars.peek().is_none() || chars.peek() == Some(&'#') {
-            break;
-        }
-        let mut key = String::new();
-        while let Some(&c) = chars.peek() {
-            if c == '=' || c.is_whitespace() {
-                break;
-            }
-            key.push(c);
-            chars.next();
-        }
-        if chars.peek() != Some(&'=') {
-            continue;
-        }
-        chars.next(); // consume '='
-        let mut val = String::new();
-        if chars.peek() == Some(&'"') {
-            chars.next();
-            while let Some(c) = chars.next() {
-                if c == '\\' {
-                    if let Some(n) = chars.next() {
-                        val.push(n);
-                    }
-                } else if c == '"' {
-                    break;
-                } else {
-                    val.push(c);
-                }
-            }
-        } else {
-            while let Some(&c) = chars.peek() {
-                if c.is_whitespace() {
-                    break;
-                }
-                val.push(c);
-                chars.next();
-            }
-        }
-        map.insert(key, val);
-    }
-    map
-}
-
-/// Lower `grid rows=2 cols=2 at=0f dur=72f on=V1,V2,V3,V4 items=seq:s1,seq:s2,seq:s3,seq:s4 [gap=0.02] [prefix=quad]`
-/// into canonical `overwrite` (or in-place Lens `set`/`move`/`trim`) lines with deterministic IDs.
-fn expand_grid(
-    line: &str,
-    ctx: &mut MacroCtx<'_>,
-    out: &mut Vec<String>,
-    line_no: usize,
-) -> Result<(), Vec<Diagnostic>> {
-    let kv = parse_kv_tokens(line);
-    let rows: usize = kv
-        .get("rows")
-        .and_then(|v| v.parse().ok())
-        .filter(|&n| (1..=8).contains(&n))
-        .ok_or_else(|| macro_err(line_no, "`grid` requires `rows=1..8`"))?;
-    let cols: usize = kv
-        .get("cols")
-        .and_then(|v| v.parse().ok())
-        .filter(|&n| (1..=8).contains(&n))
-        .ok_or_else(|| macro_err(line_no, "`grid` requires `cols=1..8`"))?;
-    let at = kv
-        .get("at")
-        .ok_or_else(|| macro_err(line_no, "`grid` requires `at=<pos>`"))?;
-    let dur = kv
-        .get("dur")
-        .ok_or_else(|| macro_err(line_no, "`grid` requires `dur=<dur>`"))?;
-    let tracks: Vec<&str> = kv
-        .get("on")
-        .map(|s| {
-            s.split(',')
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    if tracks.is_empty() {
-        return Err(macro_err(line_no, "`grid` requires `on=V1,V2,...`"));
-    }
-    let raw_prefix = kv.get("prefix").map(String::as_str).unwrap_or("grid");
-    let prefix = ctx.resolve_prefix(raw_prefix, "");
-    let gap: f64 = kv
-        .get("gap")
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(0.0)
-        .clamp(0.0, 0.25);
-    let items: Vec<&str> = kv
-        .get("items")
-        .map(|s| {
-            s.split(',')
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    let default_gen = kv.get("gen").map(String::as_str).unwrap_or("shape@1");
-    let mode = kv.get("mode").map(String::as_str).unwrap_or("overwrite");
-
-    let total = rows * cols;
-    let cell_w = (1.0 - gap * (cols as f64 + 1.0)) / (cols as f64);
-    let cell_h = (1.0 - gap * (rows as f64 + 1.0)) / (rows as f64);
-    let scale = cell_w.min(cell_h).max(0.05);
-
-    for idx in 0..total {
-        let r = idx / cols;
-        let c = idx % cols;
-        // Center in normalized [-0.5, +0.5] frame coordinates (0, 0 is center of canvas).
-        let x = -0.5 + gap * (c as f64 + 1.0) + cell_w * (c as f64 + 0.5);
-        let y = -0.5 + gap * (r as f64 + 1.0) + cell_h * (r as f64 + 0.5);
-        let track = tracks[idx % tracks.len()];
-        ctx.ensure_video_track(track, track, out);
-        let clip_id = format!("{prefix}_{idx}");
-        let content_spec = match items.get(idx).copied() {
-            Some(spec) => {
-                if let Some(id) = spec.strip_prefix("seq:") {
-                    format!("seq={id}")
-                } else if let Some(id) = spec.strip_prefix("media:") {
-                    format!("media={id}")
-                } else if let Some(id) = spec.strip_prefix("gen:") {
-                    format!("gen={id}")
-                } else {
-                    format!("seq={spec}")
-                }
-            }
-            None => format!("gen={default_gen}"),
-        };
-        let is_shape = content_spec.starts_with("gen=shape");
-        let props = if is_shape {
-            format!("x={x:.4} y={y:.4} width={cell_w:.4} height={cell_h:.4}")
-        } else {
-            format!("x={x:.4} y={y:.4} scale={scale:.4}")
-        };
-        ctx.emit_clip_upsert(
-            ClipUpsert {
-                mode,
-                content: &content_spec,
-                at,
-                dur,
-                track,
-                id: &clip_id,
-                props: &props,
-            },
-            out,
-        );
-    }
-    Ok(())
-}
-
-/// Lower a compact `pills ... end` block into paired background pill shapes + centered title clips,
-/// reconciling in-place via `set`/`move`/`trim` if the provenance IDs already exist.
-fn expand_pills(
-    header: &str,
-    body: &[(usize, &str)],
-    env: &HashMap<String, String>,
-    ctx: &mut MacroCtx<'_>,
-    out: &mut Vec<String>,
-    line_no: usize,
-) -> Result<(), Vec<Diagnostic>> {
-    let kv = parse_kv_tokens(header);
-    let tracks: Vec<&str> = kv
-        .get("on")
-        .map(|s| {
-            s.split(',')
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    if tracks.len() < 2 {
-        return Err(macro_err(
-            line_no,
-            "`pills` requires `on=<bg_track>,<title_track>` (two tracks so text sits cleanly above pill)",
-        ));
-    }
-    let bg_track = tracks[0];
-    let txt_track = tracks[1];
-    ctx.ensure_video_track(bg_track, "Pill BG", out);
-    ctx.ensure_video_track(txt_track, "Pill Text", out);
-    let raw_prefix = kv.get("prefix").map(String::as_str).unwrap_or("pill");
-    let prefix = ctx.resolve_prefix(raw_prefix, "_bg");
-    let prune = kv
-        .get("prune")
-        .is_some_and(|v| matches!(v.as_str(), "true" | "1" | "yes"));
-    let y: f64 = kv.get("y").and_then(|v| v.parse().ok()).unwrap_or(0.38);
-    let x: f64 = kv.get("x").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-    let bg = kv.get("bg").map(String::as_str).unwrap_or("#141422");
-    let bg_opacity: f64 = kv
-        .get("bg_opacity")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.86);
-    let color = kv.get("color").map(String::as_str).unwrap_or("#ffffff");
-    let size: f64 = kv.get("size").and_then(|v| v.parse().ok()).unwrap_or(0.042);
-    let round: f64 = kv
-        .get("round")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.022);
-    let pad_x: f64 = kv
-        .get("pad_x")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.045);
-    let pad_y: f64 = kv
-        .get("pad_y")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.022);
-    let font = kv.get("font").map(String::as_str);
-    let weight = kv.get("weight").map(String::as_str).unwrap_or("700");
-
-    let mut pill_idx = 0usize;
-    for &(ln, raw) in body {
-        let t = raw.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        let line = interpolate(t, env, ln)?;
-        let Some(q_start) = line.find('"') else {
-            return Err(macro_err(
-                ln,
-                "each `pills` entry must end with quoted text, e.g. `0f..48f \"Hello\"`",
-            ));
-        };
-        let timing = line[..q_start].trim();
-        let text = unquote(line[q_start..].trim());
-        let (at, dur) = if let Some((a, b)) = timing.split_once("..") {
-            let a = a.trim();
-            let b = b.trim();
-            if let (Some(af), Some(bf)) = (a.strip_suffix('f'), b.strip_suffix('f'))
-                && let (Ok(ai), Ok(bi)) = (af.parse::<i64>(), bf.parse::<i64>())
-                && bi > ai
-            {
-                (a.to_owned(), format!("{}f", bi - ai))
-            } else if let (Some(as_), Some(bs_)) = (a.strip_suffix('s'), b.strip_suffix('s'))
-                && let (Ok(av), Ok(bv)) = (as_.parse::<f64>(), bs_.parse::<f64>())
-                && bv > av
-            {
-                (a.to_owned(), format!("{:.3}s", bv - av))
-            } else {
-                return Err(macro_err(
-                    ln,
-                    format!("cannot compute duration for `pills` range `{timing}`; use `0f..48f` or `0f +48f`"),
-                ));
-            }
-        } else {
-            let parts: Vec<&str> = timing.split_whitespace().collect();
-            if parts.len() == 2 && parts[1].starts_with('+') {
-                (parts[0].to_owned(), parts[1][1..].to_owned())
-            } else {
-                return Err(macro_err(
-                    ln,
-                    format!("invalid `pills` timing `{timing}`; use `0f..48f` or `0f +48f`"),
-                ));
-            }
-        };
-
-        let glyph_units: f64 = text
-            .chars()
-            .map(|c| if c.is_ascii() { 0.62 } else { 1.05 })
-            .sum();
-        let pill_w = (glyph_units * size + 2.0 * pad_x).clamp(0.20, 1.65);
-        let pill_h = (size * 1.55 + 2.0 * pad_y).clamp(0.06, 0.26);
-        let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
-        let bg_id = format!("{prefix}_{pill_idx}_bg");
-        let txt_id = format!("{prefix}_{pill_idx}_txt");
-
-        let bg_props = format!(
-            "kind=rect x={x:.4} y={y:.4} width={pill_w:.4} height={pill_h:.4} round={round:.4} \
-             fill={bg} opacity={bg_opacity:.3}"
-        );
-        let mut txt_props = format!(
-            "text=\"{escaped}\" x={x:.4} y={y:.4} size={size:.4} color={color} weight={weight}"
-        );
-        if let Some(f) = font {
-            txt_props.push_str(&format!(" font=\"{f}\""));
-        }
-        ctx.emit_clip_upsert(
-            ClipUpsert {
-                mode: "overwrite",
-                content: "gen=shape@1",
-                at: &at,
-                dur: &dur,
-                track: bg_track,
-                id: &bg_id,
-                props: &bg_props,
-            },
-            out,
-        );
-        ctx.emit_clip_upsert(
-            ClipUpsert {
-                mode: "overwrite",
-                content: "gen=title@1",
-                at: &at,
-                dur: &dur,
-                track: txt_track,
-                id: &txt_id,
-                props: &txt_props,
-            },
-            out,
-        );
-        pill_idx += 1;
-    }
-
-    if prune {
-        let mut stale = Vec::new();
-        for extra in pill_idx..MAX_ITERS {
-            let bg_id = format!("{prefix}_{extra}_bg");
-            let txt_id = format!("{prefix}_{extra}_txt");
-            let has_bg = ctx.clip_live_on_active(&bg_id).is_some();
-            let has_txt = ctx.clip_live_on_active(&txt_id).is_some();
-            if !has_bg && !has_txt {
-                break;
-            }
-            if has_bg {
-                stale.push(bg_id);
-            }
-            if has_txt {
-                stale.push(txt_id);
-            }
-        }
-        if !stale.is_empty() {
-            out.push(format!("delete {}", stale.join(" ")));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1172,9 +591,9 @@ mod tests {
             "gauge 1\n",
             "project name=\"macro_test\"\n",
             "sequence s1 rate=24 size=320x180 audio=48000\n",
-            "  track V1 video\n",
-            "    clip t1 gen=title@1 at=0f dur=24f\n",
-            "      set text=\"init\"\n",
+            "  world seconds=4\n",
+            "    output\n",
+            "      overlay t1 kind=title text=\"init\" start=0 dur=705600000\n",
         ))
     }
 
@@ -1187,7 +606,8 @@ mod tests {
     #[test]
     fn quoted_dollar_braces_are_literal_and_not_macro_expanded() {
         let proj = empty_project();
-        let script = "set t1 text=\"Cost ${foo} and ${10}\"\n";
+        let script =
+            "output overlay t1 kind=title text=\"Cost ${foo} and ${10}\" start=0 dur=705600000\n";
         let expanded = expand_script_for(Some(&proj), script).expect("literal text ok");
         assert_eq!(expanded, script);
     }
@@ -1195,7 +615,8 @@ mod tests {
     #[test]
     fn mutual_macro_arithmetic_recursion_fails_cleanly_without_overflow() {
         let proj = empty_project();
-        let script = "let a = b + 1\nlet b = a + 1\nset t1 x=${a + 1}\n";
+        let script =
+            "let a = b + 1\nlet b = a + 1\noutput overlay t1 kind=title start=${a + 1} dur=705600000\n";
         let errs = expand_script_for(Some(&proj), script).unwrap_err();
         assert_eq!(errs[0].code, "script.macro");
     }
@@ -1203,7 +624,7 @@ mod tests {
     #[test]
     fn huge_for_range_is_rejected_before_allocating() {
         let proj = empty_project();
-        let script = "for i in 0..999999999 step 1\n  set t1 x=${i}\nend\n";
+        let script = "for i in 0..999999999 step 1\n  output toggle t${i} false\nend\n";
         let errs = expand_script_for(Some(&proj), script).unwrap_err();
         assert_eq!(errs[0].code, "script.macro");
     }

@@ -8,10 +8,7 @@
 use crate::{apply_script, parse_document, print_document, print_ops, PrintOptions};
 use base64::Engine as _;
 use gauge_model::making::{Named, Step};
-use gauge_model::{
-    Catalog, Clip, ClipChange, Content, Id, Media, NewClip, Op, Param, ParamType, Project, Rate,
-    Sequence, SequenceChange, Time, TrackChange, TrackKind, TrackRoleChange, Transition, Value,
-};
+use gauge_model::{Catalog, Id, Media, Op, Project, Sequence, SequenceChange, Time};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -28,11 +25,9 @@ const MAX_ASSET_BYTES: usize = 24 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct Binding {
     pub media: Id,
-    /// Offset from the replacement media's first frame, including handles.
+    /// Offset from the replacement media's first frame.
     pub from: Time,
-    /// The replacement's sound onsets, in its own time, when it is music the
-    /// pattern's markers should land on; empty leaves the markers where
-    /// they are.
+    /// Optional sound onset timestamps for rhythmic alignment.
     pub beats: Vec<Time>,
 }
 
@@ -113,7 +108,7 @@ pub struct ExportV2Options<'a> {
     pub params: &'a [PresetParam],
     /// Declared named kernels to emit in the `gauge preset 2` header.
     pub kernels: &'a [PresetKernel],
-    /// Project directory used to locate and bundle `ParamType::File` assets (`.glb`, `.cube`, etc.).
+    /// Project directory used to locate and bundle referenced file assets (`.glb`, `.cube`, etc.).
     pub project_dir: Option<&'a Path>,
 }
 
@@ -161,33 +156,18 @@ fn valid(project: &Project, catalog: &Catalog) -> Result<(), String> {
     }
 }
 
-/// Sequences, and what they nest, in children-first order from each of `roots`
-/// in turn, each once.
+/// Unique sequences in root order, verifying each exists.
 fn order_all(project: &Project, roots: &[Id]) -> Result<Vec<Id>, String> {
-    fn visit(
-        project: &Project,
-        id: &Id,
-        seen: &mut BTreeSet<Id>,
-        out: &mut Vec<Id>,
-    ) -> Result<(), String> {
-        if !seen.insert(id.clone()) {
-            return Ok(());
-        }
-        let sequence = project
-            .sequence(id.as_str())
-            .ok_or_else(|| format!("no sequence `{id}`"))?;
-        for clip in sequence.tracks.iter().flat_map(|t| &t.clips) {
-            if let Content::Sequence { sequence, .. } = &clip.content {
-                visit(project, sequence, seen, out)?;
-            }
-        }
-        out.push(id.clone());
-        Ok(())
-    }
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for root in roots {
-        visit(project, root, &mut seen, &mut out)?;
+    for id in roots {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if project.sequence(id.as_str()).is_none() {
+            return Err(format!("no sequence `{id}`"));
+        }
+        out.push(id.clone());
     }
     Ok(out)
 }
@@ -221,8 +201,7 @@ pub fn made(pattern: &Project) -> impl Iterator<Item = &Media> {
 
 /// The slot a media the preset makes is of, frame for frame: where its steps
 /// read a slot's file (`guide=slot:slot1`), every slot they read is that one,
-/// and no step draws a sequence. A matte or a plate of footage is of it; a
-/// shot from a guide is not.
+/// and no step draws a sequence.
 pub fn footage_of(media: &Media) -> Option<Id> {
     if !is_made(media) {
         return None;
@@ -244,8 +223,6 @@ pub fn footage_of(media: &Media) -> Option<Id> {
     slot.and_then(|id| Id::new(id).ok())
 }
 
-/// The extension of the file at `path`, with its dot (`.mp4`), or nothing
-/// where it has none a made media's path can keep.
 fn extension(path: &str) -> &str {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     match name.rfind('.') {
@@ -258,33 +235,21 @@ fn plain_extension(extension: &str) -> bool {
     !extension.is_empty() && extension.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-/// What of a project travels in a preset of `root`: its sequences, the media
-/// its steps make, and the footage those steps read.
 struct Travelling {
-    /// The root first, then each sequence it nests or a step names.
     sequences: Vec<Id>,
-    /// The media with steps that a clip plays or a step reads.
     made: Vec<Id>,
-    /// The footage a step reads, by its path.
     footage: BTreeMap<String, Id>,
 }
 
-/// What travels with `root`: what it nests; each media with steps a clip of
-/// what travels plays; the sequences those steps draw and the ones that hold
-/// the clips they name; and so on, until nothing more does. A media a step
-/// reads by its path travels as made where it has steps, and is footage to
-/// bind where it has none and names no recipe file.
 fn seq_has_entity(s: &Sequence, name: &str) -> bool {
-    s.tracks.iter().flat_map(|t| &t.clips).any(|c| c.id == name)
-        || s.world.as_ref().is_some_and(|w| {
-            w.physics.as_deref().is_some_and(|p| {
-                p.domains.iter().any(|d| d.id() == name)
-                    || p.media_sources.iter().any(|m| m.id == name)
-            }) || w
-                .output
-                .as_deref()
-                .is_some_and(|o| o.overlays.iter().any(|ov| ov.id == name))
-        })
+    s.world.as_ref().is_some_and(|w| {
+        w.physics.as_deref().is_some_and(|p| {
+            p.domains.iter().any(|d| d.id() == name) || p.media_sources.iter().any(|m| m.id == name)
+        }) || w
+            .output
+            .as_deref()
+            .is_some_and(|o| o.overlays.iter().any(|ov| ov.id == name))
+    })
 }
 
 fn travelling(project: &Project, root: &Id) -> Result<Travelling, String> {
@@ -295,11 +260,11 @@ fn travelling(project: &Project, root: &Id) -> Result<Travelling, String> {
     };
     let mut sequences = vec![root.clone()];
     let mut made: Vec<Id> = Vec::new();
-    let home = |clip: &str| {
+    let home = |name: &str| {
         project
             .sequences
             .iter()
-            .find(|s| seq_has_entity(s, clip))
+            .find(|s| seq_has_entity(s, name))
             .map(|s| s.id.clone())
     };
     loop {
@@ -326,13 +291,6 @@ fn travelling(project: &Project, root: &Id) -> Result<Travelling, String> {
                 }
                 Ok(())
             };
-            for clip in sequence.tracks.iter().flat_map(|t| &t.clips) {
-                match &clip.content {
-                    Content::Sequence { sequence, .. } => sequences.push(sequence.clone()),
-                    Content::Media { media, .. } => check_media(media.as_str())?,
-                    _ => {}
-                }
-            }
             if let Some(phys) = sequence.world.as_ref().and_then(|w| w.physics.as_deref()) {
                 for ms in &phys.media_sources {
                     check_media(&ms.media_path)?;
@@ -363,7 +321,7 @@ fn travelling(project: &Project, root: &Id) -> Result<Travelling, String> {
                             .clone(),
                     ),
                     Named::Clip => sequences.push(home(name).ok_or_else(|| {
-                        format!("media `{id}`'s steps name clip `{name}`, which no sequence of the project has")
+                        format!("media `{id}`'s steps name `{name}`, which no sequence of the project has")
                     })?),
                     Named::File => {
                         let Some(read) = project.media.iter().find(|m| m.path == name) else {
@@ -382,13 +340,7 @@ fn travelling(project: &Project, root: &Id) -> Result<Travelling, String> {
     Ok(travel)
 }
 
-/// Export a sequence, the sequences it nests, and those the steps of a media
-/// it plays draw. Each cut of footage has a separate media slot; linked
-/// picture and sound from the same source share one, and footage the steps of
-/// a media read is one slot for every cut of it. Source ranges start at zero,
-/// with just enough room for the original transition handles. A media with
-/// steps is one the preset makes (`made:<id>`), its steps naming the slots
-/// for the footage they read.
+/// Export a sequence and any sequences drawn by its made media as a portable preset.
 pub fn export(
     project: &Project,
     catalog: &Catalog,
@@ -419,7 +371,6 @@ fn export_pattern(
     pattern.sequences[0].name = name.to_owned();
     let mut slot_ids = project.id_gen();
     let mut groups = BTreeMap::<(Id, Id), usize>::new();
-    // Each slot and the source it plays, where a clip plays it.
     let mut ranges: Vec<(Media, Option<(Time, Time)>)> = Vec::new();
     let new_slot = |source: &Media, id: Id| {
         let mut slot = source.clone();
@@ -428,21 +379,18 @@ fn export_pattern(
         slot.start = Time::ZERO;
         slot.reel = None;
         slot.recipe = None;
-        // What it was recorded beside is the project's, and the pattern has no such media.
         slot.sync = None;
         slot.steps.clear();
         slot.video = None;
         slot.audio = None;
         slot
     };
-    // Footage a making reads is one slot: the making is of that one file.
     let mut footage_slots = BTreeMap::<Id, Id>::new();
     for footage in travel.footage.values() {
         let source = project
             .media(footage.as_str())
             .expect("travelling keeps as footage only media it found in the project");
         let mut slot = new_slot(source, slot_ids.next("slot"));
-        // A model reads its picture.
         slot.video = source.video;
         footage_slots.insert(footage.clone(), slot.id.clone());
         groups.insert((footage.clone(), footage.clone()), ranges.len());
@@ -486,7 +434,6 @@ fn export_pattern(
             media
         })
         .collect();
-    // The slot each made media is of, frame for frame, by the slot's index.
     let made_of: BTreeMap<Id, usize> = made
         .iter()
         .filter_map(|media| {
@@ -526,23 +473,6 @@ fn export_pattern(
         replaced
     };
     for sequence in &mut pattern.sequences {
-        for track in &mut sequence.tracks {
-            for clip in &mut track.clips {
-                let Some((low, high)) = required_source(clip, &track.transitions, sequence.rate)
-                else {
-                    continue;
-                };
-                let Content::Media { media, .. } = &mut clip.content else {
-                    continue;
-                };
-                let group = clip.link.clone().unwrap_or_else(|| clip.id.clone());
-                if let Some(slot_id) =
-                    bind_slot(media, group, track.kind == TrackKind::Video, low, high)
-                {
-                    *media = slot_id;
-                }
-            }
-        }
         if let Some(phys) = sequence
             .world
             .as_mut()
@@ -552,8 +482,8 @@ fn export_pattern(
                 let Some(source) = project.media(&ms.media_path) else {
                     continue;
                 };
-                let rate = if ms.rate_scale.is_finite() && ms.rate_scale > 0.0 {
-                    ms.rate_scale
+                let rate = if ms.rate_scale.is_finite() && ms.rate_scale != 0.0 {
+                    ms.rate_scale.abs()
                 } else {
                     1.0
                 };
@@ -575,7 +505,6 @@ fn export_pattern(
             }
         }
     }
-    // A slot no clip plays is the whole of the footage a making reads.
     let ranges: Vec<(Media, Time, Time)> = ranges
         .into_iter()
         .map(|(media, range)| {
@@ -595,15 +524,6 @@ fn export_pattern(
         }
     }
     for sequence in &mut pattern.sequences {
-        for clip in sequence.tracks.iter_mut().flat_map(|t| &mut t.clips) {
-            if let Content::Media {
-                media, source_in, ..
-            } = &mut clip.content
-                && let Some(offset) = offsets.get(media)
-            {
-                *source_in -= *offset;
-            }
-        }
         if let Some(phys) = sequence
             .world
             .as_mut()
@@ -629,7 +549,7 @@ fn export_pattern(
 }
 
 /// Export a sequence and its dependencies as a `.gpreset` v2 bundle when `options` specify
-/// parameters, named kernels, or a `project_dir` containing referenced `ParamType::File` assets
+/// parameters, named kernels, or a `project_dir` containing referenced file assets
 /// (`.glb` meshes, `.cube` LUTs, textures). When none of those v2 features are present, emits
 /// standard `gauge 1` text for full backward compatibility.
 pub fn export_v2(
@@ -665,36 +585,6 @@ pub fn export_v2(
         &bundled_assets,
         body_without_header,
     ))
-}
-
-/// The source interval a clip plays plus the handles its transitions read
-/// before its first and after its last frame. Handles round up, so the
-/// validator's handle check holds for a slot cut to exactly this interval.
-fn required_source(clip: &Clip, transitions: &[Transition], rate: Rate) -> Option<(Time, Time)> {
-    let (mut low, mut high) = clip.source_range()?;
-    let speed = clip.speed();
-    for transition in transitions {
-        let (before, after) = transition.split_at_cut(rate);
-        let head = if transition.to == clip.id {
-            speed.played_covering(-before, Time::ZERO)
-        } else {
-            Time::ZERO
-        };
-        let tail = if transition.from == clip.id {
-            speed.played_covering(clip.duration, clip.duration + after)
-        } else {
-            Time::ZERO
-        };
-        // Reverse clips read their head from later source and their tail from earlier.
-        if speed.is_reverse() {
-            low -= tail;
-            high += head;
-        } else {
-            low -= head;
-            high += tail;
-        }
-    }
-    Some((low, high))
 }
 
 /// Read and validate a portable preset (`gauge 1` or `gauge preset 2`). Every media input must be
@@ -764,13 +654,6 @@ fn parse_and_validate_pattern(
     if !project.retired.is_empty() {
         return Err("presets cannot contain retired ids".into());
     }
-    let clips: Vec<&Clip> = project
-        .sequences
-        .iter()
-        .flat_map(|s| &s.tracks)
-        .flat_map(|t| &t.clips)
-        .collect();
-    // The files the preset's makings read, as their steps name them.
     let read: BTreeSet<&str> = project
         .media
         .iter()
@@ -798,23 +681,20 @@ fn parse_and_validate_pattern(
                 media.id, media.id
             ));
         }
-        let played = clips
-            .iter()
-            .any(|c| matches!(&c.content, Content::Media { media: id, .. } if *id == media.id))
-            || project.sequences.iter().any(|s| {
-                s.world
-                    .as_ref()
-                    .and_then(|w| w.physics.as_deref())
-                    .is_some_and(|p| {
-                        p.media_sources
-                            .iter()
-                            .any(|ms| ms.media_path == media.id.as_str())
-                    })
-            });
+        let played = project.sequences.iter().any(|s| {
+            s.world
+                .as_ref()
+                .and_then(|w| w.physics.as_deref())
+                .is_some_and(|p| {
+                    p.media_sources
+                        .iter()
+                        .any(|ms| ms.media_path == media.id.as_str())
+                })
+        });
         if !played && !read.contains(media.path.as_str()) {
             return Err(match is_made(media) {
                 true => format!(
-                    "unused made media `{}`: no clip plays it and no step reads it",
+                    "unused made media `{}`: no media_source plays it and no step reads it",
                     media.id
                 ),
                 false => format!("unused slot `{}`", media.id),
@@ -828,8 +708,6 @@ fn parse_and_validate_pattern(
     Ok(project)
 }
 
-/// Where a pattern's sequences are reached from: its first, and each a step
-/// of a media it makes draws or holds a clip a step names.
 fn roots(pattern: &Project) -> Vec<Id> {
     let mut roots: Vec<Id> = pattern
         .sequences
@@ -854,8 +732,6 @@ fn roots(pattern: &Project) -> Vec<Id> {
     roots
 }
 
-/// Check a media the preset makes: its path is `made:<id>` and an extension,
-/// it names no recipe file, it has steps, and what they name is the pattern's.
 fn made_media(pattern: &Project, media: &Media) -> Result<(), String> {
     let id = &media.id;
     let rest = &media.path[MADE.len()..];
@@ -877,15 +753,14 @@ fn made_media(pattern: &Project, media: &Media) -> Result<(), String> {
             "made media `{id}` has no steps: a preset makes it from the steps under its line"
         ));
     }
-    let has_clip = |name: &str| pattern.sequences.iter().any(|s| seq_has_entity(s, name));
+    let has_entity = |name: &str| pattern.sequences.iter().any(|s| seq_has_entity(s, name));
     for (named, name) in media.steps.iter().flat_map(Step::names) {
         let missing = match named {
             Named::Sequence => pattern.sequence(name).is_none().then_some("sequence"),
-            Named::Clip => (!has_clip(name)).then_some("clip"),
+            Named::Clip => (!has_entity(name)).then_some("entity"),
             Named::File => match (name.strip_prefix(SLOT), name.strip_prefix(MADE)) {
                 (Some(slot), _) => pattern.media(slot).is_none_or(is_made).then_some("slot"),
                 (_, Some(_)) => (!made(pattern).any(|m| m.path == name)).then_some("made media"),
-                // A file of the project it is applied to, which its making reads there.
                 _ => None,
             },
         };
@@ -898,8 +773,6 @@ fn made_media(pattern: &Project, media: &Media) -> Result<(), String> {
     Ok(())
 }
 
-/// How far into `media` a binding may start and still fill `slot`; negative
-/// when the media is too short. Errors when it lacks a stream the slot needs.
 fn room(slot: &Media, media: &Media) -> Result<Time, String> {
     let missing: Vec<_> = [
         ("video", slot.video.is_some() && media.video.is_none()),
@@ -931,25 +804,9 @@ pub fn made_takes_no_binding(id: &str) -> String {
     format!("`{id}` is made by the preset from the steps under its line, so it takes no binding; bind the slots its steps read")
 }
 
-/// Captions and title generator text that can be overridden by template clip id.
+/// Layer-E title and subtitle overlay texts that can be overridden by overlay id.
 pub fn text_slots(project: &Project) -> BTreeMap<String, String> {
-    let mut slots: BTreeMap<String, String> = project
-        .sequences
-        .iter()
-        .flat_map(|s| &s.tracks)
-        .flat_map(|t| &t.clips)
-        .filter_map(|clip| match &clip.content {
-            Content::Caption { text } => Some((clip.id.to_string(), text.clone())),
-            Content::Generator { fx, params, .. } if fx == "title" => {
-                let text = match params.get("text") {
-                    Some(Param::Static(Value::Text(t))) => t.clone(),
-                    _ => String::new(),
-                };
-                Some((clip.id.to_string(), text))
-            }
-            _ => None,
-        })
-        .collect();
+    let mut slots = BTreeMap::new();
     for ov in project
         .sequences
         .iter()
@@ -967,8 +824,7 @@ pub fn text_slots(project: &Project) -> BTreeMap<String, String> {
 }
 
 /// Replace a target sequence with a bound pattern, leaving other sequences and
-/// all existing media intact. Fresh ids avoid both live and retired identifiers.
-/// No project state changes here: callers stage the returned script as a proposal.
+/// all existing media intact.
 pub fn instantiate(
     project: &Project,
     catalog: &Catalog,
@@ -981,15 +837,7 @@ pub fn instantiate(
         .map(|(script, _)| script)
 }
 
-/// [`instantiate`], with the id each of the pattern's sequences, clips,
-/// markers, transitions and links was given in the project, by the id the
-/// pattern has for it: what was `sa` in the preset may be `p9` here, and
-/// whoever applied it goes on by that name. A slot is given the media it
-/// was bound to, and the pattern's first sequence the target's id. A media
-/// the preset makes is given the id of the new media it became, whose file
-/// is `shots/<id>` and the extension it had, and whose steps are added after
-/// the sequences they draw, naming the ids those were given and the paths of
-/// the media bound to the slots they read.
+/// [`instantiate`], returning the edit script together with the pattern-to-project id map.
 pub fn instantiate_with_ids(
     project: &Project,
     catalog: &Catalog,
@@ -1010,9 +858,7 @@ pub fn instantiate_with_ids(
     Ok((inst.script, inst.ids))
 }
 
-/// Instantiate a v1 or v2 `.gpreset`, applying `params` overrides (for `gauge preset 2`),
-/// slot `bindings`, and `texts`, and returning the edit script, id mapping, and any bundled
-/// binary assets (`.glb`, `.cube`, etc.) to stage atomically via CAS.
+/// Instantiate a v1 or v2 `.gpreset`, applying `params` overrides, slot `bindings`, and `texts`.
 pub fn instantiate_v2(
     project: &Project,
     catalog: &Catalog,
@@ -1032,18 +878,6 @@ pub fn instantiate_v2(
     let destination = project
         .sequence(target.as_str())
         .ok_or_else(|| format!("no sequence `{target}`"))?;
-    if destination.tracks.iter().any(|t| t.locked) {
-        return Err("unlock the target sequence's tracks before applying a preset".into());
-    }
-    if project
-        .sequences
-        .iter()
-        .flat_map(|s| &s.tracks)
-        .flat_map(|t| &t.clips)
-        .any(|c| matches!(&c.content, Content::Sequence { sequence, .. } if sequence == target))
-    {
-        return Err("cannot replace a sequence used by another sequence".into());
-    }
     for slot in bindings.keys() {
         match pattern.media(slot) {
             None => return Err(format!("unknown slot `{slot}`")),
@@ -1059,8 +893,10 @@ pub fn instantiate_v2(
             .media(binding.media.as_str())
             .ok_or_else(|| format!("no media `{}`", binding.media))?;
         if binding.from.is_negative() || binding.from > room(slot, media)? {
-            return Err(format!("slot `{}` needs {} of media from {} (including transition handles), but `{}` is {} long",
-                slot.id, slot.duration, binding.from, media.id, media.duration));
+            return Err(format!(
+                "slot `{}` needs {} of media from {}, but `{}` is {} long",
+                slot.id, slot.duration, binding.from, media.id, media.duration
+            ));
         }
     }
     let allowed_texts = text_slots(&pattern);
@@ -1073,11 +909,8 @@ pub fn instantiate_v2(
     let root = pattern.sequences[0].id.clone();
     let sequence_order = order_all(&pattern, &roots(&pattern))?;
     let mut generator = project.id_gen();
-    // The clips that play music a binding re-times, and its onsets.
-    let mut beats = BTreeMap::<Id, &[Time]>::new();
     let mut ids = BTreeMap::new();
     ids.insert(root.clone(), target.clone());
-    // A media the preset makes is a new one of the project's, its file by its id.
     let mut made_paths = BTreeMap::<String, String>::new();
     for media in made(&pattern) {
         let extension = &media.path[MADE.len() + media.id.as_str().len()..];
@@ -1096,9 +929,6 @@ pub fn instantiate_v2(
             ids.insert(id.clone(), generator.next("p"));
         }
     }
-    // Each made media as the project has it: a matte or a plate of footage is
-    // of the media bound to its slot, frame for frame, and its clips move with
-    // that slot's.
     let mut made_shift = BTreeMap::<Id, Time>::new();
     let mut made_media = Vec::new();
     for media in made(&pattern) {
@@ -1135,66 +965,6 @@ pub fn instantiate_v2(
     }
     for sequence in &mut pattern.sequences {
         sequence.id = ids[&sequence.id].clone();
-        for marker in &mut sequence.markers {
-            marker.id = ids[&marker.id].clone();
-        }
-        for track in &mut sequence.tracks {
-            for transition in &mut track.transitions {
-                transition.id = ids[&transition.id].clone();
-                transition.from = ids[&transition.from].clone();
-                transition.to = ids[&transition.to].clone();
-            }
-            for clip in &mut track.clips {
-                if let Some(text) = texts.get(clip.id.as_str()) {
-                    match &mut clip.content {
-                        Content::Caption { text: current } => current.clone_from(text),
-                        Content::Generator { params, .. } => {
-                            params.insert("text".into(), Param::Static(Value::Text(text.clone())));
-                        }
-                        _ => unreachable!("checked text slot"),
-                    }
-                }
-                clip.id = ids[&clip.id].clone();
-                clip.link = clip.link.as_ref().map(|id| ids[id].clone());
-                clip.follows = clip.follows.as_ref().map(|id| ids[id].clone());
-                // A look's time that lands on a marker follows its new id.
-                for effect in &mut clip.effects {
-                    let Some(def) = catalog.fx(effect.fx.as_str()) else {
-                        continue;
-                    };
-                    for (name, param) in &mut effect.params {
-                        let time = def.find(name).is_some_and(|d| d.ty == ParamType::Time);
-                        if let (true, Param::Static(Value::Text(marker))) = (time, param)
-                            && let Some(id) =
-                                Id::new(marker.as_str()).ok().and_then(|id| ids.get(&id))
-                        {
-                            *marker = id.to_string();
-                        }
-                    }
-                }
-                match &mut clip.content {
-                    Content::Media {
-                        media, source_in, ..
-                    } => match bindings.get(media.as_str()) {
-                        Some(binding) => {
-                            *media = binding.media.clone();
-                            *source_in += binding.from;
-                            if !binding.beats.is_empty() {
-                                beats.insert(clip.id.clone(), &binding.beats);
-                            }
-                        }
-                        None => {
-                            if let Some(shift) = made_shift.get(media) {
-                                *source_in += *shift;
-                            }
-                            *media = ids[media].clone();
-                        }
-                    },
-                    Content::Sequence { sequence, .. } => *sequence = ids[sequence].clone(),
-                    _ => {}
-                }
-            }
-        }
         if let Some(world) = sequence.world.as_mut() {
             if let Some(phys) = world.physics.as_deref_mut() {
                 for ms in &mut phys.media_sources {
@@ -1220,32 +990,7 @@ pub fn instantiate_v2(
             }
         }
     }
-    for sequence in &mut pattern.sequences {
-        place_on_beats(sequence, &beats);
-    }
     let mut ops = Vec::new();
-    let clips: Vec<_> = destination
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .map(|c| c.id.clone())
-        .collect();
-    if !clips.is_empty() {
-        ops.push(Op::Delete { clips });
-    }
-    for marker in &destination.markers {
-        ops.push(Op::RemoveMarker {
-            id: marker.id.clone(),
-        });
-    }
-    for track in &destination.tracks {
-        ops.push(Op::RemoveTrack {
-            sequence: target.clone(),
-            track: track.id.clone(),
-        });
-    }
-    // The media first, for the clips that play them; their steps last, once
-    // the sequences they draw and the clips they name are there.
     let mut steps = Vec::new();
     for mut media in made_media {
         for step in std::mem::take(&mut media.steps) {
@@ -1283,8 +1028,6 @@ pub fn instantiate_v2(
             }
         } else {
             let mut empty = sequence.clone();
-            empty.tracks.clear();
-            empty.markers.clear();
             empty.world = None;
             ops.push(Op::AddSequence(empty));
         }
@@ -1294,12 +1037,10 @@ pub fn instantiate_v2(
                 world: sequence.world.clone(),
             });
         }
-        append_sequence(sequence, &mut ops);
     }
     ops.extend(steps);
     let script = print_ops(project, catalog, &ops);
     apply_script(project, catalog, &script).map_err(diagnostics)?;
-    // A slot became the media it was bound to.
     let ids = ids
         .into_iter()
         .map(|(pattern, placed)| {
@@ -1314,185 +1055,6 @@ pub fn instantiate_v2(
         ids,
         assets: staged_assets,
     })
-}
-
-/// Move each of `sequence`'s markers over a clip in `beats` to the onset of
-/// its music nearest it, on a whole frame and after the marker before; the
-/// looks whose times land on them follow. Markers over other clips, or with
-/// no onset left in their clip, stay.
-fn place_on_beats(sequence: &mut Sequence, beats: &BTreeMap<Id, &[Time]>) {
-    let rate = sequence.rate;
-    let clips: Vec<(&Clip, &[Time])> = sequence
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .filter_map(|clip| beats.get(&clip.id).map(|onsets| (clip, *onsets)))
-        .collect();
-    if clips.is_empty() {
-        return;
-    }
-    let mut order: Vec<usize> = (0..sequence.markers.len()).collect();
-    order.sort_by_key(|&index| sequence.markers[index].at);
-    let mut moved = Vec::new();
-    let mut last: Option<Time> = None;
-    for index in order {
-        let at = sequence.markers[index].at;
-        let Some((clip, onsets)) = clips
-            .iter()
-            .find(|(clip, _)| clip.start <= at && at < clip.end())
-        else {
-            continue;
-        };
-        let nearest = onsets
-            .iter()
-            .filter(|onset| {
-                clip.source_range()
-                    .is_some_and(|(low, high)| (low..high).contains(*onset))
-            })
-            .filter_map(|onset| clip.played_at(*onset))
-            .map(|time| rate.round(time))
-            .filter(|time| clip.start <= *time && *time < clip.end())
-            .filter(|time| last.is_none_or(|last| *time > last))
-            .min_by(|a, b| {
-                let distance = |time: &Time| (time.seconds() - at.seconds()).abs();
-                distance(a).total_cmp(&distance(b))
-            });
-        let placed = nearest.unwrap_or(at);
-        moved.push((index, placed));
-        last = Some(last.map_or(placed, |last| last.max(placed)));
-    }
-    for (index, placed) in moved {
-        sequence.markers[index].at = placed;
-    }
-}
-
-fn append_sequence(sequence: &Sequence, ops: &mut Vec<Op>) {
-    // Markers first: a look's time may land on one.
-    for marker in &sequence.markers {
-        ops.push(Op::AddMarker {
-            sequence: sequence.id.clone(),
-            id: Some(marker.id.clone()),
-            at: marker.at,
-            duration: marker.duration,
-            name: marker.name.clone(),
-            color: marker.color,
-            note: marker.note.clone(),
-        });
-    }
-    let mut links = BTreeMap::<Id, Vec<Id>>::new();
-    let mut follows = Vec::new();
-    // Every track before any clip: an effect may name another track, as a
-    // track matte names the one above it.
-    for track in &sequence.tracks {
-        ops.push(Op::AddTrack {
-            sequence: sequence.id.clone(),
-            id: track.id.clone(),
-            kind: track.kind,
-            index: None,
-        });
-    }
-    for track in &sequence.tracks {
-        for clip in &track.clips {
-            ops.push(Op::Overwrite {
-                sequence: sequence.id.clone(),
-                at: clip.start,
-                duration: clip.duration,
-                targets: vec![(
-                    track.id.clone(),
-                    NewClip {
-                        id: Some(clip.id.clone()),
-                        content: clip.content.clone(),
-                        name: clip.name.clone(),
-                        props: clip.props.clone(),
-                    },
-                )],
-            });
-            if !clip.enabled {
-                ops.push(Op::Set {
-                    clip: clip.id.clone(),
-                    changes: vec![ClipChange::Enabled(false)],
-                });
-            }
-            for effect in &clip.effects {
-                ops.push(Op::FxAdd {
-                    clip: clip.id.clone(),
-                    effect: effect.clone(),
-                    index: None,
-                });
-            }
-            if let Some(link) = &clip.link {
-                links.entry(link.clone()).or_default().push(clip.id.clone());
-            }
-            if let Some(followed) = &clip.follows {
-                follows.push((clip.id.clone(), followed.clone()));
-            }
-        }
-        for transition in &track.transitions {
-            ops.push(Op::AddTransition {
-                id: Some(transition.id.clone()),
-                from: transition.from.clone(),
-                to: transition.to.clone(),
-                fx: transition.fx.clone(),
-                version: transition.version,
-                duration: transition.duration,
-                align: transition.align,
-                params: transition.params.clone(),
-            });
-        }
-    }
-    // Once every clip is placed, and before any is linked: attaching one takes what is
-    // linked to it, and each says for itself what it follows.
-    for (clip, to) in follows {
-        ops.push(Op::Attach {
-            clips: vec![clip],
-            to,
-        });
-    }
-    for (group, clips) in links {
-        ops.push(Op::Link {
-            clips,
-            group: Some(group),
-        });
-    }
-    // Lock only after all content and link groups have been installed.
-    for track in &sequence.tracks {
-        ops.push(Op::SetTrack {
-            sequence: sequence.id.clone(),
-            track: track.id.clone(),
-            change: TrackChange {
-                name: Some(track.name.clone()),
-                enabled: Some(track.enabled),
-                locked: Some(track.locked),
-                muted: Some(track.muted),
-                solo: Some(track.solo),
-                params: track
-                    .params
-                    .iter()
-                    .map(|(k, v)| (k.clone(), Some(v.clone())))
-                    .collect(),
-            },
-        });
-        for effect in &track.effects {
-            ops.push(Op::TrackFx {
-                sequence: sequence.id.clone(),
-                track: track.id.clone(),
-                change: gauge_model::ChannelFx::Add {
-                    effect: effect.clone(),
-                    index: None,
-                },
-            });
-        }
-        if track.role.is_some() || !track.sync_locked {
-            ops.push(Op::SetTrackRole {
-                sequence: sequence.id.clone(),
-                track: track.id.clone(),
-                change: TrackRoleChange {
-                    role: Some(track.role.clone()),
-                    sync_locked: Some(track.sync_locked),
-                },
-            });
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2057,35 +1619,52 @@ fn inline_preset_kernels(body: &str, kernels: &[PresetKernel]) -> Result<String,
 
 fn visit_file_params_mut(
     project: &mut Project,
-    catalog: &Catalog,
+    _catalog: &Catalog,
     mut f: impl FnMut(&mut String) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut visit_map = |fx_id: &str, params: &mut gauge_model::Params| -> Result<(), String> {
-        let Some(def) = catalog.fx(fx_id) else {
-            return Ok(());
-        };
-        for pdef in &def.params {
-            if matches!(pdef.ty, ParamType::File(_))
-                && let Some(Param::Static(Value::Text(text))) = params.get_mut(&pdef.name)
-                && !text.is_empty()
-            {
-                f(text)?;
-            }
+    let mut visit_opt = |opt: &mut Option<String>| -> Result<(), String> {
+        if let Some(text) = opt.as_mut()
+            && !text.is_empty()
+        {
+            f(text)?;
         }
         Ok(())
     };
     for seq in &mut project.sequences {
-        for track in &mut seq.tracks {
-            for clip in &mut track.clips {
-                if let Content::Generator { fx, params, .. } = &mut clip.content {
-                    visit_map(fx.as_str(), params)?;
-                }
-                for fx in &mut clip.effects {
-                    visit_map(fx.fx.as_str(), &mut fx.params)?;
+        let Some(world) = seq.world.as_mut() else {
+            continue;
+        };
+        if let Some(phys) = world.physics.as_deref_mut() {
+            for domain in &mut phys.domains {
+                if let gauge_model::world::PhysicsDomainSpec::VisualMesh { asset_path, .. } = domain
+                {
+                    visit_opt(asset_path)?;
                 }
             }
-            for tr in &mut track.transitions {
-                visit_map(tr.fx.as_str(), &mut tr.params)?;
+            for light in &mut phys.lights {
+                visit_opt(&mut light.environment_path)?;
+            }
+        }
+        if let Some(out) = world.output.as_deref_mut() {
+            for op in &mut out.optical_ops {
+                visit_opt(&mut op.asset_path)?;
+            }
+            for op in &mut out.audio_ops {
+                visit_opt(&mut op.asset_path)?;
+            }
+            for cut in &mut out.cuts {
+                for op in &mut cut.optical_ops {
+                    visit_opt(&mut op.asset_path)?;
+                }
+                for op in &mut cut.audio_ops {
+                    visit_opt(&mut op.asset_path)?;
+                }
+            }
+            for ov in &mut out.overlays {
+                visit_opt(&mut ov.asset_path)?;
+                for op in &mut ov.effects {
+                    visit_opt(&mut op.asset_path)?;
+                }
             }
         }
     }

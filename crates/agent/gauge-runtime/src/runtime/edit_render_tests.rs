@@ -16,15 +16,12 @@ fn project(label: &str) -> (Runtime, PathBuf) {
         "gauge 1\nproject name=\"E1\"\n\n\
          media m1 path=\"a.mov\" rate=24 dur=00:01:00:00 video=1920x1080 audio=2ch@48000\n\n\
          sequence s1 name=\"Main\" rate=24 size=1920x1080 audio=48000 start=00:00:00:00\n\
-         \x20 track V1 video\n\
-         \x20   clip c1 media=m1 src=00:00:00:00 at=00:00:00:00 dur=00:00:02:00 link=L1\n\
-         \x20   clip c2 media=m1 src=00:00:10:00 at=00:00:02:00 dur=00:00:02:00\n\
-         \x20 track V2 video\n\
-         \x20   clip t1 gen=title@1 at=00:00:03:00 dur=00:00:01:00\n\
-         \x20     set text=\"Day One\"\n\
-         \x20 track A1 audio\n\
-         \x20   clip a1 media=m1 src=00:00:00:00 at=00:00:00:00 dur=00:00:02:00 link=L1\n\
-         \x20   clip a2 media=m1 src=00:00:20:00 at=00:00:03:00 dur=00:00:01:00\n",
+         \x20 world frame=metric_y_up seconds=4\n\
+         \x20   physics\n\
+         \x20     media_source bg kind=backdrop_plate media=m1 start=0 dur=2822400000\n\
+         \x20   output\n\
+         \x20     cut c1 observer=cam_main out=0 dur=2822400000 world=0\n\
+         \x20     overlay t1 kind=title start=2116800000 dur=705600000 text=\"Day One\"\n",
     )
     .unwrap();
     (Runtime::open(&directory).unwrap(), directory)

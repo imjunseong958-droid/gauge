@@ -20,7 +20,7 @@ const CAR: &str = include_str!("../../../../../fixtures/shots/car/project.gauge"
 const WALK: &str = include_str!("../../../../../fixtures/shots/walk/project.gauge");
 const SOLIDS: &str = include_str!("../../../../../fixtures/shots/solids/project.gauge");
 
-/// A short edit: footage cut with a transition, a title, music, a caption and a marker.
+/// A short Layer-P/E project: media sources, optical ops, camera cut, title and subtitle overlays.
 const EDIT: &str = r#"gauge 1
 project name="Short Film"
 
@@ -28,77 +28,34 @@ media m1 path="footage/A001_C003.mov" rate=23.976 tc=14:22:31:05 dur=00:04:12:00
 media m2 path="music.wav" rate=23.976 dur=00:03:00:00 audio=2ch@48000
 
 sequence s1 name="Main Edit" rate=23.976 size=1920x1080 audio=48000 start=01:00:00:00
-  track V1 video
-    clip c1 media=m1 src=14:22:35:00 at=01:00:00:00 dur=00:00:06:12 link=L1
-      set x=0.1 scale={0f:1 48f:1.1:ease} opacity=0.9
-      fx kernel.fx@1 p0=0.3 p1=1.2
-    clip c2 media=m1 src=14:23:02:00 at=01:00:06:12 dur=00:00:03:00 speed=-1.5
-    transition t1 from=c1 to=c2 fx=kernel.transition@1 dur=00:00:00:12 align=start c0=#ffffff
-  track V2 video name="Titles"
-    clip c3 gen=title@1 at=01:00:01:00 dur=00:00:02:00
-      set y=0.3 text="Day One" size=0.1
-  track A1 audio
-    clip a1 media=m1 src=14:22:35:00 at=01:00:00:00 dur=00:00:06:12 link=L1
-      set gain=-3
-  track A2 audio locked=true
-    clip a2 media=m2 src=00:00:10:00 at=01:00:00:00 dur=00:00:20:00
-      fx audio.eq3@1 low=-6
-  track S1 subtitle
-    clip cap1 caption="Where are we?" at=01:00:01:00 dur=00:00:02:00
-  marker mk1 at=01:00:05:00 name="pickup needed" color=red note="ADR \"line 4\""
+  world frame=metric_y_up seconds=10
+    physics
+      media_source bg kind=backdrop_plate media=m1 start=0 dur=7056000000
+      media_source bed kind=audio_bed media=m2 start=0 dur=7056000000 gain=-3
+    output
+      cut c1 observer=cam_main out=0 dur=7056000000 world=0
+      optical_op g1 kind=kernel.fx op=map code="vec4(color.rgb * 1.05, color.a)" start=0 dur=7056000000
+      overlay title1 kind=title stage=post_grade start=705600000 dur=1411200000 text="Day One"
+      overlay cap1 kind=subtitle stage=post_grade start=705600000 dur=1411200000 text="Where are we?"
 "#;
 
 /// Most commands, in an order that applies to [`EDIT`] line after line. What it leaves is
 /// the rich document the other seeds start from.
 const SCRIPT: &str = r##"media add m3 path="wide.mov" rate=23.976 tc=14:22:31:05 dur=00:04:12:00 video=1920x1080 audio=2ch@48000 reel="B001"
 media sync m3 with=m1@1.5s
-insert media=m1 src=14:24:00:00 dur=36f at=c2.end on=V1,A1 as=c4,a4 opacity=0.8 name="cutaway"
-overwrite gen=title text="Later" dur=48f at=01:00:04:00 on=V2 y=0.3 as=c5
-slip c4 +6f
-split c4 at=01:00:10:00 as=c4b
-fx c4 add kernel.fx p0=1.2
-fx c4 set kernel.fx p1=0.2
-fx c4 add kernel.fx op=blur
-fx c4 move 2 to=1
-set c4 scale={0f:1 24f:1.2:ease} reset=opacity
-set c1 rotation=(t*90)
-world set seconds=2.5 lights=c3 objects=c4,c1
-  camera t=0 x=0.1 y=0 z=0 pan=5 tilt=0 roll=0 fov=40
-  light c3 kind=point at=0.5,-1,1 color="#ffffff" intensity=1.2 shadow=0.5
-  object c1 retime=2,0.1 parent="" mid=0.4,-0.1,2
-    key t=0 at=0.4,-0.1,2 turn=0,90,0
-    has roughness=0.3 visible=false title_text="Hi"
-    said roughness=none
-set c4 role=plate
-mask c1 add m rect=0.1,0.1,0.9,0.9 feather=4
-mask c1 set m inverted=true
-mask c1 add p points="0,0 0.5,0 0.5,0.5" closed=false mode=none
-transition add from=c4 to=c4b fx=kernel.transition dur=6f as=t9
-transition set t9 dur=4f
-marker add at=01:00:01:00 dur=12f name="note" note="check" color=blue as=mk2
-marker set mk2 name="checked"
-trim c5 out -6f
-trim c4b out -6f ripple
-roll c1 +2f
-slide c5 +2f
-move c3 on=V2 by=+12f
-speed c4b 2
-link c3 cap1 as=L9
-unlink c3
-track add V3 video before=V1 name="Overlay"
-track set V3 locked=true name="Top"
-track fx A1 add audio.eq3 low=-6
-sequence add s2 rate=24 size=1280x720 name="Nested"
+sequence add s2 rate=24 size=1280x720 name="Alt"
 use s2
-track add V1 video
-insert seq=s1 src=01:00:00:00 dur=48f at=0f on=V1 as=n1
-set n1 angle=V1
+world set seconds=4
+  physics
+    media_source alt_bg kind=backdrop_plate media=m3 start=0 dur=2822400000
+  output
+    cut c_alt observer=cam_alt out=0 dur=2822400000 world=0
 use s1
-trim c4 in +2f snap=pause within=1s
-captions a1 on=S1 words=3
-extract c1 pause="door"
-lift c1 said="closed the"
-blade at=01:00:03:00 tracks=V1
+output cut c2 observer=cam_wide out=7056000000 dur=2822400000 world=0
+output optical_op blur1 kind=kernel.fx op=blur start=0 dur=2822400000
+output toggle optical_op blur1 enabled=false
+output overlay note1 kind=title start=1411200000 dur=1411200000 text="Later"
+warp knots={0f->0f 24f->12f@smoothstep}
 step m3 add render s1 {guide.mp4} size=832x480 rate=16
 step m3 add generate model=shot prompt="a boat leaves the harbour" guide={guide.mp4} seed=7
 step m3 set 2 seed=8
@@ -107,17 +64,11 @@ step m3 add 1 render s1 {packets.gpb2} policy=complete preserve=0.5 size=960x540
 
 /// What tidying the rich document takes away.
 const TIDY: &str = r#"use s1
-transition remove t9
-marker remove mk2
-fx c4 remove 1
-mask c1 remove m
-track remove V3
-delete c7 cap1
-ripple-delete c1 c4b
-lift from=01:00:00:00 to=01:00:00:06 tracks=V2
-extract from=01:00:20:00 to=01:00:20:12
+output remove overlay note1
+output remove optical_op blur1
+output remove cut c2
+warp remove
 media relink m3 path="wide2.mov"
-track set A1 pan=0.2
 sequence remove s2
 "#;
 
@@ -772,38 +723,33 @@ fn a_render_step_says_the_policy_of_the_packets_it_packs() {
 }
 
 /// What the properties found, each once a panic: more frames than a time holds, the least
-/// number of flicks, and a clip id with no number above it for a new one.
+/// number of flicks, and an id with no number above it for a new one.
 #[test]
 fn texts_that_once_panicked_are_refused_or_read() {
     let catalog = Catalog::builtin();
-    let document = |clip: &str| {
+    let document = |media: &str| {
         format!(
             "gauge 1\nproject name=\"\"\n\n\
-             sequence s1 name=\"\" rate=24 size=1920x1080 audio=48000 start=00:00:00:00\n  \
-             track V1 video\n    {clip}\n"
+             {media}\n\
+             sequence s1 name=\"\" rate=24 size=1920x1080 audio=48000 start=00:00:00:00\n"
         )
     };
-    for clip in [
-        "clip c1 gen=title@1 at=999999999999f dur=24f",
-        "clip c1 gen=title@1 at=0f dur=-9223372036854775808fl",
+    for media in [
+        "media m1 path=\"a.mov\" rate=24 dur=999999999999f video=1920x1080",
+        "media m1 path=\"a.mov\" rate=24 dur=-9223372036854775808fl video=1920x1080",
     ] {
-        let refused = parse_document(&document(clip), catalog).unwrap_err();
+        let refused = parse_document(&document(media), catalog).unwrap_err();
         assert!(
             refused[0].message.contains("outside the supported range"),
             "{refused:#?}"
         );
     }
     let last = parse_document(
-        &document("clip c18446744073709551615 gen=title@1 at=0f dur=24f"),
+        &document("media m18446744073709551615 path=\"a.mov\" rate=24 dur=24f video=1920x1080"),
         catalog,
     )
     .unwrap()
     .project;
-    let applied = apply_script(&last, catalog, "insert gen=title dur=12f at=24f on=V1").unwrap();
-    let ids: Vec<&str> = applied.project.sequences[0].tracks[0]
-        .clips
-        .iter()
-        .map(|clip| clip.id.as_str())
-        .collect();
-    assert_eq!(ids, ["c18446744073709551615", "c0"]);
+    let mut id_gen = last.id_gen();
+    assert_eq!(id_gen.next("m").as_str(), "m0");
 }

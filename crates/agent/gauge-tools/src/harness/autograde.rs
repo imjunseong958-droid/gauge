@@ -96,8 +96,6 @@ fn backdrop_ref_sequence(
         sample_rate: base.sample_rate,
         color: base.color,
         metres: base.metres,
-        tracks: Vec::new(),
-        markers: Vec::new(),
         world: Some(world),
         warp: None,
         start: Time::ZERO,

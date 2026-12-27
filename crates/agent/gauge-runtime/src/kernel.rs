@@ -511,8 +511,6 @@ pub(crate) fn empty_project() -> Project {
         color: Default::default(),
         start: Time::ZERO,
         metres: None,
-        tracks: Vec::new(),
-        markers: Vec::new(),
         world: None,
         warp: None,
     });
@@ -1033,8 +1031,6 @@ fn lower_add_sequence(project: &Project, op: &EditOp) -> Result<Op, RuntimeError
         color,
         start: start_time,
         metres: edit_metres(*metres)?,
-        tracks: Vec::new(),
-        markers: Vec::new(),
         world: None,
         warp: None,
     }))

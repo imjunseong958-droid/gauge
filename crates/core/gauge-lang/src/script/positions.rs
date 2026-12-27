@@ -1,55 +1,18 @@
-//! Positions on a sequence as a script reads them: timecode, frames, and
-//! seconds, or an anchor with an optional amount, such as `end`, a clip's
-//! start or end, a marker, or where a clip plays a position of its media.
+//! Positions on a sequence as a script reads them: timecode, frames,
+//! seconds, `end`, or a Layer-P/E cut, overlay, or media source edge
+//! (`<id>.start` / `<id>.end`) with an optional signed offset.
 
 use crate::text::{Clock, Unread};
-use gauge_model::{Clip, Content, MissingKind, Project, Sequence, Steps, Time};
+use gauge_model::{Project, Sequence, Time};
 
-/// Positions on one sequence. Besides timecode, frames, and seconds, a
-/// position may be `end`, the end of the sequence; `<clip>.start` or
-/// `<clip>.end` of a clip on it; a marker's id, or `<marker>.end` where a
-/// marker with a duration ends; or `<clip>@<source position>`, where that
-/// clip plays a position of its media. Each takes an optional amount:
-/// `c3.end-6f`, `beat1+2f`, `c3@14:24:05:02+1f`.
-pub(super) struct Positions<'a> {
-    pub(super) clock: Clock,
-    project: &'a Project,
+struct Positions<'a> {
+    clock: Clock,
     sequence: &'a Sequence,
-    steps: Option<(&'a Steps<'a>, usize)>,
 }
 
 impl<'a> Positions<'a> {
-    pub(super) fn of_steps(steps: &'a Steps<'a>, sequence_index: usize) -> Self {
-        let project = steps.project();
-        let sequence = &project.sequences[sequence_index];
-        Self {
-            clock: Clock::of_sequence(sequence),
-            project,
-            sequence,
-            steps: Some((steps, sequence_index)),
-        }
-    }
-
-    fn find_clip(&self, id: &str) -> Option<&'a Clip> {
-        if let Some((steps, sequence_index)) = self.steps {
-            let at = steps.locate(id)?;
-            return (at.sequence == sequence_index).then(|| self.project.clip_at(at));
-        }
-        self.sequence.tracks.iter().find_map(|track| track.clip(id))
-    }
-
-    pub(super) fn position(&self, text: &str) -> Result<Time, Unread> {
-        let (base, rest) = if let Some((clip, source)) = text.split_once('@') {
-            // Source positions carry no sign, so one starts the amount.
-            let split = source
-                .char_indices()
-                .skip(1)
-                .find(|(_, c)| matches!(c, '+' | '-'))
-                .map_or(source.len(), |(at, _)| at);
-            (self.played(clip, &source[..split])?, &source[split..])
-        } else if let Some(found) = self.marker(text) {
-            found
-        } else if let Some((id, end, rest)) = [(".start", false), (".end", true)]
+    fn position(&self, text: &str) -> Result<Time, Unread> {
+        let (base, rest) = if let Some((id, end, rest)) = [(".start", false), (".end", true)]
             .into_iter()
             .filter_map(|(suffix, end)| {
                 let (at, _) = text.rmatch_indices(suffix).find(|&(at, _)| {
@@ -79,115 +42,59 @@ impl<'a> Positions<'a> {
         }
     }
 
-    /// A marker of this sequence named by `text`, or by `text` up to an
-    /// amount, with the rest. Ids may hold `-`, so the longest id that
-    /// leaves an amount wins, and `end` is always the end of the sequence.
-    fn marker<'t>(&self, text: &'t str) -> Option<(Time, &'t str)> {
-        let splits = text
-            .char_indices()
-            .filter(|(_, c)| matches!(c, '+' | '-'))
-            .map(|(at, _)| at);
-        std::iter::once(text.len())
-            .chain(splits.collect::<Vec<_>>().into_iter().rev())
-            .map(|at| text.split_at(at))
-            .filter(|(id, _)| *id != "end")
-            .find_map(|(id, rest)| {
-                let marker = self.sequence.marker(id)?;
-                (rest.is_empty() || self.clock.delta(rest).is_ok()).then_some((marker.at, rest))
-            })
-    }
-
-    /// The start or end of a clip or marker of this sequence.
+    /// The start or end of a Layer-E cut/overlay or Layer-P media source of this sequence.
     fn edge(&self, id: &str, end: bool) -> Result<Time, Unread> {
-        if let Some(clip) = self.find_clip(id) {
-            return Ok(if end { clip.end() } else { clip.start });
+        if let Some(world) = self.sequence.world.as_ref() {
+            if let Some(output) = world.output.as_deref() {
+                if let Some(cut) = output.cuts.iter().find(|c| c.id == id) {
+                    let flicks = if end {
+                        cut.out_start_flicks.saturating_add(cut.duration_flicks)
+                    } else {
+                        cut.out_start_flicks
+                    };
+                    return Ok(Time::from_flicks(flicks));
+                }
+                if let Some(ov) = output.overlays.iter().find(|o| o.id == id) {
+                    let flicks = if end {
+                        ov.end_flicks()
+                    } else {
+                        ov.start_flicks
+                    };
+                    return Ok(Time::from_flicks(flicks));
+                }
+            }
+            if let Some(phys) = world.physics.as_deref()
+                && let Some(ms) = phys.media_sources.iter().find(|m| m.id == id)
+            {
+                let flicks = if end {
+                    ms.duration_flicks
+                        .map(|d| ms.start_flicks.saturating_add(d))
+                        .unwrap_or_else(|| self.sequence.duration().flicks())
+                } else {
+                    ms.start_flicks
+                };
+                return Ok(Time::from_flicks(flicks));
+            }
         }
-        let marker = self.sequence.marker(id).ok_or_else(|| {
-            Unread::missing(
-                format!(
-                    "no clip or marker `{id}` in sequence `{}`",
-                    self.sequence.id
-                ),
-                MissingKind::ClipOrMarker,
-                id,
-            )
-        })?;
-        Ok(if end {
-            marker.at + marker.duration
-        } else {
-            marker.at
-        })
-    }
-
-    /// Where the clip `id` of this sequence plays `source`, a position on
-    /// its media or nested sequence, on the nearest frame.
-    fn played(&self, id: &str, source: &str) -> Result<Time, Unread> {
-        let clip = self.find_clip(id).ok_or_else(|| {
-            Unread::missing(
-                format!("no clip `{id}` in sequence `{}`", self.sequence.id),
-                MissingKind::Clip,
-                id,
-            )
-        })?;
-        let (clock, (low, high)) = source_clock(self.project, clip)?
-            .zip(clip.source_range())
-            .ok_or_else(|| format!("clip `{id}` plays no media; use {id}.start or {id}.end"))?;
-        let at = clock.position(source)?;
-        if at < low || at > high {
-            return Err(format!(
-                "clip `{id}` plays {} to {}, not `{source}`",
-                clock.print_position(low),
-                clock.print_position(high),
-            )
-            .into());
-        }
-        let played = clip
-            .played_at(at)
-            .expect("source_range was Some above, and played_at is Some exactly when it is");
-        Ok(self.clock.rate.round(played))
+        Err(format!(
+            "no cut, overlay, or media_source `{id}` in sequence `{}`",
+            self.sequence.id
+        )
+        .into())
     }
 }
 
-/// Where `text` is on `sequence` of `project`, read as a script reads a
-/// position: timecode, frames or seconds, or an anchor with an optional
-/// amount, such as `end`, `c3.end-1f`, `beat1+2f` or `c3@14:24:05:02`; or what is said of
-/// why not.
+/// Where `text` is on `sequence` of `project`: timecode, frames, seconds,
+/// `end`, or `<id>.start` / `<id>.end` with an optional delta.
 pub fn sequence_position(
-    project: &Project,
+    _project: &Project,
     sequence: &Sequence,
     text: &str,
 ) -> Result<Time, String> {
     Positions {
         clock: Clock::of_sequence(sequence),
-        project,
         sequence,
-        steps: None,
     }
     .position(text)
     .map_err(|unread| unread.message)
-}
-
-/// The clock of what `clip` plays: its media's or its nested sequence's;
-/// `None` for generators and captions.
-pub(super) fn source_clock(project: &Project, clip: &Clip) -> Result<Option<Clock>, String> {
-    match &clip.content {
-        Content::Media { media, .. } => project
-            .media(media.as_str())
-            .map(|media| Some(Clock::of_media(media)))
-            .ok_or_else(|| format!("no media `{media}`")),
-        Content::Sequence { sequence, .. } => project
-            .sequence(sequence.as_str())
-            .map(|nested| Some(Clock::of_sequence(nested)))
-            .ok_or_else(|| format!("no sequence `{sequence}`")),
-        Content::Generator { .. } | Content::Caption { .. } => Ok(None),
-    }
-}
-
-/// Everything else a sequence clock reads and prints.
-impl std::ops::Deref for Positions<'_> {
-    type Target = Clock;
-
-    fn deref(&self) -> &Clock {
-        &self.clock
-    }
 }

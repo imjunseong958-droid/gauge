@@ -71,14 +71,18 @@ fn media_project(
     height: u32,
     fps: f64,
 ) -> gauge_model::Project {
+    let dur_flicks = (duration * 705_600_000.0).round() as i64;
     let text = format!(
         "gauge 1\nproject name=\"Native playback release gate\"\n\
          media source-a path=\"{}\" rate={fps} dur={duration}s video={width}x{height} audio=2ch@48000\n\
          sequence s1 rate={fps} size={width}x{height} audio=48000\n\
-         \x20 track video-1 video\n\
-         \x20   clip clip-a media=source-a src=0f at=0f dur={duration}s\n\
-         \x20 track audio-1 audio\n\
-         \x20   clip clip-audio media=source-a src=0f at=0f dur={duration}s\n",
+         \x20 world frame=metric_y_up seconds={duration}\n\
+         \x20   physics\n\
+         \x20     sensor cam0 kind=camera pos=0,0,0 q=1,0,0,0\n\
+         \x20     media_source v1 kind=backdrop_plate media=source-a start=0 dur={dur_flicks}\n\
+         \x20     media_source a1 kind=audio_bed media=source-a start=0 dur={dur_flicks}\n\
+         \x20   output\n\
+         \x20     cut c1 observer=cam0 out=0 dur={dur_flicks} world=0\n",
         path.display()
     );
     gauge_lang::parse_document(&text, gauge_model::Catalog::builtin())

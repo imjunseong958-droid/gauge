@@ -417,8 +417,6 @@ pub(crate) fn has_project_fonts(project: Option<&Path>, requested_dir: Option<&P
 }
 
 /// [`document_view`], with what each sequence's 4D world keeps beyond its clips (`world`, as
-/// [`gauge_lang::legacy::world_json`] gives it, or null), and each clip's role where it is not a
-/// thing in front (`role`). A world of before, kept in the anchor `.glb` its `world_meta` clip
 /// [`document_view`] annotated with each sequence's Layer-P/E `world` block.
 fn document_view_in(
     project: &gauge_model::Project,
@@ -426,7 +424,7 @@ fn document_view_in(
     text: &str,
     pose_fps: Option<f64>,
 ) -> Value {
-    use gauge_lang::legacy::world_json;
+    use gauge_lang::world_json;
     let mut view = document_view(project, catalog, text, pose_fps);
     let Some(said) = view.get_mut("sequences").and_then(Value::as_array_mut) else {
         return view;

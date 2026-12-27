@@ -39,6 +39,7 @@ impl Project {
 
 impl Drop for Project {
     fn drop(&mut self) {
+        drop(crate::Settles);
         let _ = fs::remove_dir_all(&self.0);
     }
 }

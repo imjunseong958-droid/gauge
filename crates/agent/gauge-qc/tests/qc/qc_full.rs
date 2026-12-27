@@ -347,9 +347,9 @@ fn spot_with_title(directory: &Path, color: &str) -> Project {
 }
 
 fn spot_with_title_set(directory: &Path, color: &str, set: &str) -> Project {
+    use gauge_model::{Interp, Keyframe, Param, Rate, Value};
     tone(directory, "sound.wav", 4.0, 0.05, None);
     picture(directory, "picture.mp4", 4.0, false);
-    let _ = set;
     let style = format!("{{\"color\":\"{color}\",\"size\":\"0.12\"}}").replace('"', "\\\"");
     let document = format!(
         "gauge 1
@@ -370,6 +370,40 @@ sequence s1 rate=30 size=320x180
     let mut project = gauge_lang::parse_document(&document, Catalog::builtin())
         .unwrap_or_else(|error| panic!("{error:#?}"))
         .project;
+    if !set.trim().is_empty() {
+        let rate = Rate::FPS_30;
+        let (key, rhs) = set.trim().split_once('=').expect("key=value");
+        let param = if let Some(inner) = rhs.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            let keyframes = inner
+                .split_whitespace()
+                .map(|pair| {
+                    let (t, v) = pair.split_once(':').expect("t:v");
+                    let frames: i64 = t.trim_end_matches('f').parse().expect("frames");
+                    let val: f64 = v.parse().expect("value");
+                    Keyframe {
+                        at: rate.time_of(frames),
+                        value: Value::Number(val),
+                        interp: Interp::Linear,
+                    }
+                })
+                .collect();
+            Param::Animated(keyframes)
+        } else {
+            Param::Static(Value::Number(rhs.parse().expect("number")))
+        };
+        let ov = project.sequences[0]
+            .world
+            .as_mut()
+            .unwrap()
+            .output
+            .as_mut()
+            .unwrap()
+            .overlays
+            .iter_mut()
+            .find(|ov| ov.id == "words")
+            .unwrap();
+        ov.params.insert(key.to_owned(), param);
+    }
     gauge_runtime::resolve_media_paths(&mut project, directory);
     project
 }

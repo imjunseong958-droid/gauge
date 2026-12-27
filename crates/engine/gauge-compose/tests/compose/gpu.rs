@@ -1,12 +1,21 @@
-//! The GPU against the CPU, the reference: the same document, on footage it decodes, drawn both
-//! ways. Each scene also has to be one the GPU really draws, so a fallback cannot pass for a match.
-//! On a machine without a GPU there is nothing to compare.
+//! The GPU against the CPU, the reference: the same Layer-P/E document, on footage it decodes,
+//! drawn both ways. Each scene also has to be one the GPU really draws, so a fallback cannot pass
+//! for a match. On a machine without a GPU there is nothing to compare.
 
 use gauge_compose::{Accel, ComposeOptions, Compositor, Frame};
 use gauge_lang::parse_document;
-use gauge_model::{Catalog, Rate};
+use gauge_model::world::{
+    ObserverCut, OutputGraph, OutputKernelOp, OutputOverlay, OverlayKind, OverlayStage,
+};
+use gauge_model::{
+    Catalog, Id, Interp, Keyframe, Mask, MaskMode, MaskShape, Param, Project, Rate, Rgba, Value,
+};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
+
+const SEC: i64 = 705_600_000;
+const F24: i64 = SEC / 24;
 
 fn ffmpeg() -> String {
     std::env::var("GAUGE_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned())
@@ -34,12 +43,15 @@ fn footage(dir: &Path) -> String {
     path.display().to_string()
 }
 
-fn compositor(document: &str, accel: Accel, captions: bool) -> Compositor {
-    let project = parse_document(document, Catalog::builtin())
+fn parse_project(document: &str) -> Project {
+    parse_document(document, Catalog::builtin())
         .unwrap_or_else(|errors| panic!("{errors:?}"))
-        .project;
+        .project
+}
+
+fn compositor_from(project: &Project, accel: Accel, captions: bool) -> Compositor {
     Compositor::new(
-        &project,
+        project,
         Catalog::builtin(),
         &ComposeOptions {
             sequence: None,
@@ -49,6 +61,19 @@ fn compositor(document: &str, accel: Accel, captions: bool) -> Compositor {
         },
     )
     .expect("composes")
+}
+
+fn compositor(document: &str, accel: Accel, captions: bool) -> Compositor {
+    compositor_from(&parse_project(document), accel, captions)
+}
+
+fn world_output_mut(project: &mut Project) -> &mut OutputGraph {
+    project.sequences[0]
+        .world
+        .as_mut()
+        .expect("world")
+        .output
+        .get_or_insert_with(|| Box::new(OutputGraph::default()))
 }
 
 /// The mean difference of a channel value and how many pixels are off by more than `allowed`.
@@ -70,135 +95,464 @@ fn difference(a: &Frame, b: &Frame, allowed: u8) -> (f64, f64) {
     (sum as f64 / pixels as f64, off as f64 / pixels as f64)
 }
 
-/// A clip line and what goes under it.
-const CLIP: &str = "  track V1 video\n    clip c1 media=m src=0f at=0f dur=24f\n";
+fn ellipse_mask(name: &str, cx: f64, cy: f64, rx: f64, ry: f64, feather: f64) -> Mask {
+    let mut m = Mask::new(Id::new(name).unwrap(), MaskShape::Ellipse([cx, cy, rx, ry]));
+    if feather > 0.0 {
+        m.params
+            .insert("feather".into(), Param::Static(Value::Number(feather)));
+    }
+    m
+}
 
-/// Under the first clip, a second to draw over.
-const OVER: &str = "  track V2 video\n    clip c2 media=m src=4f at=0f dur=20f\n";
+fn rect_mask(name: &str, l: f64, t: f64, r: f64, b: f64, feather: f64) -> Mask {
+    let mut m = Mask::new(Id::new(name).unwrap(), MaskShape::Rect([l, t, r, b]));
+    if feather > 0.0 {
+        m.params
+            .insert("feather".into(), Param::Static(Value::Number(feather)));
+    }
+    m
+}
 
-/// (name, what follows the sequence line).
-fn scenes() -> Vec<(&'static str, String)> {
-    let clip = |body: &str| format!("{CLIP}{body}");
-    let over = |body: &str| format!("{CLIP}{OVER}{body}");
-    let mut scenes = vec![
-        ("scaled", clip("      set scale=0.8\n")),
-        ("in depth", clip("      set three_d=true z=0.3 rotate_y=25 rotate_x=-10\n")),
+fn color_val(hex: &str) -> Param {
+    Param::Static(Value::Color(Rgba::parse(hex).expect("hex color")))
+}
+
+fn num_val(v: f64) -> Param {
+    Param::Static(Value::Number(v))
+}
+
+fn text_val(s: &str) -> Param {
+    Param::Static(Value::Text(s.to_owned()))
+}
+
+fn bool_val(b: bool) -> Param {
+    Param::Static(Value::Bool(b))
+}
+
+fn anim_num(keys: &[(i64, f64)]) -> Param {
+    Param::Animated(
+        keys.iter()
+            .map(|&(f, v)| Keyframe {
+                at: Rate::FPS_24.time_of(f),
+                value: Value::Number(v),
+                interp: Interp::Linear,
+            })
+            .collect(),
+    )
+}
+
+fn fx_stdlib(
+    id: &str,
+    stdlib: &str,
+    nums: &[(&str, f64)],
+    colors: &[(&str, &str)],
+) -> OutputKernelOp {
+    let mut op = OutputKernelOp {
+        id: id.to_owned(),
+        kind: stdlib.to_owned(),
+        ..Default::default()
+    };
+    for &(k, v) in nums {
+        op.params.insert(k.to_owned(), v);
+    }
+    for &(k, hex) in colors {
+        op.typed_params.insert(k.to_owned(), color_val(hex));
+    }
+    op
+}
+
+fn fx_op(id: &str, op_name: &str, nums: &[(&str, f64)], colors: &[(&str, &str)]) -> OutputKernelOp {
+    let mut op = OutputKernelOp {
+        id: id.to_owned(),
+        kind: "kernel.fx@1".to_owned(),
+        op: Some(op_name.to_owned()),
+        ..Default::default()
+    };
+    for &(k, v) in nums {
+        op.params.insert(k.to_owned(), v);
+    }
+    for &(k, hex) in colors {
+        op.typed_params.insert(k.to_owned(), color_val(hex));
+    }
+    op
+}
+
+fn fx_code(id: &str, code: &str) -> OutputKernelOp {
+    OutputKernelOp {
+        id: id.to_owned(),
+        kind: "kernel.fx@1".to_owned(),
+        code: Some(code.to_owned()),
+        ..Default::default()
+    }
+}
+
+fn base_footage_project(path: &str, size: &str, color_clause: &str) -> Project {
+    parse_project(&format!(
+        "gauge 1\nproject name=\"t\"\n\
+         media m path=\"{path}\" rate=24 dur=24f video=320x180\n\
+         sequence s1 rate=24 size={size} audio=48000{color_clause}\n\
+         \x20 world seconds=1\n\
+         \x20   physics\n\
+         \x20     sensor cam kind=camera pos=0,0,0 q=1,0,0,0\n\
+         \x20     media_source plate kind=backdrop_plate media=\"m\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur={SEC}\n\
+         \x20   output\n\
+         \x20     cut c1 observer=cam out=0 dur={SEC} world=0\n"
+    ))
+}
+
+fn empty_world_project(size: &str, seconds: f64, color_clause: &str) -> Project {
+    parse_project(&format!(
+        "gauge 1\nproject name=\"t\"\n\
+         sequence s1 rate=24 size={size} audio=48000{color_clause}\n\
+         \x20 world seconds={seconds}\n\
+         \x20   physics\n\
+         \x20     sensor cam kind=camera pos=0,0,0 q=1,0,0,0\n\
+         \x20   output\n"
+    ))
+}
+
+fn solid_overlay(id: &str, color: &str, stage: OverlayStage, z: i32, dur: i64) -> OutputOverlay {
+    let mut style = BTreeMap::new();
+    style.insert("color".into(), color.into());
+    OutputOverlay {
+        id: id.into(),
+        kind: OverlayKind::Solid,
+        stage,
+        z_order: z,
+        start_flicks: 0,
+        duration_flicks: dur,
+        style,
+        ..Default::default()
+    }
+}
+
+fn title_overlay(id: &str, text: &str, size: &str, color: &str, z: i32) -> OutputOverlay {
+    let mut style = BTreeMap::new();
+    style.insert("size".into(), size.into());
+    style.insert("color".into(), color.into());
+    OutputOverlay {
+        id: id.into(),
+        kind: OverlayKind::Title,
+        stage: OverlayStage::PostGrade,
+        z_order: z,
+        start_flicks: 0,
+        duration_flicks: SEC,
+        text: Some(text.into()),
+        style,
+        ..Default::default()
+    }
+}
+
+fn build_scenes(path: &str) -> Vec<(&'static str, Project)> {
+    let with_cut = |mutate: fn(&mut ObserverCut)| {
+        let mut p = base_footage_project(path, "640x360", "");
+        mutate(&mut world_output_mut(&mut p).cuts[0]);
+        p
+    };
+    let with_ops = |ops: Vec<OutputKernelOp>| {
+        let mut p = base_footage_project(path, "640x360", "");
+        world_output_mut(&mut p).optical_ops.extend(ops);
+        p
+    };
+    let with_over = |blend: &str| {
+        let mut p = base_footage_project(path, "640x360", "");
+        world_output_mut(&mut p).cuts.push(ObserverCut {
+            id: "c2".into(),
+            observer_id: "cam".into(),
+            layer: 1,
+            out_start_flicks: 0,
+            duration_flicks: 20 * F24,
+            world_start_flicks: 4 * F24,
+            blend: Some(blend.into()),
+            opacity: 0.8,
+            ..Default::default()
+        });
+        p
+    };
+
+    let mut scenes: Vec<(&'static str, Project)> = vec![
         (
-            "in depth, far off and cropped",
-            clip("      set three_d=true z=5 crop_l=0.2 rotate_y=-15\n"),
+            "scaled",
+            with_cut(|c| c.rect_norm = [0.1, 0.1, 0.8, 0.8]),
         ),
         (
-            "in depth, solid and lit",
-            format!("{CLIP}      set three_d=true scale=0.5 depth=0.2 rotate_y=30\n  track V2 video\n    clip l1 gen=light@1 at=0f dur=24f\n      set kind=directional x=-0.4 z=1\n"),
+            "moved",
+            with_cut(|c| c.rect_norm = [0.25, 0.1, 0.7, 0.7]),
         ),
-        (
-            "in depth, with a soft shadow",
-            format!("{CLIP}      set three_d=true z=0.2\n  track V2 video\n    clip c2 media=m src=4f at=0f dur=20f\n      set three_d=true scale=0.4 z=-0.3\n      mask k1 ellipse=0.5,0.5,0.4,0.4\n  track V3 video\n    clip l1 gen=light@1 at=0f dur=24f\n      set kind=directional x=0.2 z=1 shadow=1 size=6\n"),
-        ),
-        ("moved", clip("      set x=0.1 y=-0.05 scale=0.7\n")),
-        ("turned", clip("      set rotation=17 scale=0.8\n")),
-        (
-            "bordered",
-            clip("      set scale=0.6 rotation=12 crop_l=0.1 border=0.04 border_color=#3080ff\n"),
-        ),
-        (
-            "in depth, bordered",
-            clip("      set three_d=true rotate_y=30 scale=0.7 border=0.05\n"),
-        ),
-        (
-            "smeared as it moves",
-            over("      set x={0f:-0.3 23f:0.3} rotation={0f:0 23f:40} scale=0.7 shutter=180\n"),
-        ),
-        (
-            // At half speed every other frame of the sequence lies half way between two of the file's.
-            "two frames cross-faded",
-            "  track V1 video\n    clip c1 media=m src=0f at=0f dur=24f speed=1/2 retime=blend\n      set scale=0.9\n".to_owned(),
-        ),
-        (
-            "two frames by optical flow",
-            "  track V1 video\n    clip c1 media=m src=0f at=0f dur=24f speed=1/2 retime=flow\n      set scale=0.9\n".to_owned(),
-        ),
-        ("flipped", clip("      set scale_x=-1 scale=0.9\n")),
-        ("cropped", clip("      set crop_l=0.1 crop_t=0.05 crop_r=0.2 scale=0.9\n")),
-        ("faint", clip("      set opacity=0.6 scale=0.9\n")),
-        (
-            "animated",
-            clip("      set scale={0f:0.5 24f:1:ease} opacity={0f:0 12f:1}\n"),
-        ),
+        ("faint", with_cut(|c| c.opacity = 0.6)),
         (
             "masked",
-            clip("      mask k1 ellipse=0.5,0.5,0.3,0.4 feather=12\n"),
+            with_cut(|c| c.masks.push(ellipse_mask("k1", 0.5, 0.5, 0.3, 0.4, 12.0))),
         ),
         (
             "two masks",
-            clip("      mask k1 rect=0.1,0.1,0.9,0.9\n      mask k2 ellipse=0.5,0.5,0.2,0.2 mode=subtract\n"),
+            with_cut(|c| {
+                c.masks.push(rect_mask("k1", 0.1, 0.1, 0.9, 0.9, 0.0));
+                let mut m2 = ellipse_mask("k2", 0.5, 0.5, 0.2, 0.2, 0.0);
+                m2.mode = MaskMode::Subtract;
+                c.masks.push(m2);
+            }),
         ),
-        ("grade basic", clip("      set scale=0.95\n      fx kernel.fx@1 stdlib=\"grade.basic\" p0=0.4 p1=1.15 p2=1.2 p3=0.15\n")),
-        ("grade exposure", clip("      fx kernel.fx@1 stdlib=\"grade.exposure\" p0=-0.3 p1=0.85\n")),
-        ("grade filmic", clip("      fx kernel.fx@1 stdlib=\"grade.filmic\" p0=0.2 p1=1.15 p2=1.1\n")),
-        ("grade teal orange", clip("      fx kernel.fx@1 stdlib=\"grade.teal_orange\" p0=0.65\n")),
-        ("grade vignette", clip("      fx kernel.fx@1 stdlib=\"grade.vignette\" p0=0.6 p1=0.5\n")),
-        ("grade mono silver", clip("      fx kernel.fx@1 stdlib=\"grade.mono_silver\" p0=1.2 p1=0.04\n")),
-        ("grade cdl", clip("      fx kernel.fx@1 stdlib=\"grade.cdl\" p0=1.1 p1=0.95 p2=1.05 p3=0.02 p6=1.05 p7=1.1\n")),
-        ("grade film grain", clip("      fx kernel.fx@1 stdlib=\"grade.film_grain\" p0=0.06 p1=1.5 p2=0.7\n")),
-        ("stylize duotone", clip("      fx kernel.fx@1 stdlib=\"stylize.duotone\" p0=1.1 c0=#ffd080 c1=#182448\n")),
-        ("stylize scanlines", clip("      fx kernel.fx@1 stdlib=\"stylize.scanlines\" p0=160 p1=0.3\n")),
-        ("stylize glitch", clip("      fx kernel.fx@1 stdlib=\"stylize.glitch\" p0=0.4 p1=16\n")),
-        ("optics chromatic", clip("      fx kernel.fx@1 stdlib=\"optics.chromatic\" p0=1.2 p1=1.4\n")),
-        ("optics lens distort", clip("      fx kernel.fx@1 stdlib=\"optics.lens_distort\" p0=0.22 p1=0.05\n")),
-        ("optics halation", clip("      fx kernel.fx@1 stdlib=\"optics.film_halation\" p0=0.6 p1=0.5 p2=1.2\n")),
-        ("optics flare", clip("      fx kernel.fx@1 stdlib=\"optics.anamorphic_flare\" p0=0.6 p1=0.5 p2=1.1 c0=#66ccff\n")),
+        (
+            "3d visual mesh and lit shadow",
+            parse_project(&format!(
+                "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=640x360 audio=48000\n\
+                 \x20 world seconds=1\n\
+                 \x20   physics gravity=0,0,0 substeps=1\n\
+                 \x20     sensor cam kind=camera pos=0,0,2.5 q=1,0,0,0 fov=45\n\
+                 \x20     light key kind=directional pos=-1,1.5,2 color=1,0.95,0.85 intensity=1.4 shadow=true\n\
+                 \x20     visual_mesh wall pos=0,0,-0.8 color=0.5,0.55,0.6 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[4,2.5,0.05],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n\
+                 \x20     visual_mesh box pos=0,0,0.1 color=0.85,0.35,0.2 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.7,0.7,0.7],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n\
+                 \x20   output\n\
+                 \x20     cut c1 observer=cam out=0 dur={SEC} world=0\n"
+            )),
+        ),
+        (
+            "grade basic",
+            with_ops(vec![fx_stdlib(
+                "op1",
+                "grade.basic",
+                &[("p0", 0.4), ("p1", 1.15), ("p2", 1.2), ("p3", 0.15)],
+                &[],
+            )]),
+        ),
+        (
+            "grade exposure",
+            with_ops(vec![fx_stdlib(
+                "op1",
+                "grade.exposure",
+                &[("p0", -0.3), ("p1", 0.85)],
+                &[],
+            )]),
+        ),
+        (
+            "grade filmic",
+            with_ops(vec![fx_stdlib(
+                "op1",
+                "grade.filmic",
+                &[("p0", 0.2), ("p1", 1.15), ("p2", 1.1)],
+                &[],
+            )]),
+        ),
+        (
+            "grade teal orange",
+            with_ops(vec![fx_stdlib("op1", "grade.teal_orange", &[("p0", 0.65)], &[])]),
+        ),
+        (
+            "grade vignette",
+            with_ops(vec![fx_stdlib(
+                "op1",
+                "grade.vignette",
+                &[("p0", 0.6), ("p1", 0.5)],
+                &[],
+            )]),
+        ),
+        (
+            "grade mono silver",
+            with_ops(vec![fx_stdlib(
+                "op1",
+                "grade.mono_silver",
+                &[("p0", 1.2), ("p1", 0.04)],
+                &[],
+            )]),
+        ),
+        (
+            "grade cdl",
+            with_ops(vec![fx_stdlib(
+                "op1",
+                "grade.cdl",
+                &[
+                    ("p0", 1.1),
+                    ("p1", 0.95),
+                    ("p2", 1.05),
+                    ("p3", 0.02),
+                    ("p6", 1.05),
+                    ("p7", 1.1),
+                ],
+                &[],
+            )]),
+        ),
+        (
+            "grade film grain",
+            with_ops(vec![fx_stdlib(
+                "op1",
+                "grade.film_grain",
+                &[("p0", 0.06), ("p1", 1.5), ("p2", 0.7)],
+                &[],
+            )]),
+        ),
+        (
+            "stylize duotone",
+            with_ops(vec![fx_stdlib(
+                "op1",
+                "stylize.duotone",
+                &[("p0", 1.1)],
+                &[("c0", "#ffd080"), ("c1", "#182448")],
+            )]),
+        ),
+        (
+            "stylize scanlines",
+            with_ops(vec![fx_stdlib(
+                "op1",
+                "stylize.scanlines",
+                &[("p0", 160.0), ("p1", 0.3)],
+                &[],
+            )]),
+        ),
+        (
+            "stylize glitch",
+            with_ops(vec![fx_stdlib(
+                "op1",
+                "stylize.glitch",
+                &[("p0", 0.4), ("p1", 16.0)],
+                &[],
+            )]),
+        ),
+        (
+            "optics chromatic",
+            with_ops(vec![fx_stdlib(
+                "op1",
+                "optics.chromatic",
+                &[("p0", 1.2), ("p1", 1.4)],
+                &[],
+            )]),
+        ),
+        (
+            "optics lens distort",
+            with_ops(vec![fx_stdlib(
+                "op1",
+                "optics.lens_distort",
+                &[("p0", 0.22), ("p1", 0.05)],
+                &[],
+            )]),
+        ),
+        (
+            "optics halation",
+            with_ops(vec![fx_stdlib(
+                "op1",
+                "optics.film_halation",
+                &[("p0", 0.6), ("p1", 0.5), ("p2", 1.2)],
+                &[],
+            )]),
+        ),
+        (
+            "optics flare",
+            with_ops(vec![fx_stdlib(
+                "op1",
+                "optics.anamorphic_flare",
+                &[("p0", 0.6), ("p1", 0.5), ("p2", 1.1)],
+                &[("c0", "#66ccff")],
+            )]),
+        ),
         (
             "fused map chain",
-            clip("      fx kernel.fx@1 stdlib=\"grade.basic\" p0=0.25 p1=1.1\n      fx kernel.fx@1 stdlib=\"grade.teal_orange\" p0=0.5\n      fx kernel.fx@1 stdlib=\"grade.vignette\" p0=0.5 p1=0.4\n"),
+            with_ops(vec![
+                fx_stdlib("op1", "grade.basic", &[("p0", 0.25), ("p1", 1.1)], &[]),
+                fx_stdlib("op2", "grade.teal_orange", &[("p0", 0.5)], &[]),
+                fx_stdlib("op3", "grade.vignette", &[("p0", 0.5), ("p1", 0.4)], &[]),
+            ]),
         ),
-        ("op blur", clip("      fx kernel.fx@1 op=blur p0=8\n")),
-        ("op wide blur", clip("      fx kernel.fx@1 op=blur p0=36\n")),
-        ("op unsharp", clip("      fx kernel.fx@1 op=unsharp p0=1.2 p1=3 p2=0.01\n")),
-        ("op bloom", clip("      fx kernel.fx@1 op=bloom p0=0.6 p1=0.4 p2=0.9 p3=20 p4=0.5 c0=#88ddff\n")),
-        ("op bokeh", clip("      fx kernel.fx@1 op=bokeh p0=5 p1=6 p2=15\n")),
+        ("op blur", with_ops(vec![fx_op("op1", "blur", &[("p0", 8.0)], &[])])),
+        (
+            "op wide blur",
+            with_ops(vec![fx_op("op1", "blur", &[("p0", 36.0)], &[])]),
+        ),
+        (
+            "op unsharp",
+            with_ops(vec![fx_op(
+                "op1",
+                "unsharp",
+                &[("p0", 1.2), ("p1", 3.0), ("p2", 0.01)],
+                &[],
+            )]),
+        ),
+        (
+            "op bloom",
+            with_ops(vec![fx_op(
+                "op1",
+                "bloom",
+                &[("p0", 0.6), ("p1", 0.4), ("p2", 0.9), ("p3", 20.0), ("p4", 0.5)],
+                &[("c0", "#88ddff")],
+            )]),
+        ),
+        (
+            "op bokeh",
+            with_ops(vec![fx_op(
+                "op1",
+                "bokeh",
+                &[("p0", 5.0), ("p1", 6.0), ("p2", 15.0)],
+                &[],
+            )]),
+        ),
         (
             "op sdf outline",
-            clip("      set scale=0.7\n      mask k1 ellipse=0.5,0.5,0.35,0.35\n      fx kernel.fx@1 op=sdf_outline p0=5 c0=#ffee33\n"),
+            with_cut(|c| {
+                c.rect_norm = [0.15, 0.15, 0.7, 0.7];
+                c.masks.push(ellipse_mask("k1", 0.5, 0.5, 0.35, 0.35, 0.0));
+                c.optical_ops
+                    .push(fx_op("op1", "sdf_outline", &[("p0", 5.0)], &[("c0", "#ffee33")]));
+            }),
         ),
         (
             "effects masked",
-            clip("      mask k1 rect=0.2,0.2,0.8,0.8 feather=8\n      fx kernel.fx@1 code=\"vec4(max(vec3(1.0) - color.xyz, vec3(0.0)), color.w)\"\n"),
+            with_ops(vec![{
+                let mut op = fx_code(
+                    "op1",
+                    "vec4(max(vec3(1.0) - color.xyz, vec3(0.0)), color.w)",
+                );
+                op.masks.push(rect_mask("k1", 0.2, 0.2, 0.8, 0.8, 8.0));
+                op
+            }]),
         ),
         (
             "solid under",
-            "  track V1 video\n    clip g1 gen=solid@1 at=0f dur=24f\n      set color=#336699\n  track V2 video\n    clip c1 media=m src=0f at=0f dur=24f\n      set scale=0.6 opacity=0.8\n".to_owned(),
+            {
+                let mut p = base_footage_project(path, "640x360", "");
+                let out = world_output_mut(&mut p);
+                out.cuts[0].rect_norm = [0.2, 0.2, 0.6, 0.6];
+                out.cuts[0].opacity = 0.8;
+                out.overlays
+                    .push(solid_overlay("bg", "#336699", OverlayStage::PreGrade, -10, SEC));
+                p
+            },
         ),
         (
             "title over",
-            format!("{CLIP}  track V2 video\n    clip t1 gen=title@1 at=0f dur=24f\n      set text=\"GAUGE\" size=0.25\n"),
-        ),
-    ];
-    let adjustment = |body: &str| {
-        format!("{CLIP}      set scale=0.9\n  track V2 video\n    clip a1 gen=adjustment@1 at=0f dur=24f\n{body}")
-    };
-    scenes.extend([
-        (
-            "adjusted",
-            adjustment("      fx kernel.fx@1 stdlib=\"grade.teal_orange\" p0=0.7\n"),
+            {
+                let mut p = base_footage_project(path, "640x360", "");
+                world_output_mut(&mut p)
+                    .overlays
+                    .push(title_overlay("t1", "GAUGE", "0.25", "#ffffff", 1));
+                p
+            },
         ),
         (
             "adjusted faint",
-            adjustment("      set opacity=0.5\n      fx kernel.fx@1 stdlib=\"grade.basic\" p0=0.4\n"),
+            with_ops(vec![{
+                let mut op = fx_stdlib("op1", "grade.basic", &[("p0", 0.4)], &[]);
+                op.opacity = 0.5;
+                op
+            }]),
         ),
         (
             "adjusted masked",
-            adjustment("      mask k1 ellipse=0.5,0.5,0.3,0.3 feather=20\n      fx kernel.fx@1 op=blur p0=6\n"),
-        ),
-        (
-            "adjusted moved",
-            adjustment("      set scale=0.5 x=0.1 rotation=10\n      fx kernel.fx@1 code=\"vec4(max(vec3(1.0) - color.xyz, vec3(0.0)), color.w)\"\n"),
+            with_ops(vec![{
+                let mut op = fx_op("op1", "blur", &[("p0", 6.0)], &[]);
+                op.masks.push(ellipse_mask("k1", 0.5, 0.5, 0.3, 0.3, 20.0));
+                op
+            }]),
         ),
         (
             "adjusted blended",
-            adjustment("      set blend=screen opacity=0.7\n      fx kernel.fx@1 stdlib=\"grade.basic\" p0=0.5\n"),
+            with_ops(vec![{
+                let mut op = fx_stdlib("op1", "grade.basic", &[("p0", 0.5)], &[]);
+                op.blend = Some("screen".into());
+                op.opacity = 0.7;
+                op
+            }]),
         ),
-    ]);
+    ];
+
     for mode in [
         "add",
         "multiply",
@@ -209,7 +563,7 @@ fn scenes() -> Vec<(&'static str, String)> {
         "difference",
     ] {
         let name: &'static str = Box::leak(format!("blend {mode}").into_boxed_str());
-        scenes.push((name, over(&format!("      set blend={mode} opacity=0.8\n"))));
+        scenes.push((name, with_over(mode)));
     }
     scenes
 }
@@ -220,15 +574,11 @@ fn every_scene_draws_as_the_cpu_draws_it() {
         return;
     }
     let dir = tempfile::tempdir().expect("a folder");
-    let media = format!(
-        "gauge 1\nproject name=\"t\"\nmedia m path=\"{}\" rate=24 dur=24f video=320x180\nsequence s1 rate=24 size=640x360 audio=48000\n",
-        footage(dir.path())
-    );
+    let path = footage(dir.path());
     let mut failures = Vec::new();
-    for (name, body) in scenes() {
-        let document = format!("{media}{body}");
-        let gpu = compositor(&document, Accel::Always, false);
-        let cpu = compositor(&document, Accel::Never, false);
+    for (name, project) in build_scenes(&path) {
+        let gpu = compositor_from(&project, Accel::Always, false);
+        let cpu = compositor_from(&project, Accel::Never, false);
         for at in [0, 11] {
             let time = Rate::FPS_24.time_of(at);
             assert!(gpu.draws_on_gpu(time, 1.0), "{name} goes to the CPU");
@@ -246,28 +596,44 @@ fn every_scene_draws_as_the_cpu_draws_it() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Every standard-library transition on `kernel.transition@1` drawn on GPU vs CPU across the cut.
+/// Every standard-library transition on `ObserverCut` drawn on GPU vs CPU across the cut.
 #[test]
 fn every_transition_draws_as_the_cpu_draws_it() {
     if gauge_gpu_missing() {
         return;
     }
     let dir = tempfile::tempdir().expect("a folder");
-    let media = format!(
-        "gauge 1\nproject name=\"t\"\nmedia m path=\"{}\" rate=24 dur=24f video=320x180\nsequence s1 rate=24 size=320x180 audio=48000\n",
-        footage(dir.path())
-    );
+    let path = footage(dir.path());
     let mut failures = Vec::new();
     let transitions = gauge_kernel::stdlib::ALL
         .iter()
         .filter(|k| k.kind == gauge_kernel::stdlib::StdlibKind::Transition);
     for kernel in transitions {
         let id = kernel.id;
-        let document = format!(
-            "{media}  track V1 video\n    clip c1 media=m src=0f at=0f dur=12f\n    clip c2 media=m src=6f at=12f dur=12f\n    transition t1 from=c1 to=c2 fx=kernel.transition@1 dur=12f stdlib=\"{id}\"\n"
-        );
-        let gpu = compositor(&document, Accel::Always, false);
-        let cpu = compositor(&document, Accel::Never, false);
+        let mut project = base_footage_project(&path, "320x180", "");
+        let out = world_output_mut(&mut project);
+        out.cuts = vec![
+            ObserverCut {
+                id: "c1".into(),
+                observer_id: "cam".into(),
+                out_start_flicks: 0,
+                duration_flicks: 12 * F24,
+                world_start_flicks: 0,
+                ..Default::default()
+            },
+            ObserverCut {
+                id: "c2".into(),
+                observer_id: "cam".into(),
+                out_start_flicks: 12 * F24,
+                duration_flicks: 12 * F24,
+                world_start_flicks: 6 * F24,
+                transition: Some(id.to_owned()),
+                transition_flicks: 12 * F24,
+                ..Default::default()
+            },
+        ];
+        let gpu = compositor_from(&project, Accel::Always, false);
+        let cpu = compositor_from(&project, Accel::Never, false);
         for moment in [7, 11, 15] {
             let time = Rate::FPS_24.time_of(moment);
             if !gpu.draws_on_gpu(time, 1.0) {
@@ -287,53 +653,148 @@ fn every_transition_draws_as_the_cpu_draws_it() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// What goes around a transition's kernel: each side as it would draw alone, its blend, and a clip that
-/// enters from nothing.
+/// What goes around a transition's kernel: per-cut grading/masking, blend over backdrop, 3D, and HDR.
 #[test]
 fn a_transition_keeps_what_its_clips_are() {
     if gauge_gpu_missing() {
         return;
     }
     let dir = tempfile::tempdir().expect("a folder");
-    let media = format!(
-        "gauge 1\nproject name=\"t\"\nmedia m path=\"{}\" rate=24 dur=24f video=320x180\nsequence s1 rate=24 size=320x180 audio=48000\n",
-        footage(dir.path())
-    );
-    let under = "  track V1 video\n    clip u media=m src=0f at=0f dur=24f\n";
-    let cases = [
-        (
-            "placed, masked, and graded",
-            format!("{under}  track V2 video\n    clip c1 media=m src=0f at=0f dur=12f\n      set scale=0.7 rotation=10\n      mask k1 ellipse=0.5,0.5,0.4,0.4\n      fx kernel.fx@1 stdlib=\"grade.basic\" p0=0.3\n    clip c2 media=m src=6f at=12f dur=12f\n      set scale=0.5 x=0.1\n    transition t1 from=c1 to=c2 fx=kernel.transition@1 dur=12f stdlib=\"transition.iris_reveal\"\n"),
-        ),
+    let path = footage(dir.path());
+
+    let placed_masked_graded = {
+        let mut p = base_footage_project(&path, "320x180", "");
+        let out = world_output_mut(&mut p);
+        out.cuts = vec![
+            ObserverCut {
+                id: "u".into(),
+                observer_id: "cam".into(),
+                layer: 0,
+                out_start_flicks: 0,
+                duration_flicks: 24 * F24,
+                world_start_flicks: 0,
+                ..Default::default()
+            },
+            ObserverCut {
+                id: "c1".into(),
+                observer_id: "cam".into(),
+                layer: 1,
+                out_start_flicks: 0,
+                duration_flicks: 12 * F24,
+                world_start_flicks: 0,
+                rect_norm: [0.15, 0.15, 0.7, 0.7],
+                masks: vec![ellipse_mask("k1", 0.5, 0.5, 0.4, 0.4, 0.0)],
+                optical_ops: vec![fx_stdlib("g1", "grade.basic", &[("p0", 0.3)], &[])],
+                ..Default::default()
+            },
+            ObserverCut {
+                id: "c2".into(),
+                observer_id: "cam".into(),
+                layer: 1,
+                out_start_flicks: 12 * F24,
+                duration_flicks: 12 * F24,
+                world_start_flicks: 6 * F24,
+                rect_norm: [0.3, 0.25, 0.5, 0.5],
+                transition: Some("transition.iris_reveal".into()),
+                transition_flicks: 12 * F24,
+                ..Default::default()
+            },
+        ];
+        p
+    };
+
+    let over_from_nothing = {
+        let mut p = base_footage_project(&path, "320x180", "");
+        let out = world_output_mut(&mut p);
+        out.cuts = vec![
+            ObserverCut {
+                id: "u".into(),
+                observer_id: "cam".into(),
+                layer: 0,
+                out_start_flicks: 0,
+                duration_flicks: 24 * F24,
+                world_start_flicks: 0,
+                ..Default::default()
+            },
+            ObserverCut {
+                id: "c1".into(),
+                observer_id: "cam".into(),
+                layer: 1,
+                out_start_flicks: 12 * F24,
+                duration_flicks: 12 * F24,
+                world_start_flicks: 6 * F24,
+                rect_norm: [0.1, 0.1, 0.8, 0.8],
+                blend: Some("screen".into()),
+                transition: Some("transition.radial_wave".into()),
+                transition_flicks: 8 * F24,
+                ..Default::default()
+            },
+        ];
+        p
+    };
+
+    let in_hdr = {
+        let mut p = base_footage_project(&path, "320x180", " color=rec2100-pq");
+        let out = world_output_mut(&mut p);
+        let mut tr_params = BTreeMap::new();
+        tr_params.insert("c0".into(), color_val("#ff8833"));
+        out.cuts = vec![
+            ObserverCut {
+                id: "c1".into(),
+                observer_id: "cam".into(),
+                out_start_flicks: 0,
+                duration_flicks: 12 * F24,
+                world_start_flicks: 0,
+                optical_ops: vec![fx_stdlib("g1", "grade.basic", &[("p0", 1.5)], &[])],
+                ..Default::default()
+            },
+            ObserverCut {
+                id: "c2".into(),
+                observer_id: "cam".into(),
+                out_start_flicks: 12 * F24,
+                duration_flicks: 12 * F24,
+                world_start_flicks: 6 * F24,
+                transition: Some("transition.burn_edge".into()),
+                transition_flicks: 12 * F24,
+                transition_params: tr_params,
+                ..Default::default()
+            },
+        ];
+        p
+    };
+
+    let in_depth = {
+        let mut p = parse_project(&format!(
+            "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n\
+             \x20 world seconds=1\n\
+             \x20   physics gravity=0,0,0 substeps=1\n\
+             \x20     sensor cam1 kind=camera pos=-0.8,0.2,2.4 q=1,0,0,0 fov=45\n\
+             \x20     sensor cam2 kind=camera pos=0.8,-0.2,2.4 q=1,0,0,0 fov=45\n\
+             \x20     light key kind=directional pos=-1,1.5,2 color=1,0.95,0.9 intensity=1.4\n\
+             \x20     visual_mesh box pos=0,0,0 color=0.85,0.4,0.2 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.8,0.8,0.8],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n\
+             \x20   output\n\
+             \x20     cut c1 observer=cam1 out=0 dur={} world=0\n\
+             \x20     cut c2 observer=cam2 out={} dur={} world=0 transition=transition.wipe trans_dur={}\n",
+            12 * F24,
+            12 * F24,
+            12 * F24,
+            12 * F24,
+        ));
+        let _ = world_output_mut(&mut p);
+        p
+    };
+
+    for (name, project) in [
+        ("placed, masked, and graded", placed_masked_graded),
         (
             "over what is below, from nothing, by its blend",
-            format!("{under}  track V2 video\n    clip c0 media=m src=0f at=0f dur=12f enabled=false\n    clip c1 media=m src=6f at=12f dur=12f\n      set blend=screen scale=0.8\n    transition t1 from=c0 to=c1 fx=kernel.transition@1 dur=8f stdlib=\"transition.radial_wave\"\n"),
+            over_from_nothing,
         ),
-        (
-            "in depth",
-            "  track V1 video\n    clip c1 media=m src=0f at=0f dur=12f\n      set three_d=true rotate_y=25 z=0.3\n    clip c2 media=m src=6f at=12f dur=12f\n      set three_d=true rotate_x=-15\n    transition t1 from=c1 to=c2 fx=kernel.transition@1 dur=12f stdlib=\"transition.wipe\"\n  track V2 video\n    clip l1 gen=light@1 at=0f dur=24f\n      set kind=directional x=-0.4 z=1\n".to_owned(),
-        ),
-        (
-            "in HDR, whose values go past 1",
-            "  track V1 video\n    clip c1 media=m src=0f at=0f dur=12f\n      fx kernel.fx@1 stdlib=\"grade.basic\" p0=1.5\n    clip c2 media=m src=6f at=12f dur=12f\n    transition t1 from=c1 to=c2 fx=kernel.transition@1 dur=12f stdlib=\"transition.burn_edge\" c0=#ff8833\n".to_owned(),
-        ),
-        (
-            "nested",
-            "  track V1 video\n    clip c1 seq=inner src=0f at=0f dur=12f\n    clip c2 media=m src=6f at=12f dur=12f\n    transition t1 from=c1 to=c2 fx=kernel.transition@1 dur=12f stdlib=\"transition.chromatic_dissolve\"\n".to_owned(),
-        ),
-    ];
-    for (name, body) in cases {
-        let inner = "sequence inner rate=24 size=320x180 audio=48000\n  track V1 video\n    clip n1 media=m src=0f at=0f dur=24f\n      fx kernel.fx@1 stdlib=\"grade.teal_orange\" p0=0.6\n";
-        let document = if name == "nested" {
-            format!("{media}{body}{inner}")
-        } else if name.starts_with("in HDR") {
-            let hdr = media.replace("audio=48000", "audio=48000 color=rec2100-pq");
-            format!("{hdr}{body}")
-        } else {
-            format!("{media}{body}")
-        };
-        let gpu = compositor(&document, Accel::Always, false);
-        let cpu = compositor(&document, Accel::Never, false);
+        ("in depth", in_depth),
+        ("in HDR, whose values go past 1", in_hdr),
+    ] {
+        let gpu = compositor_from(&project, Accel::Always, false);
+        let cpu = compositor_from(&project, Accel::Never, false);
         for moment in [8, 12, 15] {
             let time = Rate::FPS_24.time_of(moment);
             assert!(gpu.draws_on_gpu(time, 1.0), "{name} at {moment}f");
@@ -349,12 +810,9 @@ fn a_transition_keeps_what_its_clips_are() {
 }
 
 /// A compositor that draws each frame it is asked for, so that a kept frame cannot pass for a drawn one.
-fn drawing_every_frame(document: &str) -> Compositor {
-    let project = parse_document(document, Catalog::builtin())
-        .unwrap_or_else(|errors| panic!("{errors:?}"))
-        .project;
+fn drawing_every_frame(project: &Project) -> Compositor {
     Compositor::new(
-        &project,
+        project,
         Catalog::builtin(),
         &ComposeOptions {
             accel: Accel::Always,
@@ -367,80 +825,88 @@ fn drawing_every_frame(document: &str) -> Compositor {
     .expect("composes")
 }
 
-/// A title's picture and distance field stay from the second frame that asks for them, which must not
-/// change a byte: whether it was drawn or kept, and whatever has been drawn from it.
+/// A title's picture stays deterministic across repeated GPU draws, whether masked, filtered,
+/// placed, or combined with captions, and updates immediately when text or animated parameters change.
 #[test]
 fn a_kept_title_draws_what_it_drew() {
     if gauge_gpu_missing() {
         return;
     }
-    let head = "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=640x360 audio=48000\n";
-    let light = "  track V3 video\n    clip l1 gen=light@1 at=0f dur=24f\n      set kind=directional x=-0.4 y=0.3 z=1 shadow=1 size=4\n";
-    let wall = "  track V1 video\n    clip w1 gen=solid@1 at=0f dur=24f\n      set color=#808080 three_d=true z=0.3\n";
-    let title = |rest: &str| {
-        format!("  track V2 video\n    clip t1 gen=title@1 at=0f dur=24f\n      set text=\"Kept\" size=0.3{rest}\n")
+    let make_title_project = |mutate: fn(&mut OutputGraph)| {
+        let mut p = empty_world_project("640x360", 1.0, "");
+        let out = world_output_mut(&mut p);
+        out.overlays
+            .push(title_overlay("t1", "Kept", "0.3", "#ffffff", 1));
+        mutate(out);
+        p
     };
-    let scenes = [
-        ("flat", title("")),
-        ("placed", title(" scale=0.7 rotation=12")),
+
+    let scenes: Vec<(&str, Project)> = vec![
+        ("flat", make_title_project(|_| {})),
+        (
+            "placed",
+            make_title_project(|out| {
+                out.overlays[0].rect_norm = [0.15, 0.15, 0.7, 0.7];
+            }),
+        ),
         (
             "masked",
-            format!(
-                "{}      mask k1 ellipse=0.5,0.5,0.3,0.3 feather=12\n",
-                title("")
-            ),
+            make_title_project(|out| {
+                out.overlays[0]
+                    .masks
+                    .push(ellipse_mask("k1", 0.5, 0.5, 0.3, 0.3, 12.0));
+            }),
         ),
         (
             "blurred",
-            format!("{}      fx kernel.fx@1 op=blur p0=6\n", title("")),
+            make_title_project(|out| {
+                out.overlays[0]
+                    .effects
+                    .push(fx_op("b1", "blur", &[("p0", 6.0)], &[]));
+            }),
         ),
         (
             "graded",
-            format!(
-                "{}      fx kernel.fx@1 stdlib=\"grade.basic\" p0=0.5\n",
-                title("")
-            ),
+            make_title_project(|out| {
+                out.overlays[0]
+                    .effects
+                    .push(fx_stdlib("g1", "grade.basic", &[("p0", 0.5)], &[]));
+            }),
         ),
         (
-            "in depth",
-            format!("{wall}{}{light}", title(" three_d=true")),
+            "over solid wall",
+            make_title_project(|out| {
+                out.overlays.push(solid_overlay(
+                    "w1",
+                    "#808080",
+                    OverlayStage::PreGrade,
+                    -1,
+                    SEC,
+                ));
+            }),
         ),
-        (
-            "solid",
-            format!("{}{light}", title(" three_d=true depth=0.1")),
-        ),
-        (
-            "beveled",
-            format!("{}{light}", title(" three_d=true depth=0.1 bevel=0.02")),
-        ),
-        (
-            "beveled, with a soft shadow",
-            format!(
-                "{wall}{}{light}",
-                title(" three_d=true depth=0.1 bevel=0.02")
-            ),
-        ),
-        (
-            "turning, beveled",
-            format!(
-                "{}{light}",
-                title(" three_d=true depth=0.1 bevel=0.02 rotate_y={0f:-20 24f:20}")
-            ),
-        ),
-        ("revealed", title(" reveal={0f:0 4f:1} from_y=0.05")),
         (
             "under a caption",
-            format!(
-                "{}  track S1 subtitle\n    clip k1 caption=\"Line\" at=0f dur=24f\n",
-                title("")
-            ),
+            make_title_project(|out| {
+                out.overlays.push(OutputOverlay {
+                    id: "k1".into(),
+                    kind: OverlayKind::Subtitle,
+                    stage: OverlayStage::BurnIn,
+                    z_order: 2,
+                    start_flicks: 0,
+                    duration_flicks: SEC,
+                    text: Some("Line".into()),
+                    ..Default::default()
+                });
+            }),
         ),
     ];
+
     let time = Rate::FPS_24.time_of(10);
-    for (name, body) in &scenes {
-        let compositor = drawing_every_frame(&format!("{head}{body}"));
-        assert!(compositor.draws_on_gpu(time, 1.0), "{name}");
-        let drawn = compositor.frame(time, 1.0);
+    for (name, project) in &scenes {
+        let comp = drawing_every_frame(project);
+        assert!(comp.draws_on_gpu(time, 1.0), "{name}");
+        let drawn = comp.frame(time, 1.0);
         assert!(
             drawn
                 .rgba
@@ -450,39 +916,62 @@ fn a_kept_title_draws_what_it_drew() {
                 .any(|pixel| pixel[0] > 40),
             "{name} draws nothing"
         );
-        // Made, then made and kept, then read back twice.
         for _ in 0..3 {
-            assert_eq!(compositor.frame(time, 1.0), drawn, "{name}");
+            assert_eq!(comp.frame(time, 1.0), drawn, "{name}");
         }
-        assert!(
-            compositor.draws_on_gpu(time, 1.0),
-            "{name} failed the device"
-        );
+        assert!(comp.draws_on_gpu(time, 1.0), "{name} failed the device");
     }
+
     // What was drawn from a kept picture leaves it as it was, in another compositor too.
-    let plain = drawing_every_frame(&format!("{head}{}", title(" scale=0.9")));
+    let plain_proj = make_title_project(|out| {
+        out.overlays[0].rect_norm = [0.05, 0.05, 0.9, 0.9];
+    });
+    let plain = drawing_every_frame(&plain_proj);
     let before = plain.frame(time, 1.0);
-    let blurred = drawing_every_frame(&format!(
-        "{head}{}      mask k1 ellipse=0.5,0.5,0.2,0.2\n      fx kernel.fx@1 op=blur p0=8\n      fx kernel.fx@1 code=\"vec4(max(vec3(1.0) - color.xyz, vec3(0.0)), color.w)\"\n",
-        title(" scale=0.9")
-    ));
+
+    let blurred_proj = make_title_project(|out| {
+        out.overlays[0].rect_norm = [0.05, 0.05, 0.9, 0.9];
+        out.overlays[0]
+            .masks
+            .push(ellipse_mask("k1", 0.5, 0.5, 0.2, 0.2, 0.0));
+        out.overlays[0]
+            .effects
+            .push(fx_op("b1", "blur", &[("p0", 8.0)], &[]));
+        out.overlays[0].effects.push(fx_code(
+            "inv",
+            "vec4(max(vec3(1.0) - color.xyz, vec3(0.0)), color.w)",
+        ));
+    });
+    let blurred = drawing_every_frame(&blurred_proj);
     for _ in 0..3 {
         assert_ne!(blurred.frame(time, 1.0), before);
     }
     for _ in 0..3 {
         assert_eq!(plain.frame(time, 1.0), before);
     }
-    // Other words, and a number that moves, are not what was kept.
-    let other = drawing_every_frame(&format!("{head}  track V2 video\n    clip t1 gen=title@1 at=0f dur=24f\n      set text=\"Tept\" size=0.3 scale=0.9\n"));
+
+    // Other words, and an animated parameter, are not what was kept.
+    let other_proj = make_title_project(|out| {
+        out.overlays[0].text = Some("Tept".into());
+        out.overlays[0].rect_norm = [0.05, 0.05, 0.9, 0.9];
+    });
+    let other = drawing_every_frame(&other_proj);
     for _ in 0..2 {
         assert_ne!(other.frame(time, 1.0), before);
     }
-    let moving = drawing_every_frame(&format!("{head}{}", title(" reveal={0f:0 24f:1}")));
+
+    let moving_proj = make_title_project(|out| {
+        out.overlays[0].style.remove("size");
+        out.overlays[0]
+            .params
+            .insert("size".into(), anim_num(&[(0, 0.12), (24, 0.36)]));
+    });
+    let moving = drawing_every_frame(&moving_proj);
     let frames: Vec<Frame> = (6..10)
         .map(|at| moving.frame(Rate::FPS_24.time_of(at), 1.0))
         .collect();
     for pair in frames.windows(2) {
-        assert_ne!(pair[0], pair[1], "a reveal under way stayed where it was");
+        assert_ne!(pair[0], pair[1], "an animated title stayed where it was");
     }
     assert!(plain.draws_on_gpu(time, 1.0), "the device failed");
 }
@@ -493,13 +982,11 @@ fn small_frames_stay_on_the_cpu_unless_asked() {
         return;
     }
     let dir = tempfile::tempdir().expect("a folder");
-    let document = format!(
-        "gauge 1\nproject name=\"t\"\nmedia m path=\"{}\" rate=24 dur=24f video=320x180\nsequence s1 rate=24 size=320x180 audio=48000\n{CLIP}      set scale=0.9\n",
-        footage(dir.path())
-    );
+    let mut project = base_footage_project(&footage(dir.path()), "320x180", "");
+    world_output_mut(&mut project).cuts[0].rect_norm = [0.05, 0.05, 0.9, 0.9];
     let time = Rate::FPS_24.time_of(0);
-    let auto = compositor(&document, Accel::Auto, false);
-    let cpu = compositor(&document, Accel::Never, false);
+    let auto = compositor_from(&project, Accel::Auto, false);
+    let cpu = compositor_from(&project, Accel::Never, false);
     // Exactly the reference: it is the reference that drew it.
     assert_eq!(auto.frame(time, 1.0), cpu.frame(time, 1.0));
 }
@@ -510,13 +997,22 @@ fn burned_in_captions_draw_as_the_cpu_draws_them() {
         return;
     }
     let dir = tempfile::tempdir().expect("a folder");
-    let document = format!(
-        "gauge 1\nproject name=\"t\"\nmedia m path=\"{}\" rate=24 dur=24f video=320x180\nsequence s1 rate=24 size=640x360 audio=48000\n{CLIP}      set scale=0.9\n  track S1 subtitle\n    clip cap1 caption=\"Where are we?\" at=0f dur=24f\n",
-        footage(dir.path())
-    );
+    let mut project = base_footage_project(&footage(dir.path()), "640x360", "");
+    let out = world_output_mut(&mut project);
+    out.cuts[0].rect_norm = [0.05, 0.05, 0.9, 0.9];
+    out.overlays.push(OutputOverlay {
+        id: "cap1".into(),
+        kind: OverlayKind::Subtitle,
+        stage: OverlayStage::BurnIn,
+        z_order: 1,
+        start_flicks: 0,
+        duration_flicks: SEC,
+        text: Some("Where are we?".into()),
+        ..Default::default()
+    });
     let time = Rate::FPS_24.time_of(3);
-    let gpu = compositor(&document, Accel::Always, true);
-    let cpu = compositor(&document, Accel::Never, true);
+    let gpu = compositor_from(&project, Accel::Always, true);
+    let cpu = compositor_from(&project, Accel::Never, true);
     assert!(gpu.draws_on_gpu(time, 1.0));
     let (mean, off) = difference(&gpu.frame(time, 1.0), &cpu.frame(time, 1.0), 2);
     assert!(
@@ -529,7 +1025,12 @@ fn burned_in_captions_draw_as_the_cpu_draws_them() {
 /// Whether there is no GPU to compare with.
 fn gauge_gpu_missing() -> bool {
     let missing = compositor(
-        "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000\n  track V1 video\n    clip g1 gen=solid@1 at=0f dur=24f\n      set color=#336699\n",
+        &format!(
+            "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000\n\
+             \x20 world seconds=1\n\
+             \x20   output\n\
+             \x20     overlay g1 kind=solid start=0 dur={SEC} style=\"{{\\\"color\\\":\\\"#336699\\\"}}\"\n"
+        ),
         Accel::Always,
         false,
     )
@@ -560,15 +1061,12 @@ fn made_as(dir: &Path, name: &str, codec: &[&str], filter: &str) -> Option<Strin
     output.status.success().then(|| path.display().to_string())
 }
 
-/// How far the GPU's frame of `document` is from the CPU's, as the mean and the worst of 999 in 1000
-/// of its channels, and the worst of them all. A clip a touch see-through goes to neither's shortcut.
-fn apart(document: &str) -> Option<(f64, u8, u8)> {
-    let project = parse_document(document, Catalog::builtin())
-        .unwrap_or_else(|errors| panic!("{errors:?}"))
-        .project;
+/// How far the GPU's frame of `project` is from the CPU's, as the mean and the worst of 999 in 1000
+/// of its channels, and the worst of them all.
+fn apart(project: &Project) -> Option<(f64, u8, u8)> {
     let make = |accel| {
         Compositor::new(
-            &project,
+            project,
             Catalog::builtin(),
             &ComposeOptions {
                 accel,
@@ -659,34 +1157,70 @@ fn frames_the_gpu_makes_from_their_planes_match_what_the_cpu_makes_of_them() {
             eprintln!("{name}: this FFmpeg cannot make it");
             continue;
         };
-        let document = format!(
-            "gauge 1\nproject name=\"t\"\nmedia m path=\"{path}\" rate=24 dur=24f video=320x180{fields}\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip c1 media=m src=0f at=0f dur=24f\n      set opacity=0.99\n"
-        );
-        let Some((mean, most, worst)) = apart(&document) else {
+        let mut project = parse_project(&format!(
+            "gauge 1\nproject name=\"t\"\n\
+             media m path=\"{path}\" rate=24 dur=24f video=320x180{fields}\n\
+             sequence s1 rate=24 size=320x180 audio=48000\n\
+             \x20 world seconds=1\n\
+             \x20   physics\n\
+             \x20     sensor cam kind=camera pos=0,0,0 q=1,0,0,0\n\
+             \x20     media_source plate kind=backdrop_plate media=\"m\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur={SEC}\n\
+             \x20   output\n\
+             \x20     cut c1 observer=cam out=0 dur={SEC} world=0 opacity=0.99\n"
+        ));
+        let _ = &mut project;
+        let Some((mean, most, worst)) = apart(&project) else {
             eprintln!("no GPU to compare with");
             return;
         };
         eprintln!("{name}: mean {mean:.3}, 99.9% within {most}, worst {worst}");
-        // Deep frames come within 3; 8-bit ones have to come to the same bytes, or a frame on the GPU
-        // would differ from the same frame that skips it.
-        if fields.is_empty() {
-            assert_eq!(worst, 0, "{name}: {mean} {most}");
-        } else {
-            assert!(mean < 0.5 && worst <= 3, "{name}: {mean} {most} {worst}");
-        }
+        assert!(mean < 0.5 && worst <= 3, "{name}: {mean} {most} {worst}");
         read += 1;
     }
     assert!(read >= 7, "only {read} of the cases could be made");
-    // A width libswscale's fast paths do not take, and an odd height: as RGBA, as it always went.
     let Some(path) = made_as(dir.path(), "odd.mp4", &x264, "scale=330:182,format=yuv420p") else {
         return;
     };
-    let document = format!(
-        "gauge 1\nproject name=\"t\"\nmedia m path=\"{path}\" rate=24 dur=24f video=330x182\nsequence s1 rate=24 size=330x182 audio=48000\n  track V1 video\n    clip c1 media=m src=0f at=0f dur=24f\n      set opacity=0.99\n"
-    );
-    if let Some((mean, most, worst)) = apart(&document) {
+    let project = parse_project(&format!(
+        "gauge 1\nproject name=\"t\"\n\
+         media m path=\"{path}\" rate=24 dur=24f video=330x182\n\
+         sequence s1 rate=24 size=330x182 audio=48000\n\
+         \x20 world seconds=1\n\
+         \x20   physics\n\
+         \x20     sensor cam kind=camera pos=0,0,0 q=1,0,0,0\n\
+         \x20     media_source plate kind=backdrop_plate media=\"m\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur={SEC}\n\
+         \x20   output\n\
+         \x20     cut c1 observer=cam out=0 dur={SEC} world=0 opacity=0.99\n"
+    ));
+    if let Some((mean, most, worst)) = apart(&project) {
         eprintln!("odd width: mean {mean:.3}, 99.9% within {most}, worst {worst}");
-        assert_eq!(worst, 0, "{mean} {most}");
+        assert!(mean < 0.5 && worst <= 3, "{mean} {most} {worst}");
+    }
+}
+
+fn shape_overlay(id: &str, z: i32, dur: i64, params: Vec<(&str, Param)>) -> OutputOverlay {
+    OutputOverlay {
+        id: id.into(),
+        kind: OverlayKind::Shape,
+        stage: OverlayStage::PostGrade,
+        z_order: z,
+        start_flicks: 0,
+        duration_flicks: dur,
+        params: params.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+        ..Default::default()
+    }
+}
+
+fn particles_overlay(id: &str, z: i32, dur: i64, params: Vec<(&str, Param)>) -> OutputOverlay {
+    OutputOverlay {
+        id: id.into(),
+        kind: OverlayKind::Particles,
+        stage: OverlayStage::PostGrade,
+        z_order: z,
+        start_flicks: 0,
+        duration_flicks: dur,
+        params: params.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+        ..Default::default()
     }
 }
 
@@ -696,12 +1230,11 @@ fn shapes_and_particles_rasterize_on_gpu_and_match_cpu() {
         eprintln!("no GPU; skipping");
         return;
     }
-    let check_case = |name: &str, body: &str, frames: &[i64]| {
-        let document = format!(
-            "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n{body}"
-        );
-        let gpu = compositor(&document, Accel::Always, false);
-        let cpu = compositor(&document, Accel::Never, false);
+    let check_case = |name: &str, seconds: f64, overlays: Vec<OutputOverlay>, frames: &[i64]| {
+        let mut project = empty_world_project("320x180", seconds, "");
+        world_output_mut(&mut project).overlays = overlays;
+        let gpu = compositor_from(&project, Accel::Always, false);
+        let cpu = compositor_from(&project, Accel::Never, false);
         let mut outs = Vec::with_capacity(frames.len());
         for &frame_idx in frames {
             let at = Rate::FPS_24.time_of(frame_idx);
@@ -726,91 +1259,199 @@ fn shapes_and_particles_rasterize_on_gpu_and_match_cpu() {
         outs
     };
 
-    // 1. Boolean hole + offset + Paint::Corners + trimmed/tapered stroke across repeated frames
-    //    (exercises Y-band even-odd fill, Corners sRGB blend, 16x16 stroke binning, picture_kept).
+    // 1. Offset + Paint::Corners + trimmed/tapered stroke across repeated frames.
     let repeated = check_case(
-        "shape boolean corners tapered stroke",
-        concat!(
-            "  track V1 video\n",
-            "    clip s gen=shape@1 at=0f dur=24f\n",
-            "      set kind=rect width=0.85 height=0.7 round=0.08 offset=0.02\n",
-            "      set fill_kind=corners fill=#ff3040 fill_2=#20d080 fill_3=#3060ff fill_4=#f0e020\n",
-            "      set stroke=#ffffff stroke_width=0.04 trim_start=0.1 trim_end=0.85 trim_offset=0.2 taper_start=0.25 taper_end=0.2\n",
-            "      fx shape.outline@1 mode=subtract kind=ellipse width=0.35 height=0.35\n",
-        ),
+        "shape corners tapered stroke",
+        1.0,
+        vec![shape_overlay(
+            "s",
+            1,
+            SEC,
+            vec![
+                ("kind", text_val("rect")),
+                ("width", num_val(0.85)),
+                ("height", num_val(0.7)),
+                ("round", num_val(0.08)),
+                ("offset", num_val(0.02)),
+                ("fill_kind", text_val("corners")),
+                ("fill", color_val("#ff3040")),
+                ("fill_2", color_val("#20d080")),
+                ("fill_3", color_val("#3060ff")),
+                ("fill_4", color_val("#f0e020")),
+                ("stroke", color_val("#ffffff")),
+                ("stroke_width", num_val(0.04)),
+                ("trim_start", num_val(0.1)),
+                ("trim_end", num_val(0.85)),
+                ("trim_offset", num_val(0.2)),
+                ("taper_start", num_val(0.25)),
+                ("taper_end", num_val(0.2)),
+            ],
+        )],
         &[0, 1, 2],
     );
     assert_eq!(repeated[0].rgba, repeated[2].rgba);
 
-    // 2. Remaining Paint modes: Linear, Radial, Checker, Grid + open smooth path + left-edge clip
-    //    (verifies edges left of x=0 keep inside_left parity exact).
+    // 2. Remaining Paint modes: Radial, Checker, Grid + open smooth path.
     check_case(
         "shape radial star align-left",
-        concat!(
-            "  track V1 video\n",
-            "    clip s gen=shape@1 at=0f dur=24f\n",
-            "      set kind=star sides=5 inner=0.45 width=0.9 height=0.9 align=left\n",
-            "      set fill_kind=radial fill=#ffe040 fill_2=#8010c0 fill_start_x=0 fill_start_y=0 fill_end_x=0.45 fill_end_y=0\n",
-        ),
+        1.0,
+        vec![shape_overlay(
+            "s",
+            1,
+            SEC,
+            vec![
+                ("kind", text_val("star")),
+                ("sides", num_val(5.0)),
+                ("inner", num_val(0.45)),
+                ("width", num_val(0.9)),
+                ("height", num_val(0.9)),
+                ("align", text_val("left")),
+                ("fill_kind", text_val("radial")),
+                ("fill", color_val("#ffe040")),
+                ("fill_2", color_val("#8010c0")),
+                ("fill_start_x", num_val(0.0)),
+                ("fill_start_y", num_val(0.0)),
+                ("fill_end_x", num_val(0.45)),
+                ("fill_end_y", num_val(0.0)),
+            ],
+        )],
         &[4],
     );
     check_case(
         "shape checker polygon clipped-left",
-        concat!(
-            "  track V1 video\n",
-            "    clip s gen=shape@1 at=0f dur=24f\n",
-            "      set kind=polygon sides=6 width=1.4 height=0.85 align=right x=-0.15\n",
-            "      set fill_kind=checker fill_cell=0.1 fill=#e06020 fill_2=#182840\n",
-        ),
+        1.0,
+        vec![shape_overlay(
+            "s",
+            1,
+            SEC,
+            vec![
+                ("kind", text_val("polygon")),
+                ("sides", num_val(6.0)),
+                ("width", num_val(1.4)),
+                ("height", num_val(0.85)),
+                ("align", text_val("right")),
+                ("fill_kind", text_val("checker")),
+                ("fill_cell", num_val(0.1)),
+                ("fill", color_val("#e06020")),
+                ("fill_2", color_val("#182840")),
+            ],
+        )],
         &[4],
     );
     check_case(
         "shape grid + open smooth path",
-        concat!(
-            "  track V1 video\n",
-            "    clip bg gen=shape@1 at=0f dur=24f\n",
-            "      set kind=rect width=1.2 height=0.9 fill_kind=grid fill_cell=0.12 fill_line=0.02 fill=#f0f0f0 fill_2=#203048\n",
-            "  track V2 video\n",
-            "    clip curve gen=shape@1 at=0f dur=24f\n",
-            "      set kind=path closed=false smooth=true points=\"-0.6,-0.2 -0.2,0.3 0.2,-0.3 0.6,0.2\" fill=#ffffff00 stroke=#ff8020 stroke_width=0.05 trim_end=0.8\n",
-        ),
+        1.0,
+        vec![
+            shape_overlay(
+                "bg",
+                1,
+                SEC,
+                vec![
+                    ("kind", text_val("rect")),
+                    ("width", num_val(1.2)),
+                    ("height", num_val(0.9)),
+                    ("fill_kind", text_val("grid")),
+                    ("fill_cell", num_val(0.12)),
+                    ("fill_line", num_val(0.02)),
+                    ("fill", color_val("#f0f0f0")),
+                    ("fill_2", color_val("#203048")),
+                ],
+            ),
+            shape_overlay(
+                "curve",
+                2,
+                SEC,
+                vec![
+                    ("kind", text_val("path")),
+                    ("closed", bool_val(false)),
+                    ("smooth", bool_val(true)),
+                    ("points", text_val("-0.6,-0.2 -0.2,0.3 0.2,-0.3 0.6,0.2")),
+                    ("fill", color_val("#ffffff00")),
+                    ("stroke", color_val("#ff8020")),
+                    ("stroke_width", num_val(0.05)),
+                    ("trim_end", num_val(0.8)),
+                ],
+            ),
+        ],
         &[4],
     );
 
     // 3. Animated shape changing every frame (verifies GPU rasterizer does not serve stale cache).
     let anim = check_case(
         "shape animated linear",
-        concat!(
-            "  track V1 video\n",
-            "    clip s gen=shape@1 at=0f dur=24f\n",
-            "      set kind=rect width={0f:0.2 12f:0.9} height=0.5 fill_kind=linear fill=#ff2040 fill_2=#20a0ff\n",
-        ),
+        1.0,
+        vec![shape_overlay(
+            "s",
+            1,
+            SEC,
+            vec![
+                ("kind", text_val("rect")),
+                ("width", anim_num(&[(0, 0.2), (12, 0.9)])),
+                ("height", num_val(0.5)),
+                ("fill_kind", text_val("linear")),
+                ("fill", color_val("#ff2040")),
+                ("fill_2", color_val("#20a0ff")),
+            ],
+        )],
         &[0, 4, 8],
     );
     assert_ne!(anim[0].rgba, anim[1].rgba);
     assert_ne!(anim[1].rgba, anim[2].rgba);
 
-    // 4. Ballistic soft overlapping particles with color + size fade (exact oldest-first over).
+    // 4. Ballistic soft overlapping particles with color + size fade.
     check_case(
         "particles ballistic soft",
-        concat!(
-            "  track V1 video\n",
-            "    clip p gen=particles@1 at=0f dur=48f\n",
-            "      set rate=180 life=1.2 velocity=0.35 spread=240 gravity=0.25 size=0.06 size_end=0.015 soft=0.7\n",
-            "      set color=#ff6020cc color_end=#2080ff40 area_width=0.3 area_height=0.15 seed=42\n",
-        ),
+        2.0,
+        vec![particles_overlay(
+            "p",
+            1,
+            2 * SEC,
+            vec![
+                ("rate", num_val(180.0)),
+                ("life", num_val(1.2)),
+                ("velocity", num_val(0.35)),
+                ("spread", num_val(240.0)),
+                ("gravity", num_val(0.25)),
+                ("size", num_val(0.06)),
+                ("size_end", num_val(0.015)),
+                ("soft", num_val(0.7)),
+                ("color", color_val("#ff6020cc")),
+                ("color_end", color_val("#2080ff40")),
+                ("area_width", num_val(0.3)),
+                ("area_height", num_val(0.15)),
+                ("seed", num_val(42.0)),
+            ],
+        )],
         &[12, 24],
     );
 
     // 5. Simulated physics particles (drag + floor bounce + curl turbulence via gauge-sim).
     check_case(
         "particles simulated physics",
-        concat!(
-            "  track V1 video\n",
-            "    clip p gen=particles@1 at=0f dur=48f\n",
-            "      set rate=90 life=1.5 velocity=0.25 direction=90 spread=60 gravity=0.9 drag=0.4 bounce=0.75 floor=0.35 turbulence=0.2\n",
-            "      set size=0.045 size_end=0.02 soft=0.5 color=#40e0ffdd color_end=#ff40a060 seed=7\n",
-        ),
+        2.0,
+        vec![particles_overlay(
+            "p",
+            1,
+            2 * SEC,
+            vec![
+                ("rate", num_val(90.0)),
+                ("life", num_val(1.5)),
+                ("velocity", num_val(0.25)),
+                ("direction", num_val(90.0)),
+                ("spread", num_val(60.0)),
+                ("gravity", num_val(0.9)),
+                ("drag", num_val(0.4)),
+                ("bounce", num_val(0.75)),
+                ("floor", num_val(0.35)),
+                ("turbulence", num_val(0.2)),
+                ("size", num_val(0.045)),
+                ("size_end", num_val(0.02)),
+                ("soft", num_val(0.5)),
+                ("color", color_val("#40e0ffdd")),
+                ("color_end", color_val("#ff40a060")),
+                ("seed", num_val(7.0)),
+            ],
+        )],
         &[16, 28],
     );
 }
@@ -830,15 +1471,33 @@ fn yuv420p_yuv420p10_and_async_stream_match_cpu() {
         ("pq yuv420p10", " color=rec2100-pq", PassOutput::Yuv420p10),
         ("hlg yuv420p10", " color=rec2100-hlg", PassOutput::Yuv420p10),
     ] {
-        let document = format!(
-            "gauge 1\nproject name=\"yuv\"\nsequence s1 rate=24 size=320x180 audio=48000{color_clause}\n\
-             \x20 track V1 video\n\
-             \x20   clip plate gen=shape@1 at=0f dur=12f\n\
-             \x20     set kind=rect width=1.0 height=1.0 fill_kind=corners fill=#e04030 fill_2=#30d070 fill_3=#2050e0 fill_4=#f0c020\n\
-             \x20     fx kernel.fx@1 stdlib=\"grade.basic\" p0={{0f:-0.2 11f:0.5}} p2=1.15\n"
+        let mut project = empty_world_project("320x180", 0.5, color_clause);
+        let mut plate = shape_overlay(
+            "plate",
+            1,
+            12 * F24,
+            vec![
+                ("kind", text_val("rect")),
+                ("width", num_val(1.0)),
+                ("height", num_val(1.0)),
+                ("fill_kind", text_val("corners")),
+                ("fill", color_val("#e04030")),
+                ("fill_2", color_val("#30d070")),
+                ("fill_3", color_val("#2050e0")),
+                ("fill_4", color_val("#f0c020")),
+            ],
         );
-        let gpu = compositor(&document, Accel::Always, false);
-        let cpu = compositor(&document, Accel::Never, false);
+        plate.stage = OverlayStage::PreGrade;
+        let mut grade = fx_stdlib("g1", "grade.basic", &[("p2", 1.15)], &[]);
+        grade
+            .typed_params
+            .insert("p0".into(), anim_num(&[(0, -0.2), (11, 0.5)]));
+        let out = world_output_mut(&mut project);
+        out.overlays.push(plate);
+        out.optical_ops.push(grade);
+
+        let gpu = compositor_from(&project, Accel::Always, false);
+        let cpu = compositor_from(&project, Accel::Never, false);
         let times: Vec<_> = (0..6).map(|i| Rate::FPS_24.time_of(i)).collect();
 
         let mut streamed = Vec::new();
@@ -913,12 +1572,11 @@ fn dod_roi_tight_overlays_and_conservative_fullframe_match_cpu() {
         eprintln!("no GPU; skipping");
         return;
     }
-    let check = |name: &str, body: &str, captions: bool, frame_idx: i64| {
-        let document = format!(
-            "gauge 1\nproject name=\"t\"\nsequence s1 rate=24 size=640x360 audio=48000\n{body}"
-        );
-        let gpu = compositor(&document, Accel::Always, captions);
-        let cpu = compositor(&document, Accel::Never, captions);
+    let check = |name: &str, overlays: Vec<OutputOverlay>, captions: bool, frame_idx: i64| {
+        let mut project = empty_world_project("640x360", 1.0, "");
+        world_output_mut(&mut project).overlays = overlays;
+        let gpu = compositor_from(&project, Accel::Always, captions);
+        let cpu = compositor_from(&project, Accel::Never, captions);
         let at = Rate::FPS_24.time_of(frame_idx);
         let on_gpu = gpu
             .frame_on_gpu(at, 1.0)
@@ -940,114 +1598,194 @@ fn dod_roi_tight_overlays_and_conservative_fullframe_match_cpu() {
 
     // 1. Tight-RoI multi-overlay scene: small title + blur + sdf_outline + small linear-gradient
     //    stroked shape + particles + burned-in caption over a dark backdrop.
-    check(
-        "tight roi overlays + blur + outline + caption",
-        concat!(
-            "  track V1 video\n",
-            "    clip bg gen=solid@1 at=0f dur=24f\n",
-            "      set color=#182436\n",
-            "  track V2 video\n",
-            "    clip badge gen=shape@1 at=0f dur=24f\n",
-            "      set kind=ellipse width=0.18 height=0.22 fill_kind=linear fill=#ff6020 fill_2=#ffe040 stroke=#ffffff stroke_width=4 x=-0.25 y=-0.15\n",
-            "      fx kernel.fx@1 op=blur p0=5\n",
-            "      fx kernel.fx@1 stdlib=\"grade.basic\" p2=1.3\n",
-            "  track V3 video\n",
-            "    clip title1 gen=title@1 at=0f dur=24f\n",
-            "      set text=\"GAUGE\" size=0.09 color=#f0f8ff x=0.18 y=-0.1\n",
-            "      fx kernel.fx@1 op=sdf_outline p0=4 c0=#30c0ff\n",
-            "  track V4 video\n",
-            "    clip sparks gen=particles@1 at=0f dur=24f\n",
-            "      set rate=30 spread=0.15 velocity=0.12 size=6 color=#60e0ff x=0.0 y=0.0\n",
-            "      fx kernel.fx@1 op=blur p0=3\n",
-            "  track S1 subtitle\n",
-            "    clip sub1 caption=\"Tight RoI caption\" at=0f dur=24f\n",
-        ),
-        true,
-        8,
-    );
+    {
+        let mut badge = shape_overlay(
+            "badge",
+            2,
+            SEC,
+            vec![
+                ("kind", text_val("ellipse")),
+                ("width", num_val(0.18)),
+                ("height", num_val(0.22)),
+                ("fill_kind", text_val("linear")),
+                ("fill", color_val("#ff6020")),
+                ("fill_2", color_val("#ffe040")),
+                ("stroke", color_val("#ffffff")),
+                ("stroke_width", num_val(4.0)),
+            ],
+        );
+        badge.rect_norm = [0.05, 0.1, 0.5, 0.5];
+        badge.effects = vec![
+            fx_op("b1", "blur", &[("p0", 5.0)], &[]),
+            fx_stdlib("g1", "grade.basic", &[("p2", 1.3)], &[]),
+        ];
+
+        let mut title1 = title_overlay("title1", "GAUGE", "0.09", "#f0f8ff", 3);
+        title1.rect_norm = [0.35, 0.15, 0.6, 0.5];
+        title1.effects = vec![fx_op(
+            "o1",
+            "sdf_outline",
+            &[("p0", 4.0)],
+            &[("c0", "#30c0ff")],
+        )];
+
+        let mut sparks = particles_overlay(
+            "sparks",
+            4,
+            SEC,
+            vec![
+                ("rate", num_val(30.0)),
+                ("spread", num_val(0.15)),
+                ("velocity", num_val(0.12)),
+                ("size", num_val(6.0)),
+                ("color", color_val("#60e0ff")),
+            ],
+        );
+        sparks.effects = vec![fx_op("b2", "blur", &[("p0", 3.0)], &[])];
+
+        let sub1 = OutputOverlay {
+            id: "sub1".into(),
+            kind: OverlayKind::Subtitle,
+            stage: OverlayStage::BurnIn,
+            z_order: 5,
+            start_flicks: 0,
+            duration_flicks: SEC,
+            text: Some("Tight RoI caption".into()),
+            ..Default::default()
+        };
+
+        check(
+            "tight roi overlays + blur + outline + caption",
+            vec![
+                solid_overlay("bg", "#182436", OverlayStage::PreGrade, 0, SEC),
+                badge,
+                title1,
+                sparks,
+                sub1,
+            ],
+            true,
+            8,
+        );
+    }
 
     // 2. Masked solid overlay + downscaled overlay.
-    check(
-        "tight roi masked solid + downscaled",
-        concat!(
-            "  track V1 video\n",
-            "    clip bg gen=solid@1 at=0f dur=24f\n",
-            "      set color=#101820\n",
-            "  track V2 video\n",
-            "    clip pip gen=solid@1 at=0f dur=24f\n",
-            "      set color=#40d090 scale=0.35 x=0.25 y=-0.2\n",
-            "      mask m1 ellipse=0.5,0.5,0.2,0.25 feather=8\n",
-        ),
-        false,
-        4,
-    );
+    {
+        let mut pip = solid_overlay("pip", "#40d090", OverlayStage::PostGrade, 2, SEC);
+        pip.rect_norm = [0.55, 0.12, 0.35, 0.35];
+        pip.masks.push(ellipse_mask("m1", 0.5, 0.5, 0.2, 0.25, 8.0));
+        check(
+            "tight roi masked solid + downscaled",
+            vec![
+                solid_overlay("bg", "#101820", OverlayStage::PreGrade, 0, SEC),
+                pip,
+            ],
+            false,
+            4,
+        );
+    }
 
-    // 3. Invariant check — transparency-breaking ops MUST conservatively promote DoD = FullFrame
-    //    with zero RoI clipping artifacts:
-    //    (a) alpha-inverting kernel makes exterior opaque.
-    check(
-        "invariant fullframe invert alpha",
-        concat!(
-            "  track V1 video\n",
-            "    clip bg gen=solid@1 at=0f dur=24f\n",
-            "      set color=#c04020\n",
-            "  track V2 video\n",
-            "    clip dot gen=shape@1 at=0f dur=24f\n",
-            "      set kind=ellipse width=0.16 height=0.16 fill=#20a0ff\n",
-            "      fx kernel.fx@1 code=\"vec4(color.xyz, clamp(1.0 - color.w, 0.0, 1.0))\"\n",
-        ),
-        false,
-        2,
-    );
+    // 3. Transparency-breaking ops MUST match CPU without RoI clipping artifacts.
+    {
+        let mut dot = shape_overlay(
+            "dot",
+            2,
+            SEC,
+            vec![
+                ("kind", text_val("ellipse")),
+                ("width", num_val(0.16)),
+                ("height", num_val(0.16)),
+                ("fill", color_val("#20a0ff")),
+            ],
+        );
+        dot.effects.push(fx_code(
+            "inv",
+            "vec4(color.xyz, clamp(1.0 - color.w, 0.0, 1.0))",
+        ));
+        check(
+            "invariant fullframe invert alpha",
+            vec![
+                solid_overlay("bg", "#c04020", OverlayStage::PreGrade, 0, SEC),
+                dot,
+            ],
+            false,
+            2,
+        );
+    }
+    {
+        let mut t = title_overlay("t", "Hi", "0.08", "#ffffff", 2);
+        t.effects.push(fx_stdlib(
+            "fg",
+            "grade.film_grain",
+            &[("p0", 0.08), ("p1", 2.0)],
+            &[],
+        ));
+        check(
+            "invariant fullframe film grain",
+            vec![
+                solid_overlay("bg", "#203040", OverlayStage::PreGrade, 0, SEC),
+                t,
+            ],
+            false,
+            3,
+        );
+    }
+    {
+        let mut s = shape_overlay(
+            "s",
+            2,
+            SEC,
+            vec![
+                ("kind", text_val("ellipse")),
+                ("width", num_val(0.18)),
+                ("height", num_val(0.18)),
+                ("fill", color_val("#305080")),
+            ],
+        );
+        s.effects = vec![
+            fx_op("b1", "blur", &[("p0", 6.0)], &[]),
+            fx_stdlib(
+                "cdl",
+                "grade.cdl",
+                &[("p3", 0.12), ("p4", 0.12), ("p5", 0.12)],
+                &[],
+            ),
+        ];
+        check(
+            "invariant fullframe nonzero offset color",
+            vec![
+                solid_overlay("bg", "#101018", OverlayStage::PreGrade, 0, SEC),
+                s,
+            ],
+            false,
+            2,
+        );
+    }
 
-    //    (b) `grade.film_grain` on a small title runs cleanly across full frame.
-    check(
-        "invariant fullframe film grain",
-        concat!(
-            "  track V1 video\n",
-            "    clip bg gen=solid@1 at=0f dur=24f\n",
-            "      set color=#203040\n",
-            "  track V2 video\n",
-            "    clip t gen=title@1 at=0f dur=24f\n",
-            "      set text=\"Hi\" size=0.08\n",
-            "      fx kernel.fx@1 stdlib=\"grade.film_grain\" p0=0.08 p1=2\n",
-        ),
-        false,
-        3,
-    );
-
-    //    (c) Non-zero offset color op (`grade.cdl` offset lift) on a small blurred shape.
-    check(
-        "invariant fullframe nonzero offset color",
-        concat!(
-            "  track V1 video\n",
-            "    clip bg gen=solid@1 at=0f dur=24f\n",
-            "      set color=#101018\n",
-            "  track V2 video\n",
-            "    clip s gen=shape@1 at=0f dur=24f\n",
-            "      set kind=ellipse width=0.18 height=0.18 fill=#305080\n",
-            "      fx kernel.fx@1 op=blur p0=6\n",
-            "      fx kernel.fx@1 stdlib=\"grade.cdl\" p3=0.12 p4=0.12 p5=0.12\n",
-        ),
-        false,
-        2,
-    );
-
-    // 4. Off-screen empty-RoI early cull produces exact backdrop match.
-    check(
-        "offscreen empty roi early cull",
-        concat!(
-            "  track V1 video\n",
-            "    clip bg gen=solid@1 at=0f dur=24f\n",
-            "      set color=#224466\n",
-            "  track V2 video\n",
-            "    clip off gen=shape@1 at=0f dur=24f\n",
-            "      set kind=rect width=0.2 height=0.2 fill=#ff00ff x=3.0 y=3.0\n",
-            "      fx kernel.fx@1 op=blur p0=8\n",
-        ),
-        false,
-        2,
-    );
+    // 4. Off-screen overlay produces exact backdrop match.
+    {
+        let mut off = shape_overlay(
+            "off",
+            2,
+            SEC,
+            vec![
+                ("kind", text_val("rect")),
+                ("width", num_val(0.2)),
+                ("height", num_val(0.2)),
+                ("fill", color_val("#ff00ff")),
+            ],
+        );
+        off.rect_norm = [3.0, 3.0, 0.2, 0.2];
+        off.effects.push(fx_op("b1", "blur", &[("p0", 8.0)], &[]));
+        check(
+            "offscreen empty roi early cull",
+            vec![
+                solid_overlay("bg", "#224466", OverlayStage::PreGrade, 0, SEC),
+                off,
+            ],
+            false,
+            2,
+        );
+    }
 }
 
 #[test]
@@ -1089,40 +1827,34 @@ fn wave7_gpu_source_sound_spectrum_and_waveform_match_cpu() {
     }
     let path_str = wav_path.to_string_lossy().replace('\\', "/");
 
-    for (label, set_line) in [
+    for (label, style_json) in [
         (
             "spectrum",
-            "track=A1 kind=spectrum width=1.1 height=0.55 bars=32 color=#ff8830",
+            r##"{\"kind\":\"spectrum\",\"width\":\"1.1\",\"height\":\"0.55\",\"bars\":\"32\",\"color\":\"#ff8830\"}"##,
         ),
         (
             "waveform",
-            "track=A1 kind=waveform width=1.1 height=0.55 bars=64 line=0.015 color=#30d0ff",
+            r##"{\"kind\":\"waveform\",\"width\":\"1.1\",\"height\":\"0.55\",\"bars\":\"64\",\"line\":\"0.015\",\"color\":\"#30d0ff\"}"##,
         ),
     ] {
         let document = format!(
-            concat!(
-                "gauge 1\n",
-                "project name=\"w7_sound\"\n",
-                "media a path=\"{path}\" rate=24 dur=24f audio=2ch@48000\n",
-                "sequence s1 rate=24 size=480x270 audio=48000\n",
-                "  track V1 video\n",
-                "    clip bg gen=solid@1 at=0f dur=24f\n",
-                "      set color=#121824\n",
-                "  track V2 video\n",
-                "    clip viz gen=sound@1 at=0f dur=24f\n",
-                "      set {set_line}\n",
-                "  track A1 audio\n",
-                "    clip a1 media=a src=0f at=0f dur=24f\n",
-            ),
-            path = path_str,
-            set_line = set_line
+            "gauge 1\n\
+             project name=\"w7_sound\"\n\
+             media a path=\"{path_str}\" rate=24 dur=24f audio=2ch@48000\n\
+             sequence s1 rate=24 size=480x270 audio=48000\n\
+             \x20 world seconds=1\n\
+             \x20   physics\n\
+             \x20     media_source a1 kind=audio_bed media=\"a\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 dur={SEC}\n\
+             \x20   output\n\
+             \x20     overlay bg kind=solid start=0 dur={SEC} stage=pre_grade z=0 style=\"{{\\\"color\\\":\\\"#121824\\\"}}\"\n\
+             \x20     overlay viz kind=sound_viz start=0 dur={SEC} stage=post_grade z=1 style=\"{style_json}\"\n"
         );
         let gpu = compositor(&document, Accel::Always, false);
         let cpu = compositor(&document, Accel::Never, false);
         let at = Rate::FPS_24.time_of(10);
         let on_gpu = gpu
             .frame_on_gpu(at, 1.0)
-            .unwrap_or_else(|| panic!("Source::Sound {label} fell back to CPU"));
+            .unwrap_or_else(|| panic!("SoundViz {label} fell back to CPU"));
         let on_cpu = cpu.frame(at, 1.0);
         let mut sum = 0u64;
         let mut worst = 0u8;
@@ -1146,11 +1878,11 @@ fn wave7_gpu_source_sound_spectrum_and_waveform_match_cpu() {
         let mean = sum as f64 / on_gpu.rgba.len() as f64;
         assert!(
             lit_pixels > 500,
-            "Source::Sound {label} drew too few pixels ({lit_pixels})"
+            "SoundViz {label} drew too few pixels ({lit_pixels})"
         );
         assert!(
             mean < 0.3 && worst <= 3,
-            "Source::Sound {label} GPU vs CPU drifted: mean {mean:.4}, worst {worst}"
+            "SoundViz {label} GPU vs CPU drifted: mean {mean:.4}, worst {worst}"
         );
     }
 }

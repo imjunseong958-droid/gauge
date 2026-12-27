@@ -3720,6 +3720,21 @@ fn gauge_world_segment_help_and_smoke() {
         );
         let q45 = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, 45.0, 0.0);
         let q30 = gauge_geom::lie::Quat::from_euler_yxz_deg(0.0, 30.0, 0.0);
+        let mut wall_tiles = String::new();
+        for row in 0..8 {
+            for col in 0..16 {
+                let wx = -2.4 + (col as f64 + 0.5) * 0.3;
+                let wy = -1.2 + (row as f64 + 0.5) * 0.3;
+                let col_rgb = if (row + col) % 2 == 0 {
+                    "0.72,0.62,0.44"
+                } else {
+                    "0.16,0.18,0.24"
+                };
+                wall_tiles.push_str(&format!(
+                    "      visual_mesh w_{row}_{col} pos={wx:.3},{wy:.3},1 unlit=true color={col_rgb} graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.3,0.3,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n"
+                ));
+            }
+        }
         let mut doc = format!(
             concat!(
                 "gauge 1\n",
@@ -3728,7 +3743,7 @@ fn gauge_world_segment_help_and_smoke() {
                 "  world frame=legacy_y_down seconds=1\n",
                 "    physics gravity=0,0,0 substeps=1\n",
                 "      visual_mesh bg pos=0,0,9 unlit=true color=0.0091,0.0185,0.0369 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[30,20,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n",
-                "      visual_mesh wall pos=0,0,1 unlit=true color=0.58,0.48,0.32 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[6,3,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n",
+                "{wall_tiles}",
                 "      visual_mesh stands pos={sx},-0.2,0.8 q={},{},{},{} unlit=true color=0.855,0.402,0.0331 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.2,0.3,0.2],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n",
                 "      sensor cam kind=camera pos={},{},{} q={},{},{},{} size=384,216 fov=40\n",
                 "      annotate cam_pose domain=cam port=se3_pose t=0 dur=676200000 value=\"{{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{{\\\"pos\\\":[{},{},{}],\\\"q_wxyz\\\":[{},{},{},{}]}}],[676200000,{{\\\"pos\\\":[{},{},{}],\\\"q_wxyz\\\":[{},{},{},{}]}}]]}}\"\n",
@@ -3759,14 +3774,29 @@ fn gauge_world_segment_help_and_smoke() {
             p1.rot.y,
             p1.rot.z,
             sx = 0.6 * aspect,
+            wall_tiles = wall_tiles,
         );
         if card {
             let x0 = -0.4 * aspect;
             let x1 = -0.1 * aspect;
-            doc.push_str(&format!(
-                "      visual_mesh card pos={x0},-0.22,0.4 unlit=true color=0.745,0.091,0.058 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.75,0.4,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n\
-                 \x20     annotate card_pose domain=card port=se3_pose t=0 dur=676200000 value=\"{{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{{\\\"pos\\\":[{x0},-0.22,0.4],\\\"q_wxyz\\\":[1,0,0,0]}}],[676200000,{{\\\"pos\\\":[{x1},-0.22,0.4],\\\"q_wxyz\\\":[1,0,0,0]}}]]}}\"\n"
-            ));
+            for r in 0..4 {
+                for c in 0..6 {
+                    let ox = -0.375 + (c as f64 + 0.5) * 0.125;
+                    let oy = -0.20 + (r as f64 + 0.5) * 0.10;
+                    let col = if (r + c) % 2 == 0 {
+                        "0.86,0.18,0.14"
+                    } else {
+                        "0.95,0.88,0.68"
+                    };
+                    let sx0 = x0 + ox;
+                    let sx1 = x1 + ox;
+                    let sy = -0.22 + oy;
+                    doc.push_str(&format!(
+                        "      visual_mesh card_{r}_{c} pos={sx0:.4},{sy:.4},0.4 unlit=true color={col} graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.125,0.10,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n\
+                         \x20     annotate card_{r}_{c}_pose domain=card_{r}_{c} port=se3_pose t=0 dur=676200000 value=\"{{\\\"kind\\\":\\\"se3_spline\\\",\\\"data\\\":[[0,{{\\\"pos\\\":[{sx0:.4},{sy:.4},0.4],\\\"q_wxyz\\\":[1,0,0,0]}}],[676200000,{{\\\"pos\\\":[{sx1:.4},{sy:.4},0.4],\\\"q_wxyz\\\":[1,0,0,0]}}]]}}\"\n"
+                    ));
+                }
+            }
         }
         if mover {
             let x0 = -0.8 * aspect;

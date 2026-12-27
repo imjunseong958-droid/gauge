@@ -721,7 +721,34 @@ impl Drawing {
                     Justify::Right => rw as f32 * 0.95,
                     Justify::Center => rw as f32 * 0.5,
                 };
-                text::draw(&mut image, &label, [anchor_x, rh as f32 * 0.5], 0.5);
+                let dx = style_number(ov, "x", local_at, 0.0) as f32 * rw as f32;
+                let dy = style_number(ov, "y", local_at, 0.0) as f32 * rh as f32;
+                text::draw(
+                    &mut image,
+                    &label,
+                    [anchor_x + dx, rh as f32 * 0.5 + dy],
+                    0.5,
+                );
+                let crop_l = style_number(ov, "crop_l", local_at, 0.0).clamp(0.0, 1.0);
+                let crop_r = style_number(ov, "crop_r", local_at, 0.0).clamp(0.0, 1.0);
+                let crop_t = style_number(ov, "crop_t", local_at, 0.0).clamp(0.0, 1.0);
+                let crop_b = style_number(ov, "crop_b", local_at, 0.0).clamp(0.0, 1.0);
+                if crop_l > 0.0 || crop_r > 0.0 || crop_t > 0.0 || crop_b > 0.0 {
+                    let x0 = (crop_l * rw as f64).round() as usize;
+                    let x1 = ((1.0 - crop_r) * rw as f64).round().max(0.0) as usize;
+                    let y0 = (crop_t * rh as f64).round() as usize;
+                    let y1 = ((1.0 - crop_b) * rh as f64).round().max(0.0) as usize;
+                    let pixels = image.pixels_mut();
+                    for py in 0..rh {
+                        let row = py * rw;
+                        let out_y = py < y0 || py >= y1;
+                        for px in 0..rw {
+                            if out_y || px < x0 || px >= x1 {
+                                pixels[row + px] = [0.0; 4];
+                            }
+                        }
+                    }
+                }
                 Some(image)
             }
             OverlayKind::Subtitle => {

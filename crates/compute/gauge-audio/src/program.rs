@@ -462,7 +462,22 @@ impl<'a> Planner<'a> {
                 for op in output.audio_ops.iter().filter(|op| op.enabled) {
                     if let Some(fx) = op.to_audio_effect() {
                         match EffectPlan::lower(self.catalog, &fx, Some(&self.base_dir)) {
-                            Some(plan) => master_effects.push(plan),
+                            Some(mut plan) => {
+                                if op.start_flicks.is_some() || op.duration_flicks.is_some() {
+                                    let start_f = op.start_flicks.unwrap_or(0).max(0);
+                                    let lo = sample_of(Time::from_flicks(start_f));
+                                    let hi = op
+                                        .duration_flicks
+                                        .map(|d| {
+                                            sample_of(Time::from_flicks(
+                                                start_f.saturating_add(d.max(0)),
+                                            ))
+                                        })
+                                        .unwrap_or(i64::MAX);
+                                    plan.window = Some((lo, hi));
+                                }
+                                master_effects.push(plan);
+                            }
                             None => {
                                 let what = format!("output audio_op `{}` ({})", op.id, op.kind);
                                 self.leave::<()>(unsupported(&sequence.id, what))?;
@@ -524,10 +539,15 @@ impl<'a> Planner<'a> {
                     if hi <= lo {
                         continue;
                     }
-                    let rate_num =
+                    let rate_mag =
                         (ms.rate_scale.abs().clamp(0.0625, 16.0) * 10_000.0).round() as i32;
+                    let rate_num = if ms.rate_scale < 0.0 {
+                        -rate_mag.max(1)
+                    } else {
+                        rate_mag.max(1)
+                    };
                     let speed = Speed::Constant(
-                        gauge_model::Ratio::new(rate_num.max(1), 10_000)
+                        gauge_model::Ratio::new(rate_num, 10_000)
                             .unwrap_or(gauge_model::Ratio::ONE),
                     );
                     let map = TimeMap::new(start_t, dur_t, source_in, &speed).into_owned();

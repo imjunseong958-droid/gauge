@@ -133,14 +133,20 @@ fn a_render_hears_each_file_as_it_decodes_whole() {
             eprintln!("skipping {name}: this FFmpeg cannot make it");
             continue;
         }
+        let flicks = |s: i64| s * 705_600_000;
         let text = format!(
             "gauge 1\nproject name=\"decoded\"\n\
              media m path=\"{path}\" rate=25 dur=25s audio=2ch@{rate}\n\
              sequence s1 rate=25 size=64x36 audio=48000\n\
-             \x20 track A1 audio\n\
-             \x20   clip a1 media=m src=1s at=0s dur=22s\n\
-             \x20 track A2 audio\n\
-             \x20   clip a2 media=m src=12s at=2s dur=3s\n"
+             \x20 world seconds=22\n\
+             \x20   physics\n\
+             \x20     media_source a1 kind=audio_bed media=\"m\" pos=0,0,0 q=1,0,0,0 size=1,1 start=0 source_in={} dur={}\n\
+             \x20     media_source a2 kind=audio_bed media=\"m\" pos=0,0,0 q=1,0,0,0 size=1,1 start={} source_in={} dur={}\n",
+            flicks(1),
+            flicks(22),
+            flicks(2),
+            flicks(12),
+            flicks(3),
         );
         let project = gauge_lang::parse_document(&text, Catalog::builtin())
             .unwrap_or_else(|errors| panic!("{errors:?}"))

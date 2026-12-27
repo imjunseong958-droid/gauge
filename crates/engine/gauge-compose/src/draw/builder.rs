@@ -170,10 +170,22 @@ impl<'a> Builder<'a> {
         if let Some(world) = sequence.world.as_ref()
             && let Some(phys) = world.physics.as_deref()
         {
-            // Fold Layer-P declarative digest (VisualMesh, LightDecl, MediaSourceDecl, etc.) into
-            // `physics_digest` so edits to visual assets/screens invalidate frame keys without
-            // ever depending on Layer-E `OutputGraph`.
-            let p_bytes = world.physics_digest();
+            // Fold Layer-P visual declarative digest (VisualMesh, LightDecl, visual MediaSourceDecl,
+            // etc., excluding pure-audio `AudioBed` sources so audio-only gain/timing edits never
+            // invalidate video frame/section cache keys) into `physics_digest`.
+            let mut visual_phys = phys.clone();
+            visual_phys
+                .media_sources
+                .retain(|m| m.kind != gauge_model::world::MediaSourceKind::AudioBed);
+            let visual_world = gauge_model::World {
+                frame: world.frame,
+                clock_strata: world.clock_strata.clone(),
+                fps: world.fps,
+                seconds: world.seconds,
+                physics: Some(Box::new(visual_phys)),
+                ..gauge_model::World::default()
+            };
+            let p_bytes = visual_world.physics_digest();
             let p_u64 = u64::from_le_bytes(p_bytes[..8].try_into().unwrap_or([0; 8]));
             physics_digest = Some(physics_digest.unwrap_or(0) ^ p_u64);
 

@@ -684,14 +684,30 @@ fn a_sound_made_of_kept_pieces_is_the_whole_renders_within_what_aac_differs_from
     // effect is heard there and nowhere else: the last piece is encoded again, the ones
     // before it are kept as the first render made them, and nothing is decoded again.
     let bussed = |low: i32| {
-        edited(
+        let mut proj = edited(
             &long,
             &format!(
                 "output audio_op eq kind=audio.eq3 start={} dur={} params=\"{{\\\"low\\\":{low},\\\"mid\\\":0,\\\"high\\\":0}}\"",
                 f29(2010),
                 f29(60)
             ),
-        )
+        );
+        proj.sequences[0]
+            .world
+            .as_mut()
+            .unwrap()
+            .physics_mut()
+            .media_sources
+            .push(gauge_model::world::MediaSourceDecl {
+                id: "b0".to_owned(),
+                kind: gauge_model::world::MediaSourceKind::AudioBed,
+                media_path: "m".to_owned(),
+                start_flicks: f29(2010),
+                source_in_flicks: 0,
+                duration_flicks: Some(f29(60)),
+                ..Default::default()
+            });
+        proj
     };
     let mut heard = Vec::new();
     for low in [0, 9] {

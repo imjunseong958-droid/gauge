@@ -259,8 +259,8 @@ impl Validator<'_> {
                     );
                 }
                 if !ms.loop_media {
-                    let rate = if ms.rate_scale.is_finite() && ms.rate_scale > 0.0 {
-                        ms.rate_scale
+                    let rate = if ms.rate_scale.is_finite() && ms.rate_scale != 0.0 {
+                        ms.rate_scale.abs()
                     } else {
                         1.0
                     };

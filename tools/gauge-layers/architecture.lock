@@ -1402,7 +1402,7 @@ module crates/engine/gauge-render/src/lib.rs lines=2368
 module crates/engine/gauge-render/src/mixed.rs
 module crates/engine/gauge-render/src/sections.rs pub
 module crates/engine/gauge-render/src/still.rs pub
-module crates/engine/gauge-solve/src/adjoint_fit.rs pub lines=3006
+module crates/engine/gauge-solve/src/adjoint_fit.rs pub lines=2998
 module crates/engine/gauge-solve/src/cage_fit.rs pub
 module crates/engine/gauge-solve/src/camera_track.rs pub lines=1674
 module crates/engine/gauge-solve/src/eye.rs pub

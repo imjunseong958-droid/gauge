@@ -846,7 +846,6 @@ impl Drawing {
         }
         if let Some(graph) = plan.output.as_ref() {
             let out_flicks = at.flicks();
-            out_flicks.hash(hash);
             let active = gauge_model::world::OutputGraph {
                 cuts: graph
                     .cuts
@@ -892,11 +891,14 @@ impl Drawing {
                     .collect(),
                 ..gauge_model::world::OutputGraph::default()
             };
-            let slice_world = gauge_model::World {
-                output: Some(Box::new(active)),
-                ..gauge_model::World::default()
-            };
-            slice_world.output_digest().hash(hash);
+            if !active.is_empty() {
+                out_flicks.hash(hash);
+                let slice_world = gauge_model::World {
+                    output: Some(Box::new(active)),
+                    ..gauge_model::World::default()
+                };
+                slice_world.output_digest().hash(hash);
+            }
         } else if let Some(digest) = plan.output_digest {
             digest.hash(hash);
             at.flicks().hash(hash);

@@ -1385,7 +1385,7 @@ fn a_stop_or_exit_sent_straight_after_a_preview_keeps_it_from_showing() {
     let mut editor = Editor::open(&project.0);
     ready(&mut editor);
     editor.expect("the program in the viewer", |event| {
-        event["type"] == "preview" && event["status"] == "ready"
+        event["type"] == "preview" && matches!(event["status"].as_str(), Some("ready" | "live"))
     });
     // How long after the preview the stop is sent: at once, which reaches the
     // bridge before the preview does, and at the moments the render starts.

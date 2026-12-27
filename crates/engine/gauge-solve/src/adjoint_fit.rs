@@ -3277,60 +3277,51 @@ impl ClipRigid4dSolve<'_> {
             .collect()
     }
 
-    /// `set <clip> x=.. y=.. z=.. scale=.. [rotate_x=..] rotate_y=.. [rotation=..]` of `poses`,
-    /// one for each keyframe: numbers for one keyframe, curves for more.
-    fn pose_script(&self, spec: &ClipRigid4dSpec<'_>, poses: &[RigidPose7]) -> String {
+    /// Layer-P `world set` script writing `poses` (and optional `handles`) onto `spec.clip_id`.
+    fn pose_script(
+        &self,
+        project: &gauge_model::Project,
+        spec: &ClipRigid4dSpec<'_>,
+        poses: &[RigidPose7],
+        handles: Option<&str>,
+    ) -> String {
         let r4 = |x: f64| (x * 10_000.0).round() / 10_000.0 + 0.0;
         let r2 = |x: f64| (x * 100.0).round() / 100.0 + 0.0;
-        let key_frames = self.key_frames();
-        let fmt_curve = |vals: Vec<f64>| -> String {
-            let parts: Vec<String> = key_frames
-                .iter()
-                .zip(vals)
-                .map(|(ff, v)| format!("{ff}f:{v}"))
-                .collect();
-            format!("{{{}}}", parts.join(" "))
-        };
-        let cid = spec.clip_id;
-        if poses.len() == 1 {
-            let p = poses[0];
-            if spec.allow_tilt_roll {
-                format!(
-                    "set {cid} x={} y={} z={} scale={} rotate_x={} rotate_y={} rotation={}",
+        let times: Vec<gauge_model::Time> = self
+            .key_frames()
+            .into_iter()
+            .map(|f| self.seq.rate.time_of(f))
+            .collect();
+        let poses7: Vec<[f64; 7]> = poses
+            .iter()
+            .map(|p| {
+                [
                     r4(p.x),
                     r4(p.y),
                     r4(p.z),
                     r4(p.scale),
-                    r2(p.rotate_x),
+                    if spec.allow_tilt_roll {
+                        r2(p.rotate_x)
+                    } else {
+                        0.0
+                    },
                     r2(p.rotate_y),
-                    r2(p.rotation),
-                )
-            } else {
-                format!(
-                    "set {cid} x={} y={} z={} scale={} rotate_y={}",
-                    r4(p.x),
-                    r4(p.y),
-                    r4(p.z),
-                    r4(p.scale),
-                    r2(p.rotate_y),
-                )
-            }
-        } else {
-            let cx = fmt_curve(poses.iter().map(|p| r4(p.x)).collect());
-            let cy = fmt_curve(poses.iter().map(|p| r4(p.y)).collect());
-            let cz = fmt_curve(poses.iter().map(|p| r4(p.z)).collect());
-            let cs = fmt_curve(poses.iter().map(|p| r4(p.scale)).collect());
-            let cry = fmt_curve(poses.iter().map(|p| r2(p.rotate_y)).collect());
-            if spec.allow_tilt_roll {
-                let crx = fmt_curve(poses.iter().map(|p| r2(p.rotate_x)).collect());
-                let crz = fmt_curve(poses.iter().map(|p| r2(p.rotation)).collect());
-                format!(
-                    "set {cid} x={cx} y={cy} z={cz} scale={cs} rotate_x={crx} rotate_y={cry} rotation={crz}"
-                )
-            } else {
-                format!("set {cid} x={cx} y={cy} z={cz} scale={cs} rotate_y={cry}")
-            }
-        }
+                    if spec.allow_tilt_roll {
+                        r2(p.rotation)
+                    } else {
+                        0.0
+                    },
+                ]
+            })
+            .collect();
+        crate::proxy::world_mesh_poses_script(
+            project,
+            self.seq,
+            spec.clip_id,
+            &times,
+            &poses7,
+            handles,
+        )
     }
 
     /// The fit's result: `poses` and their scores `afters` at each keyframe, and `script`.
@@ -3368,7 +3359,7 @@ impl ClipRigid4dSolve<'_> {
     }
 }
 
-/// Fit an existing `gen=mesh@1` clip across 1..=16 keyframes using zero-model direct tracking (or
+/// Fit an existing Layer-P `VisualMesh` across 1..=16 keyframes using zero-model direct tracking (or
 /// matte) + per-keyframe 3D cameras + Reynolds-Transport 7-DoF adjoints + visible-surface interior
 /// flow/photometric pullback coupled by 4D Discrete Euler-Lagrange action regularization.
 pub fn fit_clip_rigid_4d(
@@ -3378,7 +3369,7 @@ pub fn fit_clip_rigid_4d(
 ) -> Result<AdjointRigid4dResult> {
     let started = Instant::now();
     let solve = solve_clip_rigid_4d(project, sequence, spec, false)?;
-    let script = solve.pose_script(spec, &solve.poses);
+    let script = solve.pose_script(project, spec, &solve.poses, None);
     Ok(solve.result(&solve.poses, &solve.afters, script, started))
 }
 
@@ -3404,12 +3395,12 @@ pub struct AdjointCage4dResult {
     pub no_cage: Option<String>,
 }
 
-/// [`fit_clip_rigid_4d`], and then the cage of a clip whose file has one fitted from the poses
-/// that found ([`super::cage_fit`]): the script sets the clip's `handles` with its pose, held
+/// [`fit_clip_rigid_4d`], and then the cage of a mesh whose file has one fitted from the poses
+/// that found ([`super::cage_fit`]): the script sets the mesh's `handles` with its pose, held
 /// still for one keyframe and keyed for more.
 ///
 /// A cage's keyframes are on whole frames, where the rigid fit's are spread evenly between
-/// them. A clip with no cage the fit can bend is fitted exactly as [`fit_clip_rigid_4d`] fits
+/// them. A mesh with no cage the fit can bend is fitted exactly as [`fit_clip_rigid_4d`] fits
 /// it, and [`AdjointCage4dResult::no_cage`] says why.
 pub fn fit_clip_cage_4d(
     project: &gauge_model::Project,
@@ -3447,7 +3438,7 @@ pub fn fit_clip_cage_4d(
             .any(|handle| *handle != HandleDelta::default())
     });
     let Some(cage) = cage else {
-        let script = solve.pose_script(spec, &solve.poses);
+        let script = solve.pose_script(project, spec, &solve.poses, None);
         let no_cage = solve
             .no_cage
             .unwrap_or("bending the mesh brought no keyframe's silhouette closer");
@@ -3462,7 +3453,7 @@ pub fn fit_clip_cage_4d(
         });
     };
     let handles = if k_n == 1 {
-        format!("\"{}\"", handles_text(&cage.handles[0]))
+        handles_text(&cage.handles[0])
     } else {
         let keys: Vec<String> = solve
             .key_frames()
@@ -3472,7 +3463,7 @@ pub fn fit_clip_cage_4d(
             .collect();
         format!("{{{}}}", keys.join(" "))
     };
-    let script = format!("{} handles={handles}", solve.pose_script(spec, &cage.poses));
+    let script = solve.pose_script(project, spec, &cage.poses, Some(&handles));
     let handle_names = solve
         .fit_mesh
         .skin

@@ -373,6 +373,12 @@ impl Player {
         tx: &Outbox,
         shared: &Shared,
     ) {
+        if shared.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(_opening) = shared.drawers.begin() else {
+            return;
+        };
         let size = preview_frame_size(&project);
         let active_pass = if self.native {
             self.pass

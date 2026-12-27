@@ -5734,7 +5734,12 @@ fn proxy_lift_and_fit_track_sketch_moving_car_and_room_in_3d() {
         }),
     );
     let lift_script = lifted["lift"]["script"].as_str().unwrap();
-    assert!(lift_script.starts_with("set car x={"), "{lifted}");
+    assert!(
+        lift_script.starts_with("world set")
+            && lift_script.contains("visual_mesh car")
+            && lift_script.contains("se3_spline"),
+        "{lifted}"
+    );
     let lift_applied = ok(&router, "edit", json!({"script": lift_script}));
     assert_eq!(lift_applied["status"], "accepted", "{lift_applied}");
 
@@ -5782,6 +5787,7 @@ fn proxy_horizon_and_auto_block_sketch_from_footage_in_one_call() {
          sequence s1 rate=16 size=320x180 audio=48000\n  \
            world frame=legacy_y_down seconds=0.625\n    \
              physics gravity=0,0,0 substeps=1\n      \
+               sensor cam kind=camera pos=0,0,-1.3737387097273113 q=1,0,0,0 size=320,180 fov=40\n      \
                visual_mesh bg pos=0,0,9 unlit=true color=0.847,0.871,0.910 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[30,20,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
                visual_mesh curb_l pos=-1.6889,0.52,4.0 unlit=true color=0.149,0.188,0.239 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.14,0.10,7.5],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
                visual_mesh curb_r pos=1.6889,0.52,4.0 unlit=true color=0.149,0.188,0.239 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.14,0.10,7.5],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
@@ -6189,9 +6195,9 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_its_shot() {
     // Verify the committed project.gauge contains the auto-blocked 3D proxy, geodesic Frame-0
     // orbit camera, clay pass, Frame-0 anchor and model.
     let doc = std::fs::read_to_string(dir.path().join("project.gauge")).unwrap();
-    assert!(doc.contains("kind=box"), "{doc}");
-    assert!(doc.contains("kind=box"), "{doc}");
-    assert!(doc.contains("geodesic=true"), "{doc}");
+    assert!(doc.contains("visual_mesh hero_car"), "{doc}");
+    assert!(doc.contains("seed_box"), "{doc}");
+    assert!(doc.contains("se3_spline"), "{doc}");
     assert!(doc.contains("pass=clay"), "{doc}");
     assert!(doc.contains("first=footage.mp4@0f"), "{doc}");
     assert!(doc.contains("model=shot"), "{doc}");
@@ -9472,9 +9478,10 @@ fn an_authored_scene_is_compared_and_fitted_to_a_reference_without_a_matte() {
             "gauge 1\nproject name=\"match\"\nsequence s1 rate=12 size=320x180\n  \
              world frame=legacy_y_down seconds=1\n    \
              physics gravity=0,0,0 substeps=1\n      \
+             sensor cam kind=camera pos=0,0,-1.3737387097273113 q=1,0,0,0 size=320,180 fov=40\n      \
              visual_mesh floor pos=0,0.5,5 unlit=true color=0.29,0.416,0.227 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[8,0.02,16],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
              visual_mesh back pos=0,-1.5,9 unlit=true color=0.2,0.333,0.478 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[10,5,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
-             visual_mesh crate pos={crate_x_h},0.3,2.5 color=0.784,0.251,0.125 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[{crate_width},0.4,0.4],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
+             visual_mesh crate pos={crate_x_h},0.3,2.5 fit_height=0.4 color=0.784,0.251,0.125 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[{crate_width},0.4,0.4],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
              visual_mesh card pos=-0.444444,-0.3,1.5 unlit=true color=0.878,0.816,0.251 graph=\"{{\\\"nodes\\\":[{{\\\"id\\\":\\\"b\\\",\\\"op\\\":\\\"seed_box\\\",\\\"size\\\":[0.8,0.8,0.02],\\\"divs\\\":[1,1,1]}}],\\\"output\\\":\\\"b\\\"}}\"\n      \
              light key kind=directional pos=0.6,-0.8,0.5 color=1,1,1 intensity=1.2\n      \
              light fill kind=ambient pos=0,0,0 color=1,1,1 intensity=0.5\n"
@@ -9541,7 +9548,9 @@ fn an_authored_scene_is_compared_and_fitted_to_a_reference_without_a_matte() {
         "{fit}"
     );
     assert!(
-        fit["script"].as_str().unwrap().starts_with("set crate x="),
+        fit["script"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("world set") && s.contains("visual_mesh crate")),
         "{fit}"
     );
 
@@ -9554,7 +9563,9 @@ fn an_authored_scene_is_compared_and_fitted_to_a_reference_without_a_matte() {
         .clone();
     let script = stood["script"].as_str().unwrap();
     assert!(
-        script.starts_with("set crate scale=") && script.contains(" y="),
+        script.starts_with("world set")
+            && script.contains("visual_mesh crate")
+            && script.contains("scale="),
         "{stood}"
     );
 
@@ -10194,9 +10205,9 @@ fn observing_and_solving_leave_the_project_folder_as_it_was() {
     assert_eq!(staged["code"], "INVALID_ARGUMENTS", "{staged}");
     // What it found is a patch, its picture is in the cache, and a `tx` takes both.
     assert!(
-        fitted["patch"][0]["script"]
-            .as_str()
-            .is_some_and(|script| script.starts_with("set crate x=")),
+        fitted["patch"][0]["script"].as_str().is_some_and(
+            |script| script.starts_with("world set") && script.contains("visual_mesh crate")
+        ),
         "{fitted}"
     );
     let artifact = &fitted["casArtifacts"][0];

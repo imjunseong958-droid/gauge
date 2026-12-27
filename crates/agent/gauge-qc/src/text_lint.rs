@@ -538,23 +538,10 @@ fn only_glyphs(project: &Project, sequence: &str, id: &str) -> Project {
         .filter(|found| found.id.as_str() == sequence)
     {
         if let Some(world) = &mut seq.world {
-            if let Some(phys) = &mut world.physics {
-                for dom in &mut phys.domains {
-                    match dom {
-                        gauge_model::world::PhysicsDomainSpec::VisualMesh { props, .. } => {
-                            props.get_or_insert_with(Default::default).enabled = Some(false);
-                        }
-                        gauge_model::world::PhysicsDomainSpec::VisualText { enabled, .. } => {
-                            *enabled = false;
-                        }
-                        _ => {}
-                    }
-                }
-                for src in &mut phys.media_sources {
-                    src.enabled = false;
-                }
-            }
+            world.physics = None;
             if let Some(out) = &mut world.output {
+                out.cuts.clear();
+                out.optical_ops.clear();
                 for ov in &mut out.overlays {
                     if ov.id != id {
                         ov.enabled = false;

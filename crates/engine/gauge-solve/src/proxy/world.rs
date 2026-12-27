@@ -440,6 +440,151 @@ pub(crate) fn set_world_mesh_track(
     true
 }
 
+/// Update `fit_height` (in Gauge frame-height units) on a Layer-P `VisualMesh` domain.
+pub(crate) fn set_world_mesh_fit_height(seq: &mut Sequence, id: &str, height_h: f64) -> bool {
+    let world_h = gauge_len_to_world(seq, height_h);
+    let Some(phys) = seq.world.as_mut().and_then(|w| w.physics.as_deref_mut()) else {
+        return false;
+    };
+    for dom in &mut phys.domains {
+        if let PhysicsDomainSpec::VisualMesh { id: did, props, .. } = dom
+            && did == id
+        {
+            props
+                .get_or_insert_with(|| Box::new(VisualMeshProps::default()))
+                .fit_height = Some(world_h);
+            return true;
+        }
+    }
+    false
+}
+
+/// Write 1 or more `[x_w, y_h, z_h, scale, rx_deg, ry_deg, rz_deg]` keyframes (and optional
+/// `handles` spec) into a Layer-P `VisualMesh` domain and its `se3_pose`/`scale` annotations.
+pub(crate) fn set_world_mesh_poses7(
+    seq: &mut Sequence,
+    id: &str,
+    times: &[Time],
+    poses: &[[f64; 7]],
+    handles: Option<&str>,
+) -> bool {
+    if poses.is_empty() || times.len() != poses.len() {
+        return false;
+    }
+    let aspect = f64::from(seq.width.max(1)) / f64::from(seq.height.max(1));
+    let knots: Vec<(i64, Se3)> = times
+        .iter()
+        .zip(poses)
+        .map(|(&t, p)| {
+            let gauge_pose = Se3::new(
+                Quat::from_euler_yxz_deg(p[4], p[5], p[6]),
+                [p[0] * aspect, p[1], p[2]],
+            );
+            (t.flicks(), gauge_pose_to_world(seq, gauge_pose))
+        })
+        .collect();
+    let first_pose = knots[0].1;
+    let first_scale = poses[0][3].max(1e-4);
+    let Some(phys) = seq.world.as_mut().and_then(|w| w.physics.as_deref_mut()) else {
+        return false;
+    };
+    let mut updated = false;
+    for dom in &mut phys.domains {
+        if let PhysicsDomainSpec::VisualMesh {
+            id: did,
+            pose,
+            scale,
+            props,
+            ..
+        } = dom
+            && did == id
+        {
+            *pose = first_pose;
+            *scale = [first_scale, first_scale, first_scale];
+            if let Some(h) = handles {
+                props
+                    .get_or_insert_with(|| Box::new(VisualMeshProps::default()))
+                    .handles = Some(h.to_owned());
+            }
+            updated = true;
+            break;
+        }
+    }
+    if !updated {
+        return false;
+    }
+    phys.annotations
+        .retain(|a| !(a.domain == id && matches!(a.port.as_str(), "se3_pose" | "pose" | "scale")));
+    if poses.len() > 1 {
+        let t0 = knots.first().map_or(0, |(t, _)| *t);
+        let dur = knots.last().map_or(0, |(t, _)| t.saturating_sub(t0));
+        phys.annotations.push(ControlAnnotation {
+            id: format!("{id}_fit_se3"),
+            domain: id.to_owned(),
+            port: "se3_pose".to_owned(),
+            t_flicks: t0,
+            duration_flicks: (dur > 0).then_some(dur),
+            value: AnnotationValue::Se3Spline(knots),
+            interpolation: AnnotationInterpolation::Linear,
+            origin: AnnotationOrigin::UserControl,
+            tags: BTreeMap::new(),
+        });
+        let (min_s, max_s) = poses
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p[3]), hi.max(p[3]))
+            });
+        if max_s - min_s > 1e-6 {
+            let scale_knots: Vec<(i64, Vec<f64>)> = times
+                .iter()
+                .zip(poses)
+                .map(|(&t, p)| {
+                    let s = p[3].max(1e-4);
+                    (t.flicks(), vec![s, s, s])
+                })
+                .collect();
+            phys.annotations.push(ControlAnnotation {
+                id: format!("{id}_fit_scale"),
+                domain: id.to_owned(),
+                port: "scale".to_owned(),
+                t_flicks: t0,
+                duration_flicks: (dur > 0).then_some(dur),
+                value: AnnotationValue::Curve(scale_knots),
+                interpolation: AnnotationInterpolation::Linear,
+                origin: AnnotationOrigin::UserControl,
+                tags: BTreeMap::new(),
+            });
+        }
+    }
+    true
+}
+
+/// Format a Layer-P `world set` script for `seq.world`.
+pub(crate) fn print_world_set(project: &gauge_model::Project, seq: &Sequence) -> String {
+    gauge_lang::print_op(
+        project,
+        gauge_model::Catalog::builtin(),
+        &gauge_model::Op::SetWorld {
+            sequence: seq.id.clone(),
+            world: seq.world.clone(),
+        },
+    )
+}
+
+/// Clone `seq`, apply 7-DoF pose keyframes + optional `handles` to `id`, and emit `world set`.
+pub(crate) fn world_mesh_poses_script(
+    project: &gauge_model::Project,
+    seq: &Sequence,
+    id: &str,
+    times: &[Time],
+    poses: &[[f64; 7]],
+    handles: Option<&str>,
+) -> String {
+    let mut updated = seq.clone();
+    set_world_mesh_poses7(&mut updated, id, times, poses, handles);
+    print_world_set(project, &updated)
+}
+
 /// Disable a Layer-P/E entity so background observation excludes it (`adjoint_fit::without_clip`).
 pub(crate) fn hide_world_entity(seq: &mut Sequence, id: &str) {
     let Some(world) = seq.world.as_mut() else {
@@ -679,6 +824,7 @@ pub(crate) fn shift_world_param(
         match dom {
             PhysicsDomainSpec::VisualMesh {
                 id: did,
+                geo_graph,
                 pose,
                 scale,
                 props,
@@ -699,23 +845,32 @@ pub(crate) fn shift_world_param(
                         }
                     }
                     "height" => {
-                        let p = props.get_or_insert_with(|| Box::new(VisualMeshProps::default()));
-                        let mut h = p
-                            .fit_height
-                            .map(|v| world_len_to_gauge(&snapshot, v))
-                            .unwrap_or(0.5);
-                        apply_scalar(&mut h);
-                        p.fit_height = Some(gauge_len_to_world(&snapshot, h));
+                        let shifted_box =
+                            shift_seed_box_axis(geo_graph, 1, &snapshot, delta, clamp);
+                        if !shifted_box || props.as_ref().and_then(|p| p.fit_height).is_some() {
+                            let p =
+                                props.get_or_insert_with(|| Box::new(VisualMeshProps::default()));
+                            let mut h = p
+                                .fit_height
+                                .map(|v| world_len_to_gauge(&snapshot, v))
+                                .unwrap_or(0.5);
+                            apply_scalar(&mut h);
+                            p.fit_height = Some(gauge_len_to_world(&snapshot, h));
+                        }
                     }
                     "width" => {
-                        let mut w = world_len_to_gauge(&snapshot, scale[0]);
-                        apply_scalar(&mut w);
-                        scale[0] = gauge_len_to_world(&snapshot, w);
+                        if !shift_seed_box_axis(geo_graph, 0, &snapshot, delta, clamp) {
+                            let mut w = world_len_to_gauge(&snapshot, scale[0]);
+                            apply_scalar(&mut w);
+                            scale[0] = gauge_len_to_world(&snapshot, w);
+                        }
                     }
                     "length" => {
-                        let mut l = world_len_to_gauge(&snapshot, scale[2]);
-                        apply_scalar(&mut l);
-                        scale[2] = gauge_len_to_world(&snapshot, l);
+                        if !shift_seed_box_axis(geo_graph, 2, &snapshot, delta, clamp) {
+                            let mut l = world_len_to_gauge(&snapshot, scale[2]);
+                            apply_scalar(&mut l);
+                            scale[2] = gauge_len_to_world(&snapshot, l);
+                        }
                     }
                     _ => {
                         return Some(Err(EngineError::msg(format!(
@@ -752,6 +907,29 @@ pub(crate) fn shift_world_param(
         }
     }
     None
+}
+
+fn shift_seed_box_axis(
+    geo_graph: &mut Option<gauge_geom::graph::GeoGraphSpec>,
+    axis: usize,
+    seq: &Sequence,
+    delta: f64,
+    clamp: Option<(f64, f64)>,
+) -> bool {
+    let Some(spec) = geo_graph.as_mut() else {
+        return false;
+    };
+    for node in &mut spec.nodes {
+        if let gauge_geom::graph::GeoOp::SeedBox { size, .. } = &mut node.op {
+            let mut cur = world_len_to_gauge(seq, size[axis]) + delta;
+            if let Some((lo, hi)) = clamp {
+                cur = cur.clamp(lo, hi);
+            }
+            size[axis] = gauge_len_to_world(seq, cur);
+            return true;
+        }
+    }
+    false
 }
 
 fn shift_scalar_annotation(ann: &mut ControlAnnotation, delta: f64, clamp: Option<(f64, f64)>) {

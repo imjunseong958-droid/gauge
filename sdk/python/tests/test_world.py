@@ -2891,7 +2891,7 @@ class KernelAuthoringTests(unittest.TestCase):
         self.assertIn("no_such_input", str(refused.exception))
 
         with tempfile.TemporaryDirectory() as td:
-            sphere_graph = Geo.sphere(radius=0.5).to_dict()
+            sphere_graph = Geo.sphere(radius=0.5).to_graph_spec()
 
             def drawn(name: str, shader: Kernel | None):
                 proj = Project(name, dir=Path(td) / name, size=(160, 90))

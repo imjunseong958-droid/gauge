@@ -392,10 +392,12 @@ impl PhysicsSystem {
                 ),
             );
             req(
-                ms.size_m.iter().copied().all(pos) && pos(ms.rate_scale),
+                ms.size_m.iter().copied().all(pos)
+                    && ms.rate_scale.is_finite()
+                    && ms.rate_scale != 0.0,
                 "world.physics.media_source",
                 format!(
-                    "media_source `{}` requires positive size_m and rate_scale",
+                    "media_source `{}` requires positive size_m and non-zero finite rate_scale",
                     ms.id
                 ),
             );

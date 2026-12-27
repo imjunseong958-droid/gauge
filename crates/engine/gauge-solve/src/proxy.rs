@@ -29,8 +29,8 @@ mod world;
 pub(crate) use world::{
     active_world_camera_fov, collect_world_descendants, collect_world_shot_cuts, has_world_mesh,
     hide_world_entity, is_world_camera, load_world_mesh_spec, read_world_mesh_pose7,
-    scene_camera_in_frame_heights, shift_world_param, world_entity_exists, world_param_movable,
-    world_stance_height_scale,
+    scene_camera_in_frame_heights, shift_world_param, world_entity_exists, world_mesh_poses_script,
+    world_param_movable, world_stance_height_scale,
 };
 
 /// Small-frame height used for fast silhouette & coverage analysis.
@@ -861,14 +861,16 @@ pub fn fit_proxy_masks(
     }
 
     let r4 = |v: f64| round4(v);
-    let script = format!(
-        "set {clip_id} x={} y={} z={} scale={} rotate_y={}",
+    let rounded = [
         r4(best_p[0]),
         r4(best_p[1]),
         r4(best_p[2]),
         r4(best_p[3]),
         r4(best_p[4]),
-    );
+    ];
+    let mut updated_seq = target_seq.clone();
+    world::set_world_mesh_pose5(&mut updated_seq, clip_id, rounded);
+    let script = world::print_world_set(project, &updated_seq);
     Ok(FitProxyResult {
         clip: clip_id.to_owned(),
         before,
@@ -1517,14 +1519,6 @@ fn rms_accel_2d(pts: &[[f64; 2]], dt: f64) -> f64 {
     (sum / count as f64).sqrt()
 }
 
-fn format_key_pairs(pairs: &[(i64, f64)]) -> String {
-    let body: Vec<String> = pairs
-        .iter()
-        .map(|(f, v)| format!("{f}f:{}", round4(*v)))
-        .collect();
-    format!("{{{}}}", body.join(" "))
-}
-
 /// Zero-model 2D-to-3D projective ray-ground trajectory lifting with exact $d^{-4}$ projective
 /// Fisher-information MAP smoothing (eliminating $O(d^2)$ monocular far-field depth jitter in
 /// $O(T)$ closed form).
@@ -1757,28 +1751,41 @@ pub fn lift_ground_track(
         });
     }
 
-    let x_keys: Vec<(i64, f64)> = points.iter().map(|p| (p.frame, p.x)).collect();
-    let z_keys: Vec<(i64, f64)> = points.iter().map(|p| (p.frame, p.z)).collect();
-    let r_keys: Vec<(i64, f64)> = points.iter().map(|p| (p.frame, p.rotate_y)).collect();
-    let script = if points.len() == 1 {
-        format!(
-            "set {clip_id} x={} y={} z={} height={} rotate_y={}",
-            points[0].x,
-            round4(y_center),
-            points[0].z,
-            round4(est_h),
-            points[0].rotate_y
-        )
+    let mut updated_seq = seq.clone();
+    let base_scale = world::read_world_mesh_pose5(seq, clip_id, seq.rate.time_of(points[0].frame))
+        .map_or(1.0, |p| p[3]);
+    world::set_world_mesh_fit_height(&mut updated_seq, clip_id, round4(est_h));
+    if points.len() == 1 {
+        world::set_world_mesh_pose5(
+            &mut updated_seq,
+            clip_id,
+            [
+                points[0].x,
+                round4(y_center),
+                points[0].z,
+                base_scale,
+                points[0].rotate_y,
+            ],
+        );
     } else {
-        format!(
-            "set {clip_id} x={} y={} z={} height={} rotate_y={}",
-            format_key_pairs(&x_keys),
-            round4(y_center),
-            format_key_pairs(&z_keys),
-            round4(est_h),
-            format_key_pairs(&r_keys),
-        )
-    };
+        let times: Vec<Time> = points.iter().map(|p| seq.rate.time_of(p.frame)).collect();
+        let xs: Vec<f64> = points.iter().map(|p| p.x).collect();
+        let zs: Vec<f64> = points.iter().map(|p| p.z).collect();
+        let rots: Vec<f64> = points.iter().map(|p| p.rotate_y).collect();
+        world::set_world_mesh_track(
+            &mut updated_seq,
+            clip_id,
+            &world::WorldTrackKnots {
+                times: &times,
+                xs: &xs,
+                y: round4(y_center),
+                zs: &zs,
+                scale: base_scale,
+                rots: &rots,
+            },
+        );
+    }
+    let script = world::print_world_set(project, &updated_seq);
 
     Ok(LiftResult {
         clip: clip_id.to_owned(),
@@ -2362,25 +2369,35 @@ pub fn fit_proxy_track_masks(
     let y = round4(best_p[0]);
     let sc_val = round4(best_p[1]);
     let mut knot_poses = Vec::with_capacity(m);
-    let mut x_keys = Vec::with_capacity(m);
-    let mut z_keys = Vec::with_capacity(m);
-    let mut r_keys = Vec::with_capacity(m);
+    let mut k_times = Vec::with_capacity(m);
+    let mut k_xs = Vec::with_capacity(m);
+    let mut k_zs = Vec::with_capacity(m);
+    let mut k_rs = Vec::with_capacity(m);
     for k in 0..m {
         let f = knot_frames[k];
         let kx = round4(best_p[2 + k]);
         let kz = round4(best_p[2 + m + k]);
         let kr = round4(best_p[2 + 2 * m + k]);
         knot_poses.push((f, kx, kz, kr));
-        x_keys.push((f, kx));
-        z_keys.push((f, kz));
-        r_keys.push((f, kr));
+        k_times.push(seq.rate.time_of(f));
+        k_xs.push(kx);
+        k_zs.push(kz);
+        k_rs.push(kr);
     }
-    let script = format!(
-        "set {clip_id} x={} y={y} z={} scale={sc_val} rotate_y={}",
-        format_key_pairs(&x_keys),
-        format_key_pairs(&z_keys),
-        format_key_pairs(&r_keys),
+    let mut updated_seq = seq.clone();
+    world::set_world_mesh_track(
+        &mut updated_seq,
+        clip_id,
+        &world::WorldTrackKnots {
+            times: &k_times,
+            xs: &k_xs,
+            y,
+            zs: &k_zs,
+            scale: sc_val,
+            rots: &k_rs,
+        },
     );
+    let script = world::print_world_set(project, &updated_seq);
     Ok(FitTrackResult {
         clip: clip_id.to_owned(),
         knots: m,
@@ -4102,7 +4119,9 @@ mod tests {
             "lifted smoothed 3D trajectory drifted from ground truth: max_err={max_err:.4}"
         );
         assert!(
-            lifted.script.starts_with("set car x={"),
+            lifted.script.starts_with("world set")
+                && lifted.script.contains("visual_mesh car")
+                && lifted.script.contains("se3_spline"),
             "{}",
             lifted.script
         );
@@ -4129,7 +4148,9 @@ mod tests {
             fit.script
         );
         assert!(
-            fit.script.contains("0f:") && fit.script.contains("15f:"),
+            fit.script.starts_with("world set")
+                && fit.script.contains("visual_mesh car")
+                && fit.script.contains("se3_spline"),
             "{}",
             fit.script
         );

@@ -9,15 +9,15 @@
 //!       key t=0 at=0.4,-0.1,2 turn=0,0,0 q=0,0,0,1
 //!       has roughness=0.3 visible=false title_text="Hello"
 //!       said roughness=none visible=true title_text="Hello"
-//!   track V1 video
+//!     output
+//!       overlay title1 kind=title start=0 dur=705600000 text="Hello"
 //! ```
 //!
 //! Places (`at`, `mid`, `min`, `max`) are in the world's own units, heights of the frame from
-//! its middle with +x right, +y down and +z in ([`gauge_model::world`]). A `camera` key is the
-//! numbers a camera clip writes, `x` in widths: it is the camera clip as it was before an edit
-//! moved it, and is kept exactly as that clip had it.
+//! its middle with +x right, +y down and +z in ([`gauge_model::world`]). A `camera` key holds
+//! the lens pose values (`x` in widths).
 //!
-//! Its lines go under the sequence's line, before its tracks. Each number is written whole, as
+//! Its lines go under the sequence's line. Each number is written whole, as
 //! the shortest decimal that reads back as the same number. A value an object `has` or `said`
 //! is `none`, `true`, `false`, a number, or quoted text, which is always quoted.
 
@@ -999,4 +999,884 @@ fn places<const N: usize>(text: &str) -> Result<[f64; N], String> {
             ",c".repeat(N - 2)
         )
     })
+}
+
+/// A world as JSON, for a program that reads a document's world through the engine (`world`
+/// of a sequence in `gauge check --view`): `frame`, `clock_strata`, `fps`, `seconds`,
+/// `base_camera`, `auto_lights`, `light_order`, `object_order`, `objects`, `physics`, and
+/// `output`, each where the world says it.
+pub fn world_json(world: &World) -> serde_json::Value {
+    use serde_json::{json, Value as Json};
+    let mut out = obj(json!({ "frame": world.frame.id() }));
+    if let Some(s) = world.clock_strata.as_deref() {
+        let mut m = obj(
+            json!({ "optical_hz": s.optical_hz, "macro_hz": s.macro_hz, "acoustic_hz": s.acoustic_hz }),
+        );
+        put_opt(&mut m, "micro_hz", s.micro_hz);
+        out.insert("clock_strata".into(), Json::Object(m));
+    }
+    put_opt(&mut out, "fps", world.fps);
+    put_opt(&mut out, "seconds", world.seconds);
+    if !world.base_camera.is_empty() {
+        out.insert(
+            "base_camera".into(),
+            world.base_camera.iter().map(|k| json!({"t":k.t,"x":k.x,"y":k.y,"z":k.z,"pan":k.pan,"tilt":k.tilt,"roll":k.roll,"fov":k.fov})).collect::<Vec<_>>().into(),
+        );
+    }
+    if !world.auto_lights.is_empty() {
+        out.insert(
+            "auto_lights".into(),
+            world.auto_lights.iter().map(|l| {
+                let mut m = obj(json!({ "id": l.id.as_str() }));
+                if let Some(s) = &l.said {
+                    m.insert("said".into(), json!({"kind":s.kind,"pos":s.at,"color":s.color,"intensity":s.intensity,"shadow":s.shadow,"size":s.size,"image":s.image,"sh_coeffs":s.sh}));
+                }
+                Json::Object(m)
+            }).collect::<Vec<_>>().into(),
+        );
+    }
+    for (k, ids) in [
+        ("light_order", &world.light_order),
+        ("object_order", &world.object_order),
+    ] {
+        if !ids.is_empty() {
+            out.insert(
+                k.into(),
+                ids.iter().map(Id::as_str).collect::<Vec<_>>().into(),
+            );
+        }
+    }
+    if !world.entities.is_empty() {
+        out.insert(
+            "objects".into(),
+            world
+                .entities
+                .iter()
+                .map(entity_json)
+                .collect::<Vec<_>>()
+                .into(),
+        );
+    }
+    if let Some(p) = world.physics.as_deref() {
+        out.insert("physics".into(), physics_json(p));
+    }
+    if let Some(o) = world.output.as_deref() {
+        out.insert("output".into(), output_json(o));
+    }
+    Json::Object(out)
+}
+
+fn obj(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    match v {
+        serde_json::Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    }
+}
+
+fn q_wxyz(pose: &gauge_model::world::physics::Se3) -> [f64; 4] {
+    [pose.rot.w, pose.rot.x, pose.rot.y, pose.rot.z]
+}
+
+fn put_opt<T: Into<serde_json::Value>>(
+    m: &mut serde_json::Map<String, serde_json::Value>,
+    k: &str,
+    v: Option<T>,
+) {
+    if let Some(v) = v {
+        m.insert(k.into(), v.into());
+    }
+}
+
+macro_rules! put_opt_val {
+    ($m:expr, $k:expr, $v:expr) => {
+        if let Some(v) = $v {
+            $m.insert($k.into(), serde_json::json!(v));
+        }
+    };
+}
+
+fn put_if<T: Into<serde_json::Value>>(
+    m: &mut serde_json::Map<String, serde_json::Value>,
+    k: &str,
+    cond: bool,
+    v: T,
+) {
+    if cond {
+        m.insert(k.into(), v.into());
+    }
+}
+
+fn graph_json(graph: &gauge_model::world::physics::GeoGraphSpec) -> serde_json::Value {
+    serde_json::to_value(graph).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+fn physics_json(phys: &gauge_model::world::PhysicsSystem) -> serde_json::Value {
+    use serde_json::{json, Value as Json};
+    let ports: Vec<Json> = phys.ports.iter().map(|p| {
+        let mut m = obj(json!({"id": p.id.as_str(), "a": p.endpoint_a.as_str(), "b": p.endpoint_b.as_str(), "kind": p.kind.id(), "z0": p.z0_impedance}));
+        put_opt(&mut m, "substeps", p.multirate_substeps);
+        Json::Object(m)
+    }).collect();
+    let sensors: Vec<Json> = phys.sensors.iter().map(|s| {
+        let mut m = obj(json!({"id": s.id.as_str(), "kind": s.kind.id(), "pos": s.pose.trans, "q_wxyz": q_wxyz(&s.pose)}));
+        put_opt(&mut m, "mount", s.mount_domain.as_deref());
+        if let (Some(w), Some(h)) = (s.width, s.height) {
+            m.insert("width".into(), w.into());
+            m.insert("height".into(), h.into());
+        }
+        put_opt(&mut m, "fov", s.fov_y_deg);
+        if let Some(t) = &s.toric {
+            let mut tm = serde_json::Map::new();
+            put_if(&mut tm, "look_at", !t.look_at.is_empty(), t.look_at.as_str());
+            put_opt(&mut tm, "framing", t.framing.as_deref());
+            put_opt(&mut tm, "headroom", t.headroom);
+            put_opt(&mut tm, "frame_x", t.frame_x);
+            put_opt(&mut tm, "avoid", t.avoid.as_deref());
+            m.insert("toric".into(), Json::Object(tm));
+        }
+        Json::Object(m)
+    }).collect();
+    let emitters: Vec<Json> = phys.emitters.iter().map(|e| {
+        let mut m = obj(json!({"id": e.id.as_str(), "kind": e.kind.id(), "pos": e.position, "vel": e.velocity, "intensity": e.intensity}));
+        put_opt(&mut m, "radius", e.radius);
+        put_opt(&mut m, "freq", e.freq_hz);
+        Json::Object(m)
+    }).collect();
+    let annotations: Vec<Json> = phys.annotations.iter().map(|a| {
+        let mut m = obj(json!({
+            "id": a.id.as_str(), "domain": a.domain.as_str(), "port": a.port.as_str(),
+            "t_flicks": a.t_flicks, "interpolation": a.interpolation.id(), "origin": a.origin.id(),
+            "value": serde_json::from_str::<Json>(&a.value.to_json()).unwrap_or_else(|_| json!({})),
+        }));
+        put_opt(&mut m, "duration_flicks", a.duration_flicks);
+        if !a.tags.is_empty() {
+            m.insert("tags".into(), json!(a.tags));
+        }
+        Json::Object(m)
+    }).collect();
+    let mut out = obj(json!({
+        "gravity": phys.gravity, "ground_y": phys.ground_y, "substeps": phys.substeps,
+        "domains": phys.domains.iter().map(physics_domain_json).collect::<Vec<_>>(),
+        "ports": ports, "sensors": sensors, "emitters": emitters, "annotations": annotations,
+    }));
+    if !phys.lights.is_empty() {
+        out.insert("lights".into(), phys.lights.iter().map(|l| {
+            let mut m = obj(json!({
+                "id": l.id.as_str(), "kind": l.kind.id(), "pos": l.pose.trans,
+                "q_wxyz": q_wxyz(&l.pose), "color_rgb": l.color_rgb, "intensity": l.intensity, "shadow": l.shadow,
+            }));
+            put_opt(&mut m, "radius_m", l.radius_m);
+            put_opt(&mut m, "spot_cone_deg", l.spot_cone_deg);
+            put_opt(&mut m, "shadow_strength", l.shadow_strength);
+            put_opt(&mut m, "environment_path", l.environment_path.as_deref());
+            put_opt_val!(&mut m, "sh_coeffs", l.sh_coeffs.as_ref().map(|sh| sh.as_slice()));
+            Json::Object(m)
+        }).collect::<Vec<_>>().into());
+    }
+    if !phys.media_sources.is_empty() {
+        out.insert("media_sources".into(), phys.media_sources.iter().map(|ms| {
+            let mut m = obj(json!({
+                "id": ms.id.as_str(), "kind": ms.kind.id(), "media_path": ms.media_path.as_str(),
+                "pos": ms.pose.trans, "q_wxyz": q_wxyz(&ms.pose), "size_m": ms.size_m,
+                "start_flicks": ms.start_flicks, "rate_scale": ms.rate_scale, "gain_db": ms.gain_db,
+            }));
+            put_if(&mut m, "source_in_flicks", ms.source_in_flicks != 0, ms.source_in_flicks);
+            put_opt(&mut m, "duration_flicks", ms.duration_flicks);
+            put_if(&mut m, "loop_media", ms.loop_media, true);
+            put_if(&mut m, "enabled", !ms.enabled, false);
+            Json::Object(m)
+        }).collect::<Vec<_>>().into());
+    }
+    Json::Object(out)
+}
+
+fn output_json(output: &OutputGraph) -> serde_json::Value {
+    use serde_json::{json, Value as Json};
+    let op_json = |op: &OutputKernelOp| -> Json {
+        let mut m =
+            obj(json!({"id": op.id.as_str(), "kind": op.kind.as_str(), "enabled": op.enabled}));
+        put_opt(&mut m, "op", op.op.as_deref());
+        put_opt(&mut m, "code", op.code.as_deref());
+        put_opt(&mut m, "aux", op.aux.as_deref());
+        put_if(
+            &mut m,
+            "opacity",
+            (op.opacity - 1.0).abs() > 0.0,
+            op.opacity,
+        );
+        put_if(&mut m, "mix", (op.mix - 1.0).abs() > 0.0, op.mix);
+        put_opt(&mut m, "blend", op.blend.as_deref());
+        put_opt(&mut m, "start_flicks", op.start_flicks);
+        put_opt(&mut m, "duration_flicks", op.duration_flicks);
+        put_opt(&mut m, "asset_path", op.asset_path.as_deref());
+        if !op.params.is_empty() {
+            m.insert("params".into(), json!(op.params));
+        }
+        Json::Object(m)
+    };
+    let cuts: Vec<Json> = output
+        .cuts
+        .iter()
+        .map(|c| {
+            let mut m = obj(json!({
+                "id": c.id.as_str(), "observer_id": c.observer_id.as_str(),
+                "out_start_flicks": c.out_start_flicks, "duration_flicks": c.duration_flicks,
+                "world_start_flicks": c.world_start_flicks, "time_scale": c.time_scale,
+            }));
+            put_if(&mut m, "layer", c.layer != 0, c.layer);
+            put_opt(&mut m, "audio_observer_id", c.audio_observer_id.as_deref());
+            put_if(
+                &mut m,
+                "audio_offset_flicks",
+                c.audio_offset_flicks != 0,
+                c.audio_offset_flicks,
+            );
+            put_opt(&mut m, "transition", c.transition.as_deref());
+            put_if(
+                &mut m,
+                "transition_flicks",
+                c.transition_flicks != 0,
+                c.transition_flicks,
+            );
+            put_opt(&mut m, "transition_code", c.transition_code.as_deref());
+            put_opt(&mut m, "audio_crossfade", c.audio_crossfade.as_deref());
+            if !c.optical_ops.is_empty() {
+                m.insert(
+                    "optical_ops".into(),
+                    c.optical_ops.iter().map(op_json).collect::<Vec<_>>().into(),
+                );
+            }
+            if !c.audio_ops.is_empty() {
+                m.insert(
+                    "audio_ops".into(),
+                    c.audio_ops.iter().map(op_json).collect::<Vec<_>>().into(),
+                );
+            }
+            if c.rect_norm != [0.0, 0.0, 1.0, 1.0] {
+                m.insert("rect_norm".into(), json!(c.rect_norm));
+            }
+            put_opt(&mut m, "blend", c.blend.as_deref());
+            put_if(&mut m, "opacity", (c.opacity - 1.0).abs() > 0.0, c.opacity);
+            Json::Object(m)
+        })
+        .collect();
+    let overlays: Vec<Json> = output
+        .overlays
+        .iter()
+        .map(|ov| {
+            let mut m = obj(json!({
+                "id": ov.id.as_str(), "kind": ov.kind.id(), "stage": ov.stage.id(),
+                "start_flicks": ov.start_flicks, "duration_flicks": ov.duration_flicks,
+                "rect_norm": ov.rect_norm, "opacity": ov.opacity,
+            }));
+            put_if(&mut m, "z_order", ov.z_order != 0, ov.z_order);
+            put_opt(&mut m, "blend", ov.blend.as_deref());
+            put_if(&mut m, "enabled", !ov.enabled, false);
+            put_opt(&mut m, "text", ov.text.as_deref());
+            put_opt(&mut m, "asset_path", ov.asset_path.as_deref());
+            if !ov.style.is_empty() {
+                m.insert("style".into(), json!(ov.style));
+            }
+            if !ov.effects.is_empty() {
+                m.insert(
+                    "effects".into(),
+                    ov.effects.iter().map(op_json).collect::<Vec<_>>().into(),
+                );
+            }
+            Json::Object(m)
+        })
+        .collect();
+    json!({
+        "cuts": cuts,
+        "optical_ops": output.optical_ops.iter().map(op_json).collect::<Vec<_>>(),
+        "audio_ops": output.audio_ops.iter().map(op_json).collect::<Vec<_>>(),
+        "overlays": overlays,
+    })
+}
+
+fn physics_domain_json(domain: &gauge_model::world::PhysicsDomainSpec) -> serde_json::Value {
+    use gauge_model::world::{
+        FluidAdvectionDecl, FluidTurbulenceDecl, MpmIntegratorDecl, PhysicsDomainSpec as D,
+    };
+    use serde_json::{json, Value as Json};
+    match domain {
+        D::RigidBody {
+            id,
+            pose,
+            linear_vel,
+            angular_vel,
+            mass,
+            restitution,
+            friction,
+            collider,
+            color,
+            is_static,
+        } => json!({
+            "kind": "body", "id": id.as_str(), "pos": pose.trans, "q_wxyz": q_wxyz(pose),
+            "vel": linear_vel, "omega": angular_vel, "mass": mass, "restitution": restitution,
+            "friction": friction, "shape": collider.format_spec(), "color": color, "is_static": is_static,
+        }),
+        D::Fracture {
+            id,
+            graph,
+            density,
+            glue_strength,
+            restitution,
+            friction,
+        } => json!({
+            "kind": "fracture", "id": id.as_str(), "density": density, "glue": glue_strength,
+            "restitution": restitution, "friction": friction, "graph": graph_json(graph),
+        }),
+        D::Cloth {
+            id,
+            graph,
+            stretch_stiffness,
+            bending_stiffness,
+            damping,
+            use_ipc,
+            pinned_vertices,
+            area_density,
+            contact_margin,
+            self_collision,
+        } => {
+            let mut m = obj(json!({
+                "kind": "cloth", "id": id.as_str(), "stretch": stretch_stiffness,
+                "bend": bending_stiffness, "damping": damping, "ipc": use_ipc,
+                "pins": pinned_vertices, "graph": graph_json(graph),
+            }));
+            put_opt(&mut m, "area_density", *area_density);
+            put_opt(&mut m, "contact_margin", *contact_margin);
+            put_if(&mut m, "self_collision", *self_collision, true);
+            Json::Object(m)
+        }
+        D::TetFem {
+            id,
+            graph,
+            youngs_modulus,
+            poisson_ratio,
+            density,
+            damping,
+            pinned_vertices,
+        } => {
+            let mut m = obj(json!({
+                "kind": "tet_fem", "id": id.as_str(), "youngs": youngs_modulus,
+                "poisson": poisson_ratio, "density": density, "graph": graph_json(graph),
+            }));
+            put_opt(&mut m, "damping", *damping);
+            if !pinned_vertices.is_empty() {
+                m.insert("pins".into(), json!(pinned_vertices));
+            }
+            Json::Object(m)
+        }
+        D::Mpm {
+            id,
+            graph,
+            material,
+            dims,
+            voxel_size,
+            origin,
+            density,
+            field_wrangle,
+            particle_spacing,
+            initial_velocity,
+            integrator,
+            flip_ratio,
+            boundary_friction,
+            cfl,
+        } => {
+            let mut m = obj(json!({
+                "kind": "mpm", "id": id.as_str(), "material": material.format_spec(), "dims": dims,
+                "voxel": voxel_size, "origin": origin, "density": density, "graph": graph_json(graph),
+            }));
+            put_opt(&mut m, "particle_spacing", *particle_spacing);
+            if *initial_velocity != [0.0; 3] {
+                m.insert("initial_velocity".into(), json!(initial_velocity));
+            }
+            put_if(
+                &mut m,
+                "integrator",
+                *integrator != MpmIntegratorDecl::ExplicitApic,
+                integrator.format_spec(),
+            );
+            put_if(&mut m, "flip_ratio", *flip_ratio != 0.0, *flip_ratio);
+            put_opt(&mut m, "boundary_friction", *boundary_friction);
+            put_opt(&mut m, "cfl", *cfl);
+            put_opt(&mut m, "wrangle", field_wrangle.as_deref());
+            Json::Object(m)
+        }
+        D::Fluid {
+            id,
+            dims,
+            voxel_size,
+            origin,
+            buoyancy_beta,
+            vorticity_confinement,
+            field_wrangle,
+            advection,
+            turbulence,
+            open_top,
+            use_mgpcg,
+            density_dissipation,
+            temperature_cooling,
+            multiphase,
+        } => {
+            let mut m = obj(json!({
+                "kind": "fluid", "id": id.as_str(), "dims": dims, "voxel": voxel_size,
+                "origin": origin, "buoyancy": buoyancy_beta, "vorticity": vorticity_confinement,
+            }));
+            put_if(
+                &mut m,
+                "advection",
+                *advection != FluidAdvectionDecl::MacCormack,
+                advection.format_spec(),
+            );
+            put_if(
+                &mut m,
+                "turbulence",
+                *turbulence != FluidTurbulenceDecl::LegacyVorticity,
+                turbulence.format_spec(),
+            );
+            put_if(&mut m, "open_top", !*open_top, false);
+            put_if(&mut m, "use_mgpcg", !*use_mgpcg, false);
+            put_opt(&mut m, "density_dissipation", *density_dissipation);
+            put_opt(&mut m, "temperature_cooling", *temperature_cooling);
+            if let Some(mp) = multiphase {
+                m.insert("multiphase".into(), mp.format_spec().into());
+            }
+            put_opt(&mut m, "wrangle", field_wrangle.as_deref());
+            Json::Object(m)
+        }
+        D::Articulation {
+            id,
+            urdf_xml,
+            base_pose,
+            initial_q,
+            use_hydroelastic,
+            enable_self_collision,
+            hydroelastic_modulus,
+        } => {
+            let mut m = obj(json!({
+                "kind": "articulation", "id": id.as_str(), "pos": base_pose.trans,
+                "q_wxyz": q_wxyz(base_pose), "q0": initial_q,
+            }));
+            put_if(&mut m, "use_hydroelastic", *use_hydroelastic, true);
+            put_if(
+                &mut m,
+                "enable_self_collision",
+                *enable_self_collision,
+                true,
+            );
+            put_opt(&mut m, "hydroelastic_modulus", *hydroelastic_modulus);
+            put_opt(&mut m, "urdf", urdf_xml.as_deref());
+            Json::Object(m)
+        }
+        D::CosseratRod {
+            id,
+            points,
+            radius,
+            density,
+            stretch_compliance,
+            bend_compliance,
+            twist_compliance,
+            pinned_nodes,
+        } => {
+            let mut m = obj(json!({
+                "kind": "rod", "id": id.as_str(), "points": points, "radius": radius,
+                "density": density, "stretch": stretch_compliance, "bend": bend_compliance, "twist": twist_compliance,
+            }));
+            if !pinned_nodes.is_empty() {
+                m.insert("pins".into(), json!(pinned_nodes));
+            }
+            Json::Object(m)
+        }
+        D::AcousticCavity {
+            id,
+            dims,
+            voxel_size,
+            origin,
+            speed_of_sound,
+            air_density,
+            absorption,
+            material,
+        } => {
+            let mut m = obj(json!({
+                "kind": "cavity", "id": id.as_str(), "dims": dims, "voxel": voxel_size,
+                "origin": origin, "c": speed_of_sound, "rho": air_density,
+            }));
+            put_opt(&mut m, "absorption", *absorption);
+            put_opt(&mut m, "material", material.as_deref());
+            Json::Object(m)
+        }
+        D::ChipCochainField {
+            id,
+            axiom_mask,
+            dims,
+            voxel_size,
+            origin,
+        } => json!({
+            "kind": "chip", "id": id.as_str(), "mask": axiom_mask, "dims": dims, "voxel": voxel_size, "origin": origin,
+        }),
+        D::AcousticBody {
+            id,
+            pose,
+            graph_json: raw,
+            material,
+        } => json!({
+            "kind": "acoustic_body", "id": id.as_str(), "pos": pose.trans, "q_wxyz": q_wxyz(pose),
+            "material": material.as_str(), "graph": serde_json::from_str::<Json>(raw).unwrap_or_else(|_| Json::String(raw.clone())),
+        }),
+        D::AnalogCircuit {
+            id,
+            pose,
+            graph_json: raw,
+        } => json!({
+            "kind": "circuit", "id": id.as_str(), "pos": pose.trans, "q_wxyz": q_wxyz(pose),
+            "graph": serde_json::from_str::<Json>(raw).unwrap_or_else(|_| Json::String(raw.clone())),
+        }),
+        D::VisualMesh {
+            id,
+            asset_path,
+            geo_graph,
+            pose,
+            scale,
+            is_environment_shell,
+            material_override,
+            props,
+        } => {
+            let mut m = obj(json!({
+                "kind": "visual_mesh", "id": id.as_str(), "pos": pose.trans, "q_wxyz": q_wxyz(pose),
+                "scale": scale, "is_environment_shell": is_environment_shell,
+            }));
+            put_opt(&mut m, "asset_path", asset_path.as_deref());
+            put_opt(&mut m, "material_override", material_override.as_deref());
+            if let Some(g) = geo_graph {
+                m.insert("graph".into(), graph_json(g));
+            }
+            if let Some(p) = props.as_deref() {
+                put_opt(&mut m, "parent", p.parent.as_deref());
+                put_opt_val!(&mut m, "fit_height", p.fit_height);
+                put_opt(&mut m, "unlit", p.unlit);
+                put_opt_val!(&mut m, "color_rgb", p.color_rgb);
+                put_opt_val!(&mut m, "roughness", p.roughness);
+                put_opt_val!(&mut m, "metallic", p.metallic);
+                put_opt_val!(&mut m, "emissive", p.emissive);
+                put_opt_val!(&mut m, "opacity", p.opacity);
+                put_opt(&mut m, "role", p.role.as_deref());
+                put_opt(&mut m, "enabled", p.enabled);
+                put_opt(&mut m, "handles", p.handles.as_deref());
+                put_opt(&mut m, "surface_shader", p.surface_shader.as_deref());
+                put_opt(&mut m, "filmed", p.filmed);
+                put_opt(&mut m, "prompt", p.prompt.as_deref());
+            }
+            Json::Object(m)
+        }
+        D::VisualText {
+            id,
+            text,
+            pose,
+            scale,
+            parent,
+            font,
+            size_m,
+            color_rgb,
+            opacity,
+            enabled,
+        } => {
+            let mut m = obj(json!({
+                "kind": "visual_text", "id": id.as_str(), "text": text.as_str(),
+                "pos": pose.trans, "q_wxyz": q_wxyz(pose), "scale": scale,
+                "size_m": size_m, "color_rgb": color_rgb, "opacity": opacity, "enabled": enabled,
+            }));
+            put_opt(&mut m, "parent", parent.as_deref());
+            put_opt(&mut m, "font", font.as_deref());
+            Json::Object(m)
+        }
+    }
+}
+
+fn entity_json(entity: &Entity) -> serde_json::Value {
+    use serde_json::{json, Value as Json};
+    let mut out = obj(json!({ "id": entity.id.as_str() }));
+    put_opt_val!(&mut out, "retime", entity.retime);
+    if let Some(parent) = &entity.parent {
+        out.insert(
+            "parent".into(),
+            parent.as_ref().map_or(Json::Null, |p| p.as_str().into()),
+        );
+    }
+    for (k, place) in [
+        ("mid", entity.mid),
+        ("min", entity.min),
+        ("max", entity.max),
+    ] {
+        put_opt_val!(&mut out, k, place);
+    }
+    if !entity.base.is_empty() {
+        out.insert(
+            "base".into(),
+            entity
+                .base
+                .iter()
+                .map(|k| {
+                    let mut p = obj(json!({"t": k.t, "at": k.at}));
+                    put_opt_val!(&mut p, "turn", k.turn);
+                    put_opt_val!(&mut p, "q", k.q);
+                    Json::Object(p)
+                })
+                .collect::<Vec<_>>()
+                .into(),
+        );
+    }
+    for (k, values) in [("has", &entity.has), ("said", &entity.said)] {
+        if !values.is_empty() {
+            out.insert(
+                k.into(),
+                Json::Object(
+                    values
+                        .iter()
+                        .map(|(n, v)| {
+                            (
+                                n.clone(),
+                                match v {
+                                    Said::None => Json::Null,
+                                    Said::Bool(b) => (*b).into(),
+                                    Said::Number(x) => (*x).into(),
+                                    Said::Text(t) => t.as_str().into(),
+                                },
+                            )
+                        })
+                        .collect(),
+                ),
+            );
+        }
+    }
+    Json::Object(out)
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::*;
+    use gauge_model::world::physics::{GeoGraphSpec, Quat, Se3};
+    use gauge_model::world::{
+        AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ColliderDecl,
+        ControlAnnotation, DiracCouplingKind, DiracPortDecl, EmitterDecl, EmitterKind,
+        FluidAdvectionDecl, FluidTurbulenceDecl, MpmIntegratorDecl, MpmMaterialDecl,
+        MultirateClockStrata, PhysicsDomainSpec, PhysicsSystem, SensorDecl, SensorKind,
+    };
+
+    #[test]
+    fn world_json_emits_frame_clock_strata_and_full_wave1_physics() {
+        let mut world = World::metric_y_up();
+        world.clock_strata = Some(Box::new(MultirateClockStrata {
+            optical_hz: 60,
+            macro_hz: 240,
+            acoustic_hz: 48_000,
+            micro_hz: Some(960_000),
+        }));
+        world.fps = Some(60.0);
+        world.seconds = Some(2.0);
+        let box_graph = GeoGraphSpec {
+            nodes: Vec::new(),
+            output: "out".into(),
+        };
+        let mut ann_tags = BTreeMap::new();
+        ann_tags.insert("phrase".into(), "A".into());
+        world.physics = Some(Box::new(PhysicsSystem {
+            gravity: [0.0, -9.81, 0.0],
+            ground_y: Some(0.0),
+            substeps: 6,
+            domains: vec![
+                PhysicsDomainSpec::RigidBody {
+                    id: "hero".into(),
+                    pose: Se3::new(Quat::IDENTITY, [0.0, 1.0, 0.0]),
+                    linear_vel: [0.5, 0.0, 0.0],
+                    angular_vel: [0.0, 1.2, 0.0],
+                    mass: 2.0,
+                    restitution: 0.3,
+                    friction: 0.6,
+                    collider: ColliderDecl::Capsule {
+                        radius: 0.1,
+                        length: 0.5,
+                    },
+                    color: [0.75, 0.35, 0.22],
+                    is_static: false,
+                },
+                PhysicsDomainSpec::Cloth {
+                    id: "cape".into(),
+                    graph: box_graph.clone(),
+                    stretch_stiffness: 12.0,
+                    bending_stiffness: 0.2,
+                    damping: 0.03,
+                    use_ipc: true,
+                    pinned_vertices: vec![0, 1],
+                    area_density: Some(0.4),
+                    contact_margin: Some(0.02),
+                    self_collision: true,
+                },
+                PhysicsDomainSpec::TetFem {
+                    id: "gel".into(),
+                    graph: box_graph.clone(),
+                    youngs_modulus: 6000.0,
+                    poisson_ratio: 0.35,
+                    density: 1100.0,
+                    damping: Some(0.05),
+                    pinned_vertices: vec![0],
+                },
+                PhysicsDomainSpec::Mpm {
+                    id: "snow".into(),
+                    graph: box_graph.clone(),
+                    material: MpmMaterialDecl::NeoHookean {
+                        youngs_modulus: 4000.0,
+                        poisson_ratio: 0.25,
+                    },
+                    dims: [8, 8, 8],
+                    voxel_size: 0.1,
+                    origin: [-0.4, 0.0, -0.4],
+                    density: 900.0,
+                    field_wrangle: Some("v.y -= 1.0".into()),
+                    particle_spacing: Some(0.05),
+                    initial_velocity: [0.1, 0.0, 0.0],
+                    integrator: MpmIntegratorDecl::ImplicitCg {
+                        max_cg_iters: 24,
+                        tol: 1e-5,
+                    },
+                    flip_ratio: 0.25,
+                    boundary_friction: Some(0.4),
+                    cfl: Some(0.35),
+                },
+                PhysicsDomainSpec::Fluid {
+                    id: "smoke".into(),
+                    dims: [12, 12, 12],
+                    voxel_size: 0.1,
+                    origin: [-0.6, 0.0, -0.6],
+                    buoyancy_beta: 1.8,
+                    vorticity_confinement: 0.35,
+                    field_wrangle: Some("d *= 0.99".into()),
+                    advection: FluidAdvectionDecl::CovectorFlowMap { reinit_interval: 6 },
+                    turbulence: FluidTurbulenceDecl::WavePacketSgs {
+                        strength: 0.2,
+                        viscosity: 1e-4,
+                        energy_budget_eta: 0.1,
+                    },
+                    open_top: false,
+                    use_mgpcg: false,
+                    density_dissipation: Some(0.01),
+                    temperature_cooling: Some(0.02),
+                    multiphase: Some(gauge_model::world::FluidMultiphaseDecl::default()),
+                },
+                PhysicsDomainSpec::Articulation {
+                    id: "arm".into(),
+                    urdf_xml: Some("<robot/>".into()),
+                    base_pose: Se3::from_translation([0.0, 0.5, 0.0]),
+                    initial_q: vec![0.25],
+                    use_hydroelastic: true,
+                    enable_self_collision: true,
+                    hydroelastic_modulus: Some(1e5),
+                },
+                PhysicsDomainSpec::CosseratRod {
+                    id: "wire".into(),
+                    points: vec![[0.0, 1.0, 0.0], [0.2, 0.9, 0.0], [0.4, 1.0, 0.0]],
+                    radius: 0.01,
+                    density: 1200.0,
+                    stretch_compliance: 1e-4,
+                    bend_compliance: 1e-3,
+                    twist_compliance: 1e-3,
+                    pinned_nodes: vec![0, 2],
+                },
+                PhysicsDomainSpec::AcousticCavity {
+                    id: "room".into(),
+                    dims: [8, 8, 8],
+                    voxel_size: 0.25,
+                    origin: [-1.0, 0.0, -1.0],
+                    speed_of_sound: 343.0,
+                    air_density: 1.225,
+                    absorption: Some(0.99),
+                    material: Some("anechoic".into()),
+                },
+                PhysicsDomainSpec::ChipCochainField {
+                    id: "die".into(),
+                    axiom_mask: 0x46,
+                    dims: [8, 8, 2],
+                    voxel_size: 1e-4,
+                    origin: [0.0; 3],
+                },
+                PhysicsDomainSpec::AcousticBody {
+                    id: "cello".into(),
+                    pose: Se3::from_translation([0.5, 0.8, 0.0]),
+                    graph_json: "{\"num_nodes\":2}".into(),
+                    material: "wood".into(),
+                },
+                PhysicsDomainSpec::AnalogCircuit {
+                    id: "ladder".into(),
+                    pose: Se3::from_translation([-0.5, 0.4, 0.0]),
+                    graph_json: "{\"num_nodes\":3}".into(),
+                },
+            ],
+            ports: vec![DiracPortDecl {
+                id: "p0".into(),
+                endpoint_a: "hero".into(),
+                endpoint_b: "room".into(),
+                kind: DiracCouplingKind::VibroAcoustic,
+                z0_impedance: 415.0,
+                multirate_substeps: Some(200),
+            }],
+            sensors: vec![SensorDecl {
+                id: "cam0".into(),
+                kind: SensorKind::Camera,
+                pose: Se3::from_translation([0.0, 0.8, 2.0]),
+                mount_domain: Some("arm".into()),
+                width: Some(320),
+                height: Some(180),
+                fov_y_deg: Some(45.0),
+                toric: None,
+            }],
+            emitters: vec![EmitterDecl {
+                id: "hum".into(),
+                kind: EmitterKind::AcousticSource,
+                position: [0.2, 0.5, 0.0],
+                velocity: [0.0; 3],
+                intensity: 0.8,
+                radius: Some(0.1),
+                freq_hz: Some(220.0),
+            }],
+            lights: Vec::new(),
+            media_sources: Vec::new(),
+            annotations: vec![ControlAnnotation {
+                id: "bow0".into(),
+                domain: "cello".into(),
+                port: "bow_contact".into(),
+                t_flicks: 0,
+                duration_flicks: Some(705_600_000),
+                value: AnnotationValue::Curve(vec![
+                    (0, vec![0.4, 0.8]),
+                    (705_600_000, vec![0.2, 0.5]),
+                ]),
+                interpolation: AnnotationInterpolation::Pchip,
+                origin: AnnotationOrigin::UserControl,
+                tags: ann_tags,
+            }],
+        }));
+        let v = world_json(&world);
+        assert_eq!(v["frame"], "metric_y_up");
+        assert_eq!(v["clock_strata"]["optical_hz"], 60);
+        assert_eq!(v["clock_strata"]["micro_hz"], 960_000);
+        assert_eq!(v["physics"]["substeps"], 6);
+        assert_eq!(v["physics"]["ground_y"], 0.0);
+        let domains = v["physics"]["domains"].as_array().expect("domains array");
+        assert_eq!(domains.len(), 11);
+        assert_eq!(domains[0]["kind"], "body");
+        assert_eq!(domains[0]["shape"], "capsule:0.1,0.5");
+        assert_eq!(domains[1]["area_density"], 0.4);
+        assert_eq!(domains[1]["self_collision"], true);
+        assert_eq!(domains[3]["integrator"], "implicit_cg:24,0.00001");
+        assert_eq!(domains[4]["advection"], "covector_flow_map:6");
+        assert_eq!(domains[9]["kind"], "acoustic_body");
+        assert_eq!(domains[10]["kind"], "circuit");
+        assert_eq!(v["physics"]["ports"][0]["substeps"], 200);
+        assert_eq!(v["physics"]["sensors"][0]["width"], 320);
+        assert_eq!(v["physics"]["annotations"][0]["value"]["kind"], "curve");
+        let default_w = world_json(&World::default());
+        assert_eq!(default_w["frame"], "metric_y_up");
+        assert!(default_w.get("physics").is_none());
+    }
 }

@@ -55,14 +55,19 @@ fn two_proposals_wait_together_and_accepting_one_stales_the_other() {
     let project = Project::new("two-proposals");
     let mut runtime = project.open();
     let gauge = runtime
-        .stage_script_proposal("gauge-1", 0, "marker add at=0f as=gauge", None)
+        .stage_script_proposal(
+            "gauge-1",
+            0,
+            "output overlay gauge kind=title start=0 dur=705600000 text=\"gauge\"",
+            None,
+        )
         .unwrap();
     let gauge_id = staged_id(&gauge);
     let both = runtime
         .stage_script_proposal_by(
             "cursor-1",
             0,
-            "marker add at=12f as=cursor",
+            "output overlay cursor kind=title start=705600000 dur=705600000 text=\"cursor\"",
             None,
             &cursor(),
             None,
@@ -93,12 +98,12 @@ fn two_proposals_wait_together_and_accepting_one_stales_the_other() {
         .accept_proposal(&gauge_id, "ui", "accept-gauge", 0)
         .unwrap();
     assert_eq!(accepted.revision, 1);
-    assert!(accepted.document.contains("marker gauge "));
-    assert!(!accepted.document.contains("marker cursor "));
+    assert!(accepted.document.contains("overlay gauge "));
+    assert!(!accepted.document.contains("overlay cursor "));
     let gauge_entry = entry(&accepted, &gauge_id);
     assert_eq!(gauge_entry.status.as_str(), "accepted");
     assert_eq!(gauge_entry.applied_revision, Some(1));
-    assert!(gauge_entry.script.contains("as=gauge"));
+    assert!(gauge_entry.script.contains("overlay gauge"));
     let cursor_entry = entry(&accepted, &cursor_id);
     assert_eq!(cursor_entry.status.as_str(), "pending");
     assert_eq!(cursor_entry.freshness, ProposalFreshness::Stale);
@@ -133,9 +138,8 @@ fn two_proposals_wait_together_and_accepting_one_stales_the_other() {
 }
 
 /// What `proposal_applied` makes of the project as it is, which an editor previews live, is
-/// the project accepting the proposal makes, for proposals of each kind: one that adds a
-/// marker, a track, a clip, one that moves, trims, splits, sets and keys a clip, and one that
-/// does several of these; and for an earlier version of a revised proposal.
+/// the project accepting the proposal makes, for proposals of each kind; and for an earlier
+/// version of a revised proposal.
 #[test]
 fn what_a_proposal_is_previewed_as_is_what_accepting_it_makes() {
     let project = Project::new("previewed-as-accepted");
@@ -144,21 +148,25 @@ fn what_a_proposal_is_previewed_as_is_what_accepting_it_makes() {
         .apply_script_request(
             "ui",
             "base",
-            "track add V1 video\ninsert gen=solid at=0f dur=48f on=V1 as=g1\ninsert gen=solid at=48f dur=48f on=V1 as=g2",
+            "media add m1 path=\"a.mov\" rate=24 dur=120f video=1920x1080\n\
+             world set frame=metric_y_up seconds=5\n\
+             \x20 physics\n\
+             \x20   sensor cam1 kind=camera pos=0,1.5,4 q=1,0,0,0\n\
+             \x20 output\n\
+             \x20   cut c1 observer=cam1 out=0 dur=1411200000 world=0",
             0,
         )
         .unwrap();
     let catalog = runtime.catalog();
     let kinds = [
-        "marker add at=12f as=m1",
-        "track add T1 subtitle",
-        "insert gen=solid at=144f dur=24f on=V1 as=g3",
-        "move g2 by=+12f",
-        "trim g1 out -12f",
-        "split g1 at=24f as=g1b",
-        "set g1 opacity=0.25",
-        "set g2 opacity={0f:1 24f:0.25:ease}",
-        "marker add at=0f as=m2\nset g1 opacity=0.5\nmove g2 by=+6f",
+        "output overlay ov1 kind=title start=0 dur=705600000 text=\"Title\"",
+        "output cut c2 observer=cam1 out=1411200000 dur=705600000 world=1411200000",
+        "output optical_op g1 kind=kernel.fx op=blur start=0 dur=1411200000",
+        "output toggle optical_op g1 enabled=false",
+        "output remove overlay ov1",
+        "media relink m1 path=\"a_v2.mov\"",
+        "warp knots={0f->0f 24f->12f@smoothstep}",
+        "sequence set s1 name=\"Cut A\"\noutput overlay ov2 kind=subtitle start=0 dur=705600000 text=\"Sub\"",
     ];
     for (at, script) in kinds.iter().enumerate() {
         let revision = runtime.snapshot().revision;
@@ -183,14 +191,19 @@ fn what_a_proposal_is_previewed_as_is_what_accepting_it_makes() {
     let revision = runtime.snapshot().revision;
     let first = staged_id(
         &runtime
-            .stage_script_proposal("v1", revision, "marker add at=6f as=early", None)
+            .stage_script_proposal(
+                "v1",
+                revision,
+                "output overlay early kind=title start=0 dur=705600000 text=\"early\"",
+                None,
+            )
             .unwrap(),
     );
     runtime
         .stage_script_proposal_by(
             "v2",
             revision,
-            "marker add at=8f as=later",
+            "output overlay later kind=title start=0 dur=705600000 text=\"later\"",
             None,
             &Author::gauge(),
             Some(&first),
@@ -222,7 +235,12 @@ fn state_from_the_one_proposal_slot_still_loads() {
     let proposal_id = {
         let mut runtime = project.open();
         let staged = runtime
-            .stage_script_proposal("legacy", 0, "marker add at=0f as=legacy", None)
+            .stage_script_proposal(
+                "legacy",
+                0,
+                "output overlay legacy kind=title start=0 dur=705600000 text=\"legacy\"",
+                None,
+            )
             .unwrap();
         runtime.persist_checkpoint().unwrap();
         truncate_journal(&runtime.journal_path).unwrap();
@@ -340,7 +358,7 @@ fn a_proposals_files_are_written_with_it_and_undo_and_redo_put_them_back() {
         .stage_script_proposal_by(
             "files-1",
             0,
-            "marker add at=0f as=m1",
+            "output overlay m1 kind=title start=0 dur=705600000 text=\"m1\"",
             None,
             &cursor(),
             None,
@@ -376,7 +394,7 @@ fn a_proposals_files_are_written_with_it_and_undo_and_redo_put_them_back() {
     let refused = runtime.stage_script_proposal_by(
         "files-2",
         0,
-        "marker add at=1f as=m2",
+        "output overlay m2 kind=title start=0 dur=705600000 text=\"m2\"",
         None,
         &cursor(),
         None,
@@ -442,7 +460,7 @@ fn a_person_reviews_the_files_a_proposal_writes_and_it_writes_none_outside_its_p
         .stage_script_proposal_by(
             "said-1",
             0,
-            "marker add at=0f as=m1",
+            "output overlay m1 kind=title start=0 dur=705600000 text=\"m1\"",
             None,
             &cursor(),
             None,
@@ -489,7 +507,7 @@ fn a_person_reviews_the_files_a_proposal_writes_and_it_writes_none_outside_its_p
         let refused = runtime.stage_script_proposal_by(
             &format!("outside-{path}"),
             0,
-            "marker add at=2f as=m3",
+            "output overlay m3 kind=title start=0 dur=705600000 text=\"m3\"",
             None,
             &cursor(),
             None,
@@ -516,7 +534,7 @@ fn a_person_reviews_the_files_a_proposal_writes_and_it_writes_none_outside_its_p
     let refused = runtime.stage_script_proposal_by(
         "over-media",
         0,
-        "marker add at=2f as=m4",
+        "output overlay m4 kind=title start=0 dur=705600000 text=\"m4\"",
         None,
         &cursor(),
         None,
@@ -538,7 +556,7 @@ fn an_accept_never_writes_over_a_file_changed_since_its_proposal_was_staged() {
         .stage_script_proposal_by(
             "stale-1",
             0,
-            "marker add at=0f as=m1",
+            "output overlay m1 kind=title start=0 dur=705600000 text=\"m1\"",
             None,
             &cursor(),
             None,
@@ -583,7 +601,7 @@ fn two_proposals_that_each_add_to_the_cast_keep_both_once_accepted() {
         .stage_script_proposal_by(
             "cast-ada",
             0,
-            "marker add at=0f as=m1",
+            "media add m1 path=\"a.mov\" rate=24 dur=24f video=1920x1080",
             None,
             &cursor(),
             None,
@@ -596,7 +614,7 @@ fn two_proposals_that_each_add_to_the_cast_keep_both_once_accepted() {
         .stage_script_proposal_by(
             "cast-bob",
             0,
-            "marker add at=1f as=m2",
+            "media add m2 path=\"b.mov\" rate=24 dur=24f video=1920x1080",
             None,
             &cursor(),
             None,
@@ -637,7 +655,7 @@ fn an_accept_whose_files_cannot_be_written_is_refused_and_journals_nothing() {
         .stage_script_proposal_by(
             "fail-1",
             0,
-            "marker add at=0f as=m1",
+            "output overlay m1 kind=title start=0 dur=705600000 text=\"m1\"",
             None,
             &cursor(),
             None,
@@ -673,7 +691,7 @@ fn a_start_keeps_the_files_of_a_journaled_change_and_puts_back_those_of_one_it_n
         .stage_script_proposal_by(
             "intent-1",
             0,
-            "marker add at=0f as=m1",
+            "output overlay m1 kind=title start=0 dur=705600000 text=\"m1\"",
             None,
             &cursor(),
             None,
@@ -749,7 +767,7 @@ fn an_accept_whose_file_cannot_be_put_in_place_leaves_document_journal_and_files
         .stage_script_proposal_by(
             "rename-1",
             0,
-            "marker add at=0f as=m1",
+            "output overlay m1 kind=title start=0 dur=705600000 text=\"m1\"",
             None,
             &cursor(),
             None,
@@ -814,7 +832,7 @@ fn an_undo_never_takes_away_what_someone_did_since_to_the_files_of_its_step() {
         .stage_script_proposal_by(
             "carol-1",
             0,
-            "marker add at=0f as=m1",
+            "output overlay m1 kind=title start=0 dur=705600000 text=\"m1\"",
             None,
             &cursor(),
             None,
@@ -886,7 +904,7 @@ fn the_persons_undo_goes_through_a_file_changed_since_and_their_redo_puts_it_bac
         .stage_script_proposal_by(
             "prop-1",
             0,
-            "marker add at=0f as=m1",
+            "output overlay m1 kind=title start=0 dur=705600000 text=\"m1\"",
             None,
             &cursor(),
             None,
@@ -902,13 +920,13 @@ fn the_persons_undo_goes_through_a_file_changed_since_and_their_redo_puts_it_bac
     runtime.undo_request("ui", "undo-1", 1).unwrap();
     assert_eq!(runtime.snapshot().revision, 2);
     assert!(!dir.join("assets/prop.glb").exists());
-    assert!(!runtime.snapshot().document.contains("marker m1"));
+    assert!(!runtime.snapshot().document.contains("overlay m1 "));
     runtime.redo_request("ui", "redo-1", 2).unwrap();
     assert_eq!(
         fs::read(dir.join("assets/prop.glb")).unwrap(),
         b"edited elsewhere"
     );
-    assert!(runtime.snapshot().document.contains("marker m1"));
+    assert!(runtime.snapshot().document.contains("overlay m1 "));
 }
 
 /// What a change could not put back is put back before the next change is written, never
@@ -937,7 +955,12 @@ fn a_change_whose_files_were_not_put_back_is_settled_before_the_next_is_written(
     )
     .unwrap();
     runtime
-        .apply_script_request("ui", "next", "marker add at=0f as=next", 0)
+        .apply_script_request(
+            "ui",
+            "next",
+            "output overlay next kind=title start=0 dur=705600000 text=\"next\"",
+            0,
+        )
         .unwrap();
     assert!(!dir.join("assets/left.glb").exists());
     assert!(!dir.join(crate::cas::INTENT_FILE).exists());
@@ -950,7 +973,12 @@ fn a_change_whose_files_were_not_put_back_is_settled_before_the_next_is_written(
     )
     .unwrap();
     let refused = runtime
-        .apply_script_request("ui", "after", "marker add at=1f as=after", 1)
+        .apply_script_request(
+            "ui",
+            "after",
+            "output overlay after kind=title start=0 dur=705600000 text=\"after\"",
+            1,
+        )
         .unwrap_err();
     assert_eq!(refused.code, ErrorCode::IoError, "{}", refused.message);
     assert_eq!(runtime.snapshot().revision, 1);
@@ -960,7 +988,12 @@ fn a_change_whose_files_were_not_put_back_is_settled_before_the_next_is_written(
     let mut reopened = project.open();
     assert!(!dir.join("assets/left.glb").exists());
     reopened
-        .apply_script_request("ui", "after", "marker add at=1f as=after", 1)
+        .apply_script_request(
+            "ui",
+            "after",
+            "output overlay after kind=title start=0 dur=705600000 text=\"after\"",
+            1,
+        )
         .unwrap();
 }
 
@@ -982,7 +1015,7 @@ fn gauged_lets_an_agent_decide_only_the_newest_version_of_its_own_proposal() {
         .stage_script_proposal_by(
             "mine-1",
             0,
-            "marker add at=0f as=m1",
+            "output overlay m1 kind=title start=0 dur=705600000 text=\"m1\"",
             None,
             &cursor(),
             None,
@@ -1001,7 +1034,7 @@ fn gauged_lets_an_agent_decide_only_the_newest_version_of_its_own_proposal() {
     not_yours(runtime.stage_script_proposal_by(
         "other-1",
         0,
-        "marker add at=1f as=m2",
+        "output overlay m2 kind=title start=0 dur=705600000 text=\"m2\"",
         None,
         &cursor(),
         Some(&v1),
@@ -1016,7 +1049,7 @@ fn gauged_lets_an_agent_decide_only_the_newest_version_of_its_own_proposal() {
         .stage_script_proposal_by(
             "other-2",
             0,
-            "marker add at=2f as=m3",
+            "output overlay m3 kind=title start=0 dur=705600000 text=\"m3\"",
             None,
             &agent_of("session-mine"),
             None,
@@ -1033,7 +1066,7 @@ fn gauged_lets_an_agent_decide_only_the_newest_version_of_its_own_proposal() {
         .stage_script_proposal_by(
             "person-1",
             0,
-            "marker add at=3f as=m4",
+            "output overlay m4 kind=title start=0 dur=705600000 text=\"m4\"",
             None,
             &Author::person(),
             None,
@@ -1050,7 +1083,7 @@ fn gauged_lets_an_agent_decide_only_the_newest_version_of_its_own_proposal() {
         .stage_script_proposal_by(
             "mine-2",
             0,
-            "marker add at=0f as=m1b",
+            "output overlay m1b kind=title start=0 dur=705600000 text=\"m1b\"",
             None,
             &cursor(),
             Some(&v1),
@@ -1105,7 +1138,7 @@ fn an_agent_never_accepts_a_proposal_brought_forward_onto_a_later_project() {
         .stage_script_proposal_by(
             "mine-1",
             0,
-            "marker add at=0f as=m1",
+            "output overlay m1 kind=title start=0 dur=705600000 text=\"m1\"",
             None,
             &cursor(),
             None,
@@ -1115,7 +1148,12 @@ fn an_agent_never_accepts_a_proposal_brought_forward_onto_a_later_project() {
         .unwrap();
     let id = staged_id(&staged);
     runtime
-        .apply_script_request("ui", "person-1", "marker add at=9f as=p", 0)
+        .apply_script_request(
+            "ui",
+            "person-1",
+            "media add p path=\"p.mov\" rate=24 dur=24f video=1920x1080",
+            0,
+        )
         .unwrap();
     let forwarded = runtime
         .forward_proposal_by("mine-forward", 1, &id, mine)
@@ -1165,7 +1203,12 @@ fn a_note_no_change_of_this_journal_left_is_set_aside_and_edits_go_on() {
         }
         let mut runtime = project.open();
         runtime
-            .apply_script_request("ui", "next", "marker add at=0f as=m1", 0)
+            .apply_script_request(
+                "ui",
+                "next",
+                "output overlay m1 kind=title start=0 dur=705600000 text=\"m1\"",
+                0,
+            )
             .unwrap_or_else(|error| panic!("{name}: {}", error.message));
         assert!(dir.join(PROJECT_FILE).is_file(), "{name}");
         assert!(
@@ -1206,7 +1249,12 @@ fn a_note_of_the_next_change_whose_blob_is_gone_refuses_saying_what_to_do() {
             let mut runtime = project.open();
             for attempt in 0..2 {
                 let refused = runtime
-                    .apply_script_request("ui", "next", "marker add at=0f as=m1", 0)
+                    .apply_script_request(
+                        "ui",
+                        "next",
+                        "output overlay m1 kind=title start=0 dur=705600000 text=\"m1\"",
+                        0,
+                    )
                     .unwrap_err();
                 assert_eq!(refused.code, ErrorCode::IoError, "{}", refused.message);
                 assert!(
@@ -1234,7 +1282,12 @@ fn a_note_of_the_next_change_whose_blob_is_gone_refuses_saying_what_to_do() {
         .unwrap();
         let mut runtime = project.open();
         runtime
-            .apply_script_request("ui", "next", "marker add at=0f as=m1", 0)
+            .apply_script_request(
+                "ui",
+                "next",
+                "output overlay m1 kind=title start=0 dur=705600000 text=\"m1\"",
+                0,
+            )
             .unwrap();
     }
 }
@@ -1253,7 +1306,12 @@ fn a_change_whose_files_cannot_be_put_back_refuses_the_next_saying_what_to_do() 
     fs::write(dir.join(crate::cas::INTENT_FILE), note.to_string()).unwrap();
     let mut runtime = project.open();
     let refused = runtime
-        .apply_script_request("ui", "next", "marker add at=0f as=m1", 0)
+        .apply_script_request(
+            "ui",
+            "next",
+            "output overlay m1 kind=title start=0 dur=705600000 text=\"m1\"",
+            0,
+        )
         .unwrap_err();
     assert_eq!(refused.code, ErrorCode::IoError, "{}", refused.message);
     assert!(
@@ -1269,7 +1327,12 @@ fn a_change_whose_files_cannot_be_put_back_refuses_the_next_saying_what_to_do() 
     );
     fs::remove_dir_all(dir.join("assets/a/x.glb")).unwrap();
     runtime
-        .apply_script_request("ui", "next", "marker add at=0f as=m1", 0)
+        .apply_script_request(
+            "ui",
+            "next",
+            "output overlay m1 kind=title start=0 dur=705600000 text=\"m1\"",
+            0,
+        )
         .unwrap();
     assert!(!dir.join(crate::cas::INTENT_FILE).exists());
 }
@@ -1283,10 +1346,20 @@ fn a_torn_journal_holds_every_commit_until_a_start_reads_it() {
     let mut runtime = project.open();
     crate::store::tear_next_append();
     runtime
-        .apply_script_request("ui", "torn", "marker add at=0f as=torn", 0)
+        .apply_script_request(
+            "ui",
+            "torn",
+            "output overlay torn kind=title start=0 dur=705600000 text=\"torn\"",
+            0,
+        )
         .unwrap_err();
     let held = runtime
-        .apply_script_request("ui", "next", "marker add at=1f as=next", 0)
+        .apply_script_request(
+            "ui",
+            "next",
+            "output overlay next kind=title start=0 dur=705600000 text=\"next\"",
+            0,
+        )
         .unwrap_err();
     assert_eq!(held.code, ErrorCode::IoError, "{}", held.message);
     assert!(held.message.contains("starts again"), "{}", held.message);
@@ -1300,11 +1373,16 @@ fn a_torn_journal_holds_every_commit_until_a_start_reads_it() {
         "the torn record is dropped"
     );
     reopened
-        .apply_script_request("ui", "next", "marker add at=1f as=next", 0)
+        .apply_script_request(
+            "ui",
+            "next",
+            "output overlay next kind=title start=0 dur=705600000 text=\"next\"",
+            0,
+        )
         .unwrap();
     drop(reopened);
     let again = project.open();
     assert_eq!(again.snapshot().revision, 1);
-    assert!(again.snapshot().document.contains("marker next"));
-    assert!(!again.snapshot().document.contains("marker torn"));
+    assert!(again.snapshot().document.contains("overlay next "));
+    assert!(!again.snapshot().document.contains("overlay torn "));
 }

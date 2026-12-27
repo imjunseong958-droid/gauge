@@ -2,10 +2,7 @@
 
 use crate::lex::{Arg, Atom, Line};
 use gauge_model::time::{format_timecode, parse_timecode, parse_timecode_frames};
-use gauge_model::{
-    Diagnostic, Id, Interp, Keyframe, Media, Missing, MissingKind, Param, ParamDef, ParamType,
-    RampKey, Rate, Ratio, Rgba, Sequence, Speed, Time, Value,
-};
+use gauge_model::{Diagnostic, Id, Interp, Media, Missing, Param, Rate, Sequence, Time, Value};
 use std::collections::{BTreeMap, HashSet};
 
 /// How absolute times read and print: timecode measured from `origin`, or
@@ -144,11 +141,6 @@ pub fn parse_fx_ref(text: &str) -> Result<(Id, Option<u32>), String> {
     Ok((id, version))
 }
 
-/// A catalog reference as documents write it.
-pub fn print_fx_ref(id: &Id, version: u32) -> String {
-    format!("{id}@{version}")
-}
-
 pub fn print_offset(time: Time, rate: Rate) -> String {
     match rate.frames_exact(time) {
         Some(frames) => format!("{frames}f"),
@@ -216,213 +208,11 @@ pub fn print_param(param: &Param, rate: Rate) -> String {
     }
 }
 
-/// A clip's speed as a document writes it: one ratio, or keyframes of them.
-pub fn print_speed(speed: &Speed, rate: Rate) -> String {
-    match speed {
-        Speed::Constant(ratio) => ratio.to_string(),
-        Speed::Ramp(ramp) => {
-            let keys: Vec<String> = ramp
-                .keys()
-                .iter()
-                .map(|key| {
-                    let mut text = format!("{}:{}", print_offset(key.at, rate), key.speed);
-                    if key.interp != Interp::Linear {
-                        text.push(':');
-                        text.push_str(&key.interp.name());
-                    }
-                    text
-                })
-                .collect();
-            format!("{{{}}}", keys.join(" "))
-        }
-    }
-}
-
-/// Read a clip's speed: `2`, `0.5`, `-1`, or `{time:speed[:interp] …}` to change it over the clip.
-pub fn parse_speed(atom: &Atom, rate: Rate) -> Result<Speed, String> {
-    match atom {
-        Atom::Word(word) => Ratio::parse(word)
-            .map(Speed::Constant)
-            .map_err(|error| error.to_string()),
-        Atom::Str(_) => {
-            Err("a speed is a number or {time:speed …}, not a quoted string".to_owned())
-        }
-        Atom::Group(words) => {
-            let keys = words
-                .iter()
-                .map(|word| {
-                    let parts: Vec<&str> = word.split(':').collect();
-                    let (at, speed, interp) = match parts[..] {
-                        [at, speed] => (at, speed, Interp::Linear),
-                        [at, speed, interp] => (
-                            at,
-                            speed,
-                            Interp::parse(interp).ok_or_else(|| {
-                                format!("unknown interpolation `{interp}`; use linear, hold, ease-in, ease-out, ease, or a curve's x1,y1,x2,y2")
-                            })?,
-                        ),
-                        _ => return Err(format!("keyframe `{word}` should read time:speed or time:speed:interp")),
-                    };
-                    Ok(RampKey {
-                        at: amount(at, rate)?,
-                        speed: Ratio::parse(speed).map_err(|error| error.to_string())?,
-                        interp,
-                    })
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            Speed::ramp(keys)
-        }
-    }
-}
-
-fn parse_word_value(text: &str, def: &ParamDef) -> Result<Value, String> {
-    let expected = || format!("`{}` expects a {}, not `{text}`", def.name, def.ty.name());
-    match &def.ty {
-        ParamType::Number | ParamType::Time => text
-            .parse::<f64>()
-            .ok()
-            .filter(|n| n.is_finite())
-            .map(Value::Number)
-            .ok_or_else(expected),
-        ParamType::Bool => match text {
-            "true" => Ok(Value::Bool(true)),
-            "false" => Ok(Value::Bool(false)),
-            _ => Err(expected()),
-        },
-        ParamType::Text
-        | ParamType::File(_)
-        | ParamType::Track
-        | ParamType::Sound
-        | ParamType::Mask
-        | ParamType::Points
-        | ParamType::Moves
-        | ParamType::Features => Ok(Value::Text(text.to_owned())),
-        ParamType::Color => Rgba::parse(text)
-            .map(Value::Color)
-            .ok_or_else(|| format!("`{}` expects a color like #ff8800, not `{text}`", def.name)),
-        ParamType::Enum(_) => Ok(Value::Enum(text.to_owned())),
-    }
-}
-
-/// Read a value for `def`; `{time:value[:interp] …}` animates it.
-/// What is between the parentheses of an expression, when `text` is written as one: `(…)`.
-fn expression_text(text: &str) -> Option<&str> {
-    text.trim().strip_prefix('(')?.strip_suffix(')')
-}
-
-/// A number parameter written as an expression of the clip's time, kept inside its range.
-fn parse_expression(inner: &str, def: &ParamDef) -> Result<Param, String> {
-    gauge_model::expr::Expression::parse(inner)
-        .map(|expression| Param::Expr(expression.within(def.min, def.max)))
-        .map_err(|problem| format!("`{}`: {problem}", def.name))
-}
-
-/// A key of cage handles apart, `time:handles[:interp]`. Handles hold `:` of their own
-/// (`0:0.1,0,0;top:0,0.2,0`), so the time is what comes before the first, and what comes after
-/// the last is an interpolation where it reads as one: handles end in three or six numbers,
-/// which no interpolation is.
-fn handles_key(word: &str) -> Result<(&str, &str, Interp), String> {
-    let (at, rest) = word.split_once(':').ok_or_else(|| {
-        format!("keyframe `{word}` should read time:handles or time:handles:interp")
-    })?;
-    let (handles, interp) = rest
-        .rsplit_once(':')
-        .and_then(|(handles, last)| Some((handles, Interp::parse(last)?)))
-        .unwrap_or((rest, Interp::Linear));
-    gauge_model::handles::parse_key(handles)
-        .map_err(|problem| format!("keyframe `{word}`: {problem}"))?;
-    Ok((at, handles, interp))
-}
-
-pub fn parse_param(atom: &Atom, def: &ParamDef, rate: Rate) -> Result<Param, String> {
-    match atom {
-        // A number may be worked out from the time: `(t*90)`, or quoted to hold spaces.
-        Atom::Word(text) | Atom::Str(text)
-            if def.ty == ParamType::Number && expression_text(text).is_some() =>
-        {
-            parse_expression(expression_text(text).unwrap_or_default(), def)
-        }
-        // A time is an offset into the clip, or a marker's id to land on it.
-        Atom::Word(word) if def.ty == ParamType::Time => match amount(word, rate) {
-            Ok(time) => Ok(Param::Static(Value::Number(time.seconds()))),
-            Err(_) if Id::new(word.as_str()).is_ok() => {
-                Ok(Param::Static(Value::Text(word.clone())))
-            }
-            Err(error) => Err(format!("`{}`: {error}", def.name)),
-        },
-        Atom::Word(word) => parse_word_value(word, def).map(Param::Static),
-        Atom::Str(text)
-            if matches!(
-                def.ty,
-                ParamType::Text
-                    | ParamType::File(_)
-                    | ParamType::Track
-                    | ParamType::Sound
-                    | ParamType::Mask
-                    | ParamType::Points
-                    | ParamType::Moves
-                    | ParamType::Features
-            ) =>
-        {
-            Ok(Param::Static(Value::Text(text.clone())))
-        }
-        Atom::Str(_) => Err(format!(
-            "`{}` expects a {}, not a quoted string",
-            def.name,
-            def.ty.name()
-        )),
-        Atom::Group(words) => {
-            // The one text keys animate is cage handles, which are not read as other values.
-            let handles = def.ty == ParamType::Text && def.animatable;
-            let keys = words
-                .iter()
-                .map(|word| {
-                    let parts: Vec<&str> = word.split(':').collect();
-                    let (at, value, interp) = match parts[..] {
-                        _ if handles => handles_key(word)?,
-                        [at, value] => (at, value, Interp::Linear),
-                        [at, value, interp] => (
-                            at,
-                            value,
-                            Interp::parse(interp).ok_or_else(|| {
-                                format!("unknown interpolation `{interp}`; use linear, hold, ease-in, ease-out, ease, or a curve's x1,y1,x2,y2")
-                            })?,
-                        ),
-                        _ => return Err(format!("keyframe `{word}` should read time:value or time:value:interp")),
-                    };
-                    Ok(Keyframe {
-                        at: amount(at, rate)?,
-                        value: parse_word_value(value, def)?,
-                        interp,
-                    })
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            if keys.is_empty() {
-                return Err(format!("`{}` has an empty keyframe list", def.name));
-            }
-            Ok(Param::Animated(keys))
-        }
-    }
-}
-
 /// Why a value was not read: what is said of it, and what it names that is not there where
 /// that is why ([`Missing`]), which [`Fields::take_with`] keeps on the diagnostic it makes.
 pub struct Unread {
     pub message: String,
     pub missing: Option<Missing>,
-}
-
-impl Unread {
-    /// `message`, which says that `id`, a `kind` of thing, is not there.
-    pub fn missing(message: String, kind: MissingKind, id: &str) -> Self {
-        Self {
-            message,
-            missing: Some(Missing {
-                kind,
-                id: id.to_owned(),
-            }),
-        }
-    }
 }
 
 impl From<String> for Unread {
@@ -497,23 +287,6 @@ impl<'a> Fields<'a> {
         Id::new(word).map_err(|e| self.error(self.positional[index], e.to_string()))
     }
 
-    /// The positional `id@version` at `index`; the version is `None` when
-    /// it is not written.
-    pub fn fx_ref(&self, index: usize, what: &str) -> Result<(Id, Option<u32>), Diagnostic> {
-        let word = self.word(index, what)?;
-        parse_fx_ref(word).map_err(|message| self.error(self.positional[index], message))
-    }
-
-    /// The `id@version` given as `key=`.
-    pub fn take_fx_ref(&mut self, key: &'a str) -> Result<Option<(Id, Option<u32>)>, Diagnostic> {
-        self.take(key)
-            .map(|arg| {
-                let text = self.text(arg)?;
-                parse_fx_ref(text).map_err(|message| self.error(arg, message))
-            })
-            .transpose()
-    }
-
     pub fn take(&mut self, key: &'a str) -> Option<&'a Arg> {
         let arg = self.pairs.get(key).copied();
         if arg.is_some() {
@@ -541,15 +314,6 @@ impl<'a> Fields<'a> {
 
     pub fn take_text(&mut self, key: &'a str) -> Result<Option<&'a str>, Diagnostic> {
         self.take(key).map(|arg| self.text(arg)).transpose()
-    }
-
-    pub fn take_id(&mut self, key: &'a str) -> Result<Option<Id>, Diagnostic> {
-        self.take(key)
-            .map(|arg| {
-                let text = self.text(arg)?;
-                Id::new(text).map_err(|e| self.error(arg, e.to_string()))
-            })
-            .transpose()
     }
 
     pub fn take_bool(&mut self, key: &'a str) -> Result<Option<bool>, Diagnostic> {

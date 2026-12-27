@@ -756,8 +756,9 @@ fn asked_through_claude_code(
          media m1 path=\"shots/open.mp4\" rate=24 dur=12f video=64x64\n\
          \x20 render s1 {out}\n\
          sequence s1 rate=24 size=64x64 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip g1 gen=solid@1 at=0f dur=12f\n",
+         \x20 world frame=metric_y_up seconds=0.5\n\
+         \x20   output\n\
+         \x20     overlay g1 kind=solid start=0 dur=352800000\n",
     )
     .unwrap();
     // What gauge-mcp answers an agent's `make` with, the person being asked: the ask in words.
@@ -840,8 +841,9 @@ fn what_an_agent_makes_for_the_person_to_take_is_kept_with_its_answer() {
         project.0.join("project.gauge"),
         "gauge 1\nproject name=\"Files\"\n\
          sequence s1 name=\"Cut\" rate=24 size=64x64 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip g1 gen=solid@1 at=0f dur=12f\n",
+         \x20 world frame=metric_y_up seconds=0.5\n\
+         \x20   output\n\
+         \x20     overlay g1 kind=solid start=0 dur=352800000\n",
     )
     .unwrap();
     let at = |file: &str| project.0.join(file).to_string_lossy().into_owned();

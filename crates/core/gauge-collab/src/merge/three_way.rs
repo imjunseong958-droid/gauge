@@ -1,10 +1,9 @@
 //! Three-way merges: of one field, of one kind of element by key, and of
-//! the fields of media, sequences, tracks, and clips.
+//! the fields of media and sequences.
 
-use super::elements::{At, Placed, Written};
 use super::Conflict;
-use gauge_model::{Clip, Id, Media, Sequence, Time, Track};
-use std::collections::{BTreeMap, BTreeSet};
+use gauge_model::{Media, Sequence};
+use std::collections::BTreeMap;
 
 /// One field merged three ways: the side that changed it, or ours when both
 /// changed it differently, which names it in `clashes`.
@@ -34,8 +33,7 @@ pub(super) fn whole<T: Clone + PartialEq>(
     pick("", base, ours, theirs, clashes)
 }
 
-/// "start, duration changed on both sides"; an element merged whole names
-/// no field.
+/// "name, rate changed on both sides"; an element merged whole names no field.
 pub(super) fn changed_on_both(clashes: &[String]) -> String {
     let named: Vec<&str> = clashes
         .iter()
@@ -165,7 +163,6 @@ pub(super) fn merge_media(
             &theirs.recipe,
             clashes,
         ),
-        // How it is made is its steps together: a step changed on each side is one clash.
         steps: pick("steps", &base.steps, &ours.steps, &theirs.steps, clashes),
         ..pick("file", &file(base), &file(ours), &file(theirs), clashes)
     }
@@ -208,174 +205,8 @@ pub(super) fn merge_sequence(
             &theirs.metres,
             clashes,
         ),
-        // A world merges entry by entry once the clips are merged, which it must agree with
-        // (`worlds::merge_worlds`).
+        // Merged entry by entry in `worlds::merge_worlds`.
         world: ours.world.clone(),
         warp: pick("warp", &base.warp, &ours.warp, &theirs.warp, clashes),
-        tracks: Vec::new(),
-        markers: Vec::new(),
     }
-}
-
-pub(super) fn merge_track(
-    base: &Track,
-    ours: &Track,
-    theirs: &Track,
-    clashes: &mut Vec<String>,
-) -> Track {
-    Track {
-        id: ours.id.clone(),
-        kind: pick("kind", &base.kind, &ours.kind, &theirs.kind, clashes),
-        name: pick("name", &base.name, &ours.name, &theirs.name, clashes),
-        enabled: pick(
-            "enabled",
-            &base.enabled,
-            &ours.enabled,
-            &theirs.enabled,
-            clashes,
-        ),
-        locked: pick(
-            "locked",
-            &base.locked,
-            &ours.locked,
-            &theirs.locked,
-            clashes,
-        ),
-        muted: pick("muted", &base.muted, &ours.muted, &theirs.muted, clashes),
-        solo: pick("solo", &base.solo, &ours.solo, &theirs.solo, clashes),
-        params: pick(
-            "params",
-            &base.params,
-            &ours.params,
-            &theirs.params,
-            clashes,
-        ),
-        effects: pick(
-            "effects",
-            &base.effects,
-            &ours.effects,
-            &theirs.effects,
-            clashes,
-        ),
-        role: pick("role", &base.role, &ours.role, &theirs.role, clashes),
-        sync_locked: pick(
-            "sync lock",
-            &base.sync_locked,
-            &ours.sync_locked,
-            &theirs.sync_locked,
-            clashes,
-        ),
-        clips: Vec::new(),
-        transitions: Vec::new(),
-    }
-}
-
-/// A clip's fields merged three ways. Where it is merges as its distance from the clip it
-/// follows when that is how all three say where it is, and else as its start.
-pub(super) fn merge_clip(
-    base: &Written,
-    ours: &Written,
-    theirs: &Written,
-    clashes: &mut Vec<String>,
-) -> Written {
-    let place = |written: &Written| {
-        (
-            written.placed.sequence.clone(),
-            written.placed.track.clone(),
-        )
-    };
-    let (sequence, track) = pick("track", &place(base), &place(ours), &place(theirs), clashes);
-    let (b, o, t) = (&base.placed.item, &ours.placed.item, &theirs.placed.item);
-    let at_name = match &base.at {
-        At::After(followed, _) => format!("distance from {followed}"),
-        At::Start(_) => start_name(b.follows.as_ref(), o.follows.as_ref(), t.follows.as_ref()),
-    };
-    let at = pick(&at_name, &base.at, &ours.at, &theirs.at, clashes);
-    let duration = pick("duration", &b.duration, &o.duration, &t.duration, clashes);
-    let content = pick("content", &b.content, &o.content, &t.content, clashes);
-    let enabled = pick("enabled", &b.enabled, &o.enabled, &t.enabled, clashes);
-    let name = pick("name", &b.name, &o.name, &t.name, clashes);
-    let link = pick("link", &b.link, &o.link, &t.link, clashes);
-    let keys: BTreeSet<&String> = b
-        .props
-        .keys()
-        .chain(o.props.keys())
-        .chain(t.props.keys())
-        .collect();
-    let props = keys
-        .into_iter()
-        .filter_map(|key| {
-            let [b, o, t] = [b, o, t].map(|clip| clip.props.get(key));
-            pick(key, &b, &o, &t, clashes).map(|param| (key.clone(), param.clone()))
-        })
-        .collect();
-    let masks = if o.masks == b.masks || t.masks == b.masks || t.masks == o.masks {
-        pick("", &b.masks, &o.masks, &t.masks, clashes)
-    } else {
-        let named = |clip: &Clip| -> Vec<(Id, gauge_model::Mask)> {
-            clip.masks
-                .iter()
-                .map(|mask| (mask.name.clone(), mask.clone()))
-                .collect()
-        };
-        let mut masks = Vec::new();
-        let merged = merge_list(
-            [&named(b), &named(o), &named(t)],
-            whole,
-            |name, _| format!("mask {name}"),
-            &mut masks,
-        );
-        clashes.extend(masks.into_iter().map(|conflict| conflict.path));
-        merged.into_iter().map(|(_, mask)| mask).collect()
-    };
-    let parent = pick("parent", &b.parent, &o.parent, &t.parent, clashes);
-    let follows = pick("follows", &b.follows, &o.follows, &t.follows, clashes);
-    let retime = pick("retime", &b.retime, &o.retime, &t.retime, clashes);
-    let angle = pick("angle", &b.angle, &o.angle, &t.angle, clashes);
-    let role = pick("role", &b.role, &o.role, &t.role, clashes);
-    let effects = pick("effects", &b.effects, &o.effects, &t.effects, clashes);
-    Written {
-        at,
-        placed: Placed {
-            sequence,
-            track,
-            item: Clip {
-                id: o.id.clone(),
-                start: Time::ZERO,
-                duration,
-                content,
-                enabled,
-                name,
-                parent,
-                follows,
-                retime,
-                angle,
-                role,
-                link,
-                props,
-                masks,
-                effects,
-            },
-        },
-    }
-}
-
-/// The name of a clip's start, merged as a time, for a clash: with what the sides make it
-/// follow when they differ, which is why it is not merged as a distance.
-fn start_name(base: Option<&Id>, ours: Option<&Id>, theirs: Option<&Id>) -> String {
-    let clip = |id: Option<&Id>| id.map_or_else(|| "nothing".to_owned(), Id::to_string);
-    let why = match (base, ours, theirs) {
-        _ if base == ours && ours == theirs => return "start".to_owned(),
-        (Some(was), None, None) => format!("detached from {was} on both sides"),
-        (Some(was), None, _) if theirs == base => format!("detached from {was} here"),
-        (Some(was), _, None) if ours == base => format!("detached from {was} there"),
-        (None, Some(now), _) if ours == theirs => format!("attached to {now} on both sides"),
-        (None, Some(now), None) => format!("attached to {now} here"),
-        (None, None, Some(now)) => format!("attached to {now} there"),
-        _ if ours == theirs => {
-            format!("following {} on both sides, not {}", clip(ours), clip(base))
-        }
-        _ => format!("following {} here, {} there", clip(ours), clip(theirs)),
-    };
-    format!("start ({why})")
 }

@@ -1169,8 +1169,6 @@ module crates/core/gauge-collab/src/lib.rs
 module crates/core/gauge-collab/src/media.rs pub
 module crates/core/gauge-collab/src/merge.rs
 module crates/core/gauge-collab/src/merge/collisions.rs
-module crates/core/gauge-collab/src/merge/elements.rs
-module crates/core/gauge-collab/src/merge/repairs.rs
 module crates/core/gauge-collab/src/merge/summary.rs
 module crates/core/gauge-collab/src/merge/tests.rs
 module crates/core/gauge-collab/src/merge/three_way.rs
@@ -1226,24 +1224,20 @@ module crates/core/gauge-interchange/src/usd.rs pub lines=2209
 module crates/core/gauge-interchange/src/usd_physics.rs
 module crates/core/gauge-lang/src/captions.rs
 module crates/core/gauge-lang/src/diff.rs
-module crates/core/gauge-lang/src/doc.rs lines=2157
+module crates/core/gauge-lang/src/doc.rs
 module crates/core/gauge-lang/src/facts.rs
 module crates/core/gauge-lang/src/forward.rs
 module crates/core/gauge-lang/src/forward/tests.rs
-module crates/core/gauge-lang/src/legacy.rs pub
 module crates/core/gauge-lang/src/lex.rs
 module crates/core/gauge-lang/src/lib.rs
 module crates/core/gauge-lang/src/making.rs
-module crates/core/gauge-lang/src/preset.rs pub lines=2143
+module crates/core/gauge-lang/src/preset.rs pub lines=1854
 module crates/core/gauge-lang/src/reference.rs
 module crates/core/gauge-lang/src/script.rs
-module crates/core/gauge-lang/src/script/edits.rs
 module crates/core/gauge-lang/src/script/macros.rs pub
 module crates/core/gauge-lang/src/script/parts.rs
 module crates/core/gauge-lang/src/script/positions.rs
 module crates/core/gauge-lang/src/script/print.rs
-module crates/core/gauge-lang/src/script/snap.rs
-module crates/core/gauge-lang/src/script/speech.rs
 module crates/core/gauge-lang/src/script/tests.rs
 module crates/core/gauge-lang/src/sound.rs
 module crates/core/gauge-lang/src/text.rs
@@ -1263,18 +1257,14 @@ module crates/core/gauge-model/src/making.rs pub
 module crates/core/gauge-model/src/merkle.rs pub
 module crates/core/gauge-model/src/model.rs pub
 module crates/core/gauge-model/src/ops.rs pub
-module crates/core/gauge-model/src/ops/clip.rs
-module crates/core/gauge-model/src/ops/follow.rs
 module crates/core/gauge-model/src/ops/lookup.rs
 module crates/core/gauge-model/src/ops/media.rs
 module crates/core/gauge-model/src/ops/sequence.rs
-module crates/core/gauge-model/src/ops/timeline.rs
-module crates/core/gauge-model/src/ops/trim.rs
 module crates/core/gauge-model/src/path.rs
 module crates/core/gauge-model/src/program.rs pub
 module crates/core/gauge-model/src/speed.rs pub
 module crates/core/gauge-model/src/time_map.rs pub
-module crates/core/gauge-model/src/validate.rs pub lines=1666
+module crates/core/gauge-model/src/validate.rs pub
 module crates/core/gauge-model/src/value.rs pub
 module crates/core/gauge-model/src/world.rs pub
 module crates/core/gauge-model/src/world/output.rs
@@ -1481,10 +1471,8 @@ excused gauge-engine 1
 excused gauge-geom 2
 excused gauge-gpu 2
 excused gauge-gpu-cl 18
-excused gauge-lang 1
 excused gauge-mcp-server 5
 excused gauge-media 5
-excused gauge-model 1
 excused gauge-paths 1
 excused gauge-playback 2
 excused gauge-providers 2

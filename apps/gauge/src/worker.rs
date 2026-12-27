@@ -518,7 +518,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("project.gauge"),
-            "gauge 1\nsequence main rate=24 size=160x90 audio=48000\n  track v1 video\n    clip bg gen=solid@1 at=0f dur=24f\n",
+            "gauge 1\nsequence main rate=24 size=160x90 audio=48000\n  world frame=metric_y_up seconds=1\n    output\n      overlay bg kind=solid start=0 dur=705600000 style=\"{\\\"color\\\":\\\"#101014\\\"}\"\n",
         )
         .expect("write project.gauge");
         let mut routers: HashMap<PathBuf, GaugeMcpRouter> = HashMap::new();
@@ -552,7 +552,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("project.gauge"),
-            "gauge 1\nsequence main rate=24 size=160x90 audio=48000\n  track v1 video\n    clip bg gen=solid@1 at=0f dur=24f\n",
+            "gauge 1\nsequence main rate=24 size=160x90 audio=48000\n  world frame=metric_y_up seconds=1\n    output\n      overlay bg kind=solid start=0 dur=705600000 style=\"{\\\"color\\\":\\\"#101014\\\"}\"\n",
         )
         .expect("write project.gauge");
         let router = open_router(dir.path(), None).expect("open_router").held();

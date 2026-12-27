@@ -455,11 +455,9 @@ mod tests {
             "  render s2 {g_b.mp4} pass=normals\n",
             "  generate model=ltx prompt=\"shot B\" guide={g_b.mp4} seed=42\n",
             "sequence s1 rate=24 size=320x192 audio=48000\n",
-            "  track V1 video\n",
-            "    clip c1 gen=solid@1 at=0f dur=24f\n",
+            "  world frame=metric_y_up seconds=1\n",
             "sequence s2 rate=24 size=320x192 audio=48000\n",
-            "  track V2 video\n",
-            "    clip c2 gen=solid@1 at=0f dur=24f\n",
+            "  world frame=metric_y_up seconds=1\n",
         );
         let project = gauge_lang::parse_document(doc, Catalog::builtin())
             .expect("valid multishot project")

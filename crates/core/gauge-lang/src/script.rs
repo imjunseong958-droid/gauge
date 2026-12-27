@@ -1,43 +1,32 @@
 //! Edit scripts: one operation per line, in the document's vocabulary.
 //!
 //! ```text
-//! insert media=m1 src=14:22:35:00 dur=00:00:04:00 at=01:00:06:12 on=V1,A1 as=c9,a9
-//! trim c9 out -6f
-//! roll c1 +12f
-//! set c9 opacity={0f:0 12f:1}
-//! fx c9 add color.basic exposure=0.3
-//! transition add from=c1 to=c9 fx=dissolve dur=12f
+//! media add m1 path="shot.mp4" rate=24 dur=120f video=1920x1080
+//! sequence add s1 rate=24 size=1920x1080
+//! world set frame=metric_y_up seconds=5
+//!   physics
+//!     media_source bg kind=backdrop_plate media=m1 start=0 dur=3528000000
+//! output overlay title1 kind=title text="Opening" start=0 dur=1411200000
 //! ```
 //!
 //! Lines run in order against the project as it stands after the previous
-//! line, so later lines may name clips that earlier lines created. The whole
-//! script applies atomically, and errors point at the line that failed.
-//! Lines that read analysis, such as `captions`, read it from the facts the
-//! script runs with.
+//! line. The whole script applies atomically, and errors point at the line
+//! that failed.
 
-mod edits;
 pub mod macros;
 mod parts;
 mod positions;
 mod print;
-mod snap;
-mod speech;
 
 pub use macros::expand_script_for;
 pub use positions::sequence_position;
 pub use print::{print_op, print_ops};
 
-use crate::facts::{Breaks, Facts, NoFacts, Speech};
+use crate::facts::{Facts, NoFacts};
 use crate::lex::{lex, Arg, Atom, Line};
-use crate::text::{Fields, Unread};
-use gauge_model::{
-    apply, Catalog, Clip, ClipAt, Content, Diagnostic, Id, Media, MissingKind, Op, Project, Report,
-    Steps,
-};
-use positions::Positions;
-use std::cell::RefCell;
+use crate::text::Fields;
+use gauge_model::{apply, Catalog, Diagnostic, Id, Op, Project, Report, Steps};
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 
 /// The result of a script: the new project, the operations it ran (ready to
 /// journal or replay), and what they did.
@@ -48,15 +37,11 @@ pub struct Applied {
     /// The line of the script, with its macros expanded, that each of `ops` came of.
     pub lines: Vec<usize>,
     pub report: Report,
-    /// Each edge `snap=` moved, in the order the script moved them: how
-    /// far it went, into what, and between which words where a transcript
-    /// has them. An edge that was already in place is not said. And what
-    /// each `said=` or `pause=` took out: from where to where, and the
-    /// pause it leaves.
+    /// Reserved for snap/speech diagnostics (empty for Layer-P/E scripts).
     pub snapped: Vec<String>,
 }
 
-/// Run `script` with no analysis: lines that read facts are refused.
+/// Run `script` with no analysis.
 pub fn apply_script(
     project: &Project,
     catalog: &Catalog,
@@ -74,19 +59,18 @@ pub fn apply_script_expanded(
     apply_script_expanded_with(project, catalog, &NoFacts, expanded)
 }
 
-/// Run an already macro-expanded script, reading what analysis knows from `facts`.
+/// Run an already macro-expanded script.
 pub fn apply_script_expanded_with(
     project: &Project,
     catalog: &Catalog,
-    facts: &dyn Facts,
+    _facts: &dyn Facts,
     expanded: &str,
 ) -> Result<Applied, Vec<Diagnostic>> {
     let Executed {
         project,
         report,
         lines,
-        snapped,
-    } = execute_expanded(project, catalog, facts, expanded)?;
+    } = execute_expanded(project, catalog, expanded)?;
     let of_line: Vec<usize> = lines
         .iter()
         .flat_map(|(line, ops)| std::iter::repeat_n(*line, ops.len()))
@@ -97,11 +81,11 @@ pub fn apply_script_expanded_with(
         ops,
         lines: of_line,
         report,
-        snapped,
+        snapped: Vec::new(),
     })
 }
 
-/// Run `script`, reading what analysis knows from `facts`.
+/// Run `script`.
 pub fn apply_script_with(
     project: &Project,
     catalog: &Catalog,
@@ -122,7 +106,6 @@ struct Executed {
     project: Project,
     report: Report,
     lines: Vec<(usize, Vec<Op>)>,
-    snapped: Vec<String>,
 }
 
 /// The operations each line of `script` runs as on `project`. Each line is
@@ -130,11 +113,11 @@ struct Executed {
 pub(crate) fn lines_with(
     project: &Project,
     catalog: &Catalog,
-    facts: &dyn Facts,
+    _facts: &dyn Facts,
     script: &str,
 ) -> Result<Lines, Vec<Diagnostic>> {
     let expanded = macros::expand_script_for(Some(project), script)?;
-    let Executed { lines, .. } = execute_expanded(project, catalog, facts, &expanded)?;
+    let Executed { lines, .. } = execute_expanded(project, catalog, &expanded)?;
     Ok(Lines { lines })
 }
 
@@ -200,18 +183,12 @@ fn attribute_validation_errors(
 fn execute_expanded(
     project: &Project,
     catalog: &Catalog,
-    facts: &dyn Facts,
     expanded: &str,
 ) -> Result<Executed, Vec<Diagnostic>> {
     let lexed = lex(expanded)?;
     let mut state = Script {
         steps: Steps::new(project, catalog),
-        catalog,
-        facts,
         sequence: None,
-        breaks: RefCell::default(),
-        speech: RefCell::default(),
-        snapped: RefCell::default(),
     };
     let mut ops = Vec::with_capacity(lexed.len());
     let mut index = 0;
@@ -244,7 +221,7 @@ fn execute_expanded(
         }
         ops.push((line.number, line_ops));
     }
-    let Script { steps, snapped, .. } = state;
+    let Script { steps, .. } = state;
     let (project, report) = match steps.finish() {
         Ok(done) => done,
         Err(rejected) => {
@@ -260,7 +237,6 @@ fn execute_expanded(
         project,
         report,
         lines: ops,
-        snapped: snapped.into_inner(),
     })
 }
 
@@ -269,34 +245,18 @@ fn is_world(line: &Line) -> bool {
     matches!(line.args.first(), Some(Arg { key: None, value: Atom::Word(word), .. }) if word == "world")
 }
 
-const COMMANDS: &str = "use, media, step, sequence, world, output, warp, track, insert, overwrite, delete, ripple-delete, lift, extract, trim, roll, slip, slide, split, blade, move, set, speed, mask, fx, transition, marker, captions, link, unlink, attach, detach";
+const COMMANDS: &str = "use, media, step, sequence, world, output, warp";
 
-struct Script<'a, 'c> {
+struct Script<'a> {
     steps: Steps<'a>,
-    catalog: &'c Catalog,
-    facts: &'c dyn Facts,
     sequence: Option<Id>,
-    /// What the facts said of each media a line has snapped to, so that a
-    /// script of many snapped lines reads each once.
-    breaks: RefCell<HashMap<Id, Option<Rc<Breaks>>>>,
-    speech: RefCell<HashMap<Id, Rc<Speech>>>,
-    /// See [`Applied::snapped`].
-    snapped: RefCell<Vec<String>>,
 }
 
 type Parsed<T = Vec<Op>> = Result<T, Diagnostic>;
 
-impl Script<'_, '_> {
+impl Script<'_> {
     pub(super) fn project(&self) -> &Project {
         self.steps.project()
-    }
-
-    pub(super) fn locate(&self, id: &str) -> Option<ClipAt> {
-        self.steps.locate(id)
-    }
-
-    pub(super) fn positions(&self, sequence: usize) -> Positions<'_> {
-        Positions::of_steps(&self.steps, sequence)
     }
 
     fn parse(&mut self, line: &Line) -> Parsed {
@@ -306,9 +266,7 @@ impl Script<'_, '_> {
         {
             return self.step(line);
         }
-        let spoken = self.spoken(line)?;
-        let line = spoken.as_ref().unwrap_or(line);
-        let mut fields = Fields::new(line)?;
+        let fields = Fields::new(line)?;
         let command = fields.word(0, "a command")?;
         match command {
             "use" => {
@@ -330,57 +288,6 @@ impl Script<'_, '_> {
                 Ok(vec![Op::Output { sequence, edit }])
             }
             "warp" => self.warp(fields),
-            "track" => self.track(fields),
-            "insert" => self.place(fields, true),
-            "overwrite" => self.place(fields, false),
-            "delete" | "ripple-delete" | "unlink" => {
-                let clips = clip_list(&fields, 1)?;
-                let count = fields.positional().len();
-                fields.finish(count)?;
-                Ok(vec![match command {
-                    "delete" => Op::Delete { clips },
-                    "ripple-delete" => Op::RippleDelete { clips },
-                    _ => Op::Unlink { clips },
-                }])
-            }
-            "link" => {
-                let clips = clip_list(&fields, 1)?;
-                let group = fields.take_id("as")?;
-                let count = fields.positional().len();
-                fields.finish(count)?;
-                Ok(vec![Op::Link { clips, group }])
-            }
-            "attach" => {
-                let clips = clip_list(&fields, 1)?;
-                let to = fields.take_id("to")?.ok_or_else(|| {
-                    line.error(
-                        1,
-                        "`attach` says which clip to follow, as `attach c5 to=c2`",
-                    )
-                })?;
-                let count = fields.positional().len();
-                fields.finish(count)?;
-                Ok(vec![Op::Attach { clips, to }])
-            }
-            "detach" => {
-                let clips = clip_list(&fields, 1)?;
-                let count = fields.positional().len();
-                fields.finish(count)?;
-                Ok(vec![Op::Detach { clips }])
-            }
-            "lift" | "extract" => self.take_out(fields, command == "extract"),
-            "trim" => self.trim(fields),
-            "roll" | "slip" | "slide" => self.roll_slip_slide(fields, command),
-            "split" => self.split(fields),
-            "blade" => self.blade(fields),
-            "move" => self.move_clip(fields),
-            "set" => self.set(fields),
-            "speed" => self.speed(fields),
-            "mask" => self.mask(fields),
-            "fx" => self.fx(fields),
-            "transition" => self.transition(fields),
-            "marker" => self.marker(fields),
-            "captions" => self.captions(fields),
             other => Err(line.error(
                 1,
                 format!("unknown command `{other}`; commands are {COMMANDS}"),
@@ -429,46 +336,6 @@ impl Script<'_, '_> {
             },
         }
     }
-
-    fn clip_at(&self, id: &Id, line: &Line) -> Parsed<(ClipAt, &Clip, Positions<'_>)> {
-        let project = self.project();
-        let at = self.locate(id.as_str()).ok_or_else(|| {
-            line.missing(1, project.no_clip(id.as_str()))
-                .missing(MissingKind::Clip, id.as_str())
-        })?;
-        Ok((at, project.clip_at(at), self.positions(at.sequence)))
-    }
-
-    fn clip(&self, id: &Id, line: &Line) -> Parsed<(&Clip, Positions<'_>)> {
-        let (_, clip, positions) = self.clip_at(id, line)?;
-        Ok((clip, positions))
-    }
-
-    fn media_of(&self, clip: &Clip) -> Option<&Media> {
-        match &clip.content {
-            Content::Media { media, .. } => self.project().media(media.as_str()),
-            _ => None,
-        }
-    }
-}
-
-fn required<T, E: Into<Unread>>(
-    fields: &mut Fields<'_>,
-    key: &'static str,
-    parse: impl FnOnce(&str) -> Result<T, E>,
-) -> Parsed<T> {
-    let line = fields.line();
-    fields
-        .take_with(key, parse)?
-        .ok_or_else(|| line.error(1, format!("missing `{key}=`")))
-}
-
-fn clip_list(fields: &Fields<'_>, from: usize) -> Parsed<Vec<Id>> {
-    let count = fields.positional().len();
-    if count <= from {
-        return Err(fields.line().error(1, "name at least one clip"));
-    }
-    (from..count).map(|i| fields.id(i, "a clip id")).collect()
 }
 
 #[cfg(test)]

@@ -159,12 +159,15 @@ fn the_launcher_starts_a_shared_project_from_a_preset() {
     let program = gauge_runtime::parse_document(
         "gauge 1\nproject name=\"Source\"\n\
          media m1 path=\"/elsewhere/a.mov\" rate=24 dur=96f video=320x180\n\
+         media m2 path=\"/elsewhere/b.mov\" rate=24 dur=96f video=320x180\n\
          sequence s1 rate=24 size=320x180 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip c1 media=m1 src=0f at=0f dur=48f\n\
-         \x20   clip c2 media=m1 src=48f at=48f dur=24f\n\
-         \x20 track S1 subtitle\n\
-         \x20   clip t1 caption=\"Hello\" at=0f dur=24f\n",
+         \x20 world frame=metric_y_up seconds=4\n\
+         \x20   physics\n\
+         \x20     media_source bg1 kind=backdrop_plate media=m1 start=0 dur=1411200000\n\
+         \x20     media_source bg2 kind=backdrop_plate media=m2 start=1411200000 dur=705600000\n\
+         \x20   output\n\
+         \x20     cut c1 observer=cam_main out=0 dur=2116800000 world=0\n\
+         \x20     overlay t1 kind=subtitle stage=post_grade start=0 dur=705600000 text=\"Hello\"\n",
     )
     .unwrap();
     let sequence = program.sequences[0].id.clone();
@@ -232,17 +235,19 @@ fn the_launcher_starts_a_shared_project_from_a_preset() {
         document.contains(&format!("path=\"media/{}\"", copies[0])),
         "{document}"
     );
-    assert!(document.contains("caption=\"Bonjour\""), "{document}");
+    assert!(document.contains("text=\"Bonjour\""), "{document}");
     assert!(document.contains("name=\"Two Cuts\""), "{document}");
     let parsed = gauge_runtime::parse_document(&document).unwrap();
-    let clips: usize = parsed.sequences[0]
-        .tracks
-        .iter()
-        .map(|track| track.clips.len())
-        .sum();
+    let world = parsed.sequences[0].world.as_ref().expect("world present");
+    let media_sources = world
+        .physics
+        .as_deref()
+        .map_or(0, |p| p.media_sources.len());
+    let overlays = world.output.as_deref().map_or(0, |o| o.overlays.len());
     assert_eq!(
-        clips, 3,
-        "the pattern replaced the imported clip: {document}"
+        media_sources + overlays,
+        3,
+        "the pattern populated Layer-P media_sources and Layer-E overlay: {document}"
     );
 
     assert_eq!(

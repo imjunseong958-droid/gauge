@@ -127,8 +127,6 @@ fn a_held_out_pixel_is_known_as_the_projection_knows_its_surface_point() {
         color: ColorSpace::Rec709,
         start: Time::ZERO,
         metres: None,
-        tracks: Vec::new(),
-        markers: Vec::new(),
         world: Some(World {
             frame: SpatialFrame::LegacyFrameHeightsYDown,
             fps: Some(24.0),

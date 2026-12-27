@@ -403,8 +403,6 @@ fn compose_generator(
         color: Default::default(),
         start: Time::ZERO,
         metres: None,
-        tracks: Vec::new(),
-        markers: Vec::new(),
         world: Some(world),
         warp: None,
     };

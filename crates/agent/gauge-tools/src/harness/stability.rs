@@ -269,8 +269,6 @@ impl GaugeMcpRouter {
                 sample_rate: seq.sample_rate,
                 color: seq.color,
                 metres: seq.metres,
-                tracks: Vec::new(),
-                markers: Vec::new(),
                 world: Some(world),
                 warp: None,
                 start: Time::ZERO,

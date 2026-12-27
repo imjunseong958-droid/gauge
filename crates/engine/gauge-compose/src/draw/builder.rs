@@ -356,80 +356,89 @@ impl<'a> Builder<'a> {
                     .project
                     .media(raw_path)
                     .or_else(|| self.project.media.iter().find(|m| m.path == raw_path));
-                let (src_path, src_rate, src_frames, src_w, src_h, alpha, deep, media_dur_flicks) =
-                    if let Some(media) = matched_media
-                        && let Some(video) = media.video
-                    {
-                        let made = crate::packets::names_packets(&media.path);
-                        let alpha = video.alpha && !made;
-                        let deep = if made {
-                            Some(crate::footage::input_transform(
-                                gauge_model::ColorSpace::Linear709,
-                                self.hdr,
-                            ))
-                        } else {
-                            video
-                                .is_deep()
-                                .then(|| crate::footage::input_transform(video.color, self.hdr))
-                        };
-                        (
-                            media.path.clone(),
-                            media.rate,
-                            frame_count(media.rate, media.duration).max(1),
-                            video.width,
-                            video.height,
-                            alpha,
-                            deep,
-                            Some(media.duration.flicks()),
-                        )
+                let (
+                    src_path,
+                    src_rate,
+                    src_frames,
+                    src_w,
+                    src_h,
+                    alpha,
+                    deep,
+                    color_depth,
+                    media_dur_flicks,
+                ) = if let Some(media) = matched_media
+                    && let Some(video) = media.video
+                {
+                    let made = crate::packets::names_packets(&media.path);
+                    let alpha = video.alpha && !made;
+                    let deep = if made {
+                        Some(crate::footage::input_transform(
+                            gauge_model::ColorSpace::Linear709,
+                            self.hdr,
+                        ))
                     } else {
-                        let is_still = std::path::Path::new(raw_path)
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|ext| {
-                                matches!(
-                                    ext.to_ascii_lowercase().as_str(),
-                                    "png"
-                                        | "jpg"
-                                        | "jpeg"
-                                        | "webp"
-                                        | "bmp"
-                                        | "tga"
-                                        | "tif"
-                                        | "tiff"
-                                )
-                            });
-                        let span = ms
-                            .duration_flicks
-                            .filter(|&d| d > 0)
-                            .map(Time::from_flicks)
-                            .unwrap_or_else(|| {
-                                sequence
-                                    .duration()
-                                    .max(Time::from_seconds(1.0).unwrap_or(Time::ZERO))
-                            });
-                        let frames = if is_still {
-                            1
-                        } else {
-                            frame_count(sequence.rate, span).max(1)
-                        };
-                        (
-                            raw_path.to_owned(),
-                            sequence.rate,
-                            frames,
-                            width,
-                            height,
-                            true,
-                            None,
-                            ms.duration_flicks.filter(|&d| d > 0),
-                        )
+                        video
+                            .is_deep()
+                            .then(|| crate::footage::input_transform(video.color, self.hdr))
                     };
+                    let color_depth = if made {
+                        (gauge_model::ColorSpace::Linear709, 16, alpha)
+                    } else {
+                        (video.color, video.bits, alpha)
+                    };
+                    (
+                        media.path.clone(),
+                        media.rate,
+                        frame_count(media.rate, media.duration).max(1),
+                        video.width,
+                        video.height,
+                        alpha,
+                        deep,
+                        color_depth,
+                        Some(media.duration.flicks()),
+                    )
+                } else {
+                    let is_still = std::path::Path::new(raw_path)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| {
+                            matches!(
+                                ext.to_ascii_lowercase().as_str(),
+                                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga" | "tif" | "tiff"
+                            )
+                        });
+                    let span = ms
+                        .duration_flicks
+                        .filter(|&d| d > 0)
+                        .map(Time::from_flicks)
+                        .unwrap_or_else(|| {
+                            sequence
+                                .duration()
+                                .max(Time::from_seconds(1.0).unwrap_or(Time::ZERO))
+                        });
+                    let frames = if is_still {
+                        1
+                    } else {
+                        frame_count(sequence.rate, span).max(1)
+                    };
+                    (
+                        raw_path.to_owned(),
+                        sequence.rate,
+                        frames,
+                        width,
+                        height,
+                        true,
+                        None,
+                        (gauge_model::ColorSpace::Rec709, 8, true),
+                        ms.duration_flicks.filter(|&d| d > 0),
+                    )
+                };
                 let file_stamp = std::fs::metadata(&src_path)
                     .ok()
                     .and_then(|meta| Some((meta.len(), meta.modified().ok()?)));
                 let map_span = Time::from_flicks(i64::MAX / 4);
                 self.clips.push(ClipSource {
-                    path: src_path,
+                    path: src_path.clone(),
                     rate: src_rate,
                     frames: src_frames,
                     width: src_w,
@@ -457,6 +466,8 @@ impl<'a> Builder<'a> {
                     rate_scale: ms.rate_scale,
                     loop_media: ms.loop_media,
                     file_stamp,
+                    src_path,
+                    color_depth,
                 });
             }
         }

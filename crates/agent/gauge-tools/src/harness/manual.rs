@@ -20,7 +20,7 @@ pub struct Topic {
 pub const TOPICS: &[Topic] = &[
     Topic {
         name: "cuts",
-        summary: "Sound cuts, speech joins, pauses, repeats, restarts, and `snap=pause` report fields.",
+        summary: "Sound cuts, speech joins, pauses, repeats, and restarts report fields.",
         body: "\
 # `observe(op=\"measure\", cuts=true | {\"pauses\": <seconds>})`
 
@@ -30,7 +30,7 @@ Measures how every audio cut sits in each media's own sound levels (0.01 s windo
 - `media`: speech and pause dBFS thresholds per media.
 - `joins`: where sound crosses between footage stretches: `plays` (words either side with `‖` at cut), `took` (`tookSeconds`), or `replays`. `tookMore` flags joins that cut a restart plus 1–2 extra unmatched words (`out`, `in`) — read `plays` as a sentence.
 - With a transcript: `pauses` (waits ≥ 0.75 s unless `{\"pauses\": <seconds>}`, min 0.3 s), `repeats` (doubled words/phrases), and `restarts` (`said`, `between`, `again`), each with `cutTo` when straddling a cut.
-- Editing helpers: trim/split with `snap=pause`, shorten a pause with `extract <clip> pause=\"…\" leave=<dur>`, remove repeats/restarts with `extract <clip> said=\"…\"`.",
+- Editing cuts: adjust Layer-E `output cut` windows (`out=`, `dur=`, `world=`, `scale=`) or mute a stretch with `output audio_op` / `output-cut-set` so every boundary lands in quiet.",
     },
     Topic {
         name: "eye",
@@ -182,7 +182,7 @@ Physics & cinematography solvers returning ready-to-run `tx` scripts (a cloth re
         body: "\
 # Edit scripts and proposals (`tx`)
 
-- Every staging `tx` makes one proposal for user review, returning the document diff, check findings, `snapped` adjustments (edge moves / `said=` / `pause=` cuts), and before/after preview contact sheets (up to 8 frames per sheet: generators first, then earliest cut/change frames; before sheet first). Lines of the edit language go in a `script` op; typed ops beside them run in order (`help: \"tx\"`).
+- Every staging `tx` makes one proposal for user review, returning the document diff, check findings, and before/after preview contact sheets (up to 8 frames per sheet: generators first, then earliest cut/change frames; before sheet first). Lines of the edit language go in a `script` op; typed ops beside them run in order (`help: \"tx\"`).
 - **Versioning**: `mode: \"extend\"` with `proposal: \"<newest_id>\"` runs more ops on top of a pending proposal; `mode: \"revise\"` replaces it on the base project; `mode: \"forward\"` rebases a stale proposal onto the current revision (refused if referenced clips moved/cut/removed — then `revise`).
 - **Steps & takes**: write `media add` + `step <media> add` lines directly in a script (or `media-add`/`step-add` ops); tweak with `step <media> set <n> key=val`; revert to a previous take's steps with the `restore-take` op.
 - **Cast/styles**: the `set-cast` op adds new cast/style entries to the cast file with the proposal, when it is accepted (existing ones are user-owned).
@@ -313,17 +313,15 @@ Only a camera's effects are given `depth`, `normal`, `velocity` and `ids`. On an
 # Custom audio-reactive clip filter
 fx c1 add kernel.fx@1 code=\"let pulse = 1.0 + p0 * audio.y; vec4(color.rgb * pulse, color.a)\" p0=0.35
 
-# External track luma matte (V4 can have enabled=false so it is hidden from the main composite)
-fx title1 add kernel.fx@1 stdlib=\"matte.track_luma\" aux=V4 p0=0.1 p1=0.9
+# Auxiliary luma matte in Layer-E OutputGraph
+output optical_op matte1 kind=kernel.fx op=map aux=mask_cam start=0 dur=1411200000
 
-# Custom 3D camera depth + rim highlight on gen=camera@1
-fx cam add kernel.fx@1 code=\"let z = depth(uv); let n = normalize(normal(uv)); let rim = pow(clamp(1.0 - max(n.z, 0.0), 0.0, 1.0), 2.5); vec4(color.rgb + c0.rgb * (rim * z * p0), color.a)\" p0=0.8 c0=#66ccff
+# Custom 3D camera depth + rim highlight in Layer-E OutputGraph
+output optical_op rim1 kind=kernel.fx op=map code=\"let z = depth(uv); let n = normalize(normal(uv)); let rim = pow(clamp(1.0 - max(n.z, 0.0), 0.0, 1.0), 2.5); vec4(color.rgb + c0.rgb * (rim * z * p0), color.a)\" start=0 dur=1411200000
 
-# Transition led by another track: b comes in where hidden track V4's picture is dark first, behind a glowing front (p0=softness, p2=edge_glow, c0=glow_color)
-transition add from=c1 to=c2 fx=kernel.transition@1 dur=24f stdlib=\"transition.track_wipe\" aux=V4 p0=0.06 p2=3 c0=#ff7a1a
-
-# Custom radial swirl transition mixing a, b, and u
-transition add from=c1 to=c2 fx=kernel.transition@1 dur=18f code=\"let d = uv - vec2(0.5, 0.5); let ang = (1.0 - smoothstep(0.0, 0.7, length(d))) * sin(u * pi) * p0; let cs = cos(ang); let sn = sin(ang); let ruv = vec2(d.x * cs - d.y * sn, d.x * sn + d.y * cs) + vec2(0.5, 0.5); mix(sample(a, ruv), sample(b, ruv), smoothstep(0.0, 1.0, u))\" p0=2.2
+# Transition between camera cuts using stdlib or custom kernel code
+output cut c2 observer=cam_b out=1411200000 dur=1411200000 world=1411200000 transition=transition.dissolve trans_dur=705600000
+output cut c3 observer=cam_c out=2822400000 dur=1411200000 world=2822400000 trans_dur=529200000 trans_code=\"let d = uv - vec2(0.5, 0.5); let ang = (1.0 - smoothstep(0.0, 0.7, length(d))) * sin(u * pi) * p0; let cs = cos(ang); let sn = sin(ang); let ruv = vec2(d.x * cs - d.y * sn, d.x * sn + d.y * cs) + vec2(0.5, 0.5); mix(sample(a, ruv), sample(b, ruv), smoothstep(0.0, 1.0, u))\"
 ```
 - **Python workflow**: for complex math (3×3 color matrices, polynomial tone curves, FIR/Gaussian stencils, multi-clip parameterized VFX/transitions), compute in Python with `gpy.Kernel` / `gpy.Transition` (`observe(op=\"catalog\", help=\"python\")`) and execute at full speed on Rust/WGSL.",
     },
@@ -376,7 +374,7 @@ The one way to change the project. `baseRevision` (or `base_revision`) is the re
 
 ## Ops
 Positions and amounts in timeline ops are frames from the sequence start (`at`) or the clip (`frames`); `*?` is optional.
-- `script`: `script` (lines of the edit language, for what has no typed op, or `snap=`/`said=`/`captions`).
+- `script`: `script` (lines of the edit language: `world set`, `output`, `warp`, `media`, `sequence`, `step`).
 - `set-pose`: `clip`, `position?` `[x,y,z]` (x in frame widths, y/z in frame heights), `rotation?` `[rotate_x,rotate_y,rotation]` degrees, `scale?`, `keys?` `[{at, position?, rotation?, scale?, interp?}]` (sequence positions), `geodesic?`, `cubic?`.
 - `set-camera`: `clip` (`gen=camera@1`), `position?`, `pan?`, `tilt?`, `roll?`, `fov?`, `focus?`, `aperture?`, `lookAt?`, `geodesic?`, `cubic?`, `framing?`, `headroom?`, `frameX?`, `avoid?`.
 - `set-handles`: `clip` (`gen=mesh@1`), `handles` (`id:dx,dy,dz[,rx,ry,rz] …`).

@@ -1744,8 +1744,11 @@ mod tests {
             "project name=\"FrameTest\"\n",
             "media m1 path=\"sample.mp4\" rate=24 dur=00:00:02:00 video=640x360\n",
             "sequence s1 name=\"Main\" rate=24 size=640x360 audio=48000 start=00:00:00:00\n",
-            "  track V1 video\n",
-            "    clip c1 media=m1 at=00:00:00:00 dur=00:00:02:00\n",
+            "  world frame=metric_y_up seconds=2\n",
+            "    physics\n",
+            "      media_source bg kind=backdrop_plate media=m1 start=0 dur=1411200000\n",
+            "    output\n",
+            "      cut c1 observer=cam_main out=0 dur=1411200000 world=0\n",
         );
         fs::write(tmp.path().join("project.gauge"), doc).expect("write project.gauge");
         let router = GaugeMcpRouter::new(tmp.path(), None).expect("router");
@@ -1841,8 +1844,9 @@ mod tests {
             "project name=\"AudioTest\"\n",
             "media m1 path=\"tone.wav\" rate=24 dur=00:00:02:00 audio=1ch@16000\n",
             "sequence s1 name=\"Main\" rate=24 size=640x360 audio=48000 start=00:00:00:00\n",
-            "  track A1 audio\n",
-            "    clip c1 media=m1 at=00:00:00:00 dur=00:00:02:00\n",
+            "  world frame=metric_y_up seconds=2\n",
+            "    physics\n",
+            "      media_source bed kind=audio_bed media=m1 start=0 dur=1411200000\n",
         );
         fs::write(tmp.path().join("project.gauge"), doc).expect("write project.gauge");
         let router = GaugeMcpRouter::new(tmp.path(), None).expect("router");

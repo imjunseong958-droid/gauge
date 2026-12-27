@@ -545,8 +545,6 @@ mod tests {
                 color: gauge_model::ColorSpace::Rec709,
                 start: Time::ZERO,
                 metres: None,
-                tracks: Vec::new(), // ZERO DAW tracks!
-                markers: Vec::new(),
                 world: Some(w),
                 warp: None,
             };

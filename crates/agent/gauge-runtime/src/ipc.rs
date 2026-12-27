@@ -2796,7 +2796,12 @@ mod tests {
         let staged = Instant::now();
         let revision = client.get_state().unwrap().revision;
         client
-            .stage_script_proposal("agent-1", revision, "marker add at=0f as=one", None)
+            .stage_script_proposal(
+                "agent-1",
+                revision,
+                "output overlay one kind=title start=0 dur=705600000 text=\"one\"",
+                None,
+            )
             .unwrap();
         let (change, asked) = waiting.join().unwrap();
         assert_ne!(change, at);

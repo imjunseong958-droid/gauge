@@ -252,18 +252,16 @@ pub(crate) fn export_captions(
 mod tests {
     use super::*;
 
-    /// A program at 24 fps starting at 01:00:00:00, with a marker, two
-    /// cuts and a caption.
+    /// A program at 24 fps starting at 01:00:00:00, with two subtitle overlays.
     const PROGRAM: &str = "gauge 1\nproject name=\"Atlas\"\n\
         media m1 path=\"media/A001_C003.mov\" rate=24 dur=00:00:04:00 video=320x180 audio=2ch@48000\n\
         sequence s1 rate=24 size=320x180 audio=48000 start=01:00:00:00\n\
-        \x20 track V1 video\n\
-        \x20   clip c1 media=m1 src=00:00:00:00 at=01:00:00:00 dur=00:00:02:00\n\
-        \x20   clip c2 media=m1 src=00:00:02:00 at=01:00:02:00 dur=00:00:01:00\n\
-        \x20 track S1 subtitle\n\
-        \x20   clip t1 caption=\"Hello <there> & you\" at=01:00:00:00 dur=00:00:01:00\n\
-        \x20   clip t2 caption=\"Second line\" at=01:00:01:12 dur=00:00:00:12\n\
-        \x20 marker mk1 at=01:00:00:12 name=\"Act 2\" color=green\n";
+        \x20 world frame=metric_y_up seconds=3\n\
+        \x20   physics\n\
+        \x20     media_source bg kind=backdrop_plate media=m1 start=0 dur=2116800000\n\
+        \x20   output\n\
+        \x20     overlay t1 kind=subtitle stage=post_grade start=0 dur=705600000 text=\"Hello <there> & you\"\n\
+        \x20     overlay t2 kind=subtitle stage=post_grade start=1058400000 dur=352800000 text=\"Second line\"\n";
 
     fn program() -> Project {
         gauge_runtime::parse_document(PROGRAM).unwrap()
@@ -279,11 +277,10 @@ mod tests {
              2\n00:00:01,500 --> 00:00:02,000\nSecond line\n\n"
         );
         assert_eq!(
-            captions(sequence, "vtt", Some("S1")).unwrap(),
-            "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello &lt;there&gt; &amp; you\n\n\
-             00:00:01.500 --> 00:00:02.000\nSecond line\n\n"
+            captions(sequence, "vtt", Some("t1")).unwrap(),
+            "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello &lt;there&gt; &amp; you\n\n"
         );
-        assert!(captions(sequence, "srt", Some("V1"))
+        assert!(captions(sequence, "srt", Some("missing"))
             .unwrap_err()
             .contains("no captions"));
         assert!(captions(sequence, "ass", None)

@@ -137,25 +137,33 @@ fn edits_made_at_the_same_time_on_two_machines_both_survive_a_sync() {
     let alice = daemon(&team.alice);
     let bob = daemon(&team.bob);
 
-    edit(&alice, "a1", "marker add at=0f as=intro");
+    edit(
+        &alice,
+        "a1",
+        "media add intro path=\"intro.mov\" rate=24 dur=24f video=1920x1080",
+    );
     let report = sync(&team.alice, &alice, "sync-a1");
     assert!(report["committed"].is_string(), "{report}");
     let message = sh(&team.alice, &["log", "-1", "--format=%B"]);
     assert!(message.contains("intro"), "{message}");
 
-    // Bob added his own marker before he saw Alice's.
-    edit(&bob, "b1", "marker add at=48f as=outro");
+    // Bob added his own media before he saw Alice's.
+    edit(
+        &bob,
+        "b1",
+        "media add outro path=\"outro.mov\" rate=24 dur=24f video=1920x1080",
+    );
     let report = sync(&team.bob, &bob, "sync-b1");
     assert_eq!(report["incoming"].as_array().unwrap().len(), 1, "{report}");
     assert_eq!(report["fastForward"], false);
     let state = bob.get_state().unwrap();
     assert!(
-        state.document.contains("marker intro "),
+        state.document.contains("media intro "),
         "{}",
         state.document
     );
     assert!(
-        state.document.contains("marker outro "),
+        state.document.contains("media outro "),
         "{}",
         state.document
     );
@@ -169,8 +177,8 @@ fn edits_made_at_the_same_time_on_two_machines_both_survive_a_sync() {
     let report = sync(&team.alice, &alice, "sync-a2");
     assert_eq!(report["fastForward"], true, "{report}");
     let state = alice.get_state().unwrap();
-    assert!(state.document.contains("marker intro "));
-    assert!(state.document.contains("marker outro "));
+    assert!(state.document.contains("media intro "));
+    assert!(state.document.contains("media outro "));
     assert_eq!(
         fs::read_to_string(team.alice.join("project.gauge")).unwrap(),
         fs::read_to_string(team.bob.join("project.gauge")).unwrap()
@@ -178,36 +186,35 @@ fn edits_made_at_the_same_time_on_two_machines_both_survive_a_sync() {
 }
 
 #[test]
-fn a_title_moved_on_its_shot_on_one_machine_stays_on_the_shot_moved_on_the_other() {
-    let team = team("follow");
+fn layer_p_and_layer_e_edits_on_two_machines_merge_cleanly() {
+    let team = team("world");
     let alice = daemon(&team.alice);
     let bob = daemon(&team.bob);
     edit(
         &alice,
         "a1",
-        "track add V1 video\ntrack add V2 video\n\
-         overwrite gen=solid@1 at=0f dur=96f on=V1 as=shot\n\
-         overwrite gen=title@1 at=12f dur=24f on=V2 as=title\n\
-         attach title to=shot",
+        "world set frame=metric_y_up seconds=4\n  physics gravity=0,-9.81,0 substeps=4\n    sensor cam1 kind=camera pos=0,1.5,4 q=1,0,0,0\n  output\n    cut c1 observer=cam1 out=0 dur=1411200000 world=0",
     );
     sync(&team.alice, &alice, "sync-a1");
     sync(&team.bob, &bob, "sync-b1");
 
-    edit(&alice, "a2", "move shot by=24f");
+    edit(
+        &alice,
+        "a2",
+        "output optical_op grade1 kind=kernel.fx op=map start=0 dur=1411200000",
+    );
     sync(&team.alice, &alice, "sync-a2");
-    // Bob moved the title along the shot before he saw Alice move the shot.
-    edit(&bob, "b2", "move title by=6f");
+    // Bob adds a title overlay before seeing Alice's optical grade op.
+    edit(
+        &bob,
+        "b2",
+        "output overlay title1 kind=title start=0 dur=705600000 text=\"Scene 1\"",
+    );
     let report = sync(&team.bob, &bob, "sync-b2");
     assert_eq!(report["conflicts"], serde_json::json!([]), "{report}");
     let document = bob.get_state().unwrap().document;
-    assert!(
-        document.contains("clip shot gen=solid@1 at=00:00:01:00 "),
-        "{document}"
-    );
-    assert!(
-        document.contains("clip title gen=title@1 at=shot.start+18f "),
-        "{document}"
-    );
+    assert!(document.contains("optical_op grade1 "), "{document}");
+    assert!(document.contains("overlay title1 "), "{document}");
 }
 
 #[test]
@@ -267,17 +274,21 @@ fn branches_hold_their_own_edits() {
         .unwrap();
     assert_eq!(report["branch"], "alice/color");
     let base_revision = state.revision;
-    edit(&alice, "c1", "marker add at=12f as=grade");
+    edit(
+        &alice,
+        "c1",
+        "output overlay grade kind=title start=0 dur=705600000 text=\"grade\"",
+    );
     let (state, report) = alice
         .collab_switch("ui", "to-main", "main", false, None)
         .unwrap();
     assert!(report["committed"].is_string(), "{report}");
-    assert!(!state.document.contains("marker grade "));
+    assert!(!state.document.contains("overlay grade "));
     assert!(state.revision > base_revision);
     let (state, _) = alice
         .collab_switch("ui", "back", "alice/color", false, None)
         .unwrap();
-    assert!(state.document.contains("marker grade "));
+    assert!(state.document.contains("overlay grade "));
     assert_eq!(git::branch(&team.alice).as_deref(), Some("alice/color"));
 }
 
@@ -290,9 +301,13 @@ fn gauged_merges_project_documents_as_git_asks() {
     hermetic();
     let root = root("driver");
     let base =
-        "gauge 1\nproject name=\"P\"\n\nsequence s1 name=\"P\" rate=24 size=1920x1080 audio=48000\n";
-    let ours = format!("{base}  marker m1 at=00:00:00:00\n");
-    let theirs = format!("{base}  marker m2 at=00:00:01:00\n");
+        "gauge 1\nproject name=\"P\"\n\nsequence s1 name=\"P\" rate=24 size=1920x1080 audio=48000\n  world seconds=4\n    output\n";
+    let ours = format!(
+        "{base}      overlay m1 kind=title start=0 dur=705600000 rect=0,0,1,1 text=\"m1\"\n"
+    );
+    let theirs = format!(
+        "{base}      overlay m2 kind=title start=705600000 dur=705600000 rect=0,0,1,1 text=\"m2\"\n"
+    );
     for (name, text) in [
         ("base", base),
         ("ours", ours.as_str()),
@@ -308,8 +323,8 @@ fn gauged_merges_project_documents_as_git_asks() {
         .unwrap();
     assert!(status.success());
     let merged = fs::read_to_string(root.join("ours")).unwrap();
-    assert!(merged.contains("marker m1 "), "{merged}");
-    assert!(merged.contains("marker m2 "), "{merged}");
+    assert!(merged.contains("overlay m1 "), "{merged}");
+    assert!(merged.contains("overlay m2 "), "{merged}");
     fs::write(root.join("broken"), "not a gauge document").unwrap();
     let status = Command::new(env!("CARGO_BIN_EXE_gauged"))
         .envs(hermetic_env().iter().cloned())

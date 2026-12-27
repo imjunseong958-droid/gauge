@@ -68,12 +68,17 @@ impl Drop for Project {
     }
 }
 
-/// Two seconds of a generated picture, so renders need no media.
+/// Two seconds of a Layer-P/E world, so renders need no external media.
 const SOLID: &str = "gauge 1\nproject name=\"Queue\"\n\
+    media m1 path=\"a.mov\" rate=24 dur=00:01:00:00 video=64x36\n\
+    media m2 path=\"b.mov\" rate=24 dur=00:01:00:00 video=64x36\n\
     sequence s1 rate=24 size=64x36 audio=48000\n\
-    \x20 track V1 video\n\
-    \x20   clip c1 gen=solid@1 at=0f dur=48f\n\
-    \x20     set color=#336699\n";
+    \x20 world frame=metric_y_up seconds=2\n\
+    \x20   physics gravity=0,-9.81,0 substeps=2\n\
+    \x20     body box1 mass=1 static=true pos=0,0,0 q=1,0,0,0 shape=\"box:0.5,0.5,0.5\" color=0.2,0.4,0.6\n\
+    \x20     sensor cam1 kind=camera pos=0,0,3 q=1,0,0,0\n\
+    \x20   output\n\
+    \x20     cut c1 observer=cam1 out=0 dur=1411200000 world=0\n";
 
 fn ops(value: serde_json::Value) -> Vec<EditOp> {
     serde_json::from_value(value).unwrap()
@@ -103,7 +108,7 @@ fn proposals_from_two_clients_wait_side_by_side_and_a_revise_makes_version_two()
         .stage_script_proposal_by(
             "gauge",
             base,
-            "marker add at=1s name=\"one\"",
+            "output overlay ov_one kind=title start=705600000 dur=705600000 text=\"one\"",
             None,
             &Author::gauge(),
             None,
@@ -116,7 +121,7 @@ fn proposals_from_two_clients_wait_side_by_side_and_a_revise_makes_version_two()
         .stage_script_proposal_by(
             "agent",
             base,
-            "marker add at=1s name=\"two\"",
+            "output overlay ov_two kind=title start=705600000 dur=705600000 text=\"two\"",
             None,
             &agent(),
             None,
@@ -155,7 +160,7 @@ fn proposals_from_two_clients_wait_side_by_side_and_a_revise_makes_version_two()
         .stage_script_proposal_by(
             "agent-2",
             seen.revision,
-            "marker add at=1s name=\"two, again\"",
+            "output overlay ov_two kind=title start=705600000 dur=705600000 text=\"two, again\"",
             None,
             &agent(),
             Some(&theirs),
@@ -191,12 +196,12 @@ fn a_stale_proposal_is_brought_forward_by_either_client_or_refused_by_name() {
     let project = Project::new("forward", Some(SOLID));
     let (editor, mcp) = (project.client(), project.client());
     let base = editor.get_state().unwrap().revision;
-    // A second clip put where the first ends.
+    // The agent proposes adding a second cut on `s1`.
     let theirs = mcp
         .stage_script_proposal_by(
             "agent",
             base,
-            "overwrite gen=solid at=48f dur=24f on=V1 as=c2",
+            "output overlay ov2 kind=title start=0 dur=705600000 text=\"Agent\"",
             None,
             &agent(),
             None,
@@ -205,14 +210,9 @@ fn a_stale_proposal_is_brought_forward_by_either_client_or_refused_by_name() {
         .proposals[0]
         .proposal_id
         .clone();
-    // The person makes room at the head: the first clip ends a second later.
+    // The person relinks an unrelated media `m2`, leaving `s1` untouched.
     let moved = editor
-        .apply_script_request(
-            "ui",
-            "make-room",
-            "insert gen=solid at=0f dur=24f on=V1 as=c0",
-            base,
-        )
+        .apply_script_request("ui", "relink-m2", "media relink m2 path=\"b_v2.mov\"", base)
         .unwrap();
     let refused = editor
         .accept_proposal(&theirs, "ui", "accept-stale", moved.revision)
@@ -235,18 +235,22 @@ fn a_stale_proposal_is_brought_forward_by_either_client_or_refused_by_name() {
     );
     assert_eq!(v2.freshness, gauge_runtime::ProposalFreshness::Current);
     assert_eq!(v2.author, agent());
-    assert!(v2.script.contains("at=00:00:03:00"), "{}", v2.script);
+    assert!(v2.script.contains("overlay ov2"), "{}", v2.script);
 
-    // Cut since, the clip the place was on stops it, by name, and the
-    // proposal waits as it was.
-    let cut = editor
-        .apply_script_request("ui", "cut", "trim c1 out -6f", moved.revision)
+    // Changed since on `s1`, forwarding stops and names `sequence s1`, leaving the proposal waiting.
+    let changed = editor
+        .apply_script_request(
+            "ui",
+            "edit-s1",
+            "sequence set s1 name=\"Renamed\"",
+            moved.revision,
+        )
         .unwrap();
     let error = mcp
-        .forward_proposal("forward-again", cut.revision, &v2.proposal_id)
+        .forward_proposal("forward-again", changed.revision, &v2.proposal_id)
         .unwrap_err();
     assert_eq!(error.code.as_str(), "PROPOSAL_NOT_FORWARDED");
-    assert!(error.message.contains("clip `c1`"), "{}", error.message);
+    assert!(error.message.contains("sequence `s1`"), "{}", error.message);
     let after = editor.get_state().unwrap();
     assert_eq!(after.proposals[0].proposal_id, v2.proposal_id);
     assert_eq!(

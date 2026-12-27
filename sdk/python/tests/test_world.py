@@ -972,13 +972,18 @@ class Invariants(WorldCase):
 
         doc_path = build().save()
         first = doc_path.read_text(encoding="utf-8")
-        note = '  track T9 video\n    clip note gen=title@1 at=0f dur=24f\n      set text="hi"\n'
+        note = (
+            '\nsequence extra name="Keep" rate=24 size=320x180\n'
+            "  world frame=metric_y_up seconds=1\n"
+            "    output\n"
+            '      overlay note kind=title start=0 dur=705600000 text="hi"\n'
+        )
         doc_path.write_text(first.rstrip("\n") + "\n" + note, encoding="utf-8")
         for _ in range(3):
             build().save()
         doc = doc_path.read_text(encoding="utf-8")
-        self.assertIn("clip note ", doc)
-        self.assertEqual(doc.count("gen=light"), first.count("gen=light"))
+        self.assertIn("overlay note ", doc)
+        self.assertEqual(doc.count("light "), first.count("light "))
         self.assertEqual(World.load(self.tmp).lights, [])
 
     def test_an_edit_that_brings_its_own_light_stages_again_after_it_was_undone(self):
@@ -2227,7 +2232,7 @@ class WithGauge(WorldCase):
             self.assertAlmostEqual(got.z, want[3], places=4)
         self.assertFalse((self.tmp / "w" / "project.gauge").exists())
 
-        script.write_text("use main\nset nobody x=1\n", encoding="utf-8")
+        script.write_text("use main\nsequence remove nobody\n", encoding="utf-8")
         with self.assertRaisesRegex(gpy.GaugeError, "nobody"):
             w.sync_from_project(script)
         self.assertEqual([round(k.x, 4) for k in w.camera.keys], [0.0, 3.0])
@@ -2321,9 +2326,14 @@ class WithGauge(WorldCase):
         changed through `gauge edit` (`world set`) and everything else stays as it is."""
         self.need_gauge()
         user = (
-            'gauge 1\nproject name="UserEdit"\nsequence main rate=30 size=640x360\n  track V1 video\n'
-            "    clip user_bg gen=solid@1 at=0f dur=48f\n      set color=#112233\n      fx kernel.fx@1 p0=0.25\n"
-            '  track V_title video\n    clip user_title gen=title@1 at=0f dur=24f\n      set text="Keep Me"\n'
+            'gauge 1\nproject name="UserEdit"\n'
+            'media user_plate path="bg.mp4" rate=30 dur=48f video=640x360\n'
+            "sequence main rate=30 size=640x360\n"
+            "  world frame=legacy_y_down\n"
+            'sequence extra name="Keep Me" rate=30 size=640x360\n'
+            "  world frame=metric_y_up seconds=1\n"
+            "    output\n"
+            '      overlay user_title kind=title start=0 dur=705600000 text="Keep Me"\n'
         )
         (self.tmp / "project.gauge").write_text(user, encoding="utf-8")
         w = full_world(self.tmp)
@@ -2333,7 +2343,7 @@ class WithGauge(WorldCase):
 
         w.save()
         doc = (self.tmp / "project.gauge").read_text(encoding="utf-8")
-        for kept in ('project name="UserEdit"', "clip user_bg", "p0=0.25", "clip user_title", 'text="Keep Me"'):
+        for kept in ('project name="UserEdit"', "media user_plate", "sequence extra", "overlay user_title", 'text="Keep Me"'):
             self.assertIn(kept, doc)
         self.assertTrue(json.loads(self.gauge("check", str(self.tmp)))["ok"])
         loaded = World.load(self.tmp)
@@ -2349,7 +2359,8 @@ class WithGauge(WorldCase):
         doc = (self.tmp / "project.gauge").read_text(encoding="utf-8")
         self.assertNotIn("light key kind=", doc)
         self.assertIn("light rim kind=directional", doc)
-        self.assertIn("clip user_bg", doc)
+        self.assertIn("media user_plate", doc)
+        self.assertIn("overlay user_title", doc)
         again = World.load(self.tmp)
         assert_worlds_equal(loaded, again)
         again.add_light("key", kind="point", pos=(-0.6, -0.5, -0.5), intensity=1.1)
@@ -2396,16 +2407,20 @@ class WithGauge(WorldCase):
         self.assertIn(keyed, set_line(doc, "b"))
         self.assertEqual(frames(), bent)
 
-        # With a clip of someone else's in it, the document is edited in place.
+        # With another sequence of someone else's in it, the document is edited in place.
         doc_path.write_text(
-            doc + '  track U1 video\n    clip user_note gen=title@1 at=0f dur=24f enabled=false\n      set text="Keep Me"\n',
+            doc
+            + '\nsequence extra name="Keep Me" rate=24 size=320x180\n'
+            + "  world frame=metric_y_up seconds=1\n"
+            + "    output\n"
+            + '      overlay user_note kind=title start=0 dur=705600000 enabled=false text="Keep Me"\n',
             encoding="utf-8",
         )
         loaded = World.load(root)
         loaded.obj("ttl").title_text = "three"
         loaded.save()
         doc = doc_path.read_text(encoding="utf-8")
-        for kept in ('text="three"', "clip user_note", 'text="Keep Me"'):
+        for kept in ('text="three"', "overlay user_note", 'text="Keep Me"'):
             self.assertIn(kept, doc)
         self.assertIn(keyed, set_line(doc, "b"))
         self.assertEqual(frames(), bent)
@@ -2482,8 +2497,9 @@ class EngineContract(WorldCase):
         """The engine is the one reader of a document: with a `gauge` that gives no answer a
         world is not synced from one by some other reading of its lines, and says so."""
         (self.tmp / "project.gauge").write_text(
-            'gauge 1\nproject name="p"\n\nsequence main rate=24 size=320x180\n  track CAM video\n'
-            "    clip cam gen=camera@1 at=0f dur=24f\n      set x={0f:0 12f:2}\n",
+            'gauge 1\nproject name="p"\n\nsequence main rate=24 size=320x180\n'
+            "  world frame=legacy_y_down seconds=1\n"
+            "    camera t=0 x=0 y=0 z=-2.4 pan=0 tilt=0 roll=0 fov=40\n",
             encoding="utf-8",
         )
         stand_in = self.tmp / "gauge_silent"

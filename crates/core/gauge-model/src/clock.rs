@@ -13,7 +13,7 @@
 //! [`PastEnd`]. And from one frame asked for to the next, [`continuity`] says what kind of step it
 //! was: the next frame of a shot, a cut, a seek, an edit, or a drag.
 
-use crate::model::{Clip, Content, Project, Sequence, TrackKind};
+use crate::model::{Project, Sequence};
 use crate::time::{Rate, Time, FLICKS_PER_SECOND, MAX_TIME};
 use crate::time_map::TimeMap;
 use crate::Id;
@@ -587,12 +587,9 @@ pub fn continuity(
     project: &Project,
 ) -> ClockReading {
     let sequence = project.sequence(current.sequence.as_str());
-    let (playing, shot) = sequence
-        .and_then(|sequence| sequence.shot_and_clip_at(current.time))
-        .unzip();
-    let speed_ratio = playing
-        .and_then(Clip::time_map)
-        .map_or(1.0, |map| ClockMorphism::clip(map).rate_at(current.time));
+    let (shot, speed_ratio) = sequence
+        .and_then(|sequence| sequence.shot_and_speed_at(current.time))
+        .map_or((None, 1.0), |(shot, rate)| (Some(shot), rate));
     let kind = match previous {
         _ if current.drag => Continuity::DragPreview,
         Some(previous) if previous.sequence == current.sequence => {
@@ -608,8 +605,8 @@ pub fn continuity(
                         if sequence.rate.frames_floor(current.time)
                             == sequence.rate.frames_floor(previous.time) + 1 =>
                     {
-                        let before = sequence.shot_at(previous.time).map(|clip| &clip.id);
-                        if before == shot.map(|clip| &clip.id) {
+                        let before = sequence.shot_at(previous.time);
+                        if before == shot {
                             Continuity::Continuous
                         } else {
                             Continuity::Cut
@@ -624,76 +621,65 @@ pub fn continuity(
     ClockReading {
         continuity: kind,
         dt: sequence.map_or(Time::ZERO, |sequence| sequence.rate.frame_duration()),
-        shot: shot.map(|clip| clip.id.clone()),
+        shot,
         speed_ratio,
     }
 }
 
 impl Sequence {
-    /// The clip whose shot shows at `at`, which a cut ends. On the lowest track of picture that
-    /// holds footage or a nested sequence, the clip there, taken back to the first of the clips
-    /// that play on from one another without a cut ([`Clip::plays_on_into`]); where that track
-    /// has none there, the topmost camera there. None where neither has a clip at `at`.
-    pub fn shot_at(&self, at: Time) -> Option<&Clip> {
-        self.shot_and_clip_at(at).map(|(_, shot)| shot)
+    /// The shot active at `at`, which an editorial cut ends: the active Layer-E `ObserverCut`,
+    /// or the first enabled Layer-P video `MediaSourceDecl` covering `at`, or the first declared
+    /// camera sensor within the sequence's duration.
+    pub fn shot_at(&self, at: Time) -> Option<Id> {
+        self.shot_and_speed_at(at).map(|(shot, _)| shot)
     }
 
-    /// The clip that plays at `at`, and the clip its shot is ([`Sequence::shot_at`]).
-    fn shot_and_clip_at(&self, at: Time) -> Option<(&Clip, &Clip)> {
-        let covers = |clip: &&Clip| clip.enabled && clip.start <= at && at < clip.end();
-        let footage = self.tracks.iter().find(|track| {
-            track.kind == TrackKind::Video
-                && track.enabled
-                && track.clips.iter().any(|clip| {
-                    clip.enabled
-                        && matches!(
-                            clip.content,
-                            Content::Media { .. } | Content::Sequence { .. }
-                        )
-                })
-        });
-        let filmed = footage.and_then(|track| {
-            let clips: Vec<&Clip> = track.clips.iter().filter(|clip| clip.enabled).collect();
-            let playing = clips.iter().position(covers)?;
-            let mut first = playing;
-            while first > 0 && clips[first - 1].plays_on_into(clips[first]) {
-                first -= 1;
+    fn shot_and_speed_at(&self, at: Time) -> Option<(Id, f64)> {
+        let world = self.world.as_ref()?;
+        let flicks = at.flicks();
+        if let Some(output) = world.output.as_deref() {
+            for cut in &output.cuts {
+                if cut.out_start_flicks <= flicks
+                    && flicks < cut.out_start_flicks.saturating_add(cut.duration_flicks)
+                {
+                    let id = Id::new(&cut.id)
+                        .or_else(|_| Id::new(&cut.observer_id))
+                        .ok()?;
+                    return Some((id, cut.time_scale));
+                }
             }
-            Some((clips[playing], clips[first]))
-        });
-        filmed.or_else(|| {
-            self.tracks
-                .iter()
-                .rev()
-                .filter(|track| track.enabled)
-                .flat_map(|track| track.clips.iter().rev())
-                .find(|clip| {
-                    covers(clip)
-                        && matches!(&clip.content, Content::Generator { fx, .. } if fx == "camera")
-                })
-                .map(|clip| (clip, clip))
-        })
-    }
-}
-
-impl Clip {
-    /// Whether `next` plays on from this clip with no cut between them: it starts where this
-    /// ends, at the same speed, on from where this leaves its media or nested sequence.
-    pub fn plays_on_into(&self, next: &Clip) -> bool {
-        if self.end() != next.start || self.speed() != next.speed() {
-            return false;
         }
-        let same = match (&self.content, &next.content) {
-            (Content::Media { media: a, .. }, Content::Media { media: b, .. }) => a == b,
-            (Content::Sequence { sequence: a, .. }, Content::Sequence { sequence: b, .. }) => {
-                a == b
+        if let Some(physics) = world.physics.as_deref() {
+            for ms in &physics.media_sources {
+                if !ms.enabled
+                    || !matches!(
+                        ms.kind,
+                        crate::world::MediaSourceKind::BackdropPlate
+                            | crate::world::MediaSourceKind::VideoScreen
+                    )
+                {
+                    continue;
+                }
+                let end = ms
+                    .duration_flicks
+                    .map(|d| ms.start_flicks.saturating_add(d))
+                    .unwrap_or(i64::MAX);
+                if ms.start_flicks <= flicks && flicks < end {
+                    let id = Id::new(&ms.id).ok()?;
+                    return Some((id, ms.rate_scale));
+                }
             }
-            _ => false,
-        };
-        same && matches!(
-            (self.source_range(), next.source_range()),
-            (Some((_, out)), Some((next_in, _))) if out == next_in
-        )
+            if flicks >= 0 && at < self.duration() {
+                for sensor in &physics.sensors {
+                    if sensor.kind == crate::world::SensorKind::Camera
+                        && let Ok(id) = Id::new(&sensor.id)
+                    {
+                        return Some((id, 1.0));
+                    }
+                }
+            }
+        }
+        None
     }
 }
 

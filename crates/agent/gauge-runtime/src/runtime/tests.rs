@@ -45,8 +45,8 @@ fn resize(runtime: &mut Runtime, width: u32) -> StateSnapshot {
         .unwrap()
 }
 
-fn has_marker(state: &StateSnapshot, id: &str) -> bool {
-    state.document.contains(&format!("marker {id} "))
+fn has_overlay(state: &StateSnapshot, id: &str) -> bool {
+    state.document.contains(&format!("overlay {id} "))
 }
 
 fn pending_id(state: &StateSnapshot) -> String {
@@ -59,13 +59,23 @@ fn pending_id(state: &StateSnapshot) -> String {
 #[test]
 fn edits_are_atomic_and_revisioned() {
     let mut runtime = runtime();
-    let state = edit(&mut runtime, "track add T1 subtitle", 0).unwrap();
+    let state = edit(
+        &mut runtime,
+        "output overlay t1 kind=subtitle start=0 dur=705600000 text=\"T1\"",
+        0,
+    )
+    .unwrap();
     assert_eq!(state.revision, 1);
     assert!(state.can_undo);
-    let error = edit(&mut runtime, "marker add at=0f\ntrack remove missing", 1).unwrap_err();
+    let error = edit(
+        &mut runtime,
+        "output overlay mk1 kind=title start=0 dur=705600000 text=\"mk1\"\nsequence remove missing",
+        1,
+    )
+    .unwrap_err();
     assert_eq!(error.code.as_str(), "EDIT_REJECTED");
     assert_eq!(runtime.snapshot().revision, 1);
-    assert!(!has_marker(&runtime.snapshot(), "mk1"));
+    assert!(!has_overlay(&runtime.snapshot(), "mk1"));
     undo(&mut runtime, 1).unwrap();
     assert!(runtime.snapshot().can_redo);
     runtime.redo_request("ui", "redo", 2).unwrap();
@@ -89,7 +99,12 @@ fn rejecting_a_proposal_keeps_canonical_state_and_converges() {
     let mut runtime = runtime();
     let before = runtime.snapshot();
     let staged = runtime
-        .stage_script_proposal("agent-reject", 0, "track add T1 subtitle", None)
+        .stage_script_proposal(
+            "agent-reject",
+            0,
+            "output overlay t1 kind=subtitle start=0 dur=705600000 text=\"T1\"",
+            None,
+        )
         .unwrap();
     assert!(matches!(
         staged.pending_proposal,
@@ -119,7 +134,7 @@ fn accepting_a_proposal_is_one_revision_and_one_undo_entry() {
         .stage_script_proposal(
             "agent-accept",
             0,
-            "track add T1 subtitle\nmarker add at=0f as=intent",
+            "output overlay t1 kind=subtitle start=0 dur=705600000 text=\"T1\"\noutput overlay intent kind=title start=0 dur=705600000 text=\"intent\"",
             None,
         )
         .unwrap();
@@ -129,7 +144,7 @@ fn accepting_a_proposal_is_one_revision_and_one_undo_entry() {
         .unwrap();
     assert_eq!(accepted.revision, 1);
     assert!(accepted.can_undo);
-    assert!(has_marker(&accepted, "intent"));
+    assert!(has_overlay(&accepted, "intent"));
     assert!(matches!(
         accepted.pending_proposal,
         Some(PendingProposal::Accepted {
@@ -143,20 +158,30 @@ fn accepting_a_proposal_is_one_revision_and_one_undo_entry() {
     assert_eq!(replay.revision, 1);
     undo(&mut runtime, 1).unwrap();
     assert_eq!(runtime.snapshot().revision, 2);
-    assert!(!runtime.document(false).contains("track T1"));
+    assert!(!runtime.document(false).contains("overlay t1"));
 }
 
 #[test]
 fn accepted_proposal_receipt_survives_later_mutation_and_rejects_reuse() {
     let mut runtime = runtime();
     let staged = runtime
-        .stage_script_proposal("agent-receipt", 0, "marker add at=0f as=approved", None)
+        .stage_script_proposal(
+            "agent-receipt",
+            0,
+            "output overlay approved kind=title start=0 dur=705600000 text=\"approved\"",
+            None,
+        )
         .unwrap();
     let proposal_id = pending_id(&staged);
     let first = runtime
         .accept_proposal(&proposal_id, "ui", "accept-receipt", 0)
         .unwrap();
-    let later = edit(&mut runtime, "marker add at=0f as=later", first.revision).unwrap();
+    let later = edit(
+        &mut runtime,
+        "output overlay later kind=title start=0 dur=705600000 text=\"later\"",
+        first.revision,
+    )
+    .unwrap();
     assert_eq!(later.revision, 2);
 
     let replay = runtime
@@ -164,8 +189,8 @@ fn accepted_proposal_receipt_survives_later_mutation_and_rejects_reuse() {
         .unwrap();
     assert_eq!(replay.revision, first.revision);
     assert_eq!(replay.document, first.document);
-    assert!(has_marker(&replay, "approved"));
-    assert!(!has_marker(&replay, "later"));
+    assert!(has_overlay(&replay, "approved"));
+    assert!(!has_overlay(&replay, "later"));
 
     let error = runtime
         .accept_proposal(&proposal_id, "ui", "accept-other", 0)
@@ -177,10 +202,20 @@ fn accepted_proposal_receipt_survives_later_mutation_and_rejects_reuse() {
 fn accepting_a_stale_proposal_conflicts_without_clearing_it() {
     let mut runtime = runtime();
     let staged = runtime
-        .stage_script_proposal("agent-stale", 0, "track add T1 subtitle", None)
+        .stage_script_proposal(
+            "agent-stale",
+            0,
+            "output overlay t1 kind=subtitle start=0 dur=705600000 text=\"T1\"",
+            None,
+        )
         .unwrap();
     let proposal_id = pending_id(&staged);
-    edit(&mut runtime, "marker add at=0f as=changed", 0).unwrap();
+    edit(
+        &mut runtime,
+        "output overlay changed kind=title start=0 dur=705600000 text=\"changed\"",
+        0,
+    )
+    .unwrap();
     let error = runtime
         .accept_proposal(&proposal_id, "ui", "accept-stale", 0)
         .unwrap_err();
@@ -202,7 +237,7 @@ fn invalid_proposal_scripts_stage_nothing() {
         .stage_script_proposal(
             "agent-invalid",
             0,
-            "track add T1 subtitle\ntrack remove missing",
+            "output overlay t1 kind=subtitle start=0 dur=705600000 text=\"T1\"\nsequence remove missing",
             None,
         )
         .unwrap_err();
@@ -218,7 +253,12 @@ fn revision_and_history_survive_a_runtime_restart() {
     let directory = std::env::temp_dir().join(format!("gauge-runtime-restart-{}", unique_id()));
     {
         let mut runtime = Runtime::open(&directory).unwrap();
-        edit(&mut runtime, "track add T1 subtitle", 0).unwrap();
+        edit(
+            &mut runtime,
+            "output overlay t1 kind=subtitle start=0 dur=705600000 text=\"T1\"",
+            0,
+        )
+        .unwrap();
         assert_eq!(runtime.snapshot().revision, 1);
     }
     let mut reopened = Runtime::open(&directory).unwrap();
@@ -328,7 +368,12 @@ fn durable_journal_recovers_after_projection_failure() {
     // restart after the old projection is restored.
     fs::remove_file(directory.join(PROJECT_FILE)).unwrap();
     fs::create_dir(directory.join(PROJECT_FILE)).unwrap();
-    let committed = edit(&mut runtime, "track add T1 subtitle", before.revision).unwrap();
+    let committed = edit(
+        &mut runtime,
+        "output overlay t1 kind=subtitle start=0 dur=705600000 text=\"T1\"",
+        before.revision,
+    )
+    .unwrap();
     assert_eq!(committed.revision, before.revision + 1);
     assert_eq!(committed.projection_status.as_str(), "diverged");
     assert!(directory.join(JOURNAL_FILE).is_file());
@@ -337,7 +382,9 @@ fn durable_journal_recovers_after_projection_failure() {
     fs::write(directory.join(PROJECT_FILE), &before_document).unwrap();
     let reopened = Runtime::open(&directory).unwrap();
     assert_eq!(reopened.snapshot().revision, committed.revision);
-    assert!(reopened.document(false).contains("track T1 subtitle"));
+    assert!(reopened
+        .document(false)
+        .contains("overlay t1 kind=subtitle"));
     assert_eq!(reopened.snapshot().projection_status.as_str(), "current");
     drop(reopened);
     let _ = fs::remove_dir_all(directory);
@@ -348,12 +395,22 @@ fn journal_tail_recovery_keeps_external_projection_edits_divergent() {
     let directory =
         std::env::temp_dir().join(format!("gauge-runtime-journal-tail-{}", unique_id()));
     let mut runtime = Runtime::open(&directory).unwrap();
-    let first = edit(&mut runtime, "marker add at=0f as=first", 0).unwrap();
+    let first = edit(
+        &mut runtime,
+        "output overlay first kind=title start=0 dur=705600000 text=\"first\"",
+        0,
+    )
+    .unwrap();
     let first_document = runtime.document(false);
 
     fs::remove_file(directory.join(PROJECT_FILE)).unwrap();
     fs::create_dir(directory.join(PROJECT_FILE)).unwrap();
-    let second = edit(&mut runtime, "marker add at=0f as=second", first.revision).unwrap();
+    let second = edit(
+        &mut runtime,
+        "output overlay second kind=title start=0 dur=705600000 text=\"second\"",
+        first.revision,
+    )
+    .unwrap();
     assert_eq!(second.projection_status.as_str(), "diverged");
     drop(runtime);
 
@@ -363,7 +420,7 @@ fn journal_tail_recovery_keeps_external_projection_edits_divergent() {
     fs::write(directory.join(PROJECT_FILE), &first_document).unwrap();
     let reopened = Runtime::open(&directory).unwrap();
     assert_eq!(reopened.snapshot().revision, second.revision);
-    assert!(has_marker(&reopened.snapshot(), "second"));
+    assert!(has_overlay(&reopened.snapshot(), "second"));
     assert_eq!(reopened.snapshot().projection_status.as_str(), "current");
     drop(reopened);
 
@@ -381,7 +438,7 @@ fn journal_tail_recovery_keeps_external_projection_edits_divergent() {
     assert_eq!(
         edit(
             &mut diverged,
-            "marker add at=0f as=blocked",
+            "output overlay blocked kind=title start=0 dur=705600000 text=\"blocked\"",
             second.revision
         )
         .unwrap_err()
@@ -424,17 +481,32 @@ fn operation_receipts_and_revision_survive_restart() {
     let first = {
         let mut runtime = Runtime::open(&directory).unwrap();
         runtime
-            .apply_script_request("ui", "request-1", "track add T1 subtitle", 0)
+            .apply_script_request(
+                "ui",
+                "request-1",
+                "output overlay t1 kind=subtitle start=0 dur=705600000 text=\"T1\"",
+                0,
+            )
             .unwrap()
     };
     let mut reopened = Runtime::open(&directory).unwrap();
     let replay = reopened
-        .apply_script_request("ui", "request-1", "track add T1 subtitle", 0)
+        .apply_script_request(
+            "ui",
+            "request-1",
+            "output overlay t1 kind=subtitle start=0 dur=705600000 text=\"T1\"",
+            0,
+        )
         .unwrap();
     assert_eq!(replay.revision, first.revision);
     assert_eq!(replay.document, first.document);
     let conflict = reopened
-        .apply_script_request("ui", "request-1", "marker add at=0f", 1)
+        .apply_script_request(
+            "ui",
+            "request-1",
+            "output overlay mk1 kind=title start=0 dur=705600000 text=\"mk1\"",
+            1,
+        )
         .unwrap_err();
     assert_eq!(conflict.code.as_str(), "IDEMPOTENCY_CONFLICT");
     drop(reopened);
@@ -451,7 +523,7 @@ fn accepted_proposal_receipt_survives_restart() {
             .stage_script_proposal(
                 "agent-accepted-restart",
                 0,
-                "marker add at=0f as=persisted",
+                "output overlay persisted kind=title start=0 dur=705600000 text=\"persisted\"",
                 None,
             )
             .unwrap();
@@ -462,13 +534,18 @@ fn accepted_proposal_receipt_survives_restart() {
         proposal_id
     };
     let mut reopened = Runtime::open(&directory).unwrap();
-    edit(&mut reopened, "marker add at=0f as=later", 1).unwrap();
+    edit(
+        &mut reopened,
+        "output overlay later kind=title start=0 dur=705600000 text=\"later\"",
+        1,
+    )
+    .unwrap();
     let replay = reopened
         .accept_proposal(&proposal_id, "ui", "accept-persisted", 0)
         .unwrap();
     assert_eq!(replay.revision, 1);
-    assert!(has_marker(&replay, "persisted"));
-    assert!(!has_marker(&replay, "later"));
+    assert!(has_overlay(&replay, "persisted"));
+    assert!(!has_overlay(&replay, "later"));
     drop(reopened);
     let _ = fs::remove_dir_all(directory);
 }
@@ -487,8 +564,16 @@ fn mailbox_serializes_two_clients_against_one_revision() {
         };
         thread::spawn(move || handle.request(request).and_then(expect_state))
     };
-    let first = apply("ui", "left", "track add T1 video");
-    let second = apply("agent", "right", "track add T2 video");
+    let first = apply(
+        "ui",
+        "left",
+        "output overlay t1 kind=title start=0 dur=705600000 text=\"T1\"",
+    );
+    let second = apply(
+        "agent",
+        "right",
+        "output overlay t2 kind=title start=0 dur=705600000 text=\"T2\"",
+    );
     let first = first.join().unwrap();
     let second = second.join().unwrap();
     assert_eq!(first.is_ok() as u8 + second.is_ok() as u8, 1);
@@ -520,7 +605,7 @@ fn jsonl_rejects_empty_idempotency_keys_at_runtime_boundary() {
             "actor":"ui",
             "idempotencyKey":"",
             "baseRevision":0,
-            "script":"marker add at=0f"
+            "script":"output overlay mk1 kind=title start=0 dur=705600000 text=\"mk1\""
         }),
         json!({
             "protocolVersion":1,
@@ -609,7 +694,7 @@ fn durable_rejection_receipt_survives_later_mutation_and_rejects_reuse() {
         .stage_script_proposal(
             "agent-reject-receipt",
             0,
-            "marker add at=0f as=proposed",
+            "output overlay proposed kind=title start=0 dur=705600000 text=\"proposed\"",
             None,
         )
         .unwrap();
@@ -617,7 +702,12 @@ fn durable_rejection_receipt_survives_later_mutation_and_rejects_reuse() {
     let first = runtime
         .reject_proposal_request(&proposal_id, "ui", "reject-receipt", 0)
         .unwrap();
-    edit(&mut runtime, "marker add at=0f as=later", first.revision).unwrap();
+    edit(
+        &mut runtime,
+        "output overlay later kind=title start=0 dur=705600000 text=\"later\"",
+        first.revision,
+    )
+    .unwrap();
     let replay = runtime
         .reject_proposal_request(&proposal_id, "ui", "reject-receipt", 0)
         .unwrap();
@@ -638,12 +728,17 @@ fn a_stale_proposal_is_rejected_at_the_revision_the_client_is_at() {
         .stage_script_proposal(
             "agent-reject-stale",
             0,
-            "marker add at=0f as=proposed",
+            "output overlay proposed kind=title start=0 dur=705600000 text=\"proposed\"",
             None,
         )
         .unwrap();
     let proposal_id = pending_id(&staged);
-    let later = edit(&mut runtime, "marker add at=0f as=later", 0).unwrap();
+    let later = edit(
+        &mut runtime,
+        "output overlay later kind=title start=0 dur=705600000 text=\"later\"",
+        0,
+    )
+    .unwrap();
     assert_eq!(later.revision, 1);
     assert!(matches!(
         later.pending_proposal,
@@ -748,7 +843,12 @@ fn interrupted_checkpoint_write_recovers_from_complete_temp_file() {
     let directory =
         std::env::temp_dir().join(format!("gauge-runtime-checkpoint-recovery-{}", unique_id()));
     let mut runtime = Runtime::open(&directory).unwrap();
-    edit(&mut runtime, "marker add at=0f as=saved", 0).unwrap();
+    edit(
+        &mut runtime,
+        "output overlay saved kind=title start=0 dur=705600000 text=\"saved\"",
+        0,
+    )
+    .unwrap();
     drop(runtime);
     let checkpoint = fs::read(directory.join(CHECKPOINT_FILE)).unwrap();
     fs::write(directory.join(CHECKPOINT_TEMP_FILE), checkpoint).unwrap();
@@ -756,7 +856,7 @@ fn interrupted_checkpoint_write_recovers_from_complete_temp_file() {
 
     let runtime = Runtime::open(&directory).unwrap();
     assert_eq!(runtime.snapshot().revision, 1);
-    assert!(has_marker(&runtime.snapshot(), "saved"));
+    assert!(has_overlay(&runtime.snapshot(), "saved"));
     assert!(!directory.join(CHECKPOINT_TEMP_FILE).exists());
     drop(runtime);
     let _ = fs::remove_dir_all(directory);
@@ -801,7 +901,12 @@ fn divergent_projection_requires_repair_or_explicit_import() {
     let directory =
         std::env::temp_dir().join(format!("gauge-runtime-projection-policy-{}", unique_id()));
     let mut runtime = Runtime::open(&directory).unwrap();
-    edit(&mut runtime, "marker add at=0f as=authoritative", 0).unwrap();
+    edit(
+        &mut runtime,
+        "output overlay authoritative kind=title start=0 dur=705600000 text=\"authoritative\"",
+        0,
+    )
+    .unwrap();
     drop(runtime);
 
     let original = fs::read_to_string(directory.join(PROJECT_FILE)).unwrap();
@@ -813,7 +918,11 @@ fn divergent_projection_requires_repair_or_explicit_import() {
 
     let mut runtime = Runtime::open(&directory).unwrap();
     assert_eq!(runtime.snapshot().projection_status.as_str(), "diverged");
-    let blocked = edit(&mut runtime, "marker add at=0f as=blocked", 1);
+    let blocked = edit(
+        &mut runtime,
+        "output overlay blocked kind=title start=0 dur=705600000 text=\"blocked\"",
+        1,
+    );
     assert_eq!(blocked.unwrap_err().code.as_str(), "PROJECTION_DIVERGED");
     let repaired = runtime.repair_projection().unwrap();
     assert_eq!(repaired.projection_status.as_str(), "current");
@@ -879,7 +988,7 @@ fn render_cancellation_is_job_scoped_and_survives_restart() {
     let _ = fs::remove_dir_all(directory);
 }
 
-/// A project with media, a picture clip, and its linked sound.
+/// A project with media and a Layer-P physics world ready for Layer-E edits.
 fn kernel_runtime(label: &str) -> (Runtime, PathBuf) {
     let directory = std::env::temp_dir().join(format!("gauge-runtime-{label}-{}", unique_id()));
     fs::create_dir_all(&directory).unwrap();
@@ -888,10 +997,10 @@ fn kernel_runtime(label: &str) -> (Runtime, PathBuf) {
         "gauge 1\nproject name=\"Kernel\"\n\n\
          media m1 path=\"a.mov\" rate=24 dur=00:01:00:00 video=1920x1080 audio=2ch@48000\n\n\
          sequence s1 name=\"Main\" rate=24 size=1920x1080 audio=48000 start=00:00:00:00\n\
-         \x20 track V1 video\n\
-         \x20   clip c1 media=m1 src=00:00:00:00 at=00:00:00:00 dur=00:00:04:00 link=L1\n\
-         \x20 track A1 audio\n\
-         \x20   clip a1 media=m1 src=00:00:00:00 at=00:00:00:00 dur=00:00:04:00 link=L1\n",
+         \x20 world frame=metric_y_up seconds=4\n\
+         \x20   physics\n\
+         \x20     sensor cam0 kind=camera pos=0,0,0 q=1,0,0,0\n\
+         \x20     media_source bg kind=backdrop_plate media=m1 start=0 dur=2822400000\n",
     )
     .unwrap();
     (Runtime::open(&directory).unwrap(), directory)
@@ -931,85 +1040,14 @@ fn typed_ops_apply_atomically_and_replay_by_key() {
 }
 
 #[test]
-fn a_script_keyframes_cage_handles_and_undo_puts_their_text_back() {
-    let (mut runtime, directory) = kernel_runtime("handles");
-    edit(
-        &mut runtime,
-        "track add V2 video\noverwrite gen=mesh@1 at=0f dur=48f on=V2 as=cage handles=\"0:0.1,0,0 top:0,0.2,0\"",
-        0,
-    )
-    .unwrap();
-    let still = runtime.document(false);
-    assert!(
-        still.contains("handles=\"0:0.1,0,0 top:0,0.2,0\""),
-        "{still}"
-    );
-    let written =
-        "handles={0f:0:0,0,0:0.3,0,0.7,1 12f:0:0.1,0,0,0,0,10;top:0,0.2,0 24f:0:0,0,0:ease}";
-    let state = edit(&mut runtime, &format!("set cage {written}"), 1).unwrap();
-    assert_eq!(state.revision, 2);
-    assert!(
-        runtime.document(false).contains(written),
-        "{}",
-        state.document
-    );
-    assert_eq!(
-        runtime.state.past[1].script,
-        format!("set cage {written}\n")
-    );
-
-    let undone = undo(&mut runtime, 2).unwrap();
-    assert_eq!(runtime.document(false), still);
-
-    let error = edit(&mut runtime, "set cage handles={0f:0:0,0}", undone.revision).unwrap_err();
-    assert!(
-        error.message.contains("should read id:dx,dy,dz"),
-        "{error:?}"
-    );
-    assert_eq!(runtime.document(false), still);
-    let said = edit(
-        &mut runtime,
-        &format!("set cage {written}"),
-        undone.revision,
-    )
-    .unwrap();
-    assert!(said.document.contains(written), "{}", said.document);
-    drop(runtime);
-    let _ = fs::remove_dir_all(directory);
-}
-
-#[test]
-fn a_script_attach_has_a_clip_follow_another_in_the_document() {
-    let (mut runtime, directory) = kernel_runtime("attach");
-    edit(
-        &mut runtime,
-        "track add V2 video\noverwrite gen=title@1 at=24f dur=24f on=V2 as=t1 text=\"One\"",
-        0,
-    )
-    .unwrap();
-    edit(&mut runtime, "attach t1 to=c1\nmove c1 by=+12f", 1).unwrap();
-    assert!(runtime
-        .document(false)
-        .contains("clip t1 gen=title@1 at=c1.start+24f"));
-    assert_eq!(
-        runtime.state.past[1].script,
-        "attach t1 to=c1\nmove c1 by=+12f\n"
-    );
-    edit(&mut runtime, "detach t1", 2).unwrap();
-    assert!(!runtime.document(false).contains("at=c1.start+24f"));
-    drop(runtime);
-    let _ = fs::remove_dir_all(directory);
-}
-
-#[test]
 fn history_snapshots_survive_checkpoints() {
     let (mut runtime, directory) = kernel_runtime("history-checkpoint");
     for index in 0..(CHECKPOINT_INTERVAL + 2) {
         runtime
             .apply_script_request(
                 "ui",
-                &format!("marker-{index}"),
-                &format!("marker add at={index}f"),
+                &format!("seq-{index}"),
+                &format!("sequence add seq{index} rate=24 size=1920x1080"),
                 index,
             )
             .unwrap();
@@ -1023,9 +1061,9 @@ fn history_snapshots_survive_checkpoints() {
         undo(&mut reopened, revision + step).unwrap();
     }
     let undone = reopened.document(false);
-    assert!(!undone.contains("marker mk"), "{undone}");
-    // Undone markers keep their ids retired.
-    assert!(undone.contains("retired=mk1,"), "{undone}");
+    assert!(!undone.contains("sequence seq"), "{undone}");
+    // Undone sequences keep their ids retired.
+    assert!(undone.contains("retired=seq0,"), "{undone}");
     drop(reopened);
     let _ = fs::remove_dir_all(directory);
 }
@@ -1034,12 +1072,18 @@ fn history_snapshots_survive_checkpoints() {
 fn replay_refuses_a_record_that_does_not_reproduce_its_project() {
     let (mut runtime, directory) = kernel_runtime("replay-digest");
     runtime
-        .apply_script_request("ui", "trim", "trim c1 out -12f", 0)
+        .apply_script_request(
+            "ui",
+            "cut",
+            "output cut c1 observer=cam0 out=0 dur=1411200000 world=0",
+            0,
+        )
         .unwrap();
     drop(runtime);
     let journal = fs::read_to_string(directory.join(JOURNAL_FILE)).unwrap();
     let mut record: JournalRecord = serde_json::from_str(journal.trim()).unwrap();
-    record.change.as_mut().unwrap().script = Some("trim c1 out -6f\n".into());
+    record.change.as_mut().unwrap().script =
+        Some("output cut c1 observer=cam0 out=0 dur=705600000 world=0\n".into());
     let record = seal_journal_record(record).unwrap();
     fs::write(
         directory.join(JOURNAL_FILE),
@@ -1057,11 +1101,26 @@ fn receipts_keep_no_state_and_a_retry_answers_with_the_state_now() {
         std::env::temp_dir().join(format!("gauge-runtime-small-receipt-{}", unique_id()));
     let mut runtime = Runtime::open(&directory).unwrap();
     let first = runtime
-        .apply_script_request("ui", "first", "marker add at=0f", 0)
+        .apply_script_request(
+            "ui",
+            "first",
+            "output overlay ov1 kind=title start=0 dur=705600000 text=\"first\"",
+            0,
+        )
         .unwrap();
-    let later = edit(&mut runtime, "marker add at=1f", 1).unwrap();
+    let later = edit(
+        &mut runtime,
+        "output overlay ov2 kind=title start=29400000 dur=705600000 text=\"later\"",
+        1,
+    )
+    .unwrap();
     let retried = runtime
-        .apply_script_request("ui", "first", "marker add at=0f", 0)
+        .apply_script_request(
+            "ui",
+            "first",
+            "output overlay ov1 kind=title start=0 dur=705600000 text=\"first\"",
+            0,
+        )
         .unwrap();
     assert_eq!(first.revision, 1);
     assert_eq!(retried.revision, later.revision);
@@ -1113,7 +1172,12 @@ fn receipts_written_with_their_state_still_load() {
         let mut runtime = Runtime::open(&directory).unwrap();
         let before = runtime.snapshot();
         let after = runtime
-            .apply_script_request("ui", "journaled", "marker add at=0f", 0)
+            .apply_script_request(
+                "ui",
+                "journaled",
+                "output overlay ov1 kind=title start=0 dur=705600000 text=\"journaled\"",
+                0,
+            )
             .unwrap();
         (before, after)
     };
@@ -1163,11 +1227,21 @@ fn receipts_written_with_their_state_still_load() {
     assert_eq!(reopened.state.operations["ui:journaled"].revision(), 1);
     assert_eq!(reopened.state.operations["ui:checkpointed"].revision(), 0);
     let retried = reopened
-        .apply_script_request("ui", "journaled", "marker add at=0f", 0)
+        .apply_script_request(
+            "ui",
+            "journaled",
+            "output overlay ov1 kind=title start=0 dur=705600000 text=\"journaled\"",
+            0,
+        )
         .unwrap();
     assert_eq!(retried.document, after.document);
     let conflict = reopened
-        .apply_script_request("ui", "checkpointed", "marker add at=1f", 1)
+        .apply_script_request(
+            "ui",
+            "checkpointed",
+            "output overlay ov2 kind=title start=29400000 dur=705600000 text=\"conflict\"",
+            1,
+        )
         .unwrap_err();
     assert_eq!(conflict.code.as_str(), "IDEMPOTENCY_CONFLICT");
     reopened.persist_checkpoint().unwrap();
@@ -1203,10 +1277,20 @@ fn a_journal_left_without_its_checkpoint_is_set_aside_and_the_project_opens() {
     let document = {
         let mut runtime = Runtime::open(&directory).unwrap();
         runtime
-            .apply_script_request("ui", "one", "marker add at=0f as=first", 0)
+            .apply_script_request(
+                "ui",
+                "one",
+                "output overlay first kind=title start=0 dur=705600000 text=\"first\"",
+                0,
+            )
             .unwrap();
         runtime
-            .apply_script_request("ui", "two", "marker add at=0f as=second", 1)
+            .apply_script_request(
+                "ui",
+                "two",
+                "output overlay second kind=title start=0 dur=705600000 text=\"second\"",
+                1,
+            )
             .unwrap()
             .document
     };
@@ -1235,7 +1319,12 @@ fn a_journal_left_without_its_checkpoint_is_set_aside_and_the_project_opens() {
     assert!(load_journal(&journal_path, 0).unwrap().is_empty());
     // And the project can be edited again.
     let edited = runtime
-        .apply_script_request("ui", "three", "marker add at=0f as=third", 0)
+        .apply_script_request(
+            "ui",
+            "three",
+            "output overlay third kind=title start=0 dur=705600000 text=\"third\"",
+            0,
+        )
         .unwrap();
     assert_eq!(edited.revision, 1);
     assert!(edited.document.contains("third"), "{}", edited.document);

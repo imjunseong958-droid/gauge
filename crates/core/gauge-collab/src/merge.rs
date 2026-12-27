@@ -1,37 +1,31 @@
 //! Structural three-way merges of `project.gauge`.
 //!
 //! Git merges lines, and two people editing one project collide on lines
-//! constantly: both append a clip to a track, both allocate `c7`. Here the
-//! three versions are read into the model and merged element by element, by
-//! id, and the result is printed as the canonical document again.
+//! constantly. Here the three versions are read into the model and merged
+//! element by element, by id (including Layer-P physics and Layer-E output
+//! graph entries), and the result is printed as the canonical document again.
 
 mod collisions;
-mod elements;
-mod repairs;
 mod summary;
 mod three_way;
 mod worlds;
 
 use collisions::rename_collisions;
-use elements::{place, written, Flat, Placed, Written};
 use gauge_lang::{parse_document, print_document, PrintOptions};
-use gauge_model::{Catalog, Diagnostic, Id, Project};
-use repairs::{repair_follows, repair_transitions, restore, separate_overlaps};
+use gauge_model::{Catalog, Diagnostic, Id, Media, Project, Sequence};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
-use three_way::{
-    changed_on_both, merge_clip, merge_list, merge_media, merge_sequence, merge_track, pick, whole,
-};
+use std::collections::{BTreeSet, HashSet};
+use three_way::{changed_on_both, merge_list, merge_media, merge_sequence, pick};
 
 pub use summary::summarize;
 
 /// Something both sides changed that the merge settled one way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Conflict {
-    /// Where, as a path of ids: "media m2", "sequence s1", "s1/V1", "s1/V1/c3", "s1/marker beat1".
+    /// Where, as a path of ids: "media m2", "sequence s1", "s1 world physics sensor cam".
     pub path: String,
-    /// What collided, in plain words: "start, duration changed on both sides",
-    /// "removed here, changed there", "overlapped c5 on V1; moved to V3".
+    /// What collided, in plain words: "name changed on both sides",
+    /// "removed here, changed there".
     pub what: String,
     /// "ours" or "theirs": whose version the merged project keeps.
     pub kept: &'static str,
@@ -94,9 +88,7 @@ pub fn merge_projects(
     catalog: &Catalog,
 ) -> Result<Merged, String> {
     let mut renamed_theirs = theirs.clone();
-    let renamed = rename_collisions(base, ours, &mut renamed_theirs, catalog);
-    let (b, o, t) = (Flat::of(base), Flat::of(ours), Flat::of(&renamed_theirs));
-    let [base_clips, ours_clips, theirs_clips] = written([&b, &o, &t]);
+    let renamed = rename_collisions(base, ours, &mut renamed_theirs);
     let mut conflicts = Vec::new();
     let mut clashes = Vec::new();
     let name = pick("name", &base.name, &ours.name, &theirs.name, &mut clashes);
@@ -107,60 +99,49 @@ pub fn merge_projects(
             kept: "ours",
         });
     }
-    let mut flat = Flat {
-        media: merge_list(
-            [&b.media, &o.media, &t.media],
-            merge_media,
-            |id, _| format!("media {id}"),
-            &mut conflicts,
-        ),
-        sequences: merge_list(
-            [&b.sequences, &o.sequences, &t.sequences],
-            merge_sequence,
-            |id, _| format!("sequence {id}"),
-            &mut conflicts,
-        ),
-        tracks: merge_list(
-            [&b.tracks, &o.tracks, &t.tracks],
-            merge_track,
-            |(sequence, track), _| format!("{sequence}/{track}"),
-            &mut conflicts,
-        ),
-        clips: {
-            let merged = merge_list(
-                [&base_clips, &ours_clips, &theirs_clips],
-                merge_clip,
-                Written::path,
-                &mut conflicts,
-            );
-            place(merged, [&o, &t, &b], &mut conflicts)
-        },
-        transitions: merge_list(
-            [&b.transitions, &o.transitions, &t.transitions],
-            whole,
-            Placed::path,
-            &mut conflicts,
-        ),
-        markers: merge_list(
-            [&b.markers, &o.markers, &t.markers],
-            whole,
-            |(sequence, id), _| format!("{sequence}/marker {id}"),
-            &mut conflicts,
-        ),
+    let keyed_media = |p: &Project| -> Vec<(Id, Media)> {
+        p.media.iter().map(|m| (m.id.clone(), m.clone())).collect()
     };
-    restore(&mut flat, &o, &t, catalog, &mut conflicts);
-    let mut project = flat.build(name)?;
-    repair_follows(&mut project, [&o, &t, &b], &mut conflicts);
-    let mut track_ids: HashMap<Id, Vec<Id>> = HashMap::new();
-    for ((sequence, track), _) in b.tracks.iter().chain(&o.tracks).chain(&t.tracks) {
-        track_ids
-            .entry(sequence.clone())
-            .or_default()
-            .push(track.clone());
-    }
-    separate_overlaps(&mut project, &o, &track_ids, &mut conflicts);
-    repair_transitions(&mut project, &o, catalog, &mut conflicts);
+    let keyed_seqs = |p: &Project| -> Vec<(Id, Sequence)> {
+        p.sequences
+            .iter()
+            .map(|s| (s.id.clone(), s.clone()))
+            .collect()
+    };
+    let media: Vec<Media> = merge_list(
+        [
+            &keyed_media(base),
+            &keyed_media(ours),
+            &keyed_media(&renamed_theirs),
+        ],
+        merge_media,
+        |id, _| format!("media {id}"),
+        &mut conflicts,
+    )
+    .into_iter()
+    .map(|(_, m)| m)
+    .collect();
+    let sequences: Vec<Sequence> = merge_list(
+        [
+            &keyed_seqs(base),
+            &keyed_seqs(ours),
+            &keyed_seqs(&renamed_theirs),
+        ],
+        merge_sequence,
+        |id, _| format!("sequence {id}"),
+        &mut conflicts,
+    )
+    .into_iter()
+    .map(|(_, s)| s)
+    .collect();
+    let mut project = Project {
+        name,
+        media,
+        sequences,
+        retired: BTreeSet::new(),
+    };
     worlds::merge_worlds(&mut project, [base, ours, &renamed_theirs], &mut conflicts);
+    restore_referenced(&mut project, [ours, &renamed_theirs], &mut conflicts);
     let live: HashSet<&Id> = project.ids().collect();
     let retired = [base, ours, theirs]
         .iter()
@@ -181,6 +162,87 @@ pub fn merge_projects(
         conflicts,
         renamed,
     })
+}
+
+/// Restore any media or sequence removed on one side that is still referenced by
+/// another media's `sync` / `Step::Render` or a Layer-P `media_source`.
+fn restore_referenced(
+    project: &mut Project,
+    [ours, theirs]: [&Project; 2],
+    conflicts: &mut Vec<Conflict>,
+) {
+    loop {
+        let mut needed_media: Vec<Id> = Vec::new();
+        let mut needed_seqs: Vec<Id> = Vec::new();
+        for m in &project.media {
+            if let Some(sync) = &m.sync
+                && project.media(sync.with.as_str()).is_none()
+            {
+                needed_media.push(sync.with.clone());
+            }
+            for step in &m.steps {
+                if let gauge_model::making::Step::Render { sequence, .. } = step
+                    && let Ok(id) = Id::new(sequence)
+                    && project.sequence(id.as_str()).is_none()
+                {
+                    needed_seqs.push(id);
+                }
+            }
+        }
+        for s in &project.sequences {
+            if let Some(phys) = s.world.as_ref().and_then(|w| w.physics.as_deref()) {
+                for ms in &phys.media_sources {
+                    if let Ok(id) = Id::new(&ms.media_path)
+                        && project.media(id.as_str()).is_none()
+                        && (ours.media(id.as_str()).is_some()
+                            || theirs.media(id.as_str()).is_some())
+                    {
+                        needed_media.push(id);
+                    }
+                }
+            }
+        }
+        let mut restored = false;
+        for id in needed_media {
+            if project.media(id.as_str()).is_some() {
+                continue;
+            }
+            let (found, kept) = match ours.media(id.as_str()) {
+                Some(m) => (Some(m.clone()), "ours"),
+                None => (theirs.media(id.as_str()).cloned(), "theirs"),
+            };
+            if let Some(m) = found {
+                conflicts.push(Conflict {
+                    path: format!("media {id}"),
+                    what: "removed on one side, still referenced on the other; kept".to_owned(),
+                    kept,
+                });
+                project.media.push(m);
+                restored = true;
+            }
+        }
+        for id in needed_seqs {
+            if project.sequence(id.as_str()).is_some() {
+                continue;
+            }
+            let (found, kept) = match ours.sequence(id.as_str()) {
+                Some(s) => (Some(s.clone()), "ours"),
+                None => (theirs.sequence(id.as_str()).cloned(), "theirs"),
+            };
+            if let Some(s) = found {
+                conflicts.push(Conflict {
+                    path: format!("sequence {id}"),
+                    what: "removed on one side, still referenced on the other; kept".to_owned(),
+                    kept,
+                });
+                project.sequences.push(s);
+                restored = true;
+            }
+        }
+        if !restored {
+            break;
+        }
+    }
 }
 
 fn list(diagnostics: &[Diagnostic]) -> String {

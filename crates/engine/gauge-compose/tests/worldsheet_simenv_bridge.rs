@@ -238,10 +238,6 @@ fn build_unified_metric_project() -> (Project, World) {
 project name="UnifiedMetricWorld"
 
 sequence main rate=24 size=160x90 audio=48000
-  track a1 audio
-    clip foley_live gen=audio.foley@1 at=0s dur=1s
-      set events="physics"
-      set material=metal
 "#;
     let mut project = gauge_lang::parse_document(doc_src, Catalog::builtin())
         .expect("parse unified metric project")
@@ -838,18 +834,15 @@ sequence main rate=24 size=160x90 audio=48000
 
 #[test]
 fn pr4_sound_refreshes_on_simenv_mutation_and_compile_cached_isolates_mutated_entries() {
-    let doc_src = r#"gauge 1
+    let doc_src = r##"gauge 1
 
 project name="SoundEpochAndCacheIsolation"
 
 sequence main rate=24 size=128x72 audio=48000
-  track v1 video
-    clip bg gen=solid@1 at=0f dur=24f
-      set color=#101014
-  track a1 audio
-    clip foley gen=audio.foley@1 at=0f dur=24f
-      set events="physics"
-"#;
+  world frame=metric_y_up seconds=1
+    output
+      overlay bg kind=solid start=0 dur=705600000 style="{\"color\":\"#101014\"}"
+"##;
     let mut project = gauge_lang::parse_document(doc_src, Catalog::builtin())
         .expect("parse")
         .project;
@@ -1082,7 +1075,6 @@ sequence main rate=24 size=160x90 audio=48000
     let mut proj = gauge_lang::parse_document(doc, Catalog::builtin())
         .expect("parse empty sequence")
         .project;
-    assert!(proj.sequences[0].tracks.is_empty());
 
     let (_, mut world) = build_unified_metric_project();
     world.seconds = Some(2.0);
@@ -1365,7 +1357,6 @@ fn trackless_visual_mesh_glb_geo_shell_lights_shadows_and_aovs() {
         let mut proj = gauge_lang::parse_document(doc, Catalog::builtin())
             .expect("parse empty seq")
             .project;
-        assert!(proj.sequences[0].tracks.is_empty());
 
         let mut phys = PhysicsSystem {
             gravity: [0.0, 0.0, 0.0],
@@ -1653,7 +1644,6 @@ fn trackless_world_backdrop_plate_and_video_screen_z_occlusion_and_timing() {
         let mut proj = gauge_lang::parse_document(doc, Catalog::builtin())
             .expect("parse empty seq")
             .project;
-        assert!(proj.sequences[0].tracks.is_empty());
 
         let mut phys = PhysicsSystem {
             gravity: [0.0, 0.0, 0.0],
@@ -1838,7 +1828,6 @@ fn trackless_output_graph_gpu_matches_cpu_across_cuts_transitions_filters_masks_
     let mut proj = gauge_lang::parse_document(doc, Catalog::builtin())
         .expect("parse empty seq")
         .project;
-    assert!(proj.sequences[0].tracks.is_empty());
 
     let mut phys = PhysicsSystem {
         gravity: [0.0, 0.0, 0.0],
@@ -2050,7 +2039,6 @@ fn trackless_world_ids_palette_radiance_scene_at_and_twists_parity() {
     let mut proj = gauge_lang::parse_document(doc, Catalog::builtin())
         .expect("parse empty seq")
         .project;
-    assert!(proj.sequences[0].tracks.is_empty());
 
     let mut phys = PhysicsSystem {
         gravity: [0.0, 0.0, 0.0],
@@ -2303,7 +2291,6 @@ fn wave3c_1a_layer_p_visual_mesh_props_toric_visual_text_lights_and_parent_hiera
     let mut proj = gauge_lang::parse_document(doc, Catalog::builtin())
         .expect("parse empty seq")
         .project;
-    assert!(proj.sequences[0].tracks.is_empty());
 
     let mut phys = PhysicsSystem {
         gravity: [0.0, 0.0, 0.0],

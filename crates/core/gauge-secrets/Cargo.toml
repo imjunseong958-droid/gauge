@@ -8,8 +8,17 @@ description = "API keys and tokens in the operating system's own store, one for 
 
 [dependencies]
 # API keys in the OS's own store: macOS Keychain, Windows Credential Manager,
-# and the Secret Service on Linux, reached over D-Bus in Rust (no libdbus).
-keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
+# and the Secret Service on Linux/BSD, reached over D-Bus in Rust (no libdbus).
+keyring-core = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", default-features = false, features = ["keychain"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = { version = "1", default-features = false }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
+zbus-secret-service-keyring-store = { version = "2", default-features = false, features = ["rt-default", "crypto-rust"] }
 
 [lints]
 workspace = true

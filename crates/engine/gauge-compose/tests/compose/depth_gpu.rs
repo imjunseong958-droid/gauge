@@ -67,8 +67,6 @@ fn make_project(w: u32, h: u32, phys: PhysicsSystem, optical_ops: Vec<OutputKern
         color: ColorSpace::Rec709,
         start: Time::ZERO,
         metres: None,
-        tracks: Vec::new(),
-        markers: Vec::new(),
         world: Some(world),
         warp: None,
     });

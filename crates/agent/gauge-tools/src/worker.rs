@@ -1446,7 +1446,7 @@ fn document_view_in(
     text: &str,
     pose_fps: Option<f64>,
 ) -> Value {
-    use gauge_lang::legacy::world_json;
+    use gauge_lang::world_json;
     let mut view = document_view(project, catalog, text, pose_fps);
     let Some(said) = view.get_mut("sequences").and_then(Value::as_array_mut) else {
         return view;
@@ -3360,9 +3360,12 @@ mod tests {
             "gauge 1\n",
             "project name=\"WorkerTest\"\n",
             "sequence s1 name=\"Main\" rate=24 size=160x90 audio=48000 start=00:00:00:00\n",
-            "  track V1 video\n",
-            "    clip bg gen=solid@1 at=0f dur=24f\n",
-            "      set color=#224466\n",
+            "  world frame=metric_y_up seconds=1\n",
+            "    physics gravity=0,-9.81,0 substeps=2\n",
+            "      body bg mass=1 static=true pos=0,0,0 q=1,0,0,0 shape=\"box:1,1,1\" color=0.13,0.27,0.4\n",
+            "      sensor cam1 kind=camera pos=0,0,3 q=1,0,0,0\n",
+            "    output\n",
+            "      cut c1 observer=cam1 out=0 dur=705600000 world=0\n",
         )
     }
 

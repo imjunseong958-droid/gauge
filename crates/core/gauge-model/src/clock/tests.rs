@@ -1,5 +1,4 @@
 use super::*;
-use crate::model::Track;
 use crate::speed::{RampKey, Speed};
 use crate::time::Ratio;
 use crate::value::Interp;
@@ -487,44 +486,42 @@ fn id(text: &str) -> Id {
     Id::new(text).unwrap()
 }
 
-fn footage(name: &str, media: &str, start: i64, length: i64, source_in: i64) -> Clip {
+fn plate(
+    name: &str,
+    media: &str,
+    start: i64,
+    length: i64,
+    source_in: i64,
+    rate_scale: f64,
+) -> crate::world::MediaSourceDecl {
     let frames = Rate::FPS_24;
-    Clip::new(
-        id(name),
-        Content::Media {
-            media: id(media),
-            source_in: frames.time_of(source_in),
-            speed: Speed::ONE,
-        },
-        frames.time_of(start),
-        frames.time_of(length),
-    )
+    crate::world::MediaSourceDecl {
+        id: name.into(),
+        media_path: media.into(),
+        kind: crate::world::MediaSourceKind::BackdropPlate,
+        start_flicks: frames.time_of(start).flicks(),
+        duration_flicks: Some(frames.time_of(length).flicks()),
+        source_in_flicks: frames.time_of(source_in).flicks(),
+        rate_scale,
+        ..Default::default()
+    }
 }
 
-/// A cut at 24, a clip cut in two at 48 that plays on across it, a clip reversed at twice its
-/// speed at 72, and a camera over it all from 90 to 120.
+/// Three sequential video plates (one at -2x speed) and a Layer-P camera sensor over [0, 120f).
 fn edited() -> Project {
-    let mut track = Track::new(id("V1"), TrackKind::Video);
-    track.clips = vec![
-        footage("a", "m1", 0, 24, 0),
-        footage("b", "m2", 24, 24, 100),
-        footage("c", "m2", 48, 24, 124),
-        footage("d", "m3", 72, 24, 0),
+    let mut world = crate::World::metric_y_up();
+    world.seconds = Some(5.0);
+    let phys = world.physics_mut();
+    phys.media_sources = vec![
+        plate("a", "m1", 0, 24, 0, 1.0),
+        plate("b", "m2", 24, 48, 100, 1.0),
+        plate("d", "m3", 72, 24, 0, -2.0),
     ];
-    if let Content::Media { speed, .. } = &mut track.clips[3].content {
-        *speed = Speed::Constant(Ratio::new(-2, 1).unwrap());
-    }
-    let mut cameras = Track::new(id("V2"), TrackKind::Video);
-    cameras.clips = vec![Clip::new(
-        id("cam"),
-        Content::Generator {
-            fx: id("camera"),
-            version: 1,
-            params: Default::default(),
-        },
-        Rate::FPS_24.time_of(90),
-        Rate::FPS_24.time_of(30),
-    )];
+    phys.sensors.push(crate::world::SensorDecl {
+        id: "cam".into(),
+        kind: crate::world::SensorKind::Camera,
+        ..Default::default()
+    });
     let mut project = Project::new("cuts");
     project.sequences.push(Sequence {
         id: id("s1"),
@@ -537,9 +534,7 @@ fn edited() -> Project {
         color: Default::default(),
         start: Time::ZERO,
         metres: None,
-        tracks: vec![track, cameras],
-        markers: Vec::new(),
-        world: None,
+        world: Some(world),
         warp: None,
     });
     project
@@ -563,7 +558,6 @@ fn each_step_between_frames_is_named() {
     assert_eq!(step(None, ask(3, 1, false)), Continuity::Seek);
     assert_eq!(play(3, 4), Continuity::Continuous);
     assert_eq!(play(23, 24), Continuity::Cut);
-    // A clip cut in two that plays on across the cut is one shot.
     assert_eq!(play(47, 48), Continuity::Continuous);
     assert_eq!(play(71, 72), Continuity::Cut);
     assert_eq!(play(4, 3), Continuity::Seek);
@@ -572,9 +566,7 @@ fn each_step_between_frames_is_named() {
         step(Some(ask(3, 1, false)), ask(3, 2, false)),
         Continuity::EditDelta
     );
-    // The same frame of the same revision again is a redo.
     assert_eq!(play(3, 3), Continuity::EditDelta);
-    // What was kept from before an edit may not hold after it.
     assert_eq!(
         step(Some(ask(3, 1, false)), ask(4, 2, false)),
         Continuity::Seek
@@ -583,7 +575,6 @@ fn each_step_between_frames_is_named() {
         step(Some(ask(3, 1, false)), ask(9, 2, true)),
         Continuity::DragPreview
     );
-    // Nothing of a drag's frame is kept: the frame after it is a seek, at its time too.
     assert_eq!(
         step(Some(ask(9, 2, true)), ask(10, 2, false)),
         Continuity::Seek
@@ -609,7 +600,7 @@ fn a_frames_clock_names_its_shot_and_how_fast_it_plays() {
     let reading = continuity(None, &ask(80, 1, false), &project);
     assert_eq!(reading.shot, Some(id("d")));
     assert_eq!(reading.speed_ratio, -2.0);
-    // Footage decides the shot where it is, and a camera where it is not.
+    // Footage decides the shot where it is, and a camera sensor where it is not.
     assert_eq!(
         continuity(None, &ask(91, 1, false), &project).shot,
         Some(id("d"))
@@ -622,44 +613,34 @@ fn a_frames_clock_names_its_shot_and_how_fast_it_plays() {
 }
 
 #[test]
-fn a_shot_cut_in_two_plays_at_the_speed_of_the_clip_playing() {
-    // One ramp from half speed to twice it, on both halves of a clip cut in two.
+fn observer_cuts_drive_shot_continuity_and_time_scale() {
     let frames = Rate::FPS_24;
-    let ramp = Speed::ramp(vec![
-        RampKey {
-            at: Time::ZERO,
-            speed: Ratio::new(1, 2).unwrap(),
-            interp: Interp::Linear,
-        },
-        RampKey {
-            at: frames.time_of(48),
-            speed: Ratio::new(2, 1).unwrap(),
-            interp: Interp::Linear,
-        },
-    ])
-    .unwrap();
-    let mut first = footage("x", "m1", 0, 24, 0);
-    let mut second = footage("y", "m1", 24, 24, 0);
-    for clip in [&mut first, &mut second] {
-        if let Content::Media { speed, .. } = &mut clip.content {
-            *speed = ramp.clone();
-        }
-    }
-    let (_, out) = first.source_range().unwrap();
-    if let Content::Media { source_in, .. } = &mut second.content {
-        *source_in = out;
-    }
-    assert!(first.plays_on_into(&second));
     let mut project = edited();
-    project.sequences[0].tracks = vec![{
-        let mut track = Track::new(id("V1"), TrackKind::Video);
-        track.clips = vec![first, second];
-        track
-    }];
-    let reading = continuity(Some(&ask(29, 1, false)), &ask(30, 1, false), &project);
-    assert_eq!(reading.continuity, Continuity::Continuous);
-    assert_eq!(reading.shot, Some(id("x")));
-    // Six frames into the second clip's ramp, not thirty into the first's.
-    assert_eq!(reading.speed_ratio, ramp.at(frames.time_of(6)));
-    assert_ne!(reading.speed_ratio, ramp.at(frames.time_of(30)));
+    let out = project.sequences[0].world.as_mut().unwrap().output_mut();
+    out.cuts.push(crate::ObserverCut {
+        id: "cut_wide".into(),
+        observer_id: "cam".into(),
+        out_start_flicks: frames.time_of(0).flicks(),
+        duration_flicks: frames.time_of(24).flicks(),
+        world_start_flicks: 0,
+        time_scale: 1.0,
+        ..Default::default()
+    });
+    out.cuts.push(crate::ObserverCut {
+        id: "cut_slow".into(),
+        observer_id: "cam".into(),
+        out_start_flicks: frames.time_of(24).flicks(),
+        duration_flicks: frames.time_of(24).flicks(),
+        world_start_flicks: frames.time_of(24).flicks(),
+        time_scale: 0.5,
+        ..Default::default()
+    });
+    let r1 = continuity(Some(&ask(22, 1, false)), &ask(23, 1, false), &project);
+    assert_eq!(r1.continuity, Continuity::Continuous);
+    assert_eq!(r1.shot, Some(id("cut_wide")));
+    assert_eq!(r1.speed_ratio, 1.0);
+    let r2 = continuity(Some(&ask(23, 1, false)), &ask(24, 1, false), &project);
+    assert_eq!(r2.continuity, Continuity::Cut);
+    assert_eq!(r2.shot, Some(id("cut_slow")));
+    assert_eq!(r2.speed_ratio, 0.5);
 }

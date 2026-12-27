@@ -1945,8 +1945,6 @@ pub(crate) fn single_video_project(video_path: &Path) -> Result<Project> {
         color: ColorSpace::Rec709,
         start: Time::ZERO,
         metres: None,
-        tracks: Vec::new(),
-        markers: Vec::new(),
         world: Some(gauge_model::World {
             frame: gauge_model::world::SpatialFrame::MetricYUp,
             fps: Some(rate.fps()),

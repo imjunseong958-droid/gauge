@@ -136,7 +136,7 @@ fn a_master_keeps_the_depth_of_its_footage() {
     assert!(status.success());
     let render = |fields: &str, preset: gauge_engine::render::RenderPreset, name: &str| {
         let document = format!(
-            "gauge 1\nproject name=\"t\"\nmedia m path=\"{}\" rate=24 dur=24f video=320x180{fields}\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip c1 media=m src=0f at=0f dur=24f\n      fx kernel.fx@1 code=\"vec4(srgb_to_lin(clamp(lin_to_srgb(color.xyz) * 5.3125, vec3(0.0), vec3(1.0))), color.w)\"\n",
+            "gauge 1\nproject name=\"t\"\nmedia m path=\"{}\" rate=24 dur=24f video=320x180{fields}\nsequence s1 rate=24 size=320x180 audio=48000\n  world frame=metric_y_up seconds=1\n    physics\n      sensor cam0 kind=camera pos=0,0,0 q=1,0,0,0\n      media_source bg kind=backdrop_plate media=m start=0 dur=705600000\n    output\n      cut c1 observer=cam0 out=0 dur=705600000 world=0\n      optical_op k1 kind=kernel.fx code=\"vec4(srgb_to_lin(clamp(lin_to_srgb(color.xyz) * 5.3125, vec3(0.0), vec3(1.0))), color.w)\"\n",
             ramp.display()
         );
         let project = gauge_lang::parse_document(&document, gauge_model::Catalog::builtin())

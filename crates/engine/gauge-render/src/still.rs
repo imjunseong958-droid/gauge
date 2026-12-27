@@ -1110,9 +1110,12 @@ mod tests {
             "gauge 1\n",
             "project name=\"frame_gpu\"\n",
             "sequence s1 rate=24 size=640x360 audio=48000\n",
-            "  track V1 video\n",
-            "    clip c1 gen=solid@1 at=0f dur=24f\n",
-            "      set color=#336699\n",
+            "  world frame=metric_y_up seconds=1\n",
+            "    physics gravity=0,-9.81,0 substeps=2\n",
+            "      body box1 mass=1 static=true pos=0,0,0 q=1,0,0,0 shape=\"box:0.5,0.5,0.5\" color=0.2,0.4,0.6\n",
+            "      sensor cam1 kind=camera pos=0,0,3 q=1,0,0,0\n",
+            "    output\n",
+            "      cut c1 observer=cam1 out=0 dur=705600000 world=0\n",
         );
         let project = gauge_lang::parse_document(doc, Catalog::builtin())
             .expect("valid doc")
@@ -1295,8 +1298,6 @@ mod tests {
             color: gauge_model::ColorSpace::Rec709,
             start: Time::ZERO,
             metres: None,
-            tracks: Vec::new(),
-            markers: Vec::new(),
             world: Some(world),
             warp: None,
         };

@@ -58,8 +58,11 @@ Set `GAUGE_GPU=opencl` for OpenCL or `GAUGE_GPU=0` for CPU rendering.
 
 ## Agents and MCP
 
-`gauge-mcp` exposes a slim **3-tool** JSON-RPC MCP surface over stdio (all
-mutations stage reviewable proposals through `gauged`):
+`gauge-mcp` exposes a slim **3-tool** JSON-RPC MCP surface over **stdio** or
+**Streamable HTTP** (`POST /mcp`, `DELETE /mcp`, `GET /health`), plus standard
+MCP `resources`, `resources/templates`, `prompts` (skills & playbooks),
+`completions`, and `logging/setLevel` (all mutations stage reviewable proposals
+through `gauged`):
 
 | Tool | Purpose |
 |---|---|
@@ -68,8 +71,10 @@ mutations stage reviewable proposals through `gauged`):
 | `produce` | Deliverables & external runs (`render`, `handoff`, `export_gpb2`, `make`, `preview`, `job`, `scene`, `save_preset`). |
 
 ```bash
-gauge-mcp --dir ./my-project --print-config   # print client MCP config
-gauge-mcp --dir ./my-project                  # run stdio server
+gauge-mcp --dir ./my-project --print-config              # print stdio client MCP config
+gauge-mcp --dir ./my-project                             # run stdio MCP server
+gauge-mcp --dir ./my-project --http 127.0.0.1:7700       # run Streamable HTTP MCP server
+gauge-mcp --dir ./my-project --http --print-config       # print Streamable HTTP client config
 ```
 
 External MCP servers (local `stdio` commands or remote `http://`/`https://`

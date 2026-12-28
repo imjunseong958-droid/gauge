@@ -854,6 +854,7 @@ module crates/agent/gauge-cloud/src/updates.rs pub
 module crates/agent/gauge-generate/src/command.rs pub
 module crates/agent/gauge-generate/src/lib.rs
 module crates/agent/gauge-generate/src/settings.rs pub
+module crates/agent/gauge-mcp-server/src/http.rs
 module crates/agent/gauge-mcp-server/src/inbound.rs pub
 module crates/agent/gauge-mcp-server/src/lib.rs
 module crates/agent/gauge-providers/src/backend.rs

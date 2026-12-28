@@ -74,12 +74,6 @@ cargo test -q -p gauge-layers
 5. A conflict in the lock is settled by taking the base branch's lock, then `tighten`, then
    `accept` for each line the change itself adds.
 
-## Editor
-
-The native GPUI desktop studio & coding app lives in the standalone
-`imjunseong958-droid/grain` repository and communicates with GAUGE over `gauge-bridge`
-(`WIRE_VERSION = 3` JSON-lines + atomic `GFM1` SHM RGBA8 frame slot).
-
 ## Home folder
 
 Find a person's home folder with `gauge_paths::home()`, their `~/.gauge` with

@@ -8,8 +8,6 @@
 //! there only for the turns Gauge starts. Claude Code signs in through its own
 //! flow and Gauge never sees the account's credentials; the usage counts
 //! against that account as any other Claude Code session does.
-//! Where no `gauge-mcp` program is found the editor is the server instead,
-//! run again with `--serve-mcp`.
 
 use crate::backend::Driver;
 use crate::program::{result_summary_of, Abort};

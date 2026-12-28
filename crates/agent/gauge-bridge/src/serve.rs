@@ -405,7 +405,7 @@ fn said(output: &mut impl Write, line: &Value) -> std::io::Result<()> {
 
 /// The `gauge-bridge` program: `--wire` says what it speaks and ends; `--dir <project>
 /// [--gauged <program>] [--frame-slot <path>]` serves that project on stdin and stdout.
-/// One-shot pre-bridge RPCs for out-of-process GUIs (`grain`):
+/// One-shot pre-bridge RPCs for out-of-process clients:
 /// `--inspect-project <path>`, `--ffmpeg-bin`, `--task <json>`.
 /// `args` are the program's, without its name. Returns the status to exit with.
 pub fn serve_stdio(args: &[String]) -> i32 {

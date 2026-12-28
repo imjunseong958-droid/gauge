@@ -803,7 +803,6 @@ module apps/gauge-mcp/src/main.rs
 module apps/gauge/src/acting.rs
 module apps/gauge/src/agent.rs
 module apps/gauge/src/direct.rs
-module apps/gauge/src/editor.rs
 module apps/gauge/src/files.rs
 module apps/gauge/src/kernel_contract.rs
 module apps/gauge/src/llm.rs
@@ -1459,7 +1458,7 @@ module tools/gauge-layers/src/source.rs pub
 module tools/gauge-layers/src/tree.rs pub
 module tools/gauge-layers/src/wiring.rs pub
 
-excused apps/gauge 2
+excused apps/gauge 1
 excused gauge-bridge 3
 excused gauge-cloud 14
 excused gauge-collab 4

@@ -1,11 +1,11 @@
 //! The bridge's own surface: the commands it refuses at once, the folder it names, the
 //! threads it started and leaves none of at work, the processes a stopped Claude Code turn
-//! leaves none of running, and the editor's `--serve-mcp` argument.
+//! leaves none of running.
 //!
 //! Needs gauged built beside this test: `cargo build -p gauged --bin gauged`.
 
 use crate::{poll, send};
-use gauge_bridge::{serve_mcp, Bridge, SERVE_MCP};
+use gauge_bridge::Bridge;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -78,19 +78,6 @@ fn what_is_no_command_or_cannot_be_taken_is_refused_and_the_rest_goes_on() {
         }
     };
     assert_eq!(state["snapshot"]["revision"], 0, "{state}");
-}
-
-#[test]
-fn only_the_serve_argument_has_the_editor_serve_its_tools() {
-    let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
-    assert_eq!(SERVE_MCP, "--serve-mcp");
-    assert_eq!(serve_mcp(&args(&[])), None);
-    assert_eq!(serve_mcp(&args(&["--dir", "/work/film"])), None);
-    assert_eq!(serve_mcp(&args(&["/work/film", SERVE_MCP])), None);
-    // The argument without `--dir <project>` ends the editor with a failure; it does not
-    // start the editor.
-    assert_eq!(serve_mcp(&args(&[SERVE_MCP])), Some(1));
-    assert_eq!(serve_mcp(&args(&[SERVE_MCP, "--dir"])), Some(1));
 }
 
 #[test]

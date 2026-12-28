@@ -1,20 +1,17 @@
-//! Native Gauge launcher and terminal entry point.
+//! Native Gauge CLI and terminal agent entry point.
 //!
-//! `gauge` opens the native editor by default: on the project `--dir` names,
-//! or, without one, on its project launcher. `--terminal` keeps the
-//! project-scoped terminal agent available for scripts and interactive
-//! shells. `gauge new` makes a project folder and `gauge sync` shares a
-//! project's edits through Git. `gauge load` takes a `project.gauge` changed
-//! outside Gauge as the project, and `gauge proposals`, `gauge accept` and
-//! `gauge reject` answer what an agent proposed, so a project is worked on
-//! from a terminal with no editor open. `gauge export` writes a sequence as a
-//! timeline file another editor opens, and says what the file leaves out.
-//! `gauge posterior` packs and verifies offline Posterior v2 (`.gpb2`) files.
+//! `gauge` runs project-scoped workflows and the terminal agent directly from
+//! the shell (with `--terminal` accepted for explicit terminal-agent runs).
+//! `gauge new` makes a project folder and `gauge sync` shares a project's edits
+//! through Git. `gauge load` takes a `project.gauge` changed outside Gauge as
+//! the project, and `gauge proposals`, `gauge accept` and `gauge reject` answer
+//! what an agent proposed. `gauge export` writes a sequence as a timeline file
+//! another tool can open, and says what the file leaves out. `gauge posterior`
+//! packs and verifies offline Posterior v2 (`.gpb2`) files.
 
 mod acting;
 mod agent;
 mod direct;
-mod editor;
 mod files;
 mod kernel_contract;
 mod llm;
@@ -28,7 +25,6 @@ mod worker;
 use agent::{finish_renders, print_skills, run_prompt, run_repl};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
-use editor::{editor_project, run_gui};
 use files::run_preset;
 use gauge_collab::scaffold::{GitHubRepository, NewProject, Template};
 use gauge_mcp::inbound;
@@ -142,12 +138,12 @@ fn contract() -> serde_json::Value {
 #[command(
     name = "gauge",
     version,
-    about = "GAUGE native editor and terminal agent"
+    about = "GAUGE 4D spacetime engine CLI and terminal agent"
 )]
 struct Args {
     #[command(subcommand)]
     command: Option<Command>,
-    /// Local media file to import before opening the editor/session.
+    /// Local media file to import into the project.
     media: Option<String>,
 
     /// LLM API key. Prefer the provider-specific environment variable.
@@ -175,8 +171,7 @@ struct Args {
     base_url: Option<String>,
 
     /// Project directory owned by gauged. Defaults to GAUGE_PROJECT_DIR, then
-    /// the current directory; without either, the editor opens its project
-    /// launcher.
+    /// the current directory.
     #[arg(long, global = true)]
     dir: Option<PathBuf>,
 
@@ -193,7 +188,7 @@ struct Args {
     #[arg(short = 'p', long = "prompt")]
     prompt: Option<String>,
 
-    /// Use the terminal agent instead of opening the native editor.
+    /// Explicitly run the interactive terminal agent session.
     #[arg(long)]
     terminal: bool,
 
@@ -778,13 +773,6 @@ fn run() -> Result<()> {
         None => {}
     }
 
-    if !uses_terminal(&args) {
-        let directory = editor_project(&args, requested)
-            .map(|directory| resolve_directory(&directory))
-            .transpose()?;
-        return run_gui(&args, directory.as_deref());
-    }
-
     let directory = resolve_directory(&requested.unwrap_or_else(current))?;
     let skills = load_project_skills(&directory)?;
 
@@ -940,18 +928,6 @@ fn resolve_directory(directory: &Path) -> Result<PathBuf> {
         .context("resolve project directory")
 }
 
-// Optional MCP configuration belongs to the agent, not the UI selection.
-fn uses_terminal(args: &Args) -> bool {
-    args.command.is_some()
-        || args.terminal
-        || args.prompt.is_some()
-        || args.skills
-        || args.mcp
-        || args.generate_docs
-        || args.add_agents_pointer
-        || args.mcp_tools
-}
-
 /// Whether the person at the terminal says yes to `question`; no where
 /// there is no terminal to ask.
 fn confirmed(question: &str) -> bool {
@@ -1101,14 +1077,11 @@ fn run_tool(
     Ok(())
 }
 
-/// The checkout this `gauge` was built in, whose `target` holds the gauged and the editor
-/// built with it: the folder that holds the workspace, two above this crate (`apps/gauge`).
+/// The checkout this `gauge` was built in: the folder that holds the workspace,
+/// two above this crate (`apps/gauge`).
+#[cfg(test)]
 fn checkout() -> Option<&'static Path> {
     Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2)
-}
-
-fn binary_name(name: &str) -> String {
-    gauge_paths::binary_name(name)
 }
 
 fn print_snapshot(runtime: &RuntimeClient, label: &str) {

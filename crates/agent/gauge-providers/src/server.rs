@@ -83,19 +83,15 @@ impl McpProgram {
     }
 }
 
-/// The studio's argument that has it serve Gauge's tools as `gauge-mcp` does, without a window:
-/// `grain --serve-mcp --dir <project>`, which `grain_bridge::serve_mcp` / `gauge-bridge` answers.
-pub const SERVE_MCP: &str = "--serve-mcp";
-
-/// `GAUGE_MCP_BIN`, then `gauge-mcp` beside gauged, then beside this program, then GRAIN
-/// itself, which proxies the same tools: a `gauge-mcp` that was never built, or that is not
-/// where gauged is, does not keep a program from them.
+/// `GAUGE_MCP_BIN`, then `gauge-mcp` beside `gauged`, beside this program, or on `PATH`.
 pub(crate) fn find_gauge_mcp(gauged: &Path) -> Option<McpProgram> {
     let program = std::env::current_exe().ok();
+    let path_env = std::env::var_os("PATH");
     mcp_program(
         std::env::var_os("GAUGE_MCP_BIN").map(PathBuf::from),
-        program_path(gauged, std::env::var_os("PATH").as_deref()).as_deref(),
+        program_path(gauged, path_env.as_deref()).as_deref(),
         program.as_deref(),
+        path_env.as_deref(),
     )
 }
 
@@ -103,6 +99,7 @@ fn mcp_program(
     named: Option<PathBuf>,
     gauged: Option<&Path>,
     program: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
 ) -> Option<McpProgram> {
     if let Some(named) = named.filter(|path| !path.as_os_str().is_empty()) {
         return Some(McpProgram {
@@ -122,11 +119,9 @@ fn mcp_program(
             args: &[],
         });
     }
-    // Only the GRAIN desktop binary reads `--serve-mcp`: a test's program, or another that loads
-    // this library, is not one to run as a server.
-    let editor = program.filter(|path| path.file_stem().is_some_and(|stem| stem == "grain"))?;
+    let on_path = program_path(Path::new(&name), path_env)?;
     Some(McpProgram {
-        program: editor.to_owned(),
-        args: &[SERVE_MCP],
+        program: on_path,
+        args: &[],
     })
 }

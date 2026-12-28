@@ -1,10 +1,10 @@
-//! What the editor calls without a bridge, all synchronous: about and updates, the FFmpeg
-//! gauged runs, Gauge's tools served over MCP, termination signals, crash reports, the system
+//! What callers invoke without a bridge, all synchronous: about and updates, the FFmpeg
+//! gauged runs, termination signals, crash reports, the system
 //! keychain, the project launcher and the command registry.
 
 use crate::registry;
 use crate::tasks::{PresetCheck, ProjectInfo};
-use crate::{secrets, tasks, Command, SERVE_MCP};
+use crate::{secrets, tasks, Command};
 pub use gauge_cloud::updates::{
     CheckOutcome, DownloadProgress, DownloadedUpdate, InstallKind, ReleaseAsset, UpdateCheck,
     UpdateRelease,
@@ -86,42 +86,6 @@ pub fn update_stage_and_install(
 /// `-version`, so call it off the UI thread the first time.
 pub fn ffmpeg_bin() -> &'static str {
     gauge_engine::process::ffmpeg::resolve_ffmpeg_bin()
-}
-
-// ---- Gauge's tools, served by the editor ------------------------------------------
-
-/// Serve Gauge's tools over MCP on stdin and stdout, as `gauge-mcp` does, when `args` (the
-/// program's, without its name) begin with [`SERVE_MCP`]: `grain --serve-mcp --dir
-/// <project>`. Claude Code is given the studio to run this way where no `gauge-mcp` is found.
-/// Returns the status to exit with, or `None` when the arguments ask for no such thing and
-/// the studio should start.
-pub fn serve_mcp(args: &[String]) -> Option<i32> {
-    let directory = served_directory(args)?;
-    gauge_engine::process::sidecar::forward_termination_signals();
-    let gauged = gauge_paths::find_gauged(None);
-    Some(
-        match directory.and_then(|directory| gauge_mcp::serve_stdio(&directory, gauged.as_deref()))
-        {
-            Ok(()) => 0,
-            Err(error) => {
-                eprintln!("grain {SERVE_MCP}: {error}");
-                1
-            }
-        },
-    )
-}
-
-/// The project `--serve-mcp --dir <project>` names; `None` when the arguments do not ask the
-/// editor to serve.
-fn served_directory(arguments: &[String]) -> Option<Result<PathBuf, String>> {
-    let (first, rest) = arguments.split_first()?;
-    if first != SERVE_MCP {
-        return None;
-    }
-    Some(match rest {
-        [option, directory] if option == "--dir" => Ok(directory.into()),
-        _ => Err("expected --dir <project-directory>".into()),
-    })
 }
 
 // ---- termination signals ---------------------------------------------------------

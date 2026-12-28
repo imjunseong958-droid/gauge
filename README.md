@@ -6,7 +6,7 @@
 >
 > Disciplines that traditionally looked separate — **non-linear timeline editing**, **Houdini-grade procedural 3D (SOP/VDB/Wrangle)**, **multi-physics simulation**, **pure-code physical-modeling & analog-circuit sound/music synthesis**, and **code-first authoring (`gpy`)** — converge here into **one single idea and one unified engine**: every 4D space, dynamical system, optical observation, and acoustic signal is governed by mathematics and physics on the same deterministic spacetime graph, with agent-friendly progressive disclosure (`gpy` + 3-tool MCP) so agents select only the capabilities they need without overflowing context windows.
 
-GAUGE is a native, code-first 4D spacetime simulation, physics, optics, audio, and editing engine built in Rust (`gauge`, `gauged`, `gauge-bridge`, `gauge-mcp`, and the bundled `gpy` Python SDK). The native [GPUI](https://www.gpui.rs) Desktop Studio & Coding App lives in the standalone [GRAIN](https://github.com/imjunseong958-droid/grain) repository and connects to GAUGE over `gauge-bridge` wire + atomic SHM frames.
+GAUGE is a native, code-first 4D spacetime simulation, physics, optics, audio, and editing engine built in Rust (`gauge`, `gauged`, `gauge-mcp`, `gauge-bridge`, and the bundled `gpy` Python SDK). Any MCP-compatible agent client (Claude Code, Claude Desktop, Cursor, Codex, etc.) connects to GAUGE over standard `gauge-mcp` stdio JSON-RPC.
 
 ## Architecture
 
@@ -42,7 +42,7 @@ For fast local dev iteration (auto-selects `wild`/`mold`/`lld`, plus optional `-
 scripts/dev-fast.sh build -p gauge-cli --bin gauge -p gauged --bin gauged -p gauge-bridge --bin gauge-bridge
 ```
 
-Launch engine CLI, bridge server (for [GRAIN](https://github.com/imjunseong958-droid/grain)), or project workflows:
+Launch the MCP server, engine CLI, or project workflows:
 
 ```bash
 gauge-bridge --dir ./my-project --frame-slot /dev/shm/gauge.gfm1

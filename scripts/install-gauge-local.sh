@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Install GAUGE's headless 4D engine binaries (`gauge`, `gauged`, `gauge-bridge`,
+# Install GAUGE's 4D engine binaries (`gauge`, `gauged`, `gauge-bridge`,
 # `gauge-mcp`) to `~/.local/bin` (or `$GAUGE_LOCAL_BIN`).
-# The native GPUI desktop studio lives in the standalone `imjunseong958-droid/grain`
-# repository and discovers these binaries on `PATH` or `~/.gauge/bin/`.
 # System libraries (FFmpeg) come from the host package manager.
 set -euo pipefail
 

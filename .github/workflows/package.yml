@@ -12,7 +12,7 @@ name: Package
 # A v<version> tag publishes all four as a GitHub release, with the notes GitHub generates
 # from what was merged since the last one; none is signed.
 # Then verify-release.yml downloads the release onto fresh runners and runs it.
-# Desktop GUI packaging moved to the standalone `imjunseong958-droid/grain` repository;
+# Desktop GUI packaging was removed from GAUGE;
 # keep this legacy workflow manual-only until headless GAUGE engine release archives are configured.
 on:
   workflow_dispatch:

@@ -947,11 +947,10 @@ mod tests {
     #[test]
     fn the_editor_reaches_the_engine_through_the_bridge_alone() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        // The native GPUI desktop studio & coding app now lives in the standalone `grain`
-        // repository, communicating with GAUGE strictly over `gauge-bridge` wire + SHM frames.
+        // GAUGE is a standalone headless 4D engine and MCP server; no desktop editor crate lives here.
         assert!(
             !root.join("apps/gauge-editor/Cargo.toml").exists(),
-            "desktop editor belongs in the standalone `grain` repository, not inside GAUGE"
+            "desktop editor crates do not belong inside GAUGE"
         );
 
         let reaching_past = r#"

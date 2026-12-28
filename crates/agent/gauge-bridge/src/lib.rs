@@ -1,7 +1,7 @@
-//! The editor's bridge to Gauge: [`Command`]s in, [`Event`]s out, over gauged and Rust
+//! The bridge to Gauge: [`Command`]s in, [`Event`]s out, over gauged and Rust
 //! workers.
 //!
-//! Out-of-process studios (`grain`) or in-process callers open a project with [`Bridge::open`], sends it [`Command`]s with
+//! Out-of-process clients or in-process callers open a project with [`Bridge::open`], sends it [`Command`]s with
 //! [`Bridge::send`], and takes its [`Event`]s with [`Bridge::poll`] and its pictures with
 //! [`Bridge::frame`], waiting for them on [`Bridge::wake`]. Every
 //! call returns at once and never waits on
@@ -56,7 +56,6 @@
 //! - The system keychain: [`secret`].
 //! - The project launcher, local: [`project_inspect`], [`preset_inspect`] (which probes files
 //!   with ffprobe and may take a moment).
-//! - Serving Gauge's tools over MCP from the editor's own binary: [`serve_mcp`].
 //!
 //! ## Project tasks
 //!
@@ -130,7 +129,6 @@ pub use gauge_collab::scaffold::Created as CreatedProject;
 pub use gauge_model::Pass;
 pub use gauge_playback::drawing_settled;
 pub use gauge_protocol::permissions::Mode;
-pub use gauge_providers::server::SERVE_MCP;
 pub use gauge_providers::{Focus, FocusScope, OpenAiApiMode};
 pub use paperwork::CaptionsRequest;
 pub use previews::{PreviewEffect, Request as EffectPreviewsRequest};
@@ -141,11 +139,10 @@ pub use standalone::{
     about, commands_catalog, commands_resolve_typed, commands_run, commands_states,
     commands_states_typed, crash_install, crash_reports, ffmpeg_bin, forward_termination_signals,
     init_unified_backends, keychain_off, preset_inspect, project_inspect, secret, secret_delete,
-    secret_get, secret_set, serve_mcp, update_can_self_update, update_check,
-    update_check_with_etag, update_download_and_verify, update_install_kind,
-    update_stage_and_install, About, CheckOutcome, CommandContext, CommandProposalState,
-    CrashReport, CrashReports, DownloadProgress, DownloadedUpdate, InstallKind, ReleaseAsset,
-    UpdateCheck, UpdateRelease, REPOSITORY,
+    secret_get, secret_set, update_can_self_update, update_check, update_check_with_etag,
+    update_download_and_verify, update_install_kind, update_stage_and_install, About, CheckOutcome,
+    CommandContext, CommandProposalState, CrashReport, CrashReports, DownloadProgress,
+    DownloadedUpdate, InstallKind, ReleaseAsset, UpdateCheck, UpdateRelease, REPOSITORY,
 };
 pub use tasks::{CheckedFile, PresetCheck, ProjectInfo, Task, TaskDone, TaskStatus};
 pub use wake::Wake;
